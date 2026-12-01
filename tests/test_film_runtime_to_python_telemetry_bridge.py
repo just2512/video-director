@@ -21,15 +21,13 @@ def test_production_runtime_console_event_reaches_python_frame_buffer():
     )
     source = runtime_path.read_text(encoding="utf-8")
     function_start = source.index("  function syncRenderCaptureCanvas(entry){")
-    failure_branch_end = source.index("    if(!canvas){", function_start)
+    function_end = source.index("\n  async function renderFrame(message){", function_start)
 
-    # Execute the actual production function's pre-canvas guard. The function
-    # exits by throwing for an undecodable frame, after emitting the telemetry.
-    function_prefix = source[function_start:failure_branch_end]
-    body_start = function_prefix.index("{") + 1
-    function_body = function_prefix[body_start:] + "\n}"
-    assert "MEDIA_FRAME_CAPTURE_TELEMETRY=" in function_body
-    assert "throw new Error(" in function_body
+    # Execute the complete production function, not a hand-cut body fragment.
+    # Keeping the original declaration avoids brace-boundary syntax drift.
+    function_source = source[function_start:function_end]
+    assert "MEDIA_FRAME_CAPTURE_TELEMETRY=" in function_source
+    assert "throw new Error(" in function_source
 
     telemetry = _FrameCaptureTelemetryBuffer()
     telemetry.begin_frame(95)
@@ -68,13 +66,16 @@ def test_production_runtime_console_event_reaches_python_frame_buffer():
                     };
                     let message = '';
                     try {
-                        new Function('entry', 'state', body)(entry, state);
+                        const syncRenderCaptureCanvas = new Function(
+                            'state', functionSource + '; return syncRenderCaptureCanvas;'
+                        )(state);
+                        syncRenderCaptureCanvas(entry);
                     } catch (error) {
                         message = String(error && error.message || error);
                     }
                     return message;
                 }""",
-                function_body,
+                function_source,
             )
         finally:
             browser.close()
