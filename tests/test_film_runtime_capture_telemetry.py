@@ -13,9 +13,10 @@ from pathlib import Path
 RUNTIME_JS = Path(__file__).resolve().parents[1] / "webui" / "static" / "js" / "film-runtime.js"
 
 REQUIRED_FIELDS = [
-    "readyState", "videoWidth", "videoHeight", "currentTime", "duration",
-    "ended", "paused", "seeking", "networkState", "mediaError",
+    "clipId", "readyState", "videoWidth", "videoHeight", "currentTime",
+    "duration", "ended", "paused", "seeking", "networkState", "mediaError",
     "lastPresentedFrames", "lastPresentedMediaTime", "frame", "time",
+    "performanceNowMs",
 ]
 
 
@@ -55,3 +56,18 @@ def test_telemetry_does_not_log_media_source():
     block = src[marker:block_end]
     for forbidden in ("entry.clip.attrs.src", "clip.attrs.src", "currentSrc"):
         assert forbidden not in block, f"遥测块疑似包含媒体源路径字段：{forbidden}"
+
+
+def test_bounded_string_fields_use_slice():
+    """clipId 与 mediaError.message 必须有长度上限，且使用 slice 原位截断，
+    而非对整段 JSON 做截断（后者会产生无效 JSON）。"""
+    src = _source()
+    assert 'clip.id||\'unknown\').slice(0,200)' in src, "clipId 未做长度上限"
+    assert 'mediaError.message||\'\').slice(0,256)' in src, "mediaError.message 未做长度上限"
+    # 不允许对 JSON.stringify 结果做截断（会制造无效 JSON）
+    assert "JSON.stringify(captureTelemetry)).slice" not in src, "不得截断序列化后的 JSON"
+
+
+def test_performance_timestamp_present():
+    src = _source()
+    assert "performanceNowMs:performance.now()" in src, "缺少 performance.now() 时间戳"

@@ -949,6 +949,7 @@
       try{
         var mediaError=video.error||null;
         var captureTelemetry={
+          clipId:String(entry.clip&&entry.clip.id||'unknown').slice(0,200),
           readyState:video.readyState,
           videoWidth:video.videoWidth,
           videoHeight:video.videoHeight,
@@ -958,11 +959,12 @@
           paused:video.paused,
           seeking:video.seeking,
           networkState:video.networkState,
-          mediaError:mediaError?{code:mediaError.code,message:String(mediaError.message||'')}:null,
+          mediaError:mediaError?{code:mediaError.code,message:String(mediaError.message||'').slice(0,256)}:null,
           lastPresentedFrames:entry.lastPresentedFrames,
           lastPresentedMediaTime:entry.lastPresentedMediaTime,
           frame:state.currentRenderFrame,
-          time:state.time
+          time:state.time,
+          performanceNowMs:performance.now()
         };
         console.log('MEDIA_FRAME_CAPTURE_TELEMETRY='+JSON.stringify(captureTelemetry));
       }catch(_){}
