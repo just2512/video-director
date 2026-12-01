@@ -36,10 +36,17 @@ def test_provenance_records_llm():
     assert prov["S02"] == "llm"
 
 
-def test_provenance_records_sequential_when_no_semantics():
+def test_no_semantic_evidence_returns_unmatched_without_sequential_fallback():
     prov = {}
-    matcher.match_assets(_scenes(), _assets(["", ""]), None, provenance_out=prov)
-    assert set(prov.values()) == {"sequential"}, prov
+    results = []
+    assignments = matcher.match_assets(
+        _scenes(), _assets(["", ""]), None,
+        provenance_out=prov, match_results_out=results,
+    )
+    assert assignments == {}
+    assert prov == {}
+    assert [row["status"] for row in results] == ["UNMATCHED", "UNMATCHED"]
+    assert all(row["reason"] == "NO_POSITIVE_RETRIEVAL_CANDIDATE" for row in results)
 
 
 def test_director_agent_no_longer_claims_every_match_is_semantic():
