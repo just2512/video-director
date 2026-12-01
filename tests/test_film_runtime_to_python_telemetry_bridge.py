@@ -41,7 +41,16 @@ def test_production_runtime_console_event_reaches_python_frame_buffer():
         )
         try:
             page = browser.new_page()
-            page.on("console", telemetry.on_console)
+            console_messages = []
+
+            def capture_console(message):
+                try:
+                    console_messages.append(message.text)
+                except Exception as exc:
+                    console_messages.append(f"<console-message-error:{type(exc).__name__}>")
+                telemetry.on_console(message)
+
+            page.on("console", capture_console)
             error_message = page.evaluate(
                 """(body) => {
                     const state = {currentRenderFrame: 95, time: 95 / 30};
@@ -72,7 +81,10 @@ def test_production_runtime_console_event_reaches_python_frame_buffer():
 
     assert "没有可绘制的解码图像" in error_message
     records = telemetry.for_frame(95)
-    assert len(records) == 1
+    assert len(records) == 1, (
+        "expected one sanitized frame-95 telemetry record; "
+        f"error={error_message!r}; console_messages={console_messages!r}"
+    )
     assert records[0]["frame"] == 95
     assert records[0]["clipId"] == "clip-95"
     assert records[0]["readyState"] == 1
