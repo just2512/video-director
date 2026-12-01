@@ -1043,7 +1043,7 @@ def _film_render_worker(run_id: str, project_id: str, expected_revision: str, fp
     active_step = "render"
     try:
         step_update(run_id, "render", "RUNNING")
-        from video_director.film_render import FilmRenderError, render_project_film
+        from video_director.film_render import render_project_film
         result = render_project_film(project_id, expected_revision=expected_revision, fps=fps)
         step_update(run_id, "render", "DONE")
         active_step = "verify"
@@ -1070,12 +1070,16 @@ def _film_render_worker(run_id: str, project_id: str, expected_revision: str, fp
         except Exception:
             pass
         failure_result = {}
-        if isinstance(exc, FilmRenderError):
-            telemetry = getattr(exc, "frame_capture_telemetry", None)
-            if isinstance(telemetry, list):
-                records = [record for record in telemetry[:8] if isinstance(record, dict)]
-                if records:
-                    failure_result["frame_capture_telemetry"] = records
+        telemetry = getattr(exc, "frame_capture_telemetry", None)
+        if isinstance(telemetry, list):
+            records = [record for record in telemetry[:8] if isinstance(record, dict)]
+            try:
+                encoded_records = json.dumps(records, ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError):
+                records = []
+                encoded_records = ""
+            if records and len(encoded_records) <= 16000:
+                failure_result["frame_capture_telemetry"] = records
         finish_run(run_id, FAILED, result=failure_result, error=str(exc)[:1200])
 
 
