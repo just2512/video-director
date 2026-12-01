@@ -1,0 +1,137 @@
+"""Contract tests for deterministic FFmpeg shot indexing and cache invalidation."""
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from video_director import shot_index
+
+
+def _fake_runner_factory():
+    calls = {"version": 0, "probe": 0, "detect": 0, "extract": 0}
+
+    def run(command, **kwargs):
+        if command[0] == "ffprobe":
+            calls["probe"] += 1
+            return SimpleNamespace(returncode=0, stdout="10.0\n", stderr="")
+        if "-version" in command:
+            calls["version"] += 1
+            return SimpleNamespace(returncode=0, stdout="ffmpeg version n7.0\n", stderr="")
+        if any("select='gt(scene," in part for part in command):
+            calls["detect"] += 1
+            return SimpleNamespace(
+                returncode=0, stdout="",
+                stderr="[Parsed_showinfo] n:0 pts_time:2.000\n[Parsed_showinfo] n:1 pts_time:6.000\n",
+            )
+        calls["extract"] += 1
+        Path(command[-1]).write_bytes(b"jpeg-fixture")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    return run, calls
+
+
+@pytest.fixture
+def fake_ffmpeg(monkeypatch):
+    runner, calls = _fake_runner_factory()
+    monkeypatch.setattr(shot_index, "_resolve_ffmpeg", lambda: "ffmpeg")
+    monkeypatch.setattr(shot_index, "_resolve_ffprobe", lambda: "ffprobe")
+    monkeypatch.setattr(shot_index.subprocess, "run", runner)
+    return calls
+
+
+def test_detects_scene_boundaries_and_extracts_midpoint_frames(tmp_path, fake_ffmpeg):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    result = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert result.cache_hit is False
+    assert result.duration == 10.0
+    assert [(s.start, s.end) for s in result.shots] == [
+        (0.0, 2.0), (2.0, 6.0), (6.0, 10.0),
+    ]
+    assert [s.keyframe_timestamp for s in result.shots] == [1.0, 4.0, 8.0]
+    assert all(Path(s.keyframe_path).is_file() for s in result.shots)
+    assert fake_ffmpeg["detect"] == 1
+    assert fake_ffmpeg["extract"] == 3
+
+
+def test_cache_hit_skips_scene_detection_and_keyframe_extraction(tmp_path, fake_ffmpeg):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    second = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert second.cache_hit is True
+    assert second.cache_key == first.cache_key
+    assert fake_ffmpeg["detect"] == 1
+    assert fake_ffmpeg["extract"] == 3
+
+
+def test_source_content_change_invalidates_cache(tmp_path, fake_ffmpeg):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content-v1")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    video.write_bytes(b"video-content-v2")
+    second = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert second.cache_key != first.cache_key
+    assert second.asset_sha256 != first.asset_sha256
+    assert fake_ffmpeg["detect"] == 2
+
+
+def test_sampling_and_detection_parameters_invalidate_cache(tmp_path, fake_ffmpeg):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    second = shot_index.build_shot_index(
+        video, tmp_path / "cache", scene_threshold=0.42, keyframe_width=800,
+    )
+
+    assert second.cache_key != first.cache_key
+    assert fake_ffmpeg["detect"] == 2
+
+
+def test_minimum_shot_duration_filters_nearby_and_tail_cuts():
+    boundaries = shot_index._build_boundaries(
+        [0.1, 1.0, 1.2, 9.7, 9.9], 10.0, 0.5,
+    )
+    assert boundaries == [0.0, 1.0, 10.0]
+
+
+def test_invalid_cache_or_missing_keyframe_forces_rebuild(tmp_path, fake_ffmpeg):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    Path(first.shots[0].keyframe_path).unlink()
+
+    rebuilt = shot_index.build_shot_index(video, tmp_path / "cache")
+    assert rebuilt.cache_hit is False
+    assert Path(rebuilt.shots[0].keyframe_path).is_file()
+    assert fake_ffmpeg["detect"] == 2
+
+
+def test_invalid_parameters_are_rejected_before_subprocess(tmp_path, monkeypatch):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    monkeypatch.setattr(
+        shot_index.subprocess, "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not run")),
+    )
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index.build_shot_index(video, tmp_path / "cache", scene_threshold=1.0)
+    assert exc.value.code == "INVALID_SCENE_THRESHOLD"
+
+
+def test_cache_records_schema_and_fingerprint(tmp_path, fake_ffmpeg):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    result = shot_index.build_shot_index(video, tmp_path / "cache")
+    index_file = tmp_path / "cache" / "shot-index" / result.cache_key / "index.json"
+    payload = json.loads(index_file.read_text(encoding="utf-8"))
+
+    assert payload["schema_version"] == shot_index.CACHE_SCHEMA_VERSION
+    assert payload["algorithm_version"] == shot_index.ALGORITHM_VERSION
+    assert payload["asset_sha256"] == result.asset_sha256
+    assert payload["keyframe_policy"] == "midpoint-width-640-v1"
+    assert len(payload["shots"]) == len(result.shots)
