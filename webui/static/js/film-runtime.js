@@ -1,7 +1,7 @@
 /* Multi-track browser preview from the authoritative film.html projection. */
 (function(){
   'use strict';
-  var state={data:null,time:0,playing:false,renderMode:false,inspectMode:false,originTime:0,originClock:0,lastParentUpdate:0,rev:'',seekId:0,tracks:[],duration:0,raf:0};
+  var state={data:null,time:0,playing:false,renderMode:false,inspectMode:false,originTime:0,originClock:0,lastParentUpdate:0,rev:'',seekId:0,tracks:[],duration:0,raf:0,currentRenderFrame:NaN};
   var stage=document.getElementById('stage'),viewport=document.getElementById('viewport'),notice=document.getElementById('notice');
   var byId=Object.create(null);
   function finite(v,fallback){var n=Number(v);return Number.isFinite(n)?n:fallback;}
@@ -944,6 +944,28 @@
       return;
     }
     if(video.readyState<2||!video.videoWidth||!video.videoHeight){
+      // 诊断遥测（只读，不改变 guard/throw 行为）：解码状态丢失时记录完整现场，
+      // 用于定性 Big Buck Bunny 第 95 帧离线 Canvas 捕获失败。不记录媒体源路径/URL/密钥。
+      try{
+        var mediaError=video.error||null;
+        var captureTelemetry={
+          readyState:video.readyState,
+          videoWidth:video.videoWidth,
+          videoHeight:video.videoHeight,
+          currentTime:video.currentTime,
+          duration:video.duration,
+          ended:video.ended,
+          paused:video.paused,
+          seeking:video.seeking,
+          networkState:video.networkState,
+          mediaError:mediaError?{code:mediaError.code,message:String(mediaError.message||'')}:null,
+          lastPresentedFrames:entry.lastPresentedFrames,
+          lastPresentedMediaTime:entry.lastPresentedMediaTime,
+          frame:state.currentRenderFrame,
+          time:state.time
+        };
+        console.log('MEDIA_FRAME_CAPTURE_TELEMETRY='+JSON.stringify(captureTelemetry));
+      }catch(_){}
       throw new Error('视频片段 '+String(entry.clip.id||'(unknown)')+' 在帧确认后没有可绘制的解码图像');
     }
     if(!canvas){
@@ -1001,6 +1023,7 @@
     state.renderMode=true;state.playing=false;
     if(state.raf)cancelAnimationFrame(state.raf);state.raf=0;
     state.time=clamp(finite(message.time,0),0,state.duration);
+    state.currentRenderFrame=finite(message.frame,NaN);
     renderTime(state.time,true);
     try{
       var jobs=[];
