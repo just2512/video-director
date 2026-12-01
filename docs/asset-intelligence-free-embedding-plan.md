@@ -125,10 +125,22 @@ CI 使用 Fake Retriever / Fake Embedder 验证数据流、排序、分配和拒
 
 取消顺序兜底属于行为变更。不得静默用第一个素材凑数，也不得在没有核查下游行为前直接断言占位槽可兼容。
 
-T0 必须检查 `matcher.py`、`planner.py`、CompositionIR、时间线模型、QC、导出器和 UI。随后明确：
+**已确认的迁移分叉（本地 Windows T0 证据，2026-12-01）：**
+
+- 旧 CompositionIR 渲染器 `renderer.py:331-337` 将 `LayerType.gap` 作为一等可渲染段，生成黑色视频帧。这只证明旧 CompositionIR 渲染路径支持 gap。
+- FilmDocument 迁移路径 `film_document.py:5494-5495` 对 `kind == "gap"` 执行静默 `continue`，没有保留对应视觉片段，也没有发出迁移警告。
+- 对已迁移且以 `film.html` 为权威事实源的项目，不能把旧 CompositionIR 渲染器的 gap 行为当作 FilmDocument 的能力。纯 gap 场景迁移后，该时间区间不会自动得到黑帧片段，也没有 UNMATCHED 语义。
+- 本地审计确认样本项目同时存在 `plans/composition.json`、`film.html`、`migration/source-composition.json` 和 `film-migration.json`；已迁移项目的编辑/导出必须以 FilmDocument 路径验收。
+- 本地基线测试：`test_matcher_provenance`、`test_material_match_planner`、`test_source_usage_policy`、`test_visual_qa_default_chain`、`test_vision_provider_matrix` 共 18 passed。此结果仅证明现有测试通过，不证明 FilmDocument 的 UNMATCHED 行为已经实现。
+
+因此，**不得将 `LayerType.gap` 直接复用为已迁移项目的 UNMATCHED 占位方案**。FilmDocument 层的表达方式仍是未决设计：可以评估显式未匹配 clip/tag、具有确定黑帧内容的占位 clip，或其他可无损迁移/序列化的表示；本文件不预先替实现选定其中一种。任何候选方案必须验证保存/重新打开、时间线编辑、预览、迁移往返、QC、渲染和导出，不得静默丢弃时长或状态。
+
+T0 必须检查 `matcher.py`、`planner.py`、CompositionIR、FilmDocument、时间线模型、QC、导出器和 Studio UI。随后明确：
 
 - 匹配状态及结构化原因；
 - 未匹配项是否在时间线上生成等长占位槽；
+- FilmDocument 中未匹配状态的正式表示（不得假定旧 CompositionIR gap 会自动迁移）；
+- 未匹配表示在保存/重新打开、时间线编辑、预览、迁移往返、QC、渲染和导出中是否无损；
 - 占位槽是否允许预览、保存和导出；
 - 哪些情况阻断导出，哪些情况仅告警；
 - UI 的定位、补素材/手动指定入口和诊断信息。
@@ -159,7 +171,8 @@ T0 必须检查 `matcher.py`、`planner.py`、CompositionIR、时间线模型、
 - `model_config.py`：默认角色、环境变量回退、持久化配置、默认路由；
 - `vision.py` / FrameVision：云端调用入口、抽帧行为、无 Key 行为；
 - `matcher.py` / `source_usage_policy.py` / `planner.py`：召回候选数量、分配策略、顺序兜底及下游契约；
-- CompositionIR、时间线、QC、导出和 UI 对缺失素材的行为；
+- CompositionIR 与 FilmDocument 的事实源分叉；特别核实 `film_document.py` 对 `kind == "gap"` 的迁移处理，不能把旧 `renderer.py` 的 gap 渲染能力外推到 `film.html` 项目；
+- FilmDocument、时间线、QC、预览、渲染、导出和 Studio UI 对缺失素材/未匹配状态的行为；
 - 对应旧测试及 CI 工作流。
 
 T0 只读，不改生产代码、不删测试。审计结论必须区分 PASS / REJECT / MISSING / UNKNOWN，并附文件/函数证据。
@@ -200,7 +213,7 @@ P0 不实现 Embedding 模型，不将镜头索引描述为语义理解。
 
 ### P0' — 多候选召回、全局分配与拒绝
 
-目标：先在素材级别完成候选召回、全局分配/重复惩罚和显式无匹配状态；不依赖 P0 镜头索引。
+目标：先在素材级别完成候选召回、全局分配/重复惩罚和显式无匹配状态；不依赖 P0 镜头索引。P0' 的 UNMATCHED 状态机可以先实现为匹配层结构化结果，但在 FilmDocument 表达和下游行为契约通过验收前，不得将其宣称为已贯通时间线/预览/导出，也不得用旧 CompositionIR gap 充当新链路占位。
 
 初步文件所有权：
 
@@ -237,4 +250,5 @@ P0' 先使用素材级 Retriever；后续 P0 只替换 Retriever 实现，不重
 - 免费 Embedding：当前尚未选型、尚未本机验证、尚未接入；T1 是 T2 的硬前置条件。
 - `frame_aggregate` 与 `native_video`：必须区分，缓存不得混用。
 - T0/T1/T2/P0/P0'：按本文件顺序和准入条件执行；P0 与 P0' 可在文件所有权确认后并行。
+- UNMATCHED：旧 CompositionIR gap 渲染与 FilmDocument 迁移行为存在已证实分叉；FilmDocument 表达及端到端行为仍为 BLOCKED，不能以旧链路测试替代新链路验收。
 - 本文件提交不代表任何代码任务已完成，也不代表本地工作区状态已核实。
