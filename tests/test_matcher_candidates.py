@@ -1,6 +1,7 @@
 """P0' multi-candidate retrieval, global assignment and explicit unmatched tests."""
 from video_director.matcher import (
     Candidate,
+    CandidateRetriever,
     _global_unique_assignment,
     match_assets,
     retrieve_candidates,
@@ -136,3 +137,22 @@ def test_global_assignment_maximizes_match_count_before_raw_score():
     # Two positive assignments (S1->B, S2->A) outrank one high-score match
     # plus an unmatched scene (S1->A).
     assert _global_unique_assignment(scenes, candidates) == {"S1": "B", "S2": "A"}
+
+
+
+def test_candidate_retriever_adapter_is_the_replaceable_material_boundary():
+    assets = {"coffee": _asset("coffee", "coffee.mp4", keywords=["咖啡特写"])}
+    retriever = CandidateRetriever(assets)
+
+    candidates = retriever.retrieve({
+        "id": "S1",
+        "text": "咖啡特写",
+        "must_show": ["咖啡杯"],
+        "must_not_show": ["酒瓶"],
+    })
+
+    assert [item.asset_id for item in candidates] == ["coffee"]
+    constraints = candidates[0].provenance["constraints"]
+    assert constraints["must_show"] == ["咖啡杯"]
+    assert constraints["must_not_show"] == ["酒瓶"]
+    assert constraints["evaluation"] == "NOT_EVALUATED_BY_DETERMINISTIC_METADATA_RETRIEVER"
