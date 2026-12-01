@@ -43,7 +43,7 @@ def test_production_runtime_console_event_reaches_python_frame_buffer():
             page = browser.new_page()
             page.on("console", telemetry.on_console)
             error_message = page.evaluate(
-                """({body}) => {
+                """(body) => {
                     const state = {currentRenderFrame: 95, time: 95 / 30};
                     const video = document.createElement('video');
                     Object.defineProperty(video, 'readyState', {
@@ -64,7 +64,8 @@ def test_production_runtime_console_event_reaches_python_frame_buffer():
                         message = String(error && error.message || error);
                     }
                     return message;
-                }""".replace("{body}", repr(function_body))
+                }""",
+                function_body,
             )
         finally:
             browser.close()
