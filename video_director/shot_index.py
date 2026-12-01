@@ -234,11 +234,15 @@ def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key:
         if not math.isfinite(duration) or duration <= 0 or not shots:
             return None
         previous_end = 0.0
-        for shot in shots:
+        for expected_index, shot in enumerate(shots):
             if (
-                not math.isfinite(shot.start) or not math.isfinite(shot.end)
-                or shot.start < previous_end or shot.end <= shot.start
+                shot.index != expected_index
+                or not math.isfinite(shot.start) or not math.isfinite(shot.end)
+                or not math.isfinite(shot.keyframe_timestamp)
+                or abs(shot.start - previous_end) > 1e-5
+                or shot.end <= shot.start
                 or shot.end > duration + 1e-5
+                or not shot.start <= shot.keyframe_timestamp <= shot.end
             ):
                 return None
             previous_end = shot.end

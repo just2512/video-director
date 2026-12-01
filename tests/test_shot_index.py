@@ -135,3 +135,22 @@ def test_cache_records_schema_and_fingerprint(tmp_path, fake_ffmpeg):
     assert payload["asset_sha256"] == result.asset_sha256
     assert payload["keyframe_policy"] == "midpoint-width-640-v1"
     assert len(payload["shots"]) == len(result.shots)
+
+
+
+def test_cache_with_a_gap_between_shots_is_rejected_and_rebuilt(tmp_path, fake_ffmpeg):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    index_file = tmp_path / "cache" / "shot-index" / first.cache_key / "index.json"
+    payload = json.loads(index_file.read_text(encoding="utf-8"))
+    payload["shots"][0]["end"] = 1.5
+    index_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    rebuilt = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert rebuilt.cache_hit is False
+    assert [(shot.start, shot.end) for shot in rebuilt.shots] == [
+        (0.0, 2.0), (2.0, 6.0), (6.0, 10.0),
+    ]
+    assert fake_ffmpeg["detect"] == 2
