@@ -60,11 +60,9 @@ class TestMusicPolicyWiring:
         """stock/generated/video_matched 不可用 → 诚实降级 local_random。"""
         from video_director import director_agent as da
         st = {"style_contract": type("S", (), {"style_id": "calm"})()}
-        # stock 档 provider 未开 → availability False → 降级 local_random
         pol = da._resolve_music_policy({"bgm": "stock"}, st)
         assert pol.policy == "local_random"
 
-    # ---- 对抗测试抓出的真实 bug 回归锁 ----
     def test_volume_zero_not_swallowed(self):
         """bgm_volume=0 是合法静音，不能被 falsy `or` 吞成默认 0.3。"""
         from video_director import director_agent as da
@@ -87,7 +85,6 @@ class TestPaidConfirmation:
     def test_video_image_marked_paid(self):
         for role in ("image", "video", "semantic_rerank", "visual_qa"):
             defns = [d for d in provider_matrix.DEFINITIONS if d.role == role]
-            # 每个 role 至少有一个付费定义（video/image 是付费生成）
             assert any(d.is_paid for d in defns), role
 
     def test_llm_tts_not_paid(self):
@@ -100,7 +97,6 @@ class TestPaidConfirmation:
         from video_director.provider_matrix import state
         st = state("video", "video.generate")
         assert st.is_paid is True
-        # requires_confirmation 只在 READY 时为 True；未配置时 MISSING → False
         if st.status == "READY":
             assert st.requires_confirmation is True
 
@@ -110,13 +106,11 @@ class TestPaidConfirmation:
         st = state("video", "video.generate")
         assert st.sync_mode in ("sync", "async", "unknown")
         assert st.supports_reference is not None
-        assert st.supports_first_frame is False  # 显式标不支持，不冒充
+        assert st.supports_first_frame is False
 
     def test_generation_gate_needs_confirmation(self):
         """执行器门禁：READY+付费 未 confirmed → NEEDS_CONFIRMATION。"""
         from video_director import tool_executor as te
-        # 无 provider 配置时 provider_matrix.state 返回 MISSING，门禁不触发；
-        # 直接验证门禁分支逻辑存在（monkeypatch state 为 READY+paid）。
         monkeypatch = pytest.MonkeyPatch()
         try:
             from video_director import provider_matrix as pm
@@ -167,7 +161,6 @@ class TestPrioritizeUniqueSource:
         assets = {f"v{i}": R(f"v{i}", f"src{s}.mp4") for i, s in enumerate([0, 0, 0, 1, 1, 2])}
         ids = ["v0", "v1", "v2", "v3", "v4", "v5"]
         out = RulePlanner._prioritize_unique_source(ids, assets)
-        # 每源 primary 先出：v0(src0), v3(src1), v5(src2)，overflow 后置
         assert out == ["v0", "v3", "v5", "v1", "v2", "v4"]
 
     def test_all_unique_no_reorder(self):
@@ -198,7 +191,7 @@ class TestPrioritizeUniqueSource:
 # ---------------------------------------------------------------------------
 class TestSemanticRerankPassthrough:
     def test_match_assets_accepts_semantic_verdicts_out(self):
-        """match_assets 新增 semantic_verdicts_out 通道；未配置 rerank 时不触发。"""
+        """保留 semantic_verdicts_out API；无证据时必须拒绝，不得顺序兜底。"""
         import inspect
         from video_director import matcher
 
@@ -215,6 +208,16 @@ class TestSemanticRerankPassthrough:
 
         assets = {"v0": A("v0"), "v1": A("v1")}
         scenes = [{"id": "S01", "text": "工匠运石上山。"}]
-        out = matcher.match_assets(scenes, assets, llm_call=None, semantic_verdicts_out={})
-        # 无 LLM 也无 rerank：确定性/顺序兜底仍产出结果
-        assert out.get("S01") in ("v0", "v1")
+        results = []
+        out = matcher.match_assets(
+            scenes, assets, llm_call=None,
+            semantic_verdicts_out={}, match_results_out=results,
+        )
+        assert out == {}
+        assert results == [{
+            "scene_id": "S01",
+            "status": "UNMATCHED",
+            "asset_id": "",
+            "reason": "NO_POSITIVE_RETRIEVAL_CANDIDATE",
+            "provenance": "",
+        }]
