@@ -439,6 +439,92 @@ class FilmRenderError(Exception):
         super().__init__(message)
 
 
+_FRAME_CAPTURE_TELEMETRY_PREFIX = "MEDIA_FRAME_CAPTURE_TELEMETRY="
+_FRAME_CAPTURE_TELEMETRY_MAX_CHARS = 2000
+_FRAME_CAPTURE_TELEMETRY_MAX_RECORDS = 8
+
+
+def _sanitize_frame_capture_telemetry(payload: object) -> dict | None:
+    """Keep only bounded scalar diagnostics; never retain arbitrary console data."""
+    if not isinstance(payload, dict):
+        return None
+    safe: dict = {}
+    clip_id = payload.get("clipId")
+    if isinstance(clip_id, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", clip_id):
+        safe["clipId"] = clip_id
+    for key in (
+        "readyState", "videoWidth", "videoHeight", "currentTime", "duration",
+        "networkState", "lastPresentedFrames", "lastPresentedMediaTime",
+        "frame", "time", "performanceNowMs",
+    ):
+        value = payload.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            safe[key] = value
+    for key in ("ended", "paused", "seeking", "telemetryTruncated"):
+        value = payload.get(key)
+        if isinstance(value, bool):
+            safe[key] = value
+    media_error = payload.get("mediaError")
+    if isinstance(media_error, dict):
+        code = media_error.get("code")
+        if isinstance(code, int) and not isinstance(code, bool) and 0 <= code <= 5:
+            safe["mediaError"] = {"code": code}
+    frame = safe.get("frame")
+    if isinstance(frame, bool) or not isinstance(frame, int) or frame < 0:
+        return None
+    return safe
+
+
+class _FrameCaptureTelemetryBuffer:
+    """Capture only current-frame runtime telemetry from Playwright console events."""
+
+    def __init__(self) -> None:
+        self.active_frame: int | None = None
+        self._records: list[dict] = []
+
+    def begin_frame(self, frame_number: int) -> None:
+        self.active_frame = frame_number
+        self._records = []
+
+    def on_console(self, message) -> None:
+        try:
+            text = message.text
+        except Exception:
+            return
+        if self.active_frame is None or not isinstance(text, str):
+            return
+        if not text.startswith(_FRAME_CAPTURE_TELEMETRY_PREFIX):
+            return
+        serialized = text[len(_FRAME_CAPTURE_TELEMETRY_PREFIX):]
+        if not serialized or len(serialized) > _FRAME_CAPTURE_TELEMETRY_MAX_CHARS:
+            return
+        try:
+            payload = json.loads(serialized)
+        except (TypeError, ValueError):
+            return
+        safe = _sanitize_frame_capture_telemetry(payload)
+        if safe is None or safe.get("frame") != self.active_frame:
+            return
+        if len(self._records) < _FRAME_CAPTURE_TELEMETRY_MAX_RECORDS:
+            self._records.append(safe)
+
+    def for_frame(self, frame_number: int) -> list[dict]:
+        if self.active_frame != frame_number:
+            return []
+        return [dict(record) for record in self._records]
+
+
+def _frame_capture_error(
+    code: str, message: str, status: int,
+    telemetry: _FrameCaptureTelemetryBuffer, frame_number: int,
+) -> FilmRenderError:
+    error = FilmRenderError(code, message, status)
+    records = telemetry.for_frame(frame_number)
+    if records:
+        error.frame_capture_telemetry = records
+    return error
+
+
 def _fmt(value: float) -> str:
     return f"{value:.6f}".rstrip("0").rstrip(".") or "0"
 
@@ -1408,6 +1494,8 @@ def render_project_film(project_id: str, expected_revision: str, fps: int | None
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
             page = browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=1)
+            frame_capture_telemetry = _FrameCaptureTelemetryBuffer()
+            page.on("console", frame_capture_telemetry.on_console)
             blocked_external = _install_offline_network_policy(page, base_url)
             failed_project_resources = _install_scene_resource_failure_monitor(page, base_url)
             page.goto(base_url + "/host", wait_until="load", timeout=30000)
@@ -1420,6 +1508,7 @@ def render_project_film(project_id: str, expected_revision: str, fps: int | None
             page.wait_for_function("arg => window.__runtimeRev === arg", arg=revision, timeout=30000)
             for frame_number in range(frame_count):
                 timestamp = frame_number / fps
+                frame_capture_telemetry.begin_frame(frame_number)
                 page.evaluate(
                     "(arg) => {window.__lastFrameReady=null;window.__frameError=null;"
                     "document.getElementById('runtime').contentWindow.postMessage("
@@ -1434,7 +1523,10 @@ def render_project_film(project_id: str, expected_revision: str, fps: int | None
                 _raise_for_external_scene_resources(blocked_external)
                 _raise_for_scene_resource_failures(failed_project_resources)
                 if frame_error:
-                    raise FilmRenderError("FRAME_RENDER_FAILED", f"第 {frame_number} 帧失败：{frame_error}", 500)
+                    raise _frame_capture_error(
+                        "FRAME_RENDER_FAILED", f"第 {frame_number} 帧失败：{frame_error}", 500,
+                        frame_capture_telemetry, frame_number,
+                    )
                 page.locator("#runtime").screenshot(
                     path=str(frame_dir / f"{frame_number + 1:08d}.png"),
                     animations="disabled", timeout=20000,
@@ -1442,6 +1534,7 @@ def render_project_film(project_id: str, expected_revision: str, fps: int | None
             # Revisit representative timestamps in reverse order, like an editor scrubbing.
             sample_frames = sorted(set([0, frame_count // 2, frame_count - 1]))
             for sample_frame in reversed(sample_frames):
+                frame_capture_telemetry.begin_frame(sample_frame)
                 page.evaluate(
                     "(arg) => {window.__lastFrameReady=null;window.__frameError=null;"
                     "document.getElementById('runtime').contentWindow.postMessage("
@@ -1454,8 +1547,10 @@ def render_project_film(project_id: str, expected_revision: str, fps: int | None
                 )
                 frame_error = page.evaluate("window.__frameError")
                 if frame_error:
-                    raise FilmRenderError("FRAME_RENDER_FAILED",
-                                          f"确定性抽样第 {sample_frame} 帧失败：{frame_error}", 500)
+                    raise _frame_capture_error(
+                        "FRAME_RENDER_FAILED", f"确定性抽样第 {sample_frame} 帧失败：{frame_error}", 500,
+                        frame_capture_telemetry, sample_frame,
+                    )
                 repeated_png = page.locator("#runtime").screenshot(animations="disabled", timeout=20000)
                 _assert_frame_deterministic(
                     frame_dir / f"{sample_frame + 1:08d}.png", repeated_png, sample_frame
@@ -1690,6 +1785,8 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
             page = browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=1)
+            frame_capture_telemetry = _FrameCaptureTelemetryBuffer()
+            page.on("console", frame_capture_telemetry.on_console)
             blocked_external = _install_offline_network_policy(page, base_url)
             failed_project_resources = _install_scene_resource_failure_monitor(page, base_url)
             page.goto(base_url + "/host", wait_until="load", timeout=30000)
@@ -1702,6 +1799,7 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
             page.wait_for_function("arg => window.__runtimeRev === arg", arg=revision, timeout=30000)
             frame_pngs = {}
             for frame_number, timestamp in enumerate(samples):
+                frame_capture_telemetry.begin_frame(frame_number)
                 page.evaluate(
                     "(arg) => {window.__lastFrameReady=null;window.__frameError=null;"
                     "document.getElementById('runtime').contentWindow.postMessage("
@@ -1714,7 +1812,10 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
                 _raise_for_external_scene_resources(blocked_external)
                 _raise_for_scene_resource_failures(failed_project_resources)
                 if frame_error:
-                    raise FilmRenderError("FRAME_RENDER_FAILED", f"时刻 {timestamp:.3f}s 绘制失败：{frame_error}", 422)
+                    raise _frame_capture_error(
+                        "FRAME_RENDER_FAILED", f"时刻 {timestamp:.3f}s 绘制失败：{frame_error}", 422,
+                        frame_capture_telemetry, frame_number,
+                    )
                 frame_pngs[timestamp] = page.locator("#runtime").screenshot(
                     animations="disabled", timeout=20000
                 )
@@ -1722,6 +1823,7 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
             # A contact sheet is not accepted as deterministic evidence until the
             # same timestamps are visited in a different order and compared.
             for frame_number, timestamp in enumerate(reversed(samples), start=len(samples)):
+                frame_capture_telemetry.begin_frame(frame_number)
                 page.evaluate(
                     "(arg) => {window.__lastFrameReady=null;window.__frameError=null;"
                     "document.getElementById('runtime').contentWindow.postMessage("
@@ -1734,8 +1836,10 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
                 _raise_for_external_scene_resources(blocked_external)
                 _raise_for_scene_resource_failures(failed_project_resources)
                 if frame_error:
-                    raise FilmRenderError("FRAME_RENDER_FAILED",
-                                          f"反序检查时刻 {timestamp:.3f}s 绘制失败：{frame_error}", 422)
+                    raise _frame_capture_error(
+                        "FRAME_RENDER_FAILED", f"反序检查时刻 {timestamp:.3f}s 绘制失败：{frame_error}", 422,
+                        frame_capture_telemetry, frame_number,
+                    )
                 repeated = page.locator("#runtime").screenshot(animations="disabled", timeout=20000)
                 changed, total, frame_width, frame_height = _frame_diff_stats(frame_pngs[timestamp], repeated)
                 allowed = max(16, int(total * 0.0005))
