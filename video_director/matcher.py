@@ -197,6 +197,11 @@ def retrieve_candidates(
                 "source": "deterministic",
                 "index_version": "asset-text-v1",
                 "evidence": [key for key, value in components.items() if value > 0],
+                "constraints": {
+                    "must_show": list(scene_requirement.get("must_show") or []) if isinstance(scene_requirement, dict) else [],
+                    "must_not_show": list(scene_requirement.get("must_not_show") or []) if isinstance(scene_requirement, dict) else [],
+                    "evaluation": "NOT_EVALUATED_BY_DETERMINISTIC_METADATA_RETRIEVER",
+                },
             },
         )
         if candidate.score > 0.5:
@@ -204,6 +209,16 @@ def retrieve_candidates(
 
     candidates.sort(key=lambda item: (-item.score, item.asset_id))
     return candidates
+
+
+class CandidateRetriever:
+    """Material-level Retriever implementation; P0 can replace this adapter only."""
+
+    def __init__(self, assets: Dict[str, AssetRef]):
+        self._assets = assets
+
+    def retrieve(self, shot_requirement: str | dict) -> List[Candidate]:
+        return retrieve_candidates(shot_requirement, self._assets)
 
 
 def deterministic_match(
@@ -238,11 +253,15 @@ def _global_unique_assignment(
     if not n or not asset_count:
         return {}
 
-    scores = {
-        (sid, candidate.asset_id): candidate.score
-        for sid, candidates in candidates_by_scene.items()
-        for candidate in candidates
-    }
+    # Normalize within each scene before comparing assignments across scenes;
+    # raw overlap counts grow with query length and are not cross-query calibrated.
+    scores = {}
+    for sid, candidates in candidates_by_scene.items():
+        scale = max((candidate.score for candidate in candidates), default=0.0)
+        if scale <= 0:
+            continue
+        for candidate in candidates:
+            scores[(sid, candidate.asset_id)] = candidate.score / scale
     # Maximize cardinality first, then total evidence score. The bonus exceeds
     # the largest possible score swing across all scenes, so one additional
     # positive match always beats any score-only rearrangement.
@@ -386,8 +405,9 @@ def match_assets(
         policy_decisions_out.clear()
     assignments: Dict[str, str] = {}
     provenance: Dict[str, str] = {}
+    retriever = CandidateRetriever(assets)
     candidates_by_scene: Dict[str, List[Candidate]] = {
-        sid: retrieve_candidates(scene, assets) for sid, scene in zip(scene_ids, scenes)
+        sid: retriever.retrieve(scene) for sid, scene in zip(scene_ids, scenes)
     }
 
     # LLM selection is retained as an explicit candidate, not treated as a
@@ -412,6 +432,11 @@ def match_assets(
                         "source": "llm",
                         "index_version": "llm-match-v1",
                         "evidence": ["llm_scene_asset_selection"],
+                        "constraints": {
+                            "must_show": list(next((scene.get("must_show") or [] for scene in scenes if str(scene.get("id")) == sid), [])),
+                            "must_not_show": list(next((scene.get("must_not_show") or [] for scene in scenes if str(scene.get("id")) == sid), [])),
+                            "evaluation": "LLM_PROMPT_ONLY_NOT_VISUALLY_VERIFIED",
+                        },
                     },
                 )
                 current = [item for item in current if item.asset_id != aid]
