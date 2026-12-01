@@ -1,0 +1,346 @@
+"""Deterministic FFmpeg shot indexing with content-addressed local caching.
+
+This module indexes visual cuts only. It does not perform semantic analysis,
+embedding, or native video-temporal understanding.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import tempfile
+import uuid
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Optional
+
+from video_director.prober import _resolve_ffmpeg, _resolve_ffprobe
+
+ALGORITHM_VERSION = "ffmpeg-scene-select-v1"
+CACHE_SCHEMA_VERSION = 1
+DEFAULT_SCENE_THRESHOLD = 0.35
+DEFAULT_MIN_SHOT_DURATION = 0.5
+DEFAULT_KEYFRAME_WIDTH = 640
+_SCENE_TIME_RE = re.compile(r"pts_time:\s*(-?\d+(?:\.\d+)?)")
+
+
+class ShotIndexError(RuntimeError):
+    """A structured failure while probing, detecting, or extracting shots."""
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        super().__init__(f"[{code}] {message}")
+
+
+@dataclass(frozen=True)
+class Shot:
+    index: int
+    start: float
+    end: float
+    keyframe_timestamp: float
+    keyframe_path: str
+
+    @property
+    def duration(self) -> float:
+        return round(self.end - self.start, 6)
+
+
+@dataclass(frozen=True)
+class ShotIndex:
+    asset_sha256: str
+    cache_key: str
+    duration: float
+    shots: tuple[Shot, ...]
+    cache_hit: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "schema_version": CACHE_SCHEMA_VERSION,
+            "algorithm_version": ALGORITHM_VERSION,
+            "asset_sha256": self.asset_sha256,
+            "cache_key": self.cache_key,
+            "duration": self.duration,
+            "shots": [asdict(shot) | {"duration": shot.duration} for shot in self.shots],
+            "cache_hit": self.cache_hit,
+        }
+
+
+def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(chunk_size), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        raise ShotIndexError("SOURCE_UNREADABLE", f"无法读取视频文件：{exc}") from exc
+    return digest.hexdigest()
+
+
+def _run(command: list[str], *, timeout: int = 300) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ShotIndexError("FFMPEG_TIMEOUT", f"媒体处理超时（{timeout}s）") from exc
+    except OSError as exc:
+        raise ShotIndexError("FFMPEG_UNAVAILABLE", f"无法启动媒体工具：{exc}") from exc
+
+
+def _tool_version(ffmpeg: str) -> str:
+    result = _run([ffmpeg, "-version"], timeout=15)
+    if result.returncode != 0:
+        raise ShotIndexError("FFMPEG_UNAVAILABLE", result.stderr.strip()[:300])
+    first_line = (result.stdout or result.stderr).splitlines()
+    if not first_line:
+        raise ShotIndexError("FFMPEG_VERSION_UNKNOWN", "FFmpeg 未返回版本信息")
+    return first_line[0].strip()
+
+
+def _probe_duration(media: Path, ffprobe: Optional[str], ffmpeg: str) -> float:
+    if ffprobe:
+        result = _run([
+            ffprobe, "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(media),
+        ], timeout=60)
+        if result.returncode != 0:
+            raise ShotIndexError("FFPROBE_FAILED", (result.stderr or "")[:500])
+        raw = (result.stdout or "").strip().splitlines()
+        try:
+            duration = float(raw[-1])
+        except (IndexError, ValueError) as exc:
+            raise ShotIndexError("DURATION_UNKNOWN", "ffprobe 未返回有效视频时长") from exc
+    else:
+        result = _run([ffmpeg, "-hide_banner", "-i", str(media)], timeout=60)
+        match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", result.stderr or "")
+        if not match:
+            raise ShotIndexError("DURATION_UNKNOWN", "ffmpeg 未返回有效视频时长")
+        hours, minutes, seconds = match.groups()
+        duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    if not math.isfinite(duration) or duration <= 0:
+        raise ShotIndexError("DURATION_INVALID", f"视频时长无效：{duration!r}")
+    return round(duration, 6)
+
+
+def _detect_cut_times(
+    media: Path, ffmpeg: str, threshold: float, duration: float,
+) -> list[float]:
+    filter_expr = f"select='gt(scene,{threshold:.6f})',showinfo"
+    result = _run([
+        ffmpeg, "-hide_banner", "-i", str(media), "-vf", filter_expr,
+        "-an", "-f", "null", "-",
+    ])
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[:600]
+        raise ShotIndexError("SCENE_DETECTION_FAILED", detail or "FFmpeg 场景检测失败")
+    output = (result.stderr or "") + "\n" + (result.stdout or "")
+    times = []
+    for raw in _SCENE_TIME_RE.findall(output):
+        value = float(raw)
+        if math.isfinite(value) and 0 < value < duration:
+            times.append(round(value, 6))
+    return sorted(set(times))
+
+
+def _build_boundaries(
+    cut_times: list[float], duration: float, min_shot_duration: float,
+) -> list[float]:
+    boundaries = [0.0]
+    for timestamp in sorted(cut_times):
+        if timestamp - boundaries[-1] < min_shot_duration:
+            continue
+        if duration - timestamp < min_shot_duration:
+            continue
+        boundaries.append(round(timestamp, 6))
+    boundaries.append(round(duration, 6))
+    return boundaries
+
+
+def _extract_keyframe(
+    media: Path, ffmpeg: str, timestamp: float, width: int, destination: Path,
+) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(
+        f".{destination.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp.jpg"
+    )
+    try:
+        result = _run([
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+            "-ss", f"{timestamp:.6f}", "-i", str(media),
+            "-frames:v", "1", "-vf",
+            f"scale={width}:-2:force_original_aspect_ratio=decrease",
+            "-q:v", "2", str(temporary),
+        ], timeout=120)
+        if result.returncode != 0 or not temporary.is_file() or temporary.stat().st_size == 0:
+            detail = (result.stderr or result.stdout or "").strip()[:400]
+            raise ShotIndexError("KEYFRAME_EXTRACTION_FAILED", detail or f"关键帧提取失败：{timestamp:.3f}s")
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _cache_key(
+    asset_sha256: str, ffmpeg_version: str, threshold: float,
+    min_shot_duration: float, keyframe_width: int,
+) -> str:
+    fingerprint = {
+        "algorithm_version": ALGORITHM_VERSION,
+        "asset_sha256": asset_sha256,
+        "ffmpeg_version": ffmpeg_version,
+        "scene_threshold": threshold,
+        "min_shot_duration": min_shot_duration,
+        "keyframe_policy": f"midpoint-width-{keyframe_width}-v1",
+    }
+    encoded = json.dumps(fingerprint, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key: str) -> Optional[ShotIndex]:
+    try:
+        data = json.loads(index_path.read_text(encoding="utf-8"))
+        if (
+            data.get("schema_version") != CACHE_SCHEMA_VERSION
+            or data.get("algorithm_version") != ALGORITHM_VERSION
+            or data.get("asset_sha256") != asset_sha256
+            or data.get("cache_key") != cache_key
+            or not isinstance(data.get("shots"), list)
+        ):
+            return None
+        shots = []
+        for item in data["shots"]:
+            name = item.get("keyframe_file")
+            if not isinstance(name, str) or Path(name).name != name:
+                return None
+            frame = frame_dir / name
+            if not frame.is_file() or frame.stat().st_size == 0:
+                return None
+            shots.append(Shot(
+                index=int(item["index"]),
+                start=float(item["start"]),
+                end=float(item["end"]),
+                keyframe_timestamp=float(item["keyframe_timestamp"]),
+                keyframe_path=str(frame),
+            ))
+        duration = float(data["duration"])
+        if not math.isfinite(duration) or duration <= 0 or not shots:
+            return None
+        previous_end = 0.0
+        for expected_index, shot in enumerate(shots):
+            if (
+                shot.index != expected_index
+                or not math.isfinite(shot.start) or not math.isfinite(shot.end)
+                or not math.isfinite(shot.keyframe_timestamp)
+                or abs(shot.start - previous_end) > 1e-5
+                or shot.end <= shot.start
+                or shot.end > duration + 1e-5
+                or not shot.start <= shot.keyframe_timestamp <= shot.end
+            ):
+                return None
+            previous_end = shot.end
+        if abs(shots[0].start) > 1e-5 or abs(shots[-1].end - duration) > 1e-5:
+            return None
+        return ShotIndex(asset_sha256, cache_key, duration, tuple(shots), True)
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+
+
+def _write_cache(index_path: Path, payload: dict) -> None:
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{index_path.stem}-", suffix=".tmp", dir=str(index_path.parent)
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, index_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def build_shot_index(
+    video_path: str | Path,
+    cache_dir: str | Path,
+    *,
+    scene_threshold: float = DEFAULT_SCENE_THRESHOLD,
+    min_shot_duration: float = DEFAULT_MIN_SHOT_DURATION,
+    keyframe_width: int = DEFAULT_KEYFRAME_WIDTH,
+    ffmpeg_path: Optional[str] = None,
+    ffprobe_path: Optional[str] = None,
+) -> ShotIndex:
+    """Detect scene cuts, extract one midpoint frame per shot, and cache incrementally.
+
+    Cache identity includes source content SHA-256, algorithm and FFmpeg versions,
+    scene threshold, minimum shot duration, and keyframe sampling policy.
+    """
+    media = Path(video_path)
+    if not media.is_file():
+        raise ShotIndexError("SOURCE_NOT_FOUND", f"视频文件不存在：{media}")
+    if not math.isfinite(scene_threshold) or not 0 < scene_threshold < 1:
+        raise ShotIndexError("INVALID_SCENE_THRESHOLD", "scene_threshold 必须在 (0, 1) 内")
+    if not math.isfinite(min_shot_duration) or min_shot_duration < 0:
+        raise ShotIndexError("INVALID_MIN_SHOT_DURATION", "min_shot_duration 不能小于 0")
+    if isinstance(keyframe_width, bool) or keyframe_width < 16:
+        raise ShotIndexError("INVALID_KEYFRAME_WIDTH", "keyframe_width 必须至少为 16")
+
+    ffmpeg = ffmpeg_path or _resolve_ffmpeg()
+    if not ffmpeg:
+        raise ShotIndexError("FFMPEG_UNAVAILABLE", "未找到 FFmpeg")
+    ffprobe = ffprobe_path if ffprobe_path is not None else _resolve_ffprobe()
+    asset_sha256 = _sha256_file(media)
+    version = _tool_version(ffmpeg)
+    key = _cache_key(asset_sha256, version, scene_threshold, min_shot_duration, keyframe_width)
+
+    root = Path(cache_dir) / "shot-index" / key
+    index_path = root / "index.json"
+    frame_dir = root / "frames"
+    cached = _read_cache(index_path, frame_dir, asset_sha256, key)
+    if cached is not None:
+        return cached
+
+    duration = _probe_duration(media, ffprobe, ffmpeg)
+    cuts = _detect_cut_times(media, ffmpeg, scene_threshold, duration)
+    boundaries = _build_boundaries(cuts, duration, min_shot_duration)
+    frame_dir.mkdir(parents=True, exist_ok=True)
+
+    shots = []
+    cached_shots = []
+    for index, (start, end) in enumerate(zip(boundaries, boundaries[1:])):
+        midpoint = round((start + end) / 2.0, 6)
+        filename = f"shot-{index:05d}.jpg"
+        frame_path = frame_dir / filename
+        _extract_keyframe(media, ffmpeg, midpoint, keyframe_width, frame_path)
+        shot = Shot(index, start, end, midpoint, str(frame_path))
+        shots.append(shot)
+        cached_shots.append({
+            "index": index,
+            "start": start,
+            "end": end,
+            "keyframe_timestamp": midpoint,
+            "keyframe_file": filename,
+        })
+
+    payload = {
+        "schema_version": CACHE_SCHEMA_VERSION,
+        "algorithm_version": ALGORITHM_VERSION,
+        "asset_sha256": asset_sha256,
+        "cache_key": key,
+        "duration": duration,
+        "scene_threshold": scene_threshold,
+        "min_shot_duration": min_shot_duration,
+        "keyframe_policy": f"midpoint-width-{keyframe_width}-v1",
+        "shots": cached_shots,
+    }
+    _write_cache(index_path, payload)
+    return ShotIndex(asset_sha256, key, duration, tuple(shots), False)
