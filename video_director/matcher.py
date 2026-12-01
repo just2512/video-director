@@ -243,14 +243,19 @@ def _global_unique_assignment(
         for sid, candidates in candidates_by_scene.items()
         for candidate in candidates
     }
-    # Minimization costs: negative score for real candidate edges, zero for
-    # missing edges and per-scene dummy columns.
+    # Maximize cardinality first, then total evidence score. The bonus exceeds
+    # the largest possible score swing across all scenes, so one additional
+    # positive match always beats any score-only rearrangement.
+    cardinality_bonus = (max(scores.values(), default=0.0) + 1.0) * (n + 1)
+    # Minimization costs: negative (cardinality bonus + score) for positive
+    # candidate edges; missing edges and per-scene dummy columns cost zero.
     m = asset_count + n
     cost = []
     for sid in scene_ids:
         row = []
         for aid in asset_ids:
-            row.append(-scores.get((sid, aid), 0.0))
+            score = scores.get((sid, aid), 0.0)
+            row.append(-(cardinality_bonus + score) if score > 0 else 0.0)
         row.extend([0.0] * n)
         cost.append(row)
 
