@@ -85,3 +85,36 @@ def test_matcher_enforces_policy_after_semantic_assignment(monkeypatch):
     result = matcher.match_assets(scenes, assets, llm_call=None)
     assert result["S01"] == "a"
     assert result["S02"] == "b"
+
+
+
+def test_assignment_policy_never_introduces_assets_outside_retrieved_candidates():
+    assets = {
+        "retrieved": _asset("retrieved", "uploaded"),
+        "unrelated": _asset("unrelated", "stock", "pexels"),
+    }
+    scenes = [{"id": "S01", "text": "咖啡"}]
+    result, decisions = enforce_assignments(
+        scenes,
+        assets,
+        {"S01": "retrieved"},
+        ["retrieved", "unrelated"],
+        candidate_ids_by_scene={"S01": ["retrieved"]},
+        reserved_asset_ids_by_scene={"S01": []},
+    )
+    assert result == {"S01": "retrieved"}
+    assert decisions[0]["asset_id"] == "retrieved"
+
+
+def test_assignment_policy_does_not_fill_scene_with_unretrieved_asset():
+    assets = {"unrelated": _asset("unrelated", "stock", "pexels")}
+    scenes = [{"id": "S01", "text": "火星基地"}]
+    result, decisions = enforce_assignments(
+        scenes,
+        assets,
+        {},
+        ["unrelated"],
+        candidate_ids_by_scene={"S01": []},
+    )
+    assert result == {}
+    assert decisions[0]["asset_id"] == ""

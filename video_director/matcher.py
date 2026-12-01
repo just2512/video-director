@@ -12,13 +12,16 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from loguru import logger
 
 from video_director.models import AssetRef
-from video_director.source_usage_policy import enforce_assignments
+from video_director.source_usage_policy import (
+    NEVER_REUSE, enforce_assignments,
+)
 
 
 class MatcherError(Exception):
@@ -100,60 +103,212 @@ def _filename_keywords(asset: AssetRef) -> List[str]:
     return list(kw)
 
 
-def deterministic_match(
-    scene_texts: List[str],
-    scene_ids: List[str],
+@dataclass(frozen=True)
+class Candidate:
+    """A material-level retrieval candidate; time bounds cover the whole asset in P0'."""
+
+    asset_id: str
+    start: float = 0.0
+    end: Optional[float] = None
+    score_components: Dict[str, float] = field(default_factory=dict)
+    provenance: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def score(self) -> float:
+        return round(sum(float(value) for value in self.score_components.values()), 6)
+
+    def to_dict(self) -> dict:
+        return {
+            "asset_id": self.asset_id,
+            "start": self.start,
+            "end": self.end,
+            "score": self.score,
+            "score_components": dict(self.score_components),
+            "provenance": dict(self.provenance),
+        }
+
+
+def _score_asset(scene_text: str, asset: AssetRef) -> Dict[str, float]:
+    expanded = _expand_scene_text(scene_text)
+    sources = list(asset.keywords)
+    sources += [k for k in _filename_keywords(asset) if k not in sources]
+
+    keyword_score = 0.0
+    for tag in sources:
+        chars = [c for c in tag if not c.isspace()]
+        if not chars:
+            continue
+        hits = sum(1 for c in chars if c in expanded)
+        if hits == len(chars):
+            keyword_score += 2.0
+        elif hits > 0:
+            keyword_score += hits / len(chars)
+
+    blob = " ".join(sources) + " " + (asset.description or "")
+    concept_score = sum(
+        3.0 for word in expanded - set(scene_text)
+        if len(word) >= 2 and word in blob
+    )
+    description_score = 0.0
+    if asset.description:
+        dhits = sum(1 for char in set(asset.description) if char in expanded)
+        description_score = min(dhits * 0.05, 0.6)
+
+    return {
+        "keyword_overlap": round(keyword_score, 6),
+        "concept_bridge": round(concept_score, 6),
+        "description_overlap": round(description_score, 6),
+    }
+
+
+def retrieve_candidates(
+    scene_requirement: str | dict,
     assets: Dict[str, AssetRef],
-    used: set,
-) -> Optional[str]:
-    """确定性主路（零依赖）：概念桥接 + 标签/描述/文件名语义 全文重合。
+    *,
+    used_asset_ids: Sequence[str] = (),
+) -> List[Candidate]:
+    """Return every positive-evidence video candidate, ordered by deterministic score.
 
-    素材语义来源优先级（第一版零依赖）：
-        P0 文件名语义（本函数，零成本，无需任何配置）
-        P2 手工标注 manifest（用户主动提供）
-        P5 Vision API（增强，配 key 才有，不配不阻塞）
+    This is the material-level P0' retriever. P0 can later replace only this
+    retrieval boundary with shot-segment candidates; allocation stays separate.
     """
-    expanded = _expand_scene_text(scene_texts)
+    if isinstance(scene_requirement, dict):
+        scene_text = str(scene_requirement.get("text") or "")
+    else:
+        scene_text = str(scene_requirement or "")
+    used = set(used_asset_ids)
+    candidates: List[Candidate] = []
 
-    def overlap(asset: AssetRef) -> float:
-        score = 0.0
-        sources = list(asset.keywords)
-        sources += [k for k in _filename_keywords(asset) if k not in sources]
-        # 1) tags/文件名关键词 精确词命中（权重 2）
-        for tag in sources:
-            chars = [c for c in tag if not c.isspace()]
-            if not chars:
-                continue
-            hits = sum(1 for c in chars if c in expanded)
-            if hits == len(chars):
-                score += 2.0
-            elif hits > 0:
-                score += hits / len(chars)
-        # 2) 概念桥接命中（整词在 tags/description/文件名 中出现，权重 3）
-        blob = " ".join(sources) + " " + (asset.description or "")
-        for w in expanded - set(scene_texts):
-            if len(w) >= 2 and w in blob:
-                score += 3.0
-        # 3) description 字符重合（弱权重，补充氛围关联）
-        if asset.description:
-            dhits = sum(1 for c in set(asset.description) if c in expanded)
-            score += min(dhits * 0.05, 0.6)
-        return score
-
-    scored = []
     for aid, asset in assets.items():
         if asset.type != "video":
             continue
-        has_signal = asset.keywords or asset.description or _filename_keywords(asset)
+        has_signal = bool(asset.keywords or asset.description or _filename_keywords(asset))
         if not has_signal:
             continue
-        bonus = 0.5 if aid not in used else 0.0
-        scored.append((overlap(asset) + bonus, aid))
-    if not scored:
-        return None
-    scored.sort(key=lambda x: -x[0])
-    return scored[0][1] if scored[0][0] > 0.5 else None
+        components = _score_asset(scene_text, asset)
+        if aid not in used:
+            components["unused_asset_preference"] = 0.5
+        candidate = Candidate(
+            asset_id=aid,
+            start=0.0,
+            end=(float(asset.duration) if asset.duration and asset.duration > 0 else None),
+            score_components=components,
+            provenance={
+                "source": "deterministic",
+                "index_version": "asset-text-v1",
+                "evidence": [key for key, value in components.items() if value > 0],
+            },
+        )
+        if candidate.score > 0.5:
+            candidates.append(candidate)
 
+    candidates.sort(key=lambda item: (-item.score, item.asset_id))
+    return candidates
+
+
+def deterministic_match(
+    scene_texts: List[str] | str,
+    scene_ids: List[str] | str,
+    assets: Dict[str, AssetRef],
+    used: set,
+) -> Optional[str]:
+    """Compatibility wrapper: return the highest-ranked positive candidate."""
+    text = scene_texts if isinstance(scene_texts, str) else " ".join(scene_texts)
+    candidates = retrieve_candidates(text, assets, used_asset_ids=tuple(used))
+    return candidates[0].asset_id if candidates else None
+
+
+def _global_unique_assignment(
+    scenes: Sequence[dict],
+    candidates_by_scene: Dict[str, List[Candidate]],
+) -> Dict[str, str]:
+    """Maximum-weight one-to-one assignment using a rectangular Hungarian solver.
+
+    One dummy column per scene permits explicit unmatched results. Only positive
+    candidate edges can become assignments; absent edges never invent a match.
+    """
+    scene_ids = [str(scene["id"]) for scene in scenes]
+    asset_ids = sorted({
+        candidate.asset_id
+        for candidates in candidates_by_scene.values()
+        for candidate in candidates
+    })
+    n = len(scene_ids)
+    asset_count = len(asset_ids)
+    if not n or not asset_count:
+        return {}
+
+    scores = {
+        (sid, candidate.asset_id): candidate.score
+        for sid, candidates in candidates_by_scene.items()
+        for candidate in candidates
+    }
+    # Minimization costs: negative score for real candidate edges, zero for
+    # missing edges and per-scene dummy columns.
+    m = asset_count + n
+    cost = []
+    for sid in scene_ids:
+        row = []
+        for aid in asset_ids:
+            row.append(-scores.get((sid, aid), 0.0))
+        row.extend([0.0] * n)
+        cost.append(row)
+
+    # Hungarian algorithm, 1-indexed potentials; n <= m by construction.
+    u = [0.0] * (n + 1)
+    v = [0.0] * (m + 1)
+    p = [0] * (m + 1)
+    way = [0] * (m + 1)
+    for i in range(1, n + 1):
+        p[0] = i
+        j0 = 0
+        minv = [float("inf")] * (m + 1)
+        used_cols = [False] * (m + 1)
+        while True:
+            used_cols[j0] = True
+            i0 = p[j0]
+            delta = float("inf")
+            j1 = 0
+            for j in range(1, m + 1):
+                if used_cols[j]:
+                    continue
+                cur = cost[i0 - 1][j - 1] - u[i0] - v[j]
+                if cur < minv[j]:
+                    minv[j] = cur
+                    way[j] = j0
+                if minv[j] < delta:
+                    delta = minv[j]
+                    j1 = j
+            for j in range(m + 1):
+                if used_cols[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+
+    assigned_cols = {}
+    for j in range(1, m + 1):
+        if p[j]:
+            assigned_cols[p[j] - 1] = j - 1
+
+    result: Dict[str, str] = {}
+    for row_index, column in assigned_cols.items():
+        if column >= asset_count:
+            continue
+        sid = scene_ids[row_index]
+        aid = asset_ids[column]
+        if scores.get((sid, aid), 0.0) > 0:
+            result[sid] = aid
+    return result
 
 def llm_match(
     scenes: List[dict],
@@ -211,71 +366,145 @@ def match_assets(
     policy_decisions_out: Optional[List[dict]] = None,
     provenance_out: Optional[Dict[str, str]] = None,
     semantic_verdicts_out: Optional[Dict[str, str]] = None,
+    candidate_results_out: Optional[List[dict]] = None,
+    match_results_out: Optional[List[dict]] = None,
 ) -> Dict[str, str]:
-    """统一入口：LLM 主路 → 确定性 fallback → 顺序兜底（保证总有结果）。
+    """Retrieve multiple evidence-backed candidates and globally allocate them.
 
-    返回 {scene_id: asset_id}（每个场景至少有一个候选）。
-
-    provenance_out（可选）逐场景记录这条分配**实际由哪种机制产生**：
-    "llm" / "deterministic" / "sequential" / "policy"。调用方必须据此如实
-    表述来源——顺序兜底是「按素材顺序硬排」，不是语义匹配。
+    The return mapping contains only matched scenes. Unmatched scenes are
+    exposed through match_results_out; no sequential or arbitrary fallback is
+    manufactured. This remains a matching-layer contract, not a FilmDocument
+    or timeline UNMATCHED implementation.
     """
-    scene_ids = [s["id"] for s in scenes]
+    scene_ids = [str(scene["id"]) for scene in scenes]
+    if policy_decisions_out is not None:
+        policy_decisions_out.clear()
     assignments: Dict[str, str] = {}
     provenance: Dict[str, str] = {}
-    used: set = set()
+    candidates_by_scene: Dict[str, List[Candidate]] = {
+        sid: retrieve_candidates(scene, assets) for sid, scene in zip(scene_ids, scenes)
+    }
 
-    # 主路：LLM
+    # LLM selection is retained as an explicit candidate, not treated as a
+    # complete assignment. Its preference is a rank boost, not a calibrated
+    # probability or a cross-model similarity score.
     if llm_call is not None:
         try:
-            assignments = llm_match(scenes, assets, llm_call)
-            used = set(assignments.values())
-            for sid in assignments:
-                provenance[sid] = "llm"
-            logger.info(f"asset match: LLM 主路完成 {len(assignments)}/{len(scenes)} 场景")
+            llm_assignments = llm_match(scenes, assets, llm_call)
+            for sid, aid in llm_assignments.items():
+                current = candidates_by_scene.get(sid, [])
+                existing = next((item for item in current if item.asset_id == aid), None)
+                highest = max((item.score for item in current), default=0.0)
+                components = dict(existing.score_components) if existing else {}
+                components["llm_rank_preference"] = highest + 1.0
+                duration = assets[aid].duration
+                llm_candidate = Candidate(
+                    asset_id=aid,
+                    start=0.0,
+                    end=(float(duration) if duration and duration > 0 else None),
+                    score_components=components,
+                    provenance={
+                        "source": "llm",
+                        "index_version": "llm-match-v1",
+                        "evidence": ["llm_scene_asset_selection"],
+                    },
+                )
+                current = [item for item in current if item.asset_id != aid]
+                current.append(llm_candidate)
+                current.sort(key=lambda item: (-item.score, item.asset_id))
+                candidates_by_scene[sid] = current
         except Exception as exc:
-            # 任意 LLM 失败（429 余额不足/限流/超时）都降级，不炸主流程
-            logger.warning(f"LLM 匹配失败，降级确定性: {exc}")
-            assignments = {}
+            logger.warning(f"LLM 匹配失败，保留确定性多候选召回: {exc}")
 
-    # fallback：确定性重合度
-    for s in scenes:
-        if s["id"] in assignments:
+    # First pass: globally maximize positive-evidence unique assignments.
+    assignments = _global_unique_assignment(scenes, candidates_by_scene)
+    for sid, aid in assignments.items():
+        selected = next(item for item in candidates_by_scene[sid] if item.asset_id == aid)
+        provenance[sid] = str(selected.provenance.get("source") or "deterministic")
+
+    # Second pass: reuse only when the scene has candidates but no unique asset
+    # could be allocated. NEVER_REUSE leaves that scene explicitly unmatched.
+    last_asset = ""
+    for scene in scenes:
+        sid = str(scene["id"])
+        if sid in assignments:
+            last_asset = assignments[sid]
             continue
-        aid = deterministic_match(s["text"], s["id"], assets, used)
-        if aid:
-            assignments[s["id"]] = aid
-            provenance[s["id"]] = "deterministic"
-            used.add(aid)
-    if assignments:
-        logger.info(f"asset match: 确定性补齐至 {len(assignments)}/{len(scenes)}")
+        candidates = candidates_by_scene.get(sid, [])
+        raw_policy = (policy_by_scene or {}).get(sid) or {}
+        if not candidates or str(raw_policy.get("reuse_policy") or "reuse_when_needed") == NEVER_REUSE:
+            continue
+        selected = next((item for item in candidates if item.asset_id != last_asset), candidates[0])
+        assignments[sid] = selected.asset_id
+        provenance[sid] = str(selected.provenance.get("source") or "deterministic")
+        last_asset = selected.asset_id
 
-    # 兜底：顺序分配（保证闭环，但记 warning）
-    video_ids = [aid for aid in assets if assets[aid].type == "video"]
-    for i, s in enumerate(scenes):
-        if s["id"] not in assignments and video_ids:
-            assignments[s["id"]] = video_ids[i % len(video_ids)]
-            provenance[s["id"]] = "sequential"
-            logger.warning(f"asset match: 场景 {s['id']} 无语义匹配，顺序兜底 {assignments[s['id']]}")
-
-    # Step ⑤：语义匹配完成后再执行来源/复用政策。
-    # 政策不能改变“是否匹配”的语义模型，只负责处理连续重复、来源切换与复用边界。
+    # Apply source/provider diversity only within the scene's retrieved candidate
+    # set. The old all-assets fallback could replace a semantic candidate with
+    # an unrelated asset that had no retrieval evidence.
+    matched_scenes = [scene for scene in scenes if str(scene["id"]) in assignments]
     if assignments and assets:
         before = dict(assignments)
+        restricted_ids = {
+            str(scene["id"]): [item.asset_id for item in candidates_by_scene.get(str(scene["id"]), [])]
+            for scene in matched_scenes
+        }
         assignments, decisions = enforce_assignments(
-            scenes, assets, assignments, video_ids,
+            matched_scenes, assets, assignments, list(assets),
             policy_by_scene=policy_by_scene,
+            candidate_ids_by_scene=restricted_ids,
+            reserved_asset_ids_by_scene={
+                sid: [aid for other_sid, aid in before.items() if other_sid != sid]
+                for sid in before
+            },
         )
         for sid, aid in assignments.items():
             if before.get(sid) != aid:
                 provenance[sid] = "policy"
         if policy_decisions_out is not None:
+            policy_decisions_out.clear()
             policy_decisions_out.extend(decisions)
-        deferred = [d for d in decisions if d.get("reason", "").startswith("存在其他")]
+        deferred = [item for item in decisions if item.get("reason", "").startswith("存在其他")]
         if deferred:
-            logger.info(
-                f"asset usage policy: 调整 {len(deferred)} 个场景的来源/复用顺序",
-            )
+            logger.info(f"asset usage policy: 调整 {len(deferred)} 个场景的来源/复用选择")
+
+    # Structured candidate and match results are separate from the legacy
+    # assignment mapping so existing callers can migrate without guessing.
+    if candidate_results_out is not None:
+        candidate_results_out.clear()
+        for scene in scenes:
+            sid = str(scene["id"])
+            candidate_results_out.append({
+                "scene_id": sid,
+                "candidates": [item.to_dict() for item in candidates_by_scene.get(sid, [])],
+            })
+
+    if match_results_out is not None:
+        match_results_out.clear()
+        for scene in scenes:
+            sid = str(scene["id"])
+            aid = assignments.get(sid)
+            match_results_out.append({
+                "scene_id": sid,
+                "status": "MATCHED" if aid else "UNMATCHED",
+                "asset_id": aid or "",
+                "reason": (
+                    "EVIDENCE_BACKED_CANDIDATE_ASSIGNED"
+                    if aid else (
+                        "NO_POSITIVE_RETRIEVAL_CANDIDATE"
+                        if not candidates_by_scene.get(sid)
+                        else "REUSE_POLICY_NEVER_REUSE_OR_ALLOCATION_REJECTED"
+                    )
+                ),
+                "candidate_count": len(candidates_by_scene.get(sid, [])),
+                "candidate_asset_ids": [
+                    item.asset_id for item in candidates_by_scene.get(sid, [])
+                ],
+                "provenance": provenance.get(sid, ""),
+            })
+
+    # Optional semantic QA remains a non-blocking enhancement; it never creates
+    # candidates or changes assignments.
     # §六/§三十四 可选语义增强：Marengo/Pegasus verify_scene_candidates 接入主匹配流。
     # 这是「可选增强失败 ≠ 核心生产失败」的正确落地——provider 不 READY 时整体跳过
     # （不降级也不报错）；READY 时对已匹配场景做语义校验，verdict 经独立返回通道
