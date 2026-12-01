@@ -1118,6 +1118,7 @@
       // 诊断遥测（只读，不改变 guard/throw 行为）：解码状态丢失时记录完整现场，
       // 用于定性 Big Buck Bunny 第 95 帧离线 Canvas 捕获失败。不记录媒体源路径/URL/密钥。
       try{
+        var MAX_TELEMETRY_JSON_CHARS=2000;
         var mediaError=video.error||null;
         var captureTelemetry={
           clipId:String(entry.clip&&entry.clip.id||'unknown').slice(0,200),
@@ -1137,7 +1138,17 @@
           time:state.time,
           performanceNowMs:performance.now()
         };
-        console.log('MEDIA_FRAME_CAPTURE_TELEMETRY='+JSON.stringify(captureTelemetry));
+        var serializedTelemetry=JSON.stringify(captureTelemetry);
+        if(serializedTelemetry.length>MAX_TELEMETRY_JSON_CHARS){
+          // 超限时生成字段更少的合法 JSON（不截断原 JSON，避免产生无效 JSON）
+          serializedTelemetry=JSON.stringify({
+            clipId:String(entry.clip&&entry.clip.id||'unknown').slice(0,200),
+            frame:state.currentRenderFrame,
+            time:state.time,
+            telemetryTruncated:true
+          });
+        }
+        console.log('MEDIA_FRAME_CAPTURE_TELEMETRY='+serializedTelemetry);
       }catch(_){}
       throw new Error('视频片段 '+String(entry.clip.id||'(unknown)')+' 在帧确认后没有可绘制的解码图像');
     }
