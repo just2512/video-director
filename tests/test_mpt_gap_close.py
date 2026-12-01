@@ -223,3 +223,5 @@ class TestSemanticRerankPassthrough:
             "candidate_asset_ids": [],
             "provenance": "",
         }]
+        assert results[0]["candidate_count"] == 0
+        assert results[0]["candidate_asset_ids"] == []
