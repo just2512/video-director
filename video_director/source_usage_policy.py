@@ -317,9 +317,13 @@ def enforce_assignments(
     asset_order: Sequence[str],
     *,
     policy_by_scene: Optional[Mapping[str, Mapping[str, str]]] = None,
+    candidate_ids_by_scene: Optional[Mapping[str, Sequence[str]]] = None,
+    reserved_asset_ids_by_scene: Optional[Mapping[str, Sequence[str]]] = None,
 ) -> tuple[dict[str, str], list[dict]]:
     """对已有语义匹配结果执行来源/复用政策；不重新做语义匹配。"""
     policy_by_scene = policy_by_scene or {}
+    candidate_ids_by_scene = candidate_ids_by_scene
+    reserved_asset_ids_by_scene = reserved_asset_ids_by_scene or {}
     result: dict[str, str] = {}
     decisions: list[dict] = []
     state = UsageState()
@@ -337,7 +341,14 @@ def enforce_assignments(
         candidate_ids = []
         if preferred_id:
             candidate_ids.append(preferred_id)
-        candidate_ids.extend(str(a) for a in asset_order if a)
+        reserved = set(str(a) for a in reserved_asset_ids_by_scene.get(sid, []) if a)
+        if candidate_ids_by_scene is not None:
+            candidate_ids.extend(
+                str(a) for a in (candidate_ids_by_scene.get(sid) or [])
+                if a and str(a) not in reserved
+            )
+        else:
+            candidate_ids.extend(str(a) for a in asset_order if a and str(a) not in reserved)
         seen = set()
         candidates = []
         for aid in candidate_ids:
