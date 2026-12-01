@@ -81,10 +81,17 @@ def test_matcher_enforces_policy_after_semantic_assignment(monkeypatch):
     assets = {"a": a, "b": b}
     scenes = [{"id": "S01", "text": "甲"}, {"id": "S02", "text": "乙"}]
 
-    monkeypatch.setattr(matcher, "deterministic_match", lambda *args, **kwargs: "a")
+    def fake_retrieve(scene, _assets, **_kwargs):
+        if scene["id"] == "S01":
+            return [matcher.Candidate("a", score_components={"fixture": 2.0})]
+        return [
+            matcher.Candidate("a", score_components={"fixture": 2.0}),
+            matcher.Candidate("b", score_components={"fixture": 1.0}),
+        ]
+
+    monkeypatch.setattr(matcher, "retrieve_candidates", fake_retrieve)
     result = matcher.match_assets(scenes, assets, llm_call=None)
-    assert result["S01"] == "a"
-    assert result["S02"] == "b"
+    assert result == {"S01": "a", "S02": "b"}
 
 
 
@@ -118,3 +125,21 @@ def test_assignment_policy_does_not_fill_scene_with_unretrieved_asset():
     )
     assert result == {}
     assert decisions[0]["asset_id"] == ""
+
+
+
+def test_reserved_global_assignments_are_not_reused_as_policy_alternatives():
+    assets = {
+        "a": _asset("a", "uploaded"),
+        "b": _asset("b", "stock", "pexels"),
+    }
+    scenes = [{"id": "S01"}, {"id": "S02"}]
+    result, _ = enforce_assignments(
+        scenes,
+        assets,
+        {"S01": "a", "S02": "b"},
+        ["a", "b"],
+        candidate_ids_by_scene={"S01": ["a", "b"], "S02": ["a", "b"]},
+        reserved_asset_ids_by_scene={"S01": ["b"], "S02": ["a"]},
+    )
+    assert result == {"S01": "a", "S02": "b"}

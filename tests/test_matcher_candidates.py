@@ -118,3 +118,21 @@ def test_llm_candidate_is_preserved_as_provenance_without_sequential_fallback():
 
     assert assignments["S1"] == "b"
     assert provenance["S1"] == "llm"
+
+
+
+def test_global_assignment_maximizes_match_count_before_raw_score():
+    scenes = [{"id": "S1"}, {"id": "S2"}]
+    candidates = {
+        "S1": [
+            Candidate("A", score_components={"evidence": 100.0}),
+            Candidate("B", score_components={"evidence": 1.0}),
+        ],
+        "S2": [
+            Candidate("A", score_components={"evidence": 0.5}),
+        ],
+    }
+
+    # Two positive assignments (S1->B, S2->A) outrank one high-score match
+    # plus an unmatched scene (S1->A).
+    assert _global_unique_assignment(scenes, candidates) == {"S1": "B", "S2": "A"}
