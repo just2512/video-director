@@ -71,3 +71,15 @@ def test_bounded_string_fields_use_slice():
 def test_performance_timestamp_present():
     src = _source()
     assert "performanceNowMs:performance.now()" in src, "缺少 performance.now() 时间戳"
+
+
+def test_serialized_payload_hard_cap():
+    """整体序列化 payload 必须有硬上限，且超限时生成更小的合法 JSON，
+    而不是截断原 JSON 字符串（后者会产生无效 JSON）。"""
+    src = _source()
+    assert "MAX_TELEMETRY_JSON_CHARS=2000" in src, "缺少 MAX_TELEMETRY_JSON_CHARS 常量"
+    assert "serializedTelemetry.length>MAX_TELEMETRY_JSON_CHARS" in src, "缺少序列化长度检查"
+    assert "telemetryTruncated:true" in src, "超限降级对象缺失 telemetryTruncated 标记"
+    # 不允许对 JSON.stringify 结果做 .slice 截断
+    assert "JSON.stringify(captureTelemetry)).slice" not in src
+    assert "JSON.stringify(captureTelemetry).slice" not in src
