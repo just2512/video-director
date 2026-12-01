@@ -219,5 +219,7 @@ class TestSemanticRerankPassthrough:
             "status": "UNMATCHED",
             "asset_id": "",
             "reason": "NO_POSITIVE_RETRIEVAL_CANDIDATE",
+            "candidate_count": 0,
+            "candidate_asset_ids": [],
             "provenance": "",
         }]
