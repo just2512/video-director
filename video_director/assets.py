@@ -81,6 +81,59 @@ def _asset_meta(path: str, metadata: Dict[str, dict]) -> dict:
     return meta
 
 
+
+
+def _build_local_shot_index(path: str) -> dict:
+    """Build the deterministic local FFmpeg index; cloud analysis is never involved."""
+    from video_director import asset_catalog, shot_index
+
+    try:
+        # Reuse Asset Catalog's storage-root and sidecar-directory symlink guards.
+        # Both project manifests and the Library write into the same content cache.
+        cache_root = asset_catalog.library_root()
+        asset_catalog._ensure_library_subdir(cache_root, "shot-index")
+        result = shot_index.build_shot_index(path, cache_root)
+    except asset_catalog.AssetLibraryError as exc:
+        logger.warning(
+            f"assets: 镜头索引缓存路径不安全 {os.path.basename(path)} "
+            f"status=MISSING code={exc.code}: {exc}"
+        )
+        return {
+            "status": "MISSING",
+            "error_code": exc.code,
+            "error": str(exc)[:240],
+        }
+    except shot_index.ShotIndexError as exc:
+        logger.warning(
+            f"assets: 镜头索引未就绪 {os.path.basename(path)} "
+            f"status=MISSING code={exc.code}: {exc}"
+        )
+        return {
+            "status": "MISSING",
+            "error_code": exc.code,
+            "error": str(exc)[:240],
+        }
+    except OSError as exc:
+        logger.warning(
+            f"assets: 镜头索引缓存不可写 {os.path.basename(path)}: {exc}"
+        )
+        return {
+            "status": "MISSING",
+            "error_code": "SHOT_INDEX_STORAGE_ERROR",
+            "error": str(exc)[:240],
+        }
+
+    return {
+        "status": "READY",
+        "schema_version": shot_index.CACHE_SCHEMA_VERSION,
+        "algorithm_version": shot_index.ALGORITHM_VERSION,
+        "cache_key": result.cache_key,
+        "asset_sha256": result.asset_sha256,
+        "duration": result.duration,
+        "shot_count": len(result.shots),
+    }
+
+
 def build_manifest(
     video_files: List[str],
     image_files: List[str],
@@ -111,6 +164,7 @@ def build_manifest(
                 if probe.duration is None or probe.duration <= 0:
                     raise AssetError(f"视频时长无效: {path}")
                 meta = _asset_meta(path, metadata)
+                index_state = _build_local_shot_index(path)
                 assets[asset_id] = AssetRef(
                     id=asset_id, type="video", file=path,
                     duration=probe.duration, width=probe.width,
@@ -122,6 +176,7 @@ def build_manifest(
                     license_note=meta.get("license_note", license_note),
                     provenance=meta.get("provenance"),
                     rights_status=meta.get("rights_status"),
+                    shot_index=index_state,
                 )
             else:
                 probe = prober.probe_image(path)

@@ -44,6 +44,15 @@ def test_used_asset_provenance_and_project_metadata_are_written_to_film_attrs(tm
             "license_note": "Use permitted in campaign media",
             "provenance": {"provider": "test-library", "source_url": "https://example.invalid/logo"},
             "rights_status": "CLEAR",
+            "shot_index": {
+                "status": "READY",
+                "schema_version": 1,
+                "algorithm": "ffmpeg-scene-detect-v1",
+                "cache_key": "cache-key-for-local-index",
+                "media_sha256": "a" * 64,
+                "duration": 1.0,
+                "shot_count": 2,
+            },
         }],
         "scenes": [{
             "id": "scene-logo", "start": 0, "duration": 1, "text": "launch",
@@ -62,6 +71,12 @@ def test_used_asset_provenance_and_project_metadata_are_written_to_film_attrs(tm
     assert asset_metadata["license_note"] == "Use permitted in campaign media"
     assert asset_metadata["rights_status"] == "CLEAR"
     assert asset_metadata["provenance"]["provider"] == "test-library"
+    # Local FFmpeg retrieval state belongs to its sidecar cache, not Film Runtime metadata.
+    assert "shot_index" not in asset_metadata
+    source_snapshot = json.loads(result["pages"]["migration/source-composition.json"])
+    archived_asset = next(asset for asset in source_snapshot["assets"] if asset["id"] == "asset-logo")
+    assert archived_asset["shot_index"]["cache_key"] == "cache-key-for-local-index"
+    assert archived_asset["shot_index"]["status"] == "READY"
 
     track_attrs = main_track["attrs"]
     assert track_attrs["data-source-style-id"] == "brand-editorial"

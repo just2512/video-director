@@ -232,6 +232,8 @@ class AssetRef(BaseModel):
     license_note: Optional[str] = None
     provenance: Optional[dict] = None    # §10 Provenance（Provider/Creator/SourcePage 等）
     rights_status: Optional[str] = None  # §10 RightsStatus（CLEAR/UNKNOWN/BLOCKED/REVIEW）
+    # P0: compact local FFmpeg index status/fingerprint only; frame files stay in sidecar cache.
+    shot_index: Optional[dict] = None
 
     @field_validator("source", mode="before")
     @classmethod
