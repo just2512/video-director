@@ -189,7 +189,7 @@ def test_full_render_captures_frame_95_telemetry_from_decoded_video(tmp_path, mo
   if (typeof original !== "function") {
     throw new Error("requestVideoFrameCallback is unavailable");
   }
-  const targetMediaTime = 95 / 30;
+  const targetMediaTime = 95 / 25;
   prototype.requestVideoFrameCallback = function(callback) {
     const video = this;
     return original.call(video, (now, metadata) => {
@@ -257,7 +257,7 @@ def test_full_render_captures_frame_95_telemetry_from_decoded_video(tmp_path, mo
         film_render.render_project_film(
             project_id,
             expected_revision=inserted["rev"],
-            fps=30,
+            fps=25,
         )
 
     error = raised.value
@@ -270,8 +270,8 @@ def test_full_render_captures_frame_95_telemetry_from_decoded_video(tmp_path, mo
     record = records[0]
     assert record["clipId"] == "telemetry-clip-95"
     assert record["frame"] == 95
-    assert record["time"] == pytest.approx(95 / 30, abs=0.002)
-    assert record["currentTime"] == pytest.approx(95 / 30, abs=0.04)
+    assert record["time"] == pytest.approx(95 / 25, abs=0.002)
+    assert record["currentTime"] == pytest.approx(95 / 25, abs=0.04)
     assert record["readyState"] >= 2
     assert record["videoWidth"] == 0
     assert record["videoHeight"] == 90
