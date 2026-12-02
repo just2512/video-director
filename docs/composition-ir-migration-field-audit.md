@@ -78,7 +78,7 @@
 | `AssetRef.provenance` | ARCHIVED_ONLY | 写入 `data-source-asset-metadata`；仅保留来源结构，不作为运行时行为。 |
 | `AssetRef.rights_status` | ARCHIVED_ONLY | 写入 `data-source-asset-metadata`；状态仅作追溯，迁移不会据此替代版权审核。 |
 | `AssetRef.source` | ARCHIVED_ONLY | 写入 `data-source-asset-metadata`，不改变素材 URI 的信任边界或来源类型。 |
-| `AssetRef.shot_index` | REJECTED | 本地 FFmpeg 镜头索引的紧凑状态/指纹属于检索 sidecar 元数据，不映射到 FilmDocument/Runtime，也不写入 `data-source-asset-metadata`；由 `test_film_asset_provenance_migration.py` 验证该边界。 |
+| `AssetRef.shot_index` | ARCHIVED_ONLY | 完整紧凑状态/指纹随校验后的 CompositionIR 保留在 `migration/source-composition.json`，仅供来源审计/恢复；不进入 FilmDocument/Runtime，也不写入 `data-source-asset-metadata`。由 `test_film_asset_provenance_migration.py` 验证归档保留与运行时隔离。 |
 | `AssetRef.type` | MAPPED | 写入 `data-source-asset-metadata`；当 VisualOverlayClip 未声明 type/kind 时，作为叠加媒体类型推断的后备来源；主场景 Layer 类型仍由 Layer.type 决定。 |
 | `AssetRef.width` | ARCHIVED_ONLY | 写入 `data-source-asset-metadata`，不直接决定 clip 宽度或 transform。 |
 | `AudioLane.hidden` | ARCHIVED_ONLY | hidden 仅写入 `data-source-track-hidden`，代表来源时间线折叠状态，不隐藏画面/静音；现有迁移测试验证。 |
