@@ -673,9 +673,12 @@ def _index_asset_import_result(entry: dict) -> dict:
     except AssetLibraryError as exc:
         logger.warning(f"asset_library: 镜头索引未就绪 {asset_id}: {exc}")
         current = get_asset(asset_id)
-        if current is not None:
-            return current
-        fallback = dict(entry)
+        fallback = dict(current if current is not None else entry)
+        current_state = fallback.get("shot_index")
+        if isinstance(current_state, dict) and current_state.get("status") == "MISSING":
+            return fallback
+        # If catalog persistence itself failed, the durable record cannot carry
+        # MISSING; still make the returned import result honest about the failure.
         fallback["shot_index"] = {
             "status": "MISSING",
             "error_code": exc.code,
