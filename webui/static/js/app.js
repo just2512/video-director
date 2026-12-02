@@ -192,6 +192,10 @@ function renderModelRoles(){
           ? ' · ' + Object.entries(r.capability_states).map(([k,v]) => `${esc(k)}=${esc(v)}`).join(' · ')
           : ''
       }</div>
+      ${r.role === 'semantic_rerank' ? `
+      <label><input type="checkbox" id="mc-${r.role}-opt-in" ${r.opt_in_enabled ? 'checked' : ''}> 显式启用 Marengo 付费 Legacy 扩展</label>
+      <div class="hint">默认关闭。启用开关与有效 API Key、服务地址、模型名必须同时满足；保存旧 Key 不会自动启用。</div>
+      ` : ''}
       <label>密钥（服务方提供的一串字符）</label>
       <input type="password" id="mc-${r.role}-key" placeholder="sk-…（留空=该角色走内置兜底）" value="${r.enabled && r.source === 'file' ? '（已保存）' : ''}">
       <label>服务地址（不填用默认）</label>
@@ -243,12 +247,14 @@ async function saveModelConfig(scope = 'all'){
     const keyEl = document.getElementById(`mc-${r.role}-key`);
     const urlEl = document.getElementById(`mc-${r.role}-url`);
     const modelEl = document.getElementById(`mc-${r.role}-model`);
+    const optInEl = document.getElementById(`mc-${r.role}-opt-in`);
     if (!keyEl) continue;
     const keyVal = keyEl.value;
     configs[r.role] = {
       api_key: keyVal === '（已保存）' ? '__KEEP__' : keyVal,
       ...(urlEl ? {base_url:urlEl.value} : {}),
-      ...(modelEl ? {model:modelEl.value} : {})
+      ...(modelEl ? {model:modelEl.value} : {}),
+      ...(optInEl ? {opt_in_enabled:optInEl.checked} : {})
     };
   }
   if (!Object.keys(configs).length) { if (status) status.textContent = '没有可保存的配置项'; return; }

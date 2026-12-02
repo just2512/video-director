@@ -152,3 +152,68 @@ def test_generated_clip_conflict_rejected_and_marked(tmp_path, monkeypatch):
     cand = state["scene_plan"]["scenes"][0]["candidates"][0]
     assert cand["status"] == "NEEDS_HUMAN", f"候选应标 NEEDS_HUMAN: {cand.get('status')}"
     assert saved, "QA 证据应落盘"
+
+
+def _run_match_with_marengo_opt_in(monkeypatch, tmp_path, enabled):
+    from video_director import matcher, model_config, provider_matrix
+    from video_director.models import AssetRef
+
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(tmp_path / "storage"))
+    for name in (
+        "VD_SEMANTIC_RERANK_API_KEY",
+        "VD_SEMANTIC_RERANK_BASE_URL",
+        "VD_SEMANTIC_RERANK_MODEL",
+        "VD_SEMANTIC_RERANK_ENABLED",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(model_config, "_cache", None)
+    model_config.save_all({
+        "semantic_rerank": {
+            "api_key": "saved-marengo-key",
+            "base_url": "https://api.twelvelabs.io",
+            "model": "marengo3.5",
+            "opt_in_enabled": enabled,
+        },
+    })
+
+    calls = []
+    monkeypatch.setattr(
+        vqa, "verify_scene_candidates",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or {"verdicts": []},
+    )
+    asset = AssetRef(
+        id="coffee",
+        type="video",
+        file=str(tmp_path / "coffee.mp4"),
+        duration=8.0,
+        keywords=["咖啡特写"],
+    )
+    assignments = matcher.match_assets(
+        [{"id": "S01", "text": "咖啡特写"}],
+        {"coffee": asset},
+    )
+    state = provider_matrix.state("semantic_rerank", "visual.semantic_retrieve")
+    return assignments, calls, state
+
+
+def test_saved_marengo_key_does_not_auto_enter_match_chain_without_opt_in(
+    monkeypatch, tmp_path,
+):
+    assignments, calls, state = _run_match_with_marengo_opt_in(
+        monkeypatch, tmp_path, enabled=False,
+    )
+    assert assignments == {"S01": "coffee"}
+    assert state.status == "MISSING"
+    assert "未显式启用" in state.reason
+    assert calls == []
+
+
+def test_explicit_marengo_opt_in_and_key_enable_optional_match_chain(
+    monkeypatch, tmp_path,
+):
+    assignments, calls, state = _run_match_with_marengo_opt_in(
+        monkeypatch, tmp_path, enabled=True,
+    )
+    assert assignments == {"S01": "coffee"}
+    assert state.status == "READY"
+    assert len(calls) == 1

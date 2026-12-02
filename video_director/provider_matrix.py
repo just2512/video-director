@@ -239,6 +239,10 @@ def infer_provider(role: str, cfg: Optional[Mapping[str, Any]] = None) -> str:
     # 用户配任何 key/base_url/模型都无效，素材永远「全部 VisionProvider 不可用」。
     if role == "vision":
         return "frame-vision-openai-compatible"
+    if role == "semantic_rerank":
+        # Marengo is a selectable Legacy capability, never an implicit default
+        # inferred from the mere presence of its saved key or old URL/model.
+        return "twelvelabs-marengo"
 
     base = str(cfg.get("base_url") or "")
     host = _host(base)
@@ -281,6 +285,9 @@ def _configured(defn: ProviderDefinition, cfg: Mapping[str, Any], *, manual_mani
 
     if defn.provider_id == "ffmpeg":
         return True, ""
+
+    if defn.provider_id == "twelvelabs-marengo" and cfg.get("opt_in_enabled") is not True:
+        return False, "Marengo 付费 Legacy 扩展未显式启用（默认禁用）"
 
     if defn.requires_key and not str(cfg.get("api_key") or "").strip():
         return False, "未配置 API key"

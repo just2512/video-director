@@ -250,3 +250,84 @@ def test_partial_role_update_preserves_unsent_fields(isolated_model_config):
         "base_url": "https://llm.example/v1",
         "model": "updated-model",
     }
+
+
+
+def test_saved_marengo_key_is_disabled_until_explicit_opt_in(isolated_model_config):
+    from video_director import provider_matrix
+
+    model_config.save_all({
+        "semantic_rerank": {
+            "api_key": "saved-marengo-key",
+            "base_url": "https://api.twelvelabs.io",
+            "model": "marengo3.5",
+        },
+    })
+
+    cfg = model_config.get_role_config("semantic_rerank")
+    assert cfg["api_key"] == "saved-marengo-key"
+    assert cfg["opt_in_enabled"] is False
+    assert model_config.ROLE_DEFS["semantic_rerank"]["default_base_url"] == ""
+    assert model_config.ROLE_DEFS["semantic_rerank"]["default_model"] == ""
+
+    state = provider_matrix.state(
+        "semantic_rerank", "visual.semantic_retrieve", cfg,
+    )
+    assert state.status == provider_matrix.MISSING
+    assert "未显式启用" in state.reason
+
+    model_config.save_role_updates({
+        "semantic_rerank": {"opt_in_enabled": True},
+    })
+    enabled = model_config.get_role_config("semantic_rerank")
+    assert enabled["opt_in_enabled"] is True
+    assert enabled["api_key"] == "saved-marengo-key"
+    assert provider_matrix.state(
+        "semantic_rerank", "visual.semantic_retrieve", enabled,
+    ).status == provider_matrix.READY
+
+
+def test_environment_credentials_alone_do_not_enable_marengo_paid_provider(
+    isolated_model_config, monkeypatch,
+):
+    from video_director import provider_matrix
+
+    monkeypatch.setenv("VD_SEMANTIC_RERANK_API_KEY", "environment-marengo-key")
+    monkeypatch.setenv("VD_SEMANTIC_RERANK_BASE_URL", "https://api.twelvelabs.io")
+    monkeypatch.setenv("VD_SEMANTIC_RERANK_MODEL", "marengo3.5")
+    monkeypatch.delenv("VD_SEMANTIC_RERANK_ENABLED", raising=False)
+    model_config._cache = None
+
+    cfg = model_config.get_role_config("semantic_rerank")
+    assert cfg["api_key"] == "environment-marengo-key"
+    assert cfg["base_url"] == "https://api.twelvelabs.io"
+    assert cfg["model"] == "marengo3.5"
+    assert cfg["opt_in_enabled"] is False
+
+    state = provider_matrix.state(
+        "semantic_rerank", "visual.semantic_retrieve", cfg,
+    )
+    assert state.status == provider_matrix.MISSING
+    assert "未显式启用" in state.reason
+
+
+def test_marengo_opt_in_survives_partial_updates_and_environment_can_disable(
+    isolated_model_config, monkeypatch,
+):
+    model_config.save_all({
+        "semantic_rerank": {
+            "api_key": "saved-marengo-key",
+            "base_url": "https://api.twelvelabs.io",
+            "model": "marengo3.5",
+            "opt_in_enabled": True,
+        },
+    })
+    model_config.save_role_updates({
+        "semantic_rerank": {"model": "marengo3.5-next"},
+    })
+    assert model_config.get_role_config("semantic_rerank")["opt_in_enabled"] is True
+
+    monkeypatch.setenv("VD_SEMANTIC_RERANK_ENABLED", "false")
+    assert model_config.get_role_config("semantic_rerank")["opt_in_enabled"] is False
+    monkeypatch.setenv("VD_SEMANTIC_RERANK_ENABLED", "true")
+    assert model_config.get_role_config("semantic_rerank")["opt_in_enabled"] is True
