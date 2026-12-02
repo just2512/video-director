@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 
+import playwright.sync_api as playwright_sync_api
+import pytest
 from playwright.sync_api import sync_playwright
 
 from video_director.film_render import (
@@ -102,3 +105,172 @@ def test_production_runtime_console_event_reaches_python_frame_buffer():
     assert render_error.status == 500
     assert str(render_error) == error_message
     assert render_error.frame_capture_telemetry == records
+
+
+def test_full_render_captures_frame_95_telemetry_from_decoded_video(tmp_path, monkeypatch):
+    """Exercise the real FilmDocument renderer and Playwright console bridge with decoded media."""
+    from video_director import config, film_document as fd, film_render, renderer
+
+    try:
+        ffmpeg = renderer._ffmpeg()
+    except Exception as exc:  # pragma: no cover - host-dependent media binary
+        pytest.skip(f"FFmpeg is unavailable in this environment: {exc}")
+
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(tmp_path / "composer"))
+    project_id = "telemetry-frame-95-e2e"
+    project = config.project_dir(project_id)
+    assets = project / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+
+    source_video = assets / "decoded-footage.webm"
+    generated = subprocess.run(
+        [
+            ffmpeg, "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=0x203050:s=160x90:r=30:d=4",
+            "-an", "-c:v", "libvpx", "-pix_fmt", "yuv420p",
+            "-deadline", "realtime", "-cpu-used", "8",
+            "-lag-in-frames", "0", "-auto-alt-ref", "0",
+            "-g", "1", "-keyint_min", "1", "-f", "webm",
+            str(source_video),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert generated.returncode == 0, generated.stderr[-2000:]
+    assert source_video.is_file() and source_video.stat().st_size > 0
+
+    film_html = """<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=160,height=90">
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#111}</style>
+</head><body>
+<section id="video-track" data-label="主画面"></section>
+<section id="still-track" data-label="贴图"></section>
+<section id="title-track" data-label="标题"></section>
+<section id="subtitle-track" data-label="字幕"></section>
+<section id="narration-track" data-label="旁白"></section>
+<section id="music-track" data-label="背景音乐"></section>
+<section id="sfx-track" data-label="音效"></section>
+</body></html>"""
+    (project / fd.FILM_NAME).write_text(film_html, encoding="utf-8")
+    initial = fd.read_project_film(project_id)
+    assert initial["exists"] is True
+
+    inserted = fd.edit_project_film(
+        project_id,
+        initial["rev"],
+        [{
+            "op": "insert",
+            "track_id": "video-track",
+            "clip": {
+                "id": "telemetry-clip-95",
+                "tag": "video",
+                "attrs": {
+                    "src": "assets/decoded-footage.webm#t=0,4",
+                    "at": "0",
+                    "style": "left:0px;top:0px;width:160px;height:90px",
+                },
+            },
+        }],
+    )
+    assert inserted.get("ok") is True, inserted
+
+    # Let Chromium genuinely decode and present the target video frame. Only
+    # after requestVideoFrameCallback confirms mediaTime ~= 95/30 do we inject
+    # a canvas-capture width failure. This exercises the production guard,
+    # iframe message, page console listener and FilmRenderError attachment.
+    fault_script = r"""
+(() => {
+  const prototype = HTMLVideoElement.prototype;
+  const original = prototype.requestVideoFrameCallback;
+  if (typeof original !== "function") {
+    throw new Error("requestVideoFrameCallback is unavailable");
+  }
+  const targetMediaTime = 95 / 30;
+  prototype.requestVideoFrameCallback = function(callback) {
+    const video = this;
+    return original.call(video, (now, metadata) => {
+      callback.call(video, now, metadata);
+      const mediaTime = Number(metadata && metadata.mediaTime);
+      if (
+        !video.__telemetryFrame95FaultInjected &&
+        Number.isFinite(mediaTime) &&
+        Math.abs(mediaTime - targetMediaTime) <= 0.02
+      ) {
+        Object.defineProperty(video, "videoWidth", {
+          configurable: true,
+          get() { return 0; }
+        });
+        Object.defineProperty(video, "__telemetryFrame95FaultInjected", {
+          configurable: true,
+          value: true
+        });
+      }
+    });
+  };
+})();
+"""
+
+    real_sync_playwright = sync_playwright
+
+    class _BrowserProxy:
+        def __init__(self, browser):
+            self._browser = browser
+
+        def new_page(self, *args, **kwargs):
+            page = self._browser.new_page(*args, **kwargs)
+            page.add_init_script(fault_script)
+            return page
+
+        def __getattr__(self, name):
+            return getattr(self._browser, name)
+
+    class _ChromiumProxy:
+        def __init__(self, chromium):
+            self._chromium = chromium
+
+        def launch(self, *args, **kwargs):
+            return _BrowserProxy(self._chromium.launch(*args, **kwargs))
+
+    class _PlaywrightContextProxy:
+        def __init__(self):
+            self._context = real_sync_playwright()
+
+        def __enter__(self):
+            self._playwright = self._context.__enter__()
+            self.chromium = _ChromiumProxy(self._playwright.chromium)
+            return self
+
+        def __exit__(self, *exc_info):
+            return self._context.__exit__(*exc_info)
+
+    monkeypatch.setattr(
+        playwright_sync_api,
+        "sync_playwright",
+        _PlaywrightContextProxy,
+    )
+
+    with pytest.raises(film_render.FilmRenderError) as raised:
+        film_render.render_project_film(
+            project_id,
+            expected_revision=inserted["rev"],
+            fps=30,
+        )
+
+    error = raised.value
+    assert error.code == "FRAME_RENDER_FAILED"
+    assert "第 95 帧失败" in str(error)
+    assert "telemetry-clip-95" in str(error)
+
+    records = getattr(error, "frame_capture_telemetry", None)
+    assert isinstance(records, list) and len(records) == 1, records
+    record = records[0]
+    assert record["clipId"] == "telemetry-clip-95"
+    assert record["frame"] == 95
+    assert record["time"] == pytest.approx(95 / 30, abs=0.002)
+    assert record["currentTime"] == pytest.approx(95 / 30, abs=0.04)
+    assert record["readyState"] >= 2
+    assert record["videoWidth"] == 0
+    assert record["videoHeight"] == 90
