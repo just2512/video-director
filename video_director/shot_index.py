@@ -20,7 +20,7 @@ from typing import Optional
 from video_director.prober import _resolve_ffmpeg, _resolve_ffprobe
 
 ALGORITHM_VERSION = "ffmpeg-scene-select-v1"
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 2
 DEFAULT_SCENE_THRESHOLD = 0.35
 DEFAULT_MIN_SHOT_DURATION = 0.5
 DEFAULT_KEYFRAME_WIDTH = 640
@@ -68,14 +68,17 @@ class ShotIndex:
         }
 
 
-def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+def _sha256_file(
+    path: Path, chunk_size: int = 1024 * 1024, *,
+    error_code: str = "SOURCE_UNREADABLE",
+) -> str:
     digest = hashlib.sha256()
     try:
         with path.open("rb") as handle:
             for chunk in iter(lambda: handle.read(chunk_size), b""):
                 digest.update(chunk)
     except OSError as exc:
-        raise ShotIndexError("SOURCE_UNREADABLE", f"无法读取视频文件：{exc}") from exc
+        raise ShotIndexError(error_code, f"无法读取文件：{exc}") from exc
     return digest.hexdigest()
 
 
@@ -221,7 +224,16 @@ def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key:
             if not isinstance(name, str) or Path(name).name != name:
                 return None
             frame = frame_dir / name
-            if not frame.is_file() or frame.stat().st_size == 0:
+            frame_sha256 = item.get("keyframe_sha256")
+            if (
+                not isinstance(frame_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", frame_sha256) is None
+                or not frame.is_file()
+                or frame.stat().st_size == 0
+                or _sha256_file(
+                    frame, error_code="CACHE_FRAME_UNREADABLE"
+                ) != frame_sha256
+            ):
                 return None
             shots.append(Shot(
                 index=int(item["index"]),
@@ -249,7 +261,7 @@ def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key:
         if abs(shots[0].start) > 1e-5 or abs(shots[-1].end - duration) > 1e-5:
             return None
         return ShotIndex(asset_sha256, cache_key, duration, tuple(shots), True)
-    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError, ShotIndexError):
         return None
 
 
@@ -321,6 +333,9 @@ def build_shot_index(
         filename = f"shot-{index:05d}.jpg"
         frame_path = frame_dir / filename
         _extract_keyframe(media, ffmpeg, midpoint, keyframe_width, frame_path)
+        frame_sha256 = _sha256_file(
+            frame_path, error_code="CACHE_FRAME_UNREADABLE"
+        )
         shot = Shot(index, start, end, midpoint, str(frame_path))
         shots.append(shot)
         cached_shots.append({
@@ -329,6 +344,7 @@ def build_shot_index(
             "end": end,
             "keyframe_timestamp": midpoint,
             "keyframe_file": filename,
+            "keyframe_sha256": frame_sha256,
         })
 
     payload = {
