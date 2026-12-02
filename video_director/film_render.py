@@ -525,6 +525,30 @@ def _frame_capture_error(
     return error
 
 
+def _wait_for_render_frame(page, frame_number: int, telemetry: _FrameCaptureTelemetryBuffer) -> None:
+    """Wait for the iframe acknowledgement without discarding telemetry on timeout."""
+    try:
+        page.wait_for_function(
+            "(frame) => window.__lastFrameReady === frame",
+            arg=frame_number,
+            timeout=20000,
+        )
+    except Exception as exc:
+        # The iframe may emit the failure diagnostic but fail to deliver its
+        # acknowledgement. Preserve the existing render error contract while
+        # retaining those diagnostics instead of losing them in Playwright's
+        # generic timeout wrapper.
+        if telemetry.for_frame(frame_number):
+            raise _frame_capture_error(
+                "FILM_RENDER_FAILED",
+                f"影片渲染失败：{exc}",
+                500,
+                telemetry,
+                frame_number,
+            ) from exc
+        raise
+
+
 def _fmt(value: float) -> str:
     return f"{value:.6f}".rstrip("0").rstrip(".") or "0"
 
@@ -1515,10 +1539,7 @@ def render_project_film(project_id: str, expected_revision: str, fps: int | None
                     "{type:'film-runtime:render-frame',time:arg.time,frame:arg.frame},location.origin);}",
                     {"time": timestamp, "frame": frame_number},
                 )
-                page.wait_for_function(
-                    "(frame) => window.__lastFrameReady === frame",
-                    arg=frame_number, timeout=20000,
-                )
+                _wait_for_render_frame(page, frame_number, frame_capture_telemetry)
                 frame_error = page.evaluate("window.__frameError")
                 _raise_for_external_scene_resources(blocked_external)
                 _raise_for_scene_resource_failures(failed_project_resources)
@@ -1541,10 +1562,7 @@ def render_project_film(project_id: str, expected_revision: str, fps: int | None
                     "{type:'film-runtime:render-frame',time:arg.time,frame:arg.frame},location.origin);}",
                     {"time": sample_frame / fps, "frame": sample_frame},
                 )
-                page.wait_for_function(
-                    "(frame) => window.__lastFrameReady === frame",
-                    arg=sample_frame, timeout=20000,
-                )
+                _wait_for_render_frame(page, sample_frame, frame_capture_telemetry)
                 frame_error = page.evaluate("window.__frameError")
                 if frame_error:
                     raise _frame_capture_error(
