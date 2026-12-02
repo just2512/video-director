@@ -809,3 +809,135 @@ def test_project_manifest_process_writer_serializes_with_library_deletion(_iso, 
     assert result["code"] == "ASSET_IN_USE"
     assert ac.get_asset(entry["asset_id"]) is not None
     assert Path(entry["file"]).is_file()
+
+
+def test_video_import_builds_local_shot_index_and_persists_compact_fingerprint(
+    _iso, fixtures, monkeypatch
+):
+    """Video Library ingestion builds a local shot index and stores only its fingerprint."""
+    import hashlib
+    from types import SimpleNamespace
+    from video_director import asset_catalog as ac, shot_index
+
+    source = Path(fixtures["clip"])
+    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    calls = []
+
+    def fake_build(video_path, cache_dir, **kwargs):
+        calls.append((Path(video_path), Path(cache_dir), kwargs))
+        return SimpleNamespace(
+            asset_sha256=source_hash,
+            cache_key="a" * 64,
+            duration=2.0,
+            shots=(SimpleNamespace(index=0, start=0.0, end=2.0),),
+        )
+
+    monkeypatch.setattr(shot_index, "build_shot_index", fake_build)
+    entry = ac.import_asset(str(source))
+
+    assert len(calls) == 1
+    indexed_path, cache_root, kwargs = calls[0]
+    assert indexed_path == Path(entry["file"])
+    assert cache_root == config.composer_storage_root() / "assets"
+    assert kwargs == {
+        "scene_threshold": shot_index.DEFAULT_SCENE_THRESHOLD,
+        "min_shot_duration": shot_index.DEFAULT_MIN_SHOT_DURATION,
+        "keyframe_width": shot_index.DEFAULT_KEYFRAME_WIDTH,
+    }
+    state = entry["shot_index"]
+    assert state["status"] == "READY"
+    assert state["asset_sha256"] == source_hash
+    assert state["cache_key"] == "a" * 64
+    assert state["shot_count"] == 1
+    assert "keyframe_path" not in state
+
+
+def test_shot_index_failure_keeps_video_import_and_records_missing_state(
+    _iso, fixtures, monkeypatch
+):
+    """An FFmpeg indexing failure does not roll back an otherwise valid Library import."""
+    from video_director import asset_catalog as ac, shot_index
+
+    def fail_build(*args, **kwargs):
+        raise shot_index.ShotIndexError("FFMPEG_UNAVAILABLE", "ffmpeg fixture unavailable")
+
+    monkeypatch.setattr(shot_index, "build_shot_index", fail_build)
+    entry = ac.import_asset(fixtures["clip"])
+
+    assert entry["asset_id"]
+    assert Path(entry["file"]).is_file()
+    assert entry["shot_index"]["status"] == "MISSING"
+    assert entry["shot_index"]["error_code"] == "FFMPEG_UNAVAILABLE"
+    assert ac.get_asset(entry["asset_id"])["shot_index"]["status"] == "MISSING"
+
+
+def test_image_import_does_not_create_video_shot_index(_iso, fixtures, monkeypatch):
+    """Images remain image assets and are never coerced into video shot records."""
+    from video_director import asset_catalog as ac, shot_index
+
+    monkeypatch.setattr(
+        shot_index, "build_shot_index",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("image must not be indexed")),
+    )
+    entry = ac.import_asset(fixtures["img"])
+
+    assert entry["type"] == "image"
+    assert "shot_index" not in entry
+
+def test_video_import_runs_real_ffmpeg_shot_index_and_reuses_cache(_iso, fixtures):
+    """Exercise the actual import -> FFmpeg -> midpoint keyframe -> cache-hit path."""
+    from video_director import asset_catalog as ac
+
+    entry = ac.import_asset(fixtures["clip"])
+    state = entry["shot_index"]
+    assert state["status"] == "READY"
+    assert state["asset_sha256"]
+    assert state["cache_key"]
+    assert state["shot_count"] >= 1
+
+    cache_root = (
+        config.composer_storage_root()
+        / "assets"
+        / "shot-index"
+        / state["cache_key"]
+    )
+    index_path = cache_root / "index.json"
+    frame_dir = cache_root / "frames"
+    assert index_path.is_file()
+    payload = json.loads(index_path.read_text(encoding="utf-8"))
+    assert payload["asset_sha256"] == state["asset_sha256"]
+    assert payload["cache_key"] == state["cache_key"]
+    assert len(payload["shots"]) == state["shot_count"]
+    assert all(Path(item["keyframe_file"]).name == item["keyframe_file"]
+               for item in payload["shots"])
+    assert all((frame_dir / item["keyframe_file"]).is_file()
+               for item in payload["shots"])
+    assert "keyframe_path" not in state
+
+    cached = ac.build_asset_shot_index(entry["asset_id"])
+    assert cached.cache_hit is True
+    assert cached.cache_key == state["cache_key"]
+    assert len(cached.shots) == state["shot_count"]
+
+
+def test_shot_index_catalog_state_write_failure_is_reported_as_missing(
+    _iso, fixtures, monkeypatch
+):
+    """A committed video remains importable, but a failed status write is not hidden."""
+    from video_director import asset_catalog as ac
+
+    def fail_state_write(*_args, **_kwargs):
+        raise ac.AssetLibraryError(
+            "SHOT_INDEX_STATUS_SAVE_FAILED",
+            "simulated catalog state write failure",
+        )
+
+    monkeypatch.setattr(ac, "_save_asset_shot_index_state", fail_state_write)
+    entry = ac.import_asset(fixtures["clip"])
+
+    assert entry["asset_id"]
+    assert Path(entry["file"]).is_file()
+    assert entry["shot_index"]["status"] == "MISSING"
+    assert entry["shot_index"]["error_code"] == "SHOT_INDEX_STATUS_SAVE_FAILED"
+    assert entry["shot_index"]["status_persisted"] is False
+    assert "shot_index" not in ac.get_asset(entry["asset_id"])

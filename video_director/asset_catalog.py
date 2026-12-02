@@ -392,7 +392,7 @@ def import_asset(file_path: str, source: str = "user",
     existing = find_by_hash(str(p))
     chash = content_hash(str(p))
     if existing:
-        return existing
+        return _index_asset_import_result(existing)
 
     # probe（§27 自动检测：尺寸/方向/时长/帧率/含音频/编码）
     meta: dict = {"type": kind}
@@ -422,46 +422,50 @@ def import_asset(file_path: str, source: str = "user",
             None,
         )
         if existing:
-            return existing
+            entry = existing
+            was_imported = False
+        else:
+            _ensure_dirs()
+            zone = {"user": "local", "generated": "generated",
+                    "pexels": "stock", "pixabay": "stock", "coverr": "stock"}.get(source, "local")
+            asset_id = f"{zone}-{chash[:12]}-{int(time.time()) % 100000}"
+            while asset_id in catalog:
+                asset_id = f"{zone}-{chash[:12]}-{uuid.uuid4().hex[:8]}"
+            dst_dir = library_root() / zone
+            dst = dst_dir / f"{asset_id}{ext}"
+            stored_file = file_path
+            if p.resolve() != dst.resolve():
+                try:
+                    import shutil
+                    shutil.copy2(str(p), str(dst))
+                    stored_file = str(dst)
+                except OSError as exc:
+                    raise AssetLibraryError("COPY_FAILED", f"素材入库失败：{exc}")
 
-        _ensure_dirs()
-        zone = {"user": "local", "generated": "generated",
-                "pexels": "stock", "pixabay": "stock", "coverr": "stock"}.get(source, "local")
-        asset_id = f"{zone}-{chash[:12]}-{int(time.time()) % 100000}"
-        while asset_id in catalog:
-            asset_id = f"{zone}-{chash[:12]}-{uuid.uuid4().hex[:8]}"
-        dst_dir = library_root() / zone
-        dst = dst_dir / f"{asset_id}{ext}"
-        stored_file = file_path
-        if p.resolve() != dst.resolve():
+            entry = {
+                "asset_id": asset_id, "type": kind, "source": source,
+                "source_id": source_id, "source_page": source_page, "creator": creator,
+                "file": stored_file, "width": meta.get("width"),
+                "height": meta.get("height"), "duration": meta.get("duration"),
+                "fps": meta.get("fps"), "has_audio": meta.get("has_audio"),
+                "codec": meta.get("codec"),
+                "orientation": orientation,
+                "tags": tags or [], "description": description,
+                "commercial_status": commercial_status, "license_note": license_note,
+                "created_at": time.time(), "content_hash": chash,
+            }
+            catalog[asset_id] = entry
             try:
-                import shutil
-                shutil.copy2(str(p), str(dst))
-                stored_file = str(dst)
-            except OSError as exc:
-                raise AssetLibraryError("COPY_FAILED", f"素材入库失败：{exc}")
+                _save_catalog(catalog)
+            except OSError:
+                if stored_file != str(p) and Path(stored_file).is_file():
+                    Path(stored_file).unlink(missing_ok=True)
+                raise
+            was_imported = True
 
-        entry = {
-            "asset_id": asset_id, "type": kind, "source": source,
-            "source_id": source_id, "source_page": source_page, "creator": creator,
-            "file": stored_file, "width": meta.get("width"),
-            "height": meta.get("height"), "duration": meta.get("duration"),
-            "fps": meta.get("fps"), "has_audio": meta.get("has_audio"),
-            "codec": meta.get("codec"),
-            "orientation": orientation,
-            "tags": tags or [], "description": description,
-            "commercial_status": commercial_status, "license_note": license_note,
-            "created_at": time.time(), "content_hash": chash,
-        }
-        catalog[asset_id] = entry
-        try:
-            _save_catalog(catalog)
-        except OSError:
-            if stored_file != str(p) and Path(stored_file).is_file():
-                Path(stored_file).unlink(missing_ok=True)
-            raise
-    logger.info(f"asset_library: 入库 {asset_id} ({kind}/{source}, hash={chash[:10]})")
-    return entry
+    if was_imported:
+        logger.info(f"asset_library: 入库 {asset_id} ({kind}/{source}, hash={chash[:10]})")
+    return _index_asset_import_result(entry)
 
 
 def register_generated(file_path: str, prompt: str = "",
@@ -552,6 +556,137 @@ def make_thumbnail(asset_id: str, src_file: Optional[str] = None,
 
 def get_asset(asset_id: str) -> Optional[dict]:
     return _load_catalog().get(asset_id)
+
+
+def _save_asset_shot_index_state(
+    asset_id: str, expected_content_hash: str, state: dict,
+) -> None:
+    """Persist compact shot-index status; keyframe files stay in the sidecar cache."""
+    with _catalog_lock():
+        catalog = _load_catalog()
+        entry = catalog.get(asset_id)
+        if entry is None or entry.get("content_hash") != expected_content_hash:
+            raise AssetLibraryError(
+                "ASSET_CHANGED_DURING_SHOT_INDEX",
+                "镜头索引期间素材记录已变化，拒绝写入过期索引状态",
+            )
+        entry["shot_index"] = state
+        catalog[asset_id] = entry
+        try:
+            _save_catalog(catalog)
+        except OSError as exc:
+            raise AssetLibraryError(
+                "SHOT_INDEX_STATUS_SAVE_FAILED",
+                f"镜头索引状态写入失败：{exc}",
+            ) from exc
+
+
+def build_asset_shot_index(
+    asset_id: str,
+    *,
+    scene_threshold: float = 0.35,
+    min_shot_duration: float = 0.5,
+    keyframe_width: int = 640,
+):
+    """Build/read the local FFmpeg shot index for one Library video asset.
+
+    Cache files live under assets/shot-index. The cache key includes source bytes,
+    FFmpeg/algorithm versions, cut parameters, and the midpoint keyframe policy.
+    No cloud provider, paid API, or embedding model is involved.
+    """
+    with _catalog_lock():
+        catalog = _load_catalog()
+        entry = catalog.get(asset_id)
+        if entry is None:
+            raise AssetLibraryError("ASSET_NOT_FOUND", f"素材不存在：{asset_id}")
+        if entry.get("type") != "video":
+            raise AssetLibraryError("ASSET_NOT_VIDEO", "镜头索引只适用于视频素材")
+        source_path = _validated_asset_payload_path(asset_id, entry)
+        expected_content_hash = str(entry.get("content_hash") or "")
+        cache_root = library_root()
+        _ensure_library_subdir(cache_root, "shot-index")
+
+    if len(expected_content_hash) != 24:
+        raise AssetLibraryError(
+            "ASSET_HASH_MISSING", "素材内容指纹缺失，拒绝生成镜头索引",
+        )
+
+    from video_director import shot_index
+
+    try:
+        result = shot_index.build_shot_index(
+            source_path,
+            cache_root,
+            scene_threshold=scene_threshold,
+            min_shot_duration=min_shot_duration,
+            keyframe_width=keyframe_width,
+        )
+    except shot_index.ShotIndexError as exc:
+        state = {
+            "status": "MISSING",
+            "error_code": exc.code,
+            "error": str(exc)[:240],
+        }
+        _save_asset_shot_index_state(asset_id, expected_content_hash, state)
+        raise AssetLibraryError("SHOT_INDEX_MISSING", str(exc)) from exc
+    except OSError as exc:
+        state = {
+            "status": "MISSING",
+            "error_code": "SHOT_INDEX_STORAGE_ERROR",
+            "error": str(exc)[:240],
+        }
+        _save_asset_shot_index_state(asset_id, expected_content_hash, state)
+        raise AssetLibraryError("SHOT_INDEX_MISSING", str(exc)) from exc
+
+    if result.asset_sha256[:24] != expected_content_hash:
+        state = {
+            "status": "MISSING",
+            "error_code": "ASSET_CHANGED_DURING_SHOT_INDEX",
+            "error": "索引期间素材内容指纹发生变化",
+        }
+        _save_asset_shot_index_state(asset_id, expected_content_hash, state)
+        raise AssetLibraryError(
+            "ASSET_CHANGED_DURING_SHOT_INDEX",
+            "索引期间素材内容指纹发生变化，拒绝发布索引",
+        )
+
+    summary = {
+        "status": "READY",
+        "schema_version": shot_index.CACHE_SCHEMA_VERSION,
+        "algorithm_version": shot_index.ALGORITHM_VERSION,
+        "cache_key": result.cache_key,
+        "asset_sha256": result.asset_sha256,
+        "duration": result.duration,
+        "shot_count": len(result.shots),
+    }
+    _save_asset_shot_index_state(asset_id, expected_content_hash, summary)
+    return result
+
+
+def _index_asset_import_result(entry: dict) -> dict:
+    """Index imported video locally without making optional FFmpeg failure fatal."""
+    if not isinstance(entry, dict) or entry.get("type") != "video":
+        return entry
+    asset_id = str(entry.get("asset_id") or "")
+    try:
+        build_asset_shot_index(asset_id)
+    except AssetLibraryError as exc:
+        logger.warning(f"asset_library: 镜头索引未就绪 {asset_id}: {exc}")
+        current = get_asset(asset_id)
+        fallback = dict(current if current is not None else entry)
+        current_state = fallback.get("shot_index")
+        if isinstance(current_state, dict) and current_state.get("status") == "MISSING":
+            return fallback
+        # If catalog persistence itself failed, the durable record cannot carry
+        # MISSING; still make the returned import result honest about the failure.
+        fallback["shot_index"] = {
+            "status": "MISSING",
+            "error_code": exc.code,
+            "error": str(exc)[:240],
+            "status_persisted": False,
+        }
+        return fallback
+    return get_asset(asset_id) or entry
 
 
 def update_asset_semantics(asset_id: str, description: Optional[str] = None,

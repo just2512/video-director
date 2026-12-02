@@ -158,10 +158,23 @@ class TestGenerationRequest:
             with open(out_path, "wb") as rendered_frame:
                 rendered_frame.write(b"unit-test-rendered-frame")
 
-        monkeypatch.setattr(graphics_render, "render_still", write_test_frame)
+        rendered_frames = []
+
+        def write_test_frames(items):
+            outputs = []
+            for html, out_path, width, height, frame in items:
+                write_test_frame(html, out_path, width, height, frame)
+                rendered_frames.append(out_path)
+                outputs.append(out_path)
+            return outputs
+
+        # _generate_graphic uses render_stills (plural); patch that actual entry point
+        # so this fingerprint-only test never launches Chromium.
+        monkeypatch.setattr(graphics_render, "render_stills", write_test_frames)
 
         # Keep the real graphic generation path deterministic and provider-free.
         r1 = generation.generate("p1", "同一提示词", gen_type="graphic")
         r2 = generation.generate("p2", "同一提示词", gen_type="graphic",
                                  reference="style:editorial")
         assert r1[0].input_fingerprint != r2[0].input_fingerprint
+        assert len(rendered_frames) == 6  # three variants for each input
