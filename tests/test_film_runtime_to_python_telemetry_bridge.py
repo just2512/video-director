@@ -117,7 +117,7 @@ def test_full_render_captures_telemetry_from_decoded_video(tmp_path, monkeypatch
         pytest.skip(f"FFmpeg is unavailable in this environment: {exc}")
 
     monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(tmp_path / "composer"))
-    project_id = "telemetry-frame-95-e2e"
+    project_id = "telemetry-capture-initial-frame-e2e"
     project = config.project_dir(project_id)
     assets = project / "assets"
     assets.mkdir(parents=True, exist_ok=True)
@@ -165,7 +165,7 @@ def test_full_render_captures_telemetry_from_decoded_video(tmp_path, monkeypatch
             "op": "insert",
             "track_id": "video-track",
             "clip": {
-                "id": "telemetry-clip-95",
+                "id": "telemetry-clip-initial",
                 "tag": "video",
                 "source_fps": 25,
                 "attrs": {
@@ -197,7 +197,7 @@ def test_full_render_captures_telemetry_from_decoded_video(tmp_path, monkeypatch
       callback.call(video, now, metadata);
       const mediaTime = Number(metadata && metadata.mediaTime);
       if (
-        !video.__telemetryFrame95FaultInjected &&
+        !video.__telemetryCaptureFaultInjected &&
         Number.isFinite(mediaTime) &&
         video.readyState >= 2
       ) {
@@ -205,7 +205,7 @@ def test_full_render_captures_telemetry_from_decoded_video(tmp_path, monkeypatch
           configurable: true,
           get() { return 0; }
         });
-        Object.defineProperty(video, "__telemetryFrame95FaultInjected", {
+        Object.defineProperty(video, "__telemetryCaptureFaultInjected", {
           configurable: true,
           value: true
         });
@@ -264,12 +264,12 @@ def test_full_render_captures_telemetry_from_decoded_video(tmp_path, monkeypatch
     error = raised.value
     assert error.code == "FRAME_RENDER_FAILED"
     assert "第 0 帧失败" in str(error)
-    assert "telemetry-clip-95" in str(error)
+    assert "telemetry-clip-initial" in str(error)
 
     records = getattr(error, "frame_capture_telemetry", None)
     assert isinstance(records, list) and len(records) == 1, records
     record = records[0]
-    assert record["clipId"] == "telemetry-clip-95"
+    assert record["clipId"] == "telemetry-clip-initial"
     assert record["frame"] == 0
     assert record["time"] == pytest.approx(0.0, abs=0.002)
     assert record["currentTime"] == pytest.approx(0.0, abs=0.04)
