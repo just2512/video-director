@@ -110,3 +110,19 @@ def test_build_manifest_does_not_index_project_images(media_files, monkeypatch):
     assert order == ["project-still"]
     assert manifest["project-still"].type == "image"
     assert manifest["project-still"].shot_index is None
+
+def test_build_manifest_keeps_project_video_when_cache_root_is_rejected(media_files, monkeypatch):
+    video, _image = media_files
+    from video_director import asset_catalog
+
+    def reject_root():
+        raise asset_catalog.AssetLibraryError(
+            "ASSET_PATH_INVALID", "test cache root rejected"
+        )
+
+    monkeypatch.setattr(asset_catalog, "library_root", reject_root)
+    manifest, order = assets.build_manifest([str(video)], [])
+
+    assert order == ["project-upload"]
+    assert manifest["project-upload"].shot_index["status"] == "MISSING"
+    assert manifest["project-upload"].shot_index["error_code"] == "ASSET_PATH_INVALID"
