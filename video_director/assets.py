@@ -85,11 +85,24 @@ def _asset_meta(path: str, metadata: Dict[str, dict]) -> dict:
 
 def _build_local_shot_index(path: str) -> dict:
     """Build the deterministic local FFmpeg index; cloud analysis is never involved."""
-    from video_director import config, shot_index
+    from video_director import asset_catalog, shot_index
 
-    cache_root = config.composer_storage_root() / "assets"
     try:
+        # Reuse Asset Catalog's storage-root and sidecar-directory symlink guards.
+        # Both project manifests and the Library write into the same content cache.
+        cache_root = asset_catalog.library_root()
+        asset_catalog._ensure_library_subdir(cache_root, "shot-index")
         result = shot_index.build_shot_index(path, cache_root)
+    except asset_catalog.AssetLibraryError as exc:
+        logger.warning(
+            f"assets: 镜头索引缓存路径不安全 {os.path.basename(path)} "
+            f"status=MISSING code={exc.code}: {exc}"
+        )
+        return {
+            "status": "MISSING",
+            "error_code": exc.code,
+            "error": str(exc)[:240],
+        }
     except shot_index.ShotIndexError as exc:
         logger.warning(
             f"assets: 镜头索引未就绪 {os.path.basename(path)} "
