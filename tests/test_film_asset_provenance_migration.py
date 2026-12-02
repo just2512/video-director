@@ -73,6 +73,10 @@ def test_used_asset_provenance_and_project_metadata_are_written_to_film_attrs(tm
     assert asset_metadata["provenance"]["provider"] == "test-library"
     # Local FFmpeg retrieval state belongs to its sidecar cache, not Film Runtime metadata.
     assert "shot_index" not in asset_metadata
+    source_snapshot = json.loads(result["pages"]["migration/source-composition.json"])
+    archived_asset = next(asset for asset in source_snapshot["assets"] if asset["id"] == "asset-logo")
+    assert archived_asset["shot_index"]["cache_key"] == "cache-key-for-local-index"
+    assert archived_asset["shot_index"]["status"] == "READY"
 
     track_attrs = main_track["attrs"]
     assert track_attrs["data-source-style-id"] == "brand-editorial"
