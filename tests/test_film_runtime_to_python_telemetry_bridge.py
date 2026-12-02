@@ -126,7 +126,7 @@ def test_full_render_captures_frame_95_telemetry_from_decoded_video(tmp_path, mo
     generated = subprocess.run(
         [
             ffmpeg, "-y", "-loglevel", "error",
-            "-f", "lavfi", "-i", "color=c=0x203050:s=160x90:r=30:d=4",
+            "-f", "lavfi", "-i", "color=c=0x203050:s=160x90:r=25:d=4",
             "-an", "-c:v", "libvpx", "-pix_fmt", "yuv420p",
             "-deadline", "realtime", "-cpu-used", "8",
             "-lag-in-frames", "0", "-auto-alt-ref", "0",
@@ -167,6 +167,7 @@ def test_full_render_captures_frame_95_telemetry_from_decoded_video(tmp_path, mo
             "clip": {
                 "id": "telemetry-clip-95",
                 "tag": "video",
+                "source_fps": 25,
                 "attrs": {
                     "src": "assets/decoded-footage.webm#t=0,4",
                     "at": "0",
