@@ -365,6 +365,7 @@ class Qwen3VLAdapter:
             "runtime": "official Qwen3-VL-Embedding Transformers wrapper",
             "max_text_tokens": max_length,
             "dtype": dtype,
+            "instruction": instruction,
             "input_modes": ["frame_aggregate", "native_video"],
             "model_source_commit": self._source_commit(code_root),
         }
@@ -410,7 +411,10 @@ class Qwen3VLAdapter:
     def encode_images(self, image_paths: Sequence[Path]) -> list[list[float]]:
         vectors: list[list[float]] = []
         for batch in _batched(image_paths, self.batch_size):
-            inputs = [{"image": str(image_path)} for image_path in batch]
+            inputs = [
+                {"image": str(image_path), "instruction": self.instruction}
+                for image_path in batch
+            ]
             with self.torch.inference_mode(), block_network():
                 result = self.embedder.process(inputs)
             vectors.extend(_rows_to_vectors(result))
@@ -425,6 +429,7 @@ class Qwen3VLAdapter:
                 "video": str(video_path),
                 "fps": fps,
                 "max_frames": max_frames,
+                "instruction": self.instruction,
             } for video_path in batch]
             with self.torch.inference_mode(), block_network():
                 result = self.embedder.process(inputs)

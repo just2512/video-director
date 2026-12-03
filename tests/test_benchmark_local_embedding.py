@@ -251,6 +251,8 @@ def test_qwen_adapter_batches_text_image_and_native_video_inputs():
         Path("one.jpg"), Path("two.jpg"), Path("three.jpg")
     ])) == 3
     assert [len(batch) for batch in adapter.embedder.calls] == [2, 1]
+    assert all(item["instruction"] == "instruction"
+               for batch in adapter.embedder.calls for item in batch)
     adapter.embedder.calls.clear()
 
     assert len(adapter.encode_videos([
@@ -258,6 +260,8 @@ def test_qwen_adapter_batches_text_image_and_native_video_inputs():
     ], fps=1.0, max_frames=8)) == 3
     assert [len(batch) for batch in adapter.embedder.calls] == [2, 1]
     assert all(item["video"].endswith(".mp4") for batch in adapter.embedder.calls for item in batch)
+    assert all(item["instruction"] == "instruction"
+               for batch in adapter.embedder.calls for item in batch)
 
 
 def test_rows_to_vectors_accepts_transformers_pooler_output_and_tuple():

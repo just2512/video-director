@@ -224,7 +224,7 @@ python tools/benchmark_local_embedding.py --model siglip2 --input-mode frame_agg
 python tools/benchmark_local_embedding.py --model qwen3-vl --input-mode native_video --model-path "D:\models\Qwen3-VL-Embedding-2B" --qwen-code-root "D:\src\Qwen3-VL-Embedding" --dataset "D:\asset-eval\video-dataset.json" --output "D:\asset-eval\qwen3-vl-native-report.json" --fps 1 --max-frames 16 --max-length 8192 --dtype bfloat16 --repeats 3 --threads 8
 ```
 
-候选工具本身不包含 `torch`、`transformers` 或 Qwen 的安装器；需在本机单独准备相应运行环境。Qwen 的 `--dtype bfloat16` 可降低 2B 模型的内存占用，但实际 CPU kernel 支持与速度必须在目标机器验证；不兼容时改用 `float32`。CI 只对 Fake Adapter 与数据契约运行测试，不安装或下载真实模型。SigLIP 2 的视频片段仅能以 `frame_aggregate` 报告；Qwen 原生视频路径才可以报告 `native_video`。
+Qwen 的同一检索 instruction 必须同时用于文本、图片和视频向量编码，并随模型配置写入报告；禁止只给 query 加 instruction、让素材向量落在不同提示条件下。候选工具本身不包含 `torch`、`transformers` 或 Qwen 的安装器；需在本机单独准备相应运行环境。Qwen 的 `--dtype bfloat16` 可降低 2B 模型的内存占用，但实际 CPU kernel 支持与速度必须在目标机器验证；不兼容时改用 `float32`。CI 只对 Fake Adapter 与数据契约运行测试，不安装或下载真实模型。SigLIP 2 的视频片段仅能以 `frame_aggregate` 报告；Qwen 原生视频路径才可以报告 `native_video`。
 
 **RN50 本机实测基线（维护者提供，2026-12-03）：** 使用个人真实项目的 8 段视频、5 条中文旁白和人工分级真值，报告 MRR=0.435、HitRate@1=0.2、HitRate@5=0.8、nDCG@5=0.436、hard-negative top1 rate=0.8；图像编码约 92ms/帧、文本约 40 条/秒、峰值 RSS 约 950MB。mean 聚合在该数据集上的 MRR=0.435，高于 max 聚合的 0.282。此为单项目小样本基线，不足以宣告 RN50 为最终主力，也不足以单独完成 T1。真实数据集、帧和报告保留在维护者本机，未提交仓库。
 
