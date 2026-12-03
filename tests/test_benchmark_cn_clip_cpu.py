@@ -356,3 +356,120 @@ def test_tokenize_queries_rejects_over_limit_before_official_truncation():
     with pytest.raises(ValueError, match="rejected without truncation"):
         tokenize_queries(fake_clip, ["超过 限制 的 五个 内容 词"], context_length=6)
     assert calls == []
+
+
+
+def test_query_type_breakdown_reports_texture_action_spatial_and_object_state_metrics():
+    result = evaluate_retrieval(
+        asset_ids=["a", "b", "c", "d"],
+        image_vectors=[
+            [1.0, 0.0],
+            [0.8, 0.6],
+            [0.0, 1.0],
+            [-1.0, 0.0],
+        ],
+        queries=[
+            {
+                "query_id": "texture",
+                "query_type": "surface_texture",
+                "relevant_asset_ids": ["a"],
+                "hard_negative_asset_ids": ["b"],
+                "keyword_baseline_ranked_asset_ids": ["a", "b", "c", "d"],
+            },
+            {
+                "query_id": "action",
+                "query_type": "action",
+                "relevant_asset_ids": ["b"],
+                "hard_negative_asset_ids": ["c"],
+                "keyword_baseline_ranked_asset_ids": ["c", "b", "a", "d"],
+            },
+            {
+                "query_id": "space",
+                "query_type": "spatial_relation",
+                "relevant_asset_ids": ["d"],
+                "hard_negative_asset_ids": ["a"],
+                "keyword_baseline_ranked_asset_ids": ["d", "c", "b", "a"],
+            },
+            {
+                "query_id": "state",
+                "query_type": "object_state",
+                "relevant_asset_ids": ["b"],
+                "hard_negative_asset_ids": ["d"],
+                "keyword_baseline_ranked_asset_ids": ["b", "a", "c", "d"],
+            },
+        ],
+        text_vectors=[
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [-1.0, 0.0],
+            [0.8, 0.6],
+        ],
+        top_ks=(1, 2, 4),
+    )
+
+    summary = result["summary"]
+    assert summary["query_type_coverage"] == {
+        "required_types": [
+            "surface_texture", "action", "spatial_relation", "object_state"
+        ],
+        "observed_types": [
+            "action", "object_state", "spatial_relation", "surface_texture"
+        ],
+        "missing_required_types": [],
+    }
+    assert summary["by_query_type"]["action"]["query_count"] == 1
+    assert summary["by_query_type"]["action"]["hit_rate_at_k"] == {
+        "1": 0.0, "2": 1.0, "4": 1.0
+    }
+    assert summary["by_query_type"]["action"]["hard_negative_top1_rate"] == 1.0
+    assert summary["keyword_baseline"]["by_query_type"]["action"]["hit_rate_at_k"] == {
+        "1": 0.0, "2": 1.0, "4": 1.0
+    }
+    assert summary["by_query_type"]["surface_texture"]["mrr"] == 1.0
+
+
+def test_query_type_defaults_to_unclassified_for_legacy_data_and_rejects_unknown_values():
+    result = evaluate_retrieval(
+        asset_ids=["a", "b"],
+        image_vectors=[[1.0, 0.0], [0.0, 1.0]],
+        queries=[{"query_id": "legacy", "relevant_asset_ids": ["a"]}],
+        text_vectors=[[1.0, 0.0]],
+        top_ks=(1, 2),
+    )
+    assert result["per_query"][0]["query_type"] == "unclassified"
+    assert result["summary"]["by_query_type"]["unclassified"]["query_count"] == 1
+    assert result["summary"]["query_type_coverage"]["missing_required_types"] == [
+        "surface_texture", "action", "spatial_relation", "object_state"
+    ]
+
+    with pytest.raises(ValueError, match="query_type must be one of"):
+        evaluate_retrieval(
+            asset_ids=["a", "b"],
+            image_vectors=[[1.0, 0.0], [0.0, 1.0]],
+            queries=[{
+                "query_id": "invalid-type",
+                "query_type": "guessing",
+                "relevant_asset_ids": ["a"],
+            }],
+            text_vectors=[[1.0, 0.0]],
+        )
+
+
+def test_rn50_dataset_loader_rejects_unknown_query_type_before_model_load(tmp_path):
+    import json
+    from tools.benchmark_cn_clip_cpu import load_dataset
+
+    (tmp_path / "frame.jpg").write_bytes(b"frame")
+    dataset_path = tmp_path / "dataset.json"
+    dataset_path.write_text(json.dumps({
+        "assets": [{"asset_id": "a", "image": "frame.jpg"}],
+        "queries": [{
+            "query_id": "q",
+            "text": "镜头描述",
+            "query_type": "unsupported",
+            "relevant_asset_ids": ["a"],
+        }],
+    }, ensure_ascii=False), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="query_type must be one of"):
+        load_dataset(dataset_path)

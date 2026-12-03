@@ -301,3 +301,16 @@ def test_qwen_adapter_rejects_upstream_logged_vision_fallback():
         adapter._process([{"video": "local.mp4"}])
 
     assert logger.handlers == original_handlers
+
+
+
+def test_candidate_dataset_loader_rejects_unknown_query_type_before_model_load(tmp_path):
+    import json
+
+    dataset_path = _dataset(tmp_path)
+    payload = json.loads(dataset_path.read_text(encoding="utf-8"))
+    payload["queries"][0]["query_type"] = "not-a-dimension"
+    dataset_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="query_type must be one of"):
+        load_dataset(dataset_path, "frame_aggregate")

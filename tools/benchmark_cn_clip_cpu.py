@@ -45,6 +45,57 @@ MODEL_NAME = "RN50"
 CONTEXT_LENGTH = 52
 IMAGE_RESOLUTION = 224
 
+QUERY_TYPES = ("surface_texture", "action", "spatial_relation", "object_state", "other")
+REQUIRED_QUERY_TYPES = ("surface_texture", "action", "spatial_relation", "object_state")
+
+
+def validate_query_type(value: Any) -> str:
+    """Validate one primary semantic distinction category; legacy data is unclassified."""
+    if value is None:
+        return "unclassified"
+    if not isinstance(value, str) or value not in QUERY_TYPES:
+        allowed = ", ".join(QUERY_TYPES)
+        raise ValueError(f"query_type must be one of: {allowed}")
+    return value
+
+
+def _summarize_query_type_groups(
+    rows: Sequence[dict[str, Any]],
+    top_ks: Sequence[int],
+) -> dict[str, dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        grouped.setdefault(row["query_type"], []).append(row)
+
+    summary: dict[str, dict[str, Any]] = {}
+    for query_type, items in sorted(grouped.items()):
+        count = len(items)
+        summary[query_type] = {
+            "query_count": count,
+            "hit_rate_at_k": {
+                str(k): sum(
+                    1 for row in items
+                    if row["best_relevant_rank"] is not None
+                    and row["best_relevant_rank"] <= k
+                ) / count
+                for k in top_ks
+            },
+            "hit_rate_at_k_semantics": "query_fraction_with_at_least_one_relevant_asset_in_top_k",
+            "ndcg_at_k": {
+                str(k): sum(row["ndcg_at_k"][str(k)] for row in items) / count
+                for k in top_ks
+            },
+            "mrr": sum(
+                1.0 / row["best_relevant_rank"]
+                if row["best_relevant_rank"] else 0.0
+                for row in items
+            ) / count,
+            "hard_negative_top1_rate": sum(
+                1 for row in items if row["hard_negative_top1"]
+            ) / count,
+        }
+    return summary
+
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -209,6 +260,7 @@ def evaluate_retrieval(
     rejection_counts = {"accepted": 0, "correct_accept": 0, "false_accept": 0, "false_reject": 0, "correct_reject": 0}
 
     for query, raw_text_vector in zip(queries, text_vectors):
+        query_type = validate_query_type(query.get("query_type"))
         text_vector = normalize_vector(raw_text_vector)
         raw_relevant = query.get("relevant_asset_ids") or []
         raw_hard_negatives = query.get("hard_negative_asset_ids") or []
@@ -274,6 +326,7 @@ def evaluate_retrieval(
 
         detail = {
             "query_id": str(query.get("query_id", "")),
+            "query_type": query_type,
             "top1_asset_id": ranked_ids[0] if ranked_ids else None,
             "top1_score": ranked[0][1] if ranked else None,
             "top2_asset_id": ranked_ids[1] if len(ranked_ids) > 1 else None,
@@ -308,6 +361,18 @@ def evaluate_retrieval(
         "hard_negative_top1_count": hard_negative_top1,
         "hard_negative_top1_rate": hard_negative_top1 / total,
         "queries_without_positive_labels": empty_relevance,
+        "by_query_type": _summarize_query_type_groups(per_query, ks),
+        "query_type_coverage": {
+            "required_types": list(REQUIRED_QUERY_TYPES),
+            "observed_types": sorted({
+                row["query_type"] for row in per_query
+                if row["query_type"] != "unclassified"
+            }),
+            "missing_required_types": [
+                query_type for query_type in REQUIRED_QUERY_TYPES
+                if not any(row["query_type"] == query_type for row in per_query)
+            ],
+        },
         "rejection_metrics": (
             {
                 "status": "EVALUATED_EXPLORATORY_THRESHOLD",
@@ -342,15 +407,30 @@ def evaluate_retrieval(
         baseline_rr: list[float] = []
         baseline_hit_rate_hits = {k: 0 for k in ks}
         baseline_ndcg = {k: [] for k in ks}
+        baseline_per_query: list[dict[str, Any]] = []
         for query in baseline_queries:
             ranked_ids = [str(value) for value in query["keyword_baseline_ranked_asset_ids"]]
             relevant = set(query.get("relevant_asset_ids") or [])
+            hard_negatives = set(query.get("hard_negative_asset_ids") or [])
             grades = _validated_relevance_grades(query, known_ids, relevant)
-            baseline_rr.append(_reciprocal_rank(ranked_ids, relevant))
+            best_rank = next(
+                (index for index, asset_id in enumerate(ranked_ids, start=1) if asset_id in relevant),
+                None,
+            )
+            baseline_rr.append(1.0 / best_rank if best_rank else 0.0)
+            query_ndcg: dict[str, float] = {}
             for k in ks:
                 if any(value in relevant for value in ranked_ids[:k]):
                     baseline_hit_rate_hits[k] += 1
-                baseline_ndcg[k].append(_ndcg_at_k(ranked_ids, grades, k))
+                score = _ndcg_at_k(ranked_ids, grades, k)
+                baseline_ndcg[k].append(score)
+                query_ndcg[str(k)] = score
+            baseline_per_query.append({
+                "query_type": validate_query_type(query.get("query_type")),
+                "best_relevant_rank": best_rank,
+                "hard_negative_top1": bool(ranked_ids and ranked_ids[0] in hard_negatives),
+                "ndcg_at_k": query_ndcg,
+            })
         baseline_total = len(baseline_queries)
         summary["keyword_baseline"] = {
             "query_count": baseline_total,
@@ -358,6 +438,7 @@ def evaluate_retrieval(
             "hit_rate_at_k_semantics": "query_fraction_with_at_least_one_relevant_asset_in_top_k",
             "ndcg_at_k": {str(k): sum(baseline_ndcg[k]) / baseline_total for k in ks},
             "mrr": sum(baseline_rr) / baseline_total,
+            "by_query_type": _summarize_query_type_groups(baseline_per_query, ks),
         }
 
     return {"summary": summary, "per_query": per_query}
@@ -505,6 +586,7 @@ def load_dataset(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]
         if not query_id or query_id in query_ids or not isinstance(text, str) or not text.strip():
             raise ValueError("each query needs a unique query_id and non-empty text")
         query_ids.add(query_id)
+        validate_query_type(query.get("query_type"))
         labels = set(query.get("relevant_asset_ids") or [])
         labels |= set(query.get("hard_negative_asset_ids") or [])
         if labels - seen:

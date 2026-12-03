@@ -33,6 +33,7 @@ from tools.benchmark_cn_clip_cpu import (
     evaluate_retrieval,
     normalize_vector,
     process_memory_mb,
+    validate_query_type,
 )
 
 MODEL_SOURCES = {
@@ -156,6 +157,7 @@ def load_dataset(
         ):
             raise ValueError("each query needs a unique query_id and non-empty text")
         seen_query_ids.add(query_id)
+        validate_query_type(query.get("query_type"))
         for label_key in ("relevant_asset_ids", "hard_negative_asset_ids"):
             labels = query.get(label_key, [])
             if (
@@ -406,11 +408,12 @@ class Qwen3VLAdapter:
                     logged_errors.append(record)
 
         handler = CaptureErrors()
-        self._module_logger.addHandler(handler)
+        logger = getattr(self, "_module_logger", logging.getLogger(__name__))
+        logger.addHandler(handler)
         try:
             result = self.embedder.process(inputs)
         finally:
-            self._module_logger.removeHandler(handler)
+            logger.removeHandler(handler)
             handler.close()
         if logged_errors:
             raise RuntimeError(
