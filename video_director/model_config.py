@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 from typing import Dict, Optional
@@ -57,10 +58,10 @@ ROLE_DEFS = {
         "default_model": "gpt-4o-mini",
     },
     "semantic_rerank": {
-        "label": "语义检索（Marengo）",
-        "hint": "Twelve Labs Marengo 3.5：用于 Scene ↔ 视频素材语义检索；不配置则保留现有本地匹配",
-        "default_base_url": "https://api.twelvelabs.io",
-        "default_model": "marengo3.5",
+        "label": "语义检索（Marengo Legacy，可选付费扩展）",
+        "hint": "Twelve Labs Marengo 3.5 是付费 Legacy 扩展。默认禁用；必须单独勾选启用并同时配置 Key、服务地址和模型，才允许调用。",
+        "default_base_url": "",
+        "default_model": "",
     },
     "visual_qa": {
         "label": "视觉验证（Pegasus）",
@@ -204,6 +205,10 @@ def load_all() -> Dict[str, dict]:
                 "model": (data.get("model") or "").strip(),
                 "source": "file" if api_key else "none",
             }
+            if role == "semantic_rerank":
+                # Older saved API keys are not consent to use a paid provider.
+                # Only a literal JSON true value enables the Legacy route.
+                merged[role]["opt_in_enabled"] = data.get("opt_in_enabled") is True
         _cache = merged
         return _cache
 
@@ -241,6 +246,10 @@ def merge_role_updates(configs: Dict[str, dict]) -> Dict[str, dict]:
         for field in ("base_url", "model"):
             if field not in incoming:
                 incoming[field] = current.get(field, "")
+        if role == "semantic_rerank":
+            incoming["opt_in_enabled"] = (
+                incoming.get("opt_in_enabled", current.get("opt_in_enabled", False)) is True
+            )
         merged[role] = incoming
     return merged
 
@@ -258,15 +267,28 @@ def save_role_updates(configs: Dict[str, dict]) -> Dict[str, dict]:
 
 
 def get_role_config(role: str) -> dict:
-    """单角色配置：环境变量 > 文件配置 > 未启用。
+    """单角色配置：环境变量优先覆盖凭据；Marengo 另需独立显式启用。
 
-    环境变量优先让密钥可迁出明文文件：设置 VD_<ROLE>_API_KEY 即用环境，
-    否则回退 storage/composer/model_config.json（个人单机兜底，不入库）。"""
+    Marengo 的持久化 Key 不代表启用。VD_SEMANTIC_RERANK_ENABLED 可显式
+    覆盖本地开关；未设置时使用本地 opt_in_enabled，环境 Key 本身不能启用。
+    """
     env = _env_fallback(role)
+    all_cfg = load_all()
+    entry = all_cfg.get(role) or {}
+    if role == "semantic_rerank":
+        enabled_override = os.environ.get("VD_SEMANTIC_RERANK_ENABLED")
+        opt_in_enabled = entry.get("opt_in_enabled") is True
+        if enabled_override is not None:
+            opt_in_enabled = enabled_override.strip().lower() in {"1", "true", "yes", "on"}
+        return {
+            "api_key": env.get("api_key") or entry.get("api_key", ""),
+            "base_url": env.get("base_url") or entry.get("base_url", ""),
+            "model": env.get("model") or entry.get("model", ""),
+            "source": "env" if env.get("api_key") else entry.get("source", "none"),
+            "opt_in_enabled": opt_in_enabled,
+        }
     if env.get("api_key"):
         return env
-    all_cfg = load_all()
-    entry = all_cfg.get(role)
     if entry and entry.get("api_key"):
         return entry
     return env
@@ -288,6 +310,8 @@ def save_all(configs: Dict[str, dict]) -> Dict[str, dict]:
             "base_url": (data.get("base_url") or "").strip(),
             "model": (data.get("model") or "").strip(),
         }
+        if role == "semantic_rerank":
+            clean[role]["opt_in_enabled"] = data.get("opt_in_enabled") is True
     path = _config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -324,6 +348,8 @@ def status_for_frontend() -> list:
             "default_base_url": d.get("default_base_url", ""),
             "default_model": d.get("default_model", ""),
             "enabled": bool(cfg.get("api_key")),
+            **({"opt_in_enabled": cfg.get("opt_in_enabled") is True}
+               if role == "semantic_rerank" else {}),
             "source": cfg.get("source", "none"),
             "base_url": cfg.get("base_url") or d.get("default_base_url", ""),
             "model": cfg.get("model") or d.get("default_model", ""),
