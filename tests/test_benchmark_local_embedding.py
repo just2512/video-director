@@ -274,3 +274,28 @@ def test_rows_to_vectors_accepts_transformers_pooler_output_and_tuple():
     assert _rows_to_vectors(([[0.0, 2.0]],)) == [
         pytest.approx([0.0, 1.0])
     ]
+
+
+def test_qwen_adapter_rejects_upstream_logged_vision_fallback():
+    import logging
+    from contextlib import nullcontext
+
+    logger = logging.getLogger("test.qwen.vision.preprocessing")
+
+    class FakeEmbedder:
+        def process(self, inputs):
+            logger.error("Error in processing vision info: synthetic failure")
+            return [[1.0, 0.0] for _ in inputs]
+
+    adapter = object.__new__(Qwen3VLAdapter)
+    original_handlers = list(logger.handlers)
+    adapter._module_logger = logger
+    adapter.embedder = FakeEmbedder()
+    adapter.torch = type("FakeTorch", (), {
+        "inference_mode": staticmethod(nullcontext),
+    })()
+
+    with pytest.raises(RuntimeError, match="refusing to score"):
+        adapter._process([{"video": "local.mp4"}])
+
+    assert logger.handlers == original_handlers

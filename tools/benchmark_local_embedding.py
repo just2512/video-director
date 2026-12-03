@@ -17,6 +17,7 @@ import importlib
 import importlib.util
 from importlib import metadata as importlib_metadata
 import json
+import logging
 import math
 import os
 import platform
@@ -313,6 +314,7 @@ class Qwen3VLAdapter:
             raise RuntimeError("could not create an import spec for the local Qwen source")
         embedding_module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = embedding_module
+        self._module_logger = logging.getLogger(module_name)
         try:
             spec.loader.exec_module(embedding_module)
         except Exception as exc:
@@ -394,6 +396,29 @@ class Qwen3VLAdapter:
                 "rejected before the upstream wrapper can truncate it"
             )
 
+    def _process(self, inputs: list[dict[str, Any]]) -> Any:
+        """Reject upstream multimodal preprocessing fallbacks instead of scoring NULL input."""
+        logged_errors: list[logging.LogRecord] = []
+
+        class CaptureErrors(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.levelno >= logging.ERROR:
+                    logged_errors.append(record)
+
+        handler = CaptureErrors()
+        self._module_logger.addHandler(handler)
+        try:
+            result = self._process(inputs)
+        finally:
+            self._module_logger.removeHandler(handler)
+            handler.close()
+        if logged_errors:
+            raise RuntimeError(
+                "Qwen multimodal preprocessing logged an error; refusing to score "
+                "the upstream NULL-text fallback"
+            )
+        return result
+
     def encode_texts(self, texts: Sequence[str]) -> list[list[float]]:
         vectors: list[list[float]] = []
         for batch in _batched(texts, self.batch_size):
@@ -404,7 +429,7 @@ class Qwen3VLAdapter:
                 for text in batch
             ]
             with self.torch.inference_mode(), block_network():
-                result = self.embedder.process(inputs)
+                result = self._process(inputs)
             vectors.extend(_rows_to_vectors(result))
         return vectors
 
@@ -416,7 +441,7 @@ class Qwen3VLAdapter:
                 for image_path in batch
             ]
             with self.torch.inference_mode(), block_network():
-                result = self.embedder.process(inputs)
+                result = self._process(inputs)
             vectors.extend(_rows_to_vectors(result))
         return vectors
 
@@ -432,7 +457,7 @@ class Qwen3VLAdapter:
                 "instruction": self.instruction,
             } for video_path in batch]
             with self.torch.inference_mode(), block_network():
-                result = self.embedder.process(inputs)
+                result = self._process(inputs)
             vectors.extend(_rows_to_vectors(result))
         return vectors
 
