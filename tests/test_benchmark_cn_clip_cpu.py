@@ -156,3 +156,53 @@ def test_network_guard_blocks_socket_connect_and_restores_it():
             with pytest.raises(RuntimeError, match="network access is disabled"):
                 client.connect(("127.0.0.1", 1))
     assert socket.socket.connect is original_connect
+
+def test_optional_score_and_margin_thresholds_report_false_accepts_and_rejects():
+    result = evaluate_retrieval(
+        asset_ids=["a", "b"],
+        image_vectors=[[1.0, 0.0], [0.0, 1.0]],
+        queries=[
+            {"query_id": "correct", "relevant_asset_ids": ["a"]},
+            {"query_id": "false-accept", "relevant_asset_ids": [], "hard_negative_asset_ids": ["b"]},
+            {"query_id": "false-reject", "relevant_asset_ids": ["a"], "hard_negative_asset_ids": ["b"]},
+            {"query_id": "correct-reject", "relevant_asset_ids": []},
+        ],
+        text_vectors=[[1.0, 0.0], [0.0, 1.0], [0.8, 0.6], [0.8, 0.6]],
+        min_top1_score=0.7,
+        min_margin=0.3,
+    )
+    metrics = result["summary"]["rejection_metrics"]
+    assert metrics == {
+        "status": "EVALUATED_EXPLORATORY_THRESHOLD",
+        "min_top1_score": 0.7,
+        "min_margin": 0.3,
+        "accepted": 2,
+        "correct_accept": 1,
+        "false_accept": 1,
+        "false_reject": 1,
+        "correct_reject": 1,
+    }
+    assert result["per_query"][0]["accepted_by_threshold"] is True
+    assert result["per_query"][2]["accepted_by_threshold"] is False
+
+
+def test_rejection_threshold_ranges_are_validated():
+    with pytest.raises(ValueError, match="min_top1_score"):
+        evaluate_retrieval(
+            ["a"], [[1.0, 0.0]], [{"query_id": "q"}], [[1.0, 0.0]],
+            min_top1_score=1.1,
+        )
+    with pytest.raises(ValueError, match="min_margin"):
+        evaluate_retrieval(
+            ["a"], [[1.0, 0.0]], [{"query_id": "q"}], [[1.0, 0.0]],
+            min_margin=-0.1,
+        )
+
+
+def test_rejection_metrics_are_not_evaluated_without_explicit_thresholds():
+    result = evaluate_retrieval(
+        ["a"], [[1.0, 0.0]], [{"query_id": "q", "relevant_asset_ids": ["a"]}],
+        [[1.0, 0.0]],
+    )
+    assert result["summary"]["rejection_metrics"] == {"status": "NOT_EVALUATED"}
+    assert result["per_query"][0]["accepted_by_threshold"] is None
