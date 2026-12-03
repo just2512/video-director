@@ -29,6 +29,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import socket
 import statistics
 import sys
@@ -70,6 +71,21 @@ def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
     b = normalize_vector(right)
     return sum(x * y for x, y in zip(a, b))
 
+
+def aggregate_frame_vectors(vectors: Sequence[Sequence[float]]) -> list[float]:
+    """Mean-pool frame embeddings and L2-normalize the segment representation."""
+    if not vectors:
+        raise ValueError("a segment must contain at least one frame embedding")
+    normalized = [normalize_vector(vector) for vector in vectors]
+    dimensions = {len(vector) for vector in normalized}
+    if len(dimensions) != 1:
+        raise ValueError("frame embedding dimensions do not match")
+    dimension = next(iter(dimensions))
+    mean_vector = [
+        sum(vector[index] for vector in normalized) / len(normalized)
+        for index in range(dimension)
+    ]
+    return normalize_vector(mean_vector)
 
 def _reciprocal_rank(ranked_ids: Sequence[str], relevant_ids: set[str]) -> float:
     for position, asset_id in enumerate(ranked_ids, start=1):
@@ -292,18 +308,38 @@ def load_dataset(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]
 
     seen: set[str] = set()
     for asset in assets:
+        if not isinstance(asset, dict):
+            raise ValueError("each asset must be an object")
         asset_id = str(asset.get("asset_id", ""))
-        image_value = asset.get("image")
-        if not asset_id or asset_id in seen or not isinstance(image_value, str):
-            raise ValueError("each asset needs a unique asset_id and image path")
+        if not asset_id or asset_id in seen:
+            raise ValueError("each asset needs a unique non-empty asset_id")
         seen.add(asset_id)
-        image_path = (path.parent / image_value).resolve()
-        if not image_path.is_file():
-            raise FileNotFoundError(f"image file not found for asset {asset_id}: {image_path}")
-        asset["_resolved_image_path"] = image_path
+        raw_frames = asset.get("frames")
+        if raw_frames is None and isinstance(asset.get("image"), str):
+            raw_frames = [{"timestamp_ms": 0, "image": asset["image"]}]
+        if not isinstance(raw_frames, list) or not raw_frames:
+            raise ValueError(f"asset {asset_id} needs image or a non-empty frames array")
+        resolved_frames: list[dict[str, Any]] = []
+        previous_timestamp = -1
+        for frame in raw_frames:
+            if not isinstance(frame, dict) or not isinstance(frame.get("image"), str):
+                raise ValueError(f"asset {asset_id} frames need image paths")
+            timestamp = frame.get("timestamp_ms", 0)
+            if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+                raise ValueError(f"asset {asset_id} frame timestamp_ms must be numeric")
+            if not math.isfinite(float(timestamp)) or timestamp < 0 or timestamp < previous_timestamp:
+                raise ValueError(f"asset {asset_id} frame timestamps must be finite, non-negative and ordered")
+            previous_timestamp = int(timestamp)
+            image_path = (path.parent / frame["image"]).resolve()
+            if not image_path.is_file():
+                raise FileNotFoundError(f"image file not found for asset {asset_id}: {image_path}")
+            resolved_frames.append({"timestamp_ms": int(timestamp), "image_path": image_path})
+        asset["_resolved_frames"] = resolved_frames
 
     query_ids: set[str] = set()
     for query in queries:
+        if not isinstance(query, dict):
+            raise ValueError("each query must be an object")
         query_id = str(query.get("query_id", ""))
         text = query.get("text")
         if not query_id or query_id in query_ids or not isinstance(text, str) or not text.strip():
@@ -314,7 +350,6 @@ def load_dataset(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]
         if labels - seen:
             raise ValueError(f"query {query_id} references unknown asset ids")
     return assets, queries
-
 
 def _batches(items: Sequence[Any], batch_size: int) -> Iterable[Sequence[Any]]:
     for start in range(0, len(items), batch_size):
@@ -361,7 +396,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     dataset_path = Path(args.dataset).expanduser().resolve()
     assets, queries = load_dataset(dataset_path)
-    image_paths = [item["_resolved_image_path"] for item in assets]
+    frame_rows = [
+        {"asset_id": str(asset["asset_id"]), **frame}
+        for asset in assets
+        for frame in asset["_resolved_frames"]
+    ]
+    image_paths = [row["image_path"] for row in frame_rows]
     query_texts = [item["text"] for item in queries]
 
     memory: dict[str, Any] = {"before_model_load": process_memory_mb()}
@@ -403,36 +443,52 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         ) from exc
 
     with torch.inference_mode():
-        # One warm-up batch for each encoder; warm-up time is reported separately.
         warm_started = time.perf_counter()
         model.encode_image(torch.stack(image_tensors[:1]).to("cpu"))
         model.encode_text(token_tensors[0].unsqueeze(0).to("cpu"))
         warmup_seconds = time.perf_counter() - warm_started
 
     memory["after_preprocess_and_warmup"] = process_memory_mb()
-    image_vectors: list[list[float]] = []
+    frame_vectors: list[list[float]] = []
     text_vectors: list[list[float]] = []
     image_encode_samples: list[float] = []
     text_encode_samples: list[float] = []
+    aggregate_samples: list[float] = []
     memory["repeat_snapshots"] = []
 
     for repeat_index in range(args.repeats):
-        current_images, image_times = _encode_batched(
+        current_frames, frame_times = _encode_batched(
             model, image_tensors, "encode_image", args.batch_size, torch
         )
         current_texts, text_times = _encode_batched(
             model, token_tensors, "encode_text", args.batch_size, torch
         )
-        image_vectors, text_vectors = current_images, current_texts
-        image_encode_samples.extend(image_times)
+        frame_vectors, text_vectors = current_frames, current_texts
+        image_encode_samples.extend(frame_times)
         text_encode_samples.extend(text_times)
         memory["repeat_snapshots"].append(
             {"repeat": repeat_index + 1, **process_memory_mb()}
         )
 
+    aggregate_started = time.perf_counter()
+    frame_offset = 0
+    segment_vectors: list[list[float]] = []
+    segment_manifest: list[dict[str, Any]] = []
+    for asset in assets:
+        resolved_frames = asset["_resolved_frames"]
+        segment_frame_vectors = frame_vectors[frame_offset:frame_offset + len(resolved_frames)]
+        frame_offset += len(resolved_frames)
+        segment_vectors.append(aggregate_frame_vectors(segment_frame_vectors))
+        segment_manifest.append({
+            "asset_id": str(asset["asset_id"]),
+            "frame_count": len(resolved_frames),
+            "timestamps_ms": [frame["timestamp_ms"] for frame in resolved_frames],
+        })
+    aggregate_seconds = time.perf_counter() - aggregate_started
+
     asset_ids = [str(item["asset_id"]) for item in assets]
     retrieval = evaluate_retrieval(
-        asset_ids, image_vectors, queries, text_vectors, top_ks=(1, 5, 10)
+        asset_ids, segment_vectors, queries, text_vectors, top_ks=(1, 5, 10)
     )
     report = {
         "schema_version": 1,
@@ -450,6 +506,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         },
         "runtime": {
             "python": sys.version.split()[0],
+            "platform": platform.platform(),
+            "cpu_model": platform.processor() or None,
+            "logical_cpu_count": os.cpu_count(),
             "torch": torch.__version__,
             "device": "cpu",
             "torch_threads": args.threads,
@@ -459,25 +518,28 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         },
         "dataset": {
             "sha256": sha256_file(dataset_path),
-            "asset_count": len(assets),
+            "segment_count": len(assets),
+            "frame_count": len(frame_rows),
             "query_count": len(queries),
             "image_paths_and_query_text_omitted": True,
+            "segments": segment_manifest,
         },
         "performance": {
             "model_load_seconds_including_imports": load_seconds,
             "warmup_seconds": warmup_seconds,
-            "image_preprocess_ms_per_image": latency_summary(preprocess_ms),
+            "image_preprocess_ms_per_frame": latency_summary(preprocess_ms),
             "text_tokenize_ms_per_query": latency_summary(tokenize_samples_ms),
-            "image_encode_ms_per_image": latency_summary(image_encode_samples),
+            "image_encode_ms_per_frame": latency_summary(image_encode_samples),
             "text_encode_ms_per_query": latency_summary(text_encode_samples),
-            "images_per_second": (
-                len(assets) * args.repeats
-                / (sum(image_encode_samples) / 1000.0)
+            "frame_aggregate_policy": "mean_then_l2_normalize",
+            "frame_aggregate_ms_per_segment_total": aggregate_seconds * 1000.0,
+            "frame_aggregate_ms_per_segment": aggregate_seconds * 1000.0 / len(assets),
+            "frames_per_second": (
+                len(frame_rows) * args.repeats / (sum(image_encode_samples) / 1000.0)
                 if sum(image_encode_samples) > 0 else None
             ),
             "queries_per_second": (
-                len(queries) * args.repeats
-                / (sum(text_encode_samples) / 1000.0)
+                len(queries) * args.repeats / (sum(text_encode_samples) / 1000.0)
                 if sum(text_encode_samples) > 0 else None
             ),
             "memory": memory,
@@ -491,7 +553,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         encoding="utf-8",
     )
     return report
-
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
