@@ -87,6 +87,37 @@ def aggregate_frame_vectors(vectors: Sequence[Sequence[float]]) -> list[float]:
     ]
     return normalize_vector(mean_vector)
 
+
+def tokenize_queries(
+    clip_module: Any,
+    texts: Sequence[str],
+    *,
+    context_length: int = CONTEXT_LENGTH,
+) -> Any:
+    """Reject over-limit narration before the official tokenizer can truncate it."""
+    if context_length < 3:
+        raise ValueError("context_length must leave room for CLS, content and SEP")
+    tokenizer = getattr(clip_module, "_tokenizer", None)
+    if tokenizer is None or not callable(getattr(tokenizer, "tokenize", None)):
+        raise RuntimeError("Chinese-CLIP tokenizer API is unavailable; cannot verify text length")
+    max_content_tokens = context_length - 2
+    over_limit: list[str] = []
+    for index, text in enumerate(texts):
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"query at index {index} has empty text")
+        token_count = len(tokenizer.tokenize(text))
+        if token_count > max_content_tokens:
+            over_limit.append(f"index={index}:tokens={token_count}")
+    if over_limit:
+        raise ValueError(
+            f"RN50 text limit is {max_content_tokens} content tokens; "
+            "over-limit queries were rejected without truncation: "
+            + ", ".join(over_limit)
+            + ". Prepare traceable short-query compression or split the narration into separate retrieval intents."
+        )
+    return clip_module.tokenize(texts, context_length=context_length)
+
+
 def _reciprocal_rank(ranked_ids: Sequence[str], relevant_ids: set[str]) -> float:
     for position, asset_id in enumerate(ranked_ids, start=1):
         if asset_id in relevant_ids:
@@ -499,19 +530,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         image_tensors.append(tensor)
 
     tokenize_samples_ms: list[float] = []
-    try:
-        token_started = time.perf_counter()
-        encoded_tokens = clip.tokenize(
-            query_texts, context_length=CONTEXT_LENGTH, truncate=False
-        )
-        token_elapsed_ms = (time.perf_counter() - token_started) * 1000.0
-        tokenize_samples_ms = [token_elapsed_ms / len(query_texts)] * len(query_texts)
-        token_tensors = [encoded_tokens[index] for index in range(len(query_texts))]
-    except Exception as exc:
-        raise ValueError(
-            "RN50 tokenizer rejected at least one query; do not silently truncate. "
-            "Add a traceable short-query compression or splitting step first."
-        ) from exc
+    token_started = time.perf_counter()
+    encoded_tokens = tokenize_queries(
+        clip, query_texts, context_length=CONTEXT_LENGTH
+    )
+    token_elapsed_ms = (time.perf_counter() - token_started) * 1000.0
+    tokenize_samples_ms = [token_elapsed_ms / len(query_texts)] * len(query_texts)
+    token_tensors = [encoded_tokens[index] for index in range(len(query_texts))]
 
     with block_network():
         with torch.inference_mode():
