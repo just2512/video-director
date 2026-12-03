@@ -433,6 +433,9 @@ def run_benchmark(
     with block_network():
         adapter = adapter_factory(args)
     load_seconds = time.perf_counter() - load_started
+    torch_module = getattr(adapter, "torch", None)
+    if torch_module is not None:
+        torch_module.set_num_threads(args.threads)
     memory["after_model_load"] = process_memory_mb()
 
     # Warm-up is deliberately local and excluded from measured repetitions.
