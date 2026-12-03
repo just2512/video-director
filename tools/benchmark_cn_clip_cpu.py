@@ -39,6 +39,7 @@ from typing import Any, Iterable, Sequence
 
 EXPECTED_RN50_SHA256 = "b196ee3ee528b70be1158ab1aafb1d2f1c801ad2d9ffb3bae31b0d305f82fc88"
 MODEL_ID = "OFA-Sys/chinese-clip-rn50"
+MODEL_REVISION = "b6105b749b09abbca05625f362e2c91920e9e816"
 MODEL_NAME = "RN50"
 CONTEXT_LENGTH = 52
 IMAGE_RESOLUTION = 224
@@ -331,7 +332,7 @@ def _encode_batched(
         with torch.inference_mode():
             encoded = method(inputs.to("cpu"))
         elapsed_ms = (time.perf_counter() - started) * 1000.0
-        timings_ms.append(elapsed_ms / len(batch))
+        timings_ms.extend([elapsed_ms / len(batch)] * len(batch))
         encoded = encoded.detach().float().cpu()
         for row in encoded:
             vectors.append(normalize_vector(row.tolist()))
@@ -437,6 +438,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "schema_version": 1,
         "model": {
             "id": MODEL_ID,
+            "revision": MODEL_REVISION,
             "architecture": MODEL_NAME,
             "parameter_count": 77_000_000,
             "image_resolution": IMAGE_RESOLUTION,
