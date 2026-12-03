@@ -146,16 +146,21 @@ def test_dataset_loader_rejects_out_of_order_frame_timestamps(tmp_path):
         load_dataset(path)
 
 
-def test_network_guard_blocks_socket_connect_and_restores_it():
+def test_network_guard_blocks_tcp_and_udp_socket_paths_and_restores_them():
     import socket
     from tools.benchmark_cn_clip_cpu import block_network
 
     original_connect = socket.socket.connect
+    original_sendto = socket.socket.sendto
     with block_network():
         with socket.socket() as client:
             with pytest.raises(RuntimeError, match="network access is disabled"):
                 client.connect(("127.0.0.1", 1))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+            with pytest.raises(RuntimeError, match="network access is disabled"):
+                datagram.sendto(b"blocked", ("127.0.0.1", 9))
     assert socket.socket.connect is original_connect
+    assert socket.socket.sendto is original_sendto
 
 def test_optional_score_and_margin_thresholds_report_false_accepts_and_rejects():
     result = evaluate_retrieval(
