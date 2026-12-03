@@ -210,7 +210,7 @@ python tools/benchmark_cn_clip_cpu.py `
   --batch-size 1 --repeats 3 --threads 8
 ```
 
-评测 JSON 至少包含 assets 与 queries。一个候选片段可用 frames 数组提供多帧及递增的 timestamp_ms；单张图像可用 image 字段作为单帧快捷形式。每个 query 需提供 query_id、中文文本、relevant_asset_ids 和 hard_negative_asset_ids；可选提供 keyword_baseline_ranked_asset_ids。工具逐帧编码后按 mean 向量聚合并重新 L2 normalize，明确标记 frame_aggregate，不声称原生视频时序理解。报告包含片段 ID、帧数/时间戳、模型指纹、数据集 SHA、冷启动/逐帧编码/聚合耗时、CPU 型号、内存采样及逐查询排序结果，不写入原始查询文本和媒体路径。当前工具只对接 Chinese-CLIP RN50，不代表其他候选已实现或已通过测试。
+评测 JSON 至少包含 assets 与 queries。一个候选片段可用 frames 数组提供多帧及递增的 timestamp_ms；单张图像可用 image 字段作为单帧快捷形式。每个 query 需提供 query_id、中文文本、relevant_asset_ids 和 hard_negative_asset_ids；可选提供 keyword_baseline_ranked_asset_ids。工具逐帧编码后按 mean 向量聚合并重新 L2 normalize，明确标记 frame_aggregate，不声称原生视频时序理解。报告包含片段 ID、帧数/时间戳、模型指纹、数据集 SHA、冷启动/逐帧编码/聚合耗时、CPU 型号、内存采样及逐查询排序结果，不写入原始查询文本和媒体路径。可通过 --min-top1-score 和 --min-margin 显式提供探索性拒绝阈值，报告 false_accept / false_reject / correct_accept / correct_reject；不指定阈值时拒绝评估状态为 NOT_EVALUATED。任何阈值都必须在独立 hard-negative 集上校准，不得把工具提供阈值参数误解为模型已具备可靠拒绝能力。当前工具只对接 Chinese-CLIP RN50，不代表其他候选已实现或已通过测试。
 
 验收输出：
 
