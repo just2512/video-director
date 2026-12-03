@@ -319,6 +319,7 @@ def block_network() -> Iterable[None]:
     original_connect = socket.socket.connect
     original_connect_ex = socket.socket.connect_ex
     original_create_connection = socket.create_connection
+    original_sendto = socket.socket.sendto
 
     def deny(*_args: Any, **_kwargs: Any) -> Any:
         raise RuntimeError("network access is disabled during the local benchmark")
@@ -326,12 +327,14 @@ def block_network() -> Iterable[None]:
     socket.socket.connect = deny  # type: ignore[assignment]
     socket.socket.connect_ex = deny  # type: ignore[assignment]
     socket.create_connection = deny  # type: ignore[assignment]
+    socket.socket.sendto = deny  # type: ignore[assignment]
     try:
         yield
     finally:
         socket.socket.connect = original_connect  # type: ignore[assignment]
         socket.socket.connect_ex = original_connect_ex  # type: ignore[assignment]
         socket.create_connection = original_create_connection  # type: ignore[assignment]
+        socket.socket.sendto = original_sendto  # type: ignore[assignment]
 
 
 def load_dataset(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -479,11 +482,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "Add a traceable short-query compression or splitting step first."
         ) from exc
 
-    with torch.inference_mode():
-        warm_started = time.perf_counter()
-        model.encode_image(torch.stack(image_tensors[:1]).to("cpu"))
-        model.encode_text(token_tensors[0].unsqueeze(0).to("cpu"))
-        warmup_seconds = time.perf_counter() - warm_started
+    with block_network():
+        with torch.inference_mode():
+            warm_started = time.perf_counter()
+            model.encode_image(torch.stack(image_tensors[:1]).to("cpu"))
+            model.encode_text(token_tensors[0].unsqueeze(0).to("cpu"))
+            warmup_seconds = time.perf_counter() - warm_started
 
     memory["after_preprocess_and_warmup"] = process_memory_mb()
     frame_vectors: list[list[float]] = []
@@ -494,12 +498,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     memory["repeat_snapshots"] = []
 
     for repeat_index in range(args.repeats):
-        current_frames, frame_times = _encode_batched(
-            model, image_tensors, "encode_image", args.batch_size, torch
-        )
-        current_texts, text_times = _encode_batched(
-            model, token_tensors, "encode_text", args.batch_size, torch
-        )
+        with block_network():
+            current_frames, frame_times = _encode_batched(
+                model, image_tensors, "encode_image", args.batch_size, torch
+            )
+            current_texts, text_times = _encode_batched(
+                model, token_tensors, "encode_text", args.batch_size, torch
+            )
         frame_vectors, text_vectors = current_frames, current_texts
         image_encode_samples.extend(frame_times)
         text_encode_samples.extend(text_times)
@@ -552,7 +557,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "torch_threads": args.threads,
             "batch_size": args.batch_size,
             "repeats": args.repeats,
-            "network_blocked_during_model_load_and_inference": True,
+            "python_socket_connections_blocked_during_model_load_and_inference": True,
         },
         "dataset": {
             "sha256": sha256_file(dataset_path),
