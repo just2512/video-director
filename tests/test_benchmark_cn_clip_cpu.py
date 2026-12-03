@@ -259,3 +259,33 @@ def test_keyword_baseline_rejects_unknown_or_duplicate_asset_ids():
                 "keyword_baseline_ranked_asset_ids": ["a", "a"],
             }],
         )
+
+
+def test_tokenize_queries_uses_official_signature_after_prechecking_length():
+    from types import SimpleNamespace
+    from tools.benchmark_cn_clip_cpu import tokenize_queries
+
+    calls = []
+    fake_clip = SimpleNamespace(
+        _tokenizer=SimpleNamespace(tokenize=lambda value: value.split()),
+        tokenize=lambda texts, context_length: calls.append((texts, context_length)) or [
+            [1] * context_length for _ in texts
+        ],
+    )
+    result = tokenize_queries(fake_clip, ["短句 两个词"], context_length=6)
+    assert calls == [(["短句 两个词"], 6)]
+    assert len(result) == 1
+
+
+def test_tokenize_queries_rejects_over_limit_before_official_truncation():
+    from types import SimpleNamespace
+    from tools.benchmark_cn_clip_cpu import tokenize_queries
+
+    calls = []
+    fake_clip = SimpleNamespace(
+        _tokenizer=SimpleNamespace(tokenize=lambda value: value.split()),
+        tokenize=lambda texts, context_length: calls.append((texts, context_length)),
+    )
+    with pytest.raises(ValueError, match="rejected without truncation"):
+        tokenize_queries(fake_clip, ["超过 限制 的 五个 内容 词"], context_length=6)
+    assert calls == []
