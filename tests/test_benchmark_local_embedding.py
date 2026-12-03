@@ -314,3 +314,14 @@ def test_candidate_dataset_loader_rejects_unknown_query_type_before_model_load(t
 
     with pytest.raises(ValueError, match="query_type must be one of"):
         load_dataset(dataset_path, "frame_aggregate")
+
+
+
+def test_candidate_dataset_loader_rejects_overlapping_truth_labels_before_model_load(tmp_path):
+    dataset_path = _dataset(tmp_path)
+    payload = json.loads(dataset_path.read_text(encoding="utf-8"))
+    payload["queries"][0]["hard_negative_asset_ids"] = ["a"]
+    dataset_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="both relevant and hard-negative"):
+        load_dataset(dataset_path, "frame_aggregate")

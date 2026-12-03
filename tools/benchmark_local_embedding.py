@@ -33,6 +33,7 @@ from tools.benchmark_cn_clip_cpu import (
     evaluate_retrieval,
     normalize_vector,
     process_memory_mb,
+    validate_query_asset_labels,
     validate_query_type,
 )
 
@@ -158,17 +159,10 @@ def load_dataset(
             raise ValueError("each query needs a unique query_id and non-empty text")
         seen_query_ids.add(query_id)
         validate_query_type(query.get("query_type"))
-        for label_key in ("relevant_asset_ids", "hard_negative_asset_ids"):
-            labels = query.get(label_key, [])
-            if (
-                not isinstance(labels, list)
-                or any(not isinstance(value, str) or not value.strip() for value in labels)
-                or len(labels) != len(set(labels))
-            ):
-                raise ValueError(f"{label_key} must be an array of unique non-empty strings")
-            unknown = set(labels) - known_ids
-            if unknown:
-                raise ValueError(f"query {query_id} references unknown assets: {sorted(unknown)}")
+        relevant, hard_negatives = validate_query_asset_labels(query)
+        unknown = (relevant | hard_negatives) - known_ids
+        if unknown:
+            raise ValueError(f"query {query_id} references unknown assets: {sorted(unknown)}")
     return assets, queries
 
 

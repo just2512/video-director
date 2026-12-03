@@ -195,6 +195,30 @@ def test_dataset_loader_preserves_timestamped_frames_and_accepts_single_image(tm
     assert queries[0]["relevant_asset_ids"] == ["segment-a"]
 
 
+def test_dataset_loader_rejects_overlapping_relevant_and_hard_negative_labels_before_model_load(tmp_path):
+    import json
+    from tools.benchmark_cn_clip_cpu import load_dataset
+
+    (tmp_path / "frame.jpg").write_bytes(b"frame")
+    dataset = {
+        "assets": [
+            {"asset_id": "a", "image": "frame.jpg"},
+            {"asset_id": "b", "image": "frame.jpg"},
+        ],
+        "queries": [{
+            "query_id": "q1",
+            "text": "测试画面",
+            "relevant_asset_ids": ["a"],
+            "hard_negative_asset_ids": ["a"],
+        }],
+    }
+    path = tmp_path / "dataset.json"
+    path.write_text(json.dumps(dataset, ensure_ascii=False), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="both relevant and hard-negative"):
+        load_dataset(path)
+
+
 def test_dataset_loader_rejects_out_of_order_frame_timestamps(tmp_path):
     import json
     from tools.benchmark_cn_clip_cpu import load_dataset

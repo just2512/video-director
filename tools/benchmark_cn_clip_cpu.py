@@ -59,6 +59,39 @@ def validate_query_type(value: Any) -> str:
     return value
 
 
+def validate_query_asset_labels(
+    query: dict[str, Any],
+) -> tuple[set[str], set[str]]:
+    """Validate and return disjoint positive and hard-negative asset labels."""
+    raw_relevant = query.get("relevant_asset_ids", [])
+    raw_hard_negatives = query.get("hard_negative_asset_ids", [])
+    if not isinstance(raw_relevant, list) or not isinstance(raw_hard_negatives, list):
+        raise ValueError(
+            "relevant_asset_ids and hard_negative_asset_ids must be arrays of non-empty strings"
+        )
+    if any(
+        not isinstance(value, str) or not value.strip()
+        for value in raw_relevant + raw_hard_negatives
+    ):
+        raise ValueError(
+            "relevant_asset_ids and hard_negative_asset_ids must be arrays of non-empty strings"
+        )
+    if (
+        len(raw_relevant) != len(set(raw_relevant))
+        or len(raw_hard_negatives) != len(set(raw_hard_negatives))
+    ):
+        raise ValueError("relevant and hard-negative asset labels must not contain duplicates")
+    relevant = set(raw_relevant)
+    hard_negatives = set(raw_hard_negatives)
+    overlap = relevant & hard_negatives
+    if overlap:
+        raise ValueError(
+            f"query {query.get('query_id', '<unknown>')} labels assets as both relevant and hard-negative: "
+            + ", ".join(sorted(overlap))
+        )
+    return relevant, hard_negatives
+
+
 def _summarize_query_type_groups(
     rows: Sequence[dict[str, Any]],
     top_ks: Sequence[int],
@@ -262,24 +295,7 @@ def evaluate_retrieval(
     for query, raw_text_vector in zip(queries, text_vectors):
         query_type = validate_query_type(query.get("query_type"))
         text_vector = normalize_vector(raw_text_vector)
-        raw_relevant = query.get("relevant_asset_ids") or []
-        raw_hard_negatives = query.get("hard_negative_asset_ids") or []
-        if (
-            not isinstance(raw_relevant, list)
-            or not isinstance(raw_hard_negatives, list)
-            or any(not isinstance(value, str) or not value for value in raw_relevant + raw_hard_negatives)
-        ):
-            raise ValueError("relevant_asset_ids and hard_negative_asset_ids must be arrays of non-empty strings")
-        if len(raw_relevant) != len(set(raw_relevant)) or len(raw_hard_negatives) != len(set(raw_hard_negatives)):
-            raise ValueError("relevant and hard-negative asset labels must not contain duplicates")
-        relevant = set(raw_relevant)
-        hard_negatives = set(raw_hard_negatives)
-        overlap = relevant & hard_negatives
-        if overlap:
-            raise ValueError(
-                f"query {query.get('query_id', '<unknown>')} labels assets as both relevant and hard-negative: "
-                + ", ".join(sorted(overlap))
-            )
+        relevant, hard_negatives = validate_query_asset_labels(query)
         unknown = (relevant | hard_negatives) - known_ids
         if unknown:
             raise ValueError(
@@ -587,10 +603,10 @@ def load_dataset(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]
             raise ValueError("each query needs a unique query_id and non-empty text")
         query_ids.add(query_id)
         validate_query_type(query.get("query_type"))
-        labels = set(query.get("relevant_asset_ids") or [])
-        labels |= set(query.get("hard_negative_asset_ids") or [])
-        if labels - seen:
-            raise ValueError(f"query {query_id} references unknown asset ids")
+        relevant, hard_negatives = validate_query_asset_labels(query)
+        unknown = (relevant | hard_negatives) - seen
+        if unknown:
+            raise ValueError(f"query {query_id} references unknown asset ids: {sorted(unknown)}")
     return assets, queries
 
 def _batches(items: Sequence[Any], batch_size: int) -> Iterable[Sequence[Any]]:
