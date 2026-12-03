@@ -200,7 +200,7 @@ T1 必须完成：
 6. 核实 tokenizer 上限。长旁白必须生成可追溯检索短句或拆分意图；超限时明确报错或拆分，禁止静默截断。
 7. 区分模型能力边界：逐帧图像编码后聚合只能标记 frame_aggregate；只有直接处理视频时序的编码器才能标记 native_video。
 
-仓库内首个 RN50 本机测量工具为 tools/benchmark_cn_clip_cpu.py。它要求权重已存在于本机，不负责下载；模型加载和推理期间屏蔽网络；评测数据由维护者在本机准备，报告不写入查询原文和媒体绝对路径。调用示例：
+仓库内首个 RN50 本机测量工具为 tools/benchmark_cn_clip_cpu.py。它要求权重已存在于本机，不负责下载；在模型加载、warm-up 和编码调用期间屏蔽常见 Python TCP/UDP socket 连接入口（不是操作系统级网络防火墙）；评测数据由维护者在本机准备，报告不写入查询原文和媒体绝对路径。调用示例：
 
 ```powershell
 python tools/benchmark_cn_clip_cpu.py `
