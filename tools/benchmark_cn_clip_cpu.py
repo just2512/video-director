@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""Offline CPU benchmark for the personal-use Chinese-CLIP RN50 candidate.
+
+Dataset JSON:
+{
+  "assets": [
+    {"asset_id": "frame-001", "image": "frames/frame-001.jpg"}
+  ],
+  "queries": [
+    {
+      "query_id": "shot-001",
+      "text": "一名男子推开木门走进昏暗房间",
+      "relevant_asset_ids": ["frame-001"],
+      "hard_negative_asset_ids": ["frame-002"],
+      "keyword_baseline_ranked_asset_ids": ["frame-001", "frame-002"]
+    }
+  ]
+}
+
+Image paths are relative to the dataset file. The report omits query text and
+absolute paths. Model weights must already exist locally; network connections
+are blocked while loading and running inference.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import json
+import math
+import os
+import socket
+import statistics
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+EXPECTED_RN50_SHA256 = "b196ee3ee528b70be1158ab1aafb1d2f1c801ad2d9ffb3bae31b0d305f82fc88"
+MODEL_ID = "OFA-Sys/chinese-clip-rn50"
+MODEL_NAME = "RN50"
+CONTEXT_LENGTH = 52
+IMAGE_RESOLUTION = 224
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def normalize_vector(vector: Sequence[float]) -> list[float]:
+    values = [float(value) for value in vector]
+    if not values or not all(math.isfinite(value) for value in values):
+        raise ValueError("embedding must contain finite numeric values")
+    norm = math.sqrt(sum(value * value for value in values))
+    if norm <= 1e-12:
+        raise ValueError("embedding norm is zero")
+    return [value / norm for value in values]
+
+
+def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
+    if len(left) != len(right):
+        raise ValueError("embedding dimensions do not match")
+    a = normalize_vector(left)
+    b = normalize_vector(right)
+    return sum(x * y for x, y in zip(a, b))
+
+
+def _reciprocal_rank(ranked_ids: Sequence[str], relevant_ids: set[str]) -> float:
+    for position, asset_id in enumerate(ranked_ids, start=1):
+        if asset_id in relevant_ids:
+            return 1.0 / position
+    return 0.0
+
+
+def evaluate_retrieval(
+    asset_ids: Sequence[str],
+    image_vectors: Sequence[Sequence[float]],
+    queries: Sequence[dict[str, Any]],
+    text_vectors: Sequence[Sequence[float]],
+    top_ks: Sequence[int] = (1, 5, 10),
+) -> dict[str, Any]:
+    """Evaluate text-to-image retrieval with positive and hard-negative labels."""
+    if len(asset_ids) != len(image_vectors) or not asset_ids:
+        raise ValueError("asset ids and image vectors must be non-empty and aligned")
+    if len(queries) != len(text_vectors) or not queries:
+        raise ValueError("queries and text vectors must be non-empty and aligned")
+    if len(set(asset_ids)) != len(asset_ids):
+        raise ValueError("asset ids must be unique")
+
+    known_ids = set(asset_ids)
+    normalized_images = [normalize_vector(vector) for vector in image_vectors]
+    dimensions = {len(vector) for vector in normalized_images}
+    if len(dimensions) != 1:
+        raise ValueError("image embedding dimensions do not match")
+    dimension = next(iter(dimensions))
+    if any(len(vector) != dimension for vector in text_vectors):
+        raise ValueError("text and image embedding dimensions do not match")
+
+    ks = sorted({max(1, min(int(k), len(asset_ids))) for k in top_ks})
+    per_query: list[dict[str, Any]] = []
+    recall_hits = {k: 0 for k in ks}
+    reciprocal_ranks: list[float] = []
+    hard_negative_top1 = 0
+    empty_relevance = 0
+
+    for query, raw_text_vector in zip(queries, text_vectors):
+        text_vector = normalize_vector(raw_text_vector)
+        relevant = set(query.get("relevant_asset_ids") or [])
+        hard_negatives = set(query.get("hard_negative_asset_ids") or [])
+        unknown = (relevant | hard_negatives) - known_ids
+        if unknown:
+            raise ValueError(
+                f"query {query.get('query_id', '<unknown>')} references unknown assets: "
+                + ", ".join(sorted(unknown))
+            )
+        ranked = sorted(
+            (
+                (asset_id, sum(a * b for a, b in zip(text_vector, image_vector)))
+                for asset_id, image_vector in zip(asset_ids, normalized_images)
+            ),
+            key=lambda item: (-item[1], item[0]),
+        )
+        ranked_ids = [item[0] for item in ranked]
+        best_rank = next(
+            (index for index, asset_id in enumerate(ranked_ids, start=1) if asset_id in relevant),
+            None,
+        )
+        rr = 1.0 / best_rank if best_rank else 0.0
+        reciprocal_ranks.append(rr)
+        if not relevant:
+            empty_relevance += 1
+        for k in ks:
+            if any(asset_id in relevant for asset_id in ranked_ids[:k]):
+                recall_hits[k] += 1
+        top1_is_hard_negative = bool(ranked_ids and ranked_ids[0] in hard_negatives)
+        hard_negative_top1 += int(top1_is_hard_negative)
+        margin = ranked[0][1] - ranked[1][1] if len(ranked) > 1 else None
+        detail = {
+            "query_id": str(query.get("query_id", "")),
+            "top1_asset_id": ranked_ids[0] if ranked_ids else None,
+            "top1_score": ranked[0][1] if ranked else None,
+            "top2_asset_id": ranked_ids[1] if len(ranked_ids) > 1 else None,
+            "top2_score": ranked[1][1] if len(ranked) > 1 else None,
+            "top1_top2_margin": margin,
+            "best_relevant_rank": best_rank,
+            "hard_negative_top1": top1_is_hard_negative,
+            "top10_asset_ids": ranked_ids[:10],
+        }
+        per_query.append(detail)
+
+    total = len(queries)
+    summary: dict[str, Any] = {
+        "query_count": total,
+        "asset_count": len(asset_ids),
+        "embedding_dimension": dimension,
+        "recall_at_k": {str(k): recall_hits[k] / total for k in ks},
+        "mrr": sum(reciprocal_ranks) / total,
+        "hard_negative_top1_count": hard_negative_top1,
+        "hard_negative_top1_rate": hard_negative_top1 / total,
+        "queries_without_positive_labels": empty_relevance,
+    }
+
+    baseline_queries = [
+        query for query in queries
+        if isinstance(query.get("keyword_baseline_ranked_asset_ids"), list)
+    ]
+    if baseline_queries:
+        baseline_rr: list[float] = []
+        baseline_hits = {k: 0 for k in ks}
+        for query in baseline_queries:
+            ranked_ids = [str(value) for value in query["keyword_baseline_ranked_asset_ids"]]
+            relevant = set(query.get("relevant_asset_ids") or [])
+            baseline_rr.append(_reciprocal_rank(ranked_ids, relevant))
+            for k in ks:
+                if any(value in relevant for value in ranked_ids[:k]):
+                    baseline_hits[k] += 1
+        baseline_total = len(baseline_queries)
+        summary["keyword_baseline"] = {
+            "query_count": baseline_total,
+            "recall_at_k": {str(k): baseline_hits[k] / baseline_total for k in ks},
+            "mrr": sum(baseline_rr) / baseline_total,
+        }
+
+    return {"summary": summary, "per_query": per_query}
+
+
+def latency_summary(samples_ms: Sequence[float]) -> dict[str, float | int | None]:
+    values = [float(value) for value in samples_ms]
+    if not values:
+        return {"count": 0, "mean_ms": None, "median_ms": None, "p95_ms": None}
+    ordered = sorted(values)
+    p95_index = max(0, math.ceil(0.95 * len(ordered)) - 1)
+    return {
+        "count": len(values),
+        "mean_ms": statistics.fmean(values),
+        "median_ms": statistics.median(values),
+        "p95_ms": ordered[p95_index],
+    }
+
+
+def process_memory_mb() -> dict[str, float | None]:
+    """Return current and peak resident working-set measurements."""
+    if os.name == "nt":
+        class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong),
+                ("PageFaultCount", ctypes.c_ulong),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        counters = PROCESS_MEMORY_COUNTERS()
+        counters.cb = ctypes.sizeof(counters)
+        psapi = ctypes.WinDLL("psapi")
+        kernel32 = ctypes.WinDLL("kernel32")
+        ok = psapi.GetProcessMemoryInfo(
+            kernel32.GetCurrentProcess(),
+            ctypes.byref(counters),
+            counters.cb,
+        )
+        if not ok:
+            raise OSError("GetProcessMemoryInfo failed")
+        return {
+            "rss_mb": counters.WorkingSetSize / (1024 * 1024),
+            "peak_rss_mb": counters.PeakWorkingSetSize / (1024 * 1024),
+        }
+
+    status = Path("/proc/self/status")
+    if status.is_file():
+        values: dict[str, float] = {}
+        for line in status.read_text(encoding="utf-8").splitlines():
+            if line.startswith(("VmRSS:", "VmHWM:")):
+                key, raw = line.split(":", 1)
+                values[key] = float(raw.strip().split()[0]) / 1024.0
+        if "VmRSS" in values:
+            return {"rss_mb": values["VmRSS"], "peak_rss_mb": values.get("VmHWM")}
+
+    try:
+        import psutil  # type: ignore
+        info = psutil.Process().memory_info()
+        return {"rss_mb": info.rss / (1024 * 1024), "peak_rss_mb": None}
+    except Exception as exc:
+        raise RuntimeError("no supported process memory API is available") from exc
+
+
+@contextmanager
+def block_network() -> Iterable[None]:
+    """Fail closed if model loading or inference attempts an outbound socket."""
+    original_connect = socket.socket.connect
+    original_connect_ex = socket.socket.connect_ex
+    original_create_connection = socket.create_connection
+
+    def deny(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("network access is disabled during the local benchmark")
+
+    socket.socket.connect = deny  # type: ignore[assignment]
+    socket.socket.connect_ex = deny  # type: ignore[assignment]
+    socket.create_connection = deny  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        socket.socket.connect = original_connect  # type: ignore[assignment]
+        socket.socket.connect_ex = original_connect_ex  # type: ignore[assignment]
+        socket.create_connection = original_create_connection  # type: ignore[assignment]
+
+
+def load_dataset(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assets = payload.get("assets")
+    queries = payload.get("queries")
+    if not isinstance(assets, list) or not assets:
+        raise ValueError("dataset.assets must be a non-empty array")
+    if not isinstance(queries, list) or not queries:
+        raise ValueError("dataset.queries must be a non-empty array")
+
+    seen: set[str] = set()
+    for asset in assets:
+        asset_id = str(asset.get("asset_id", ""))
+        image_value = asset.get("image")
+        if not asset_id or asset_id in seen or not isinstance(image_value, str):
+            raise ValueError("each asset needs a unique asset_id and image path")
+        seen.add(asset_id)
+        image_path = (path.parent / image_value).resolve()
+        if not image_path.is_file():
+            raise FileNotFoundError(f"image file not found for asset {asset_id}: {image_path}")
+        asset["_resolved_image_path"] = image_path
+
+    query_ids: set[str] = set()
+    for query in queries:
+        query_id = str(query.get("query_id", ""))
+        text = query.get("text")
+        if not query_id or query_id in query_ids or not isinstance(text, str) or not text.strip():
+            raise ValueError("each query needs a unique query_id and non-empty text")
+        query_ids.add(query_id)
+        labels = set(query.get("relevant_asset_ids") or [])
+        labels |= set(query.get("hard_negative_asset_ids") or [])
+        if labels - seen:
+            raise ValueError(f"query {query_id} references unknown asset ids")
+    return assets, queries
+
+
+def _batches(items: Sequence[Any], batch_size: int) -> Iterable[Sequence[Any]]:
+    for start in range(0, len(items), batch_size):
+        yield items[start : start + batch_size]
+
+
+def _encode_batched(
+    model: Any,
+    tensors: Sequence[Any],
+    method_name: str,
+    batch_size: int,
+    torch: Any,
+) -> tuple[list[list[float]], list[float]]:
+    vectors: list[list[float]] = []
+    timings_ms: list[float] = []
+    method = getattr(model, method_name)
+    for batch in _batches(tensors, batch_size):
+        inputs = torch.stack(list(batch)) if method_name == "encode_image" else torch.cat(list(batch))
+        started = time.perf_counter()
+        with torch.inference_mode():
+            encoded = method(inputs.to("cpu"))
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        timings_ms.append(elapsed_ms / len(batch))
+        encoded = encoded.detach().float().cpu()
+        for row in encoded:
+            vectors.append(normalize_vector(row.tolist()))
+    return vectors, timings_ms
+
+
+def run(args: argparse.Namespace) -> dict[str, Any]:
+    checkpoint = Path(args.checkpoint).expanduser().resolve()
+    if not checkpoint.is_file():
+        raise FileNotFoundError(
+            "checkpoint must already exist locally; downloads are not performed by this tool"
+        )
+    if checkpoint.name != "clip_cn_rn50.pt":
+        raise ValueError("RN50 checkpoint filename must be clip_cn_rn50.pt")
+    actual_sha256 = sha256_file(checkpoint)
+    expected = args.expected_sha256.lower()
+    if actual_sha256 != expected:
+        raise ValueError(
+            f"checkpoint SHA-256 mismatch: expected {expected}, got {actual_sha256}"
+        )
+
+    dataset_path = Path(args.dataset).expanduser().resolve()
+    assets, queries = load_dataset(dataset_path)
+    image_paths = [item["_resolved_image_path"] for item in assets]
+    query_texts = [item["text"] for item in queries]
+
+    memory: dict[str, Any] = {"before_model_load": process_memory_mb()}
+    import_started = time.perf_counter()
+    with block_network():
+        import torch
+        import cn_clip.clip as clip
+        from PIL import Image
+        torch.set_num_threads(args.threads)
+        model, preprocess = clip.load_from_name(
+            MODEL_NAME, device="cpu", download_root=str(checkpoint.parent)
+        )
+        model.eval()
+    load_seconds = time.perf_counter() - import_started
+    memory["after_model_load"] = process_memory_mb()
+
+    preprocess_ms: list[float] = []
+    image_tensors = []
+    for image_path in image_paths:
+        started = time.perf_counter()
+        with Image.open(image_path) as image:
+            tensor = preprocess(image.convert("RGB"))
+        preprocess_ms.append((time.perf_counter() - started) * 1000.0)
+        image_tensors.append(tensor)
+
+    tokenize_samples_ms: list[float] = []
+    token_tensors = []
+    for query in _batches(list(zip(queries, query_texts)), args.batch_size):
+        batch_queries = [item[0] for item in query]
+        batch_texts = [item[1] for item in query]
+        started = time.perf_counter()
+        try:
+            tokens = clip.tokenize(
+                batch_texts, context_length=CONTEXT_LENGTH, truncate=False
+            )
+        except Exception as exc:
+            ids = ", ".join(str(item["query_id"]) for item in batch_queries)
+            raise ValueError(
+                f"RN50 tokenizer rejected query(es) {ids}; do not silently truncate. "
+                "Add a traceable short-query compression or splitting step first."
+            ) from exc
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        tokenize_samples_ms.extend([elapsed_ms / len(batch_texts)] * len(batch_texts))
+        token_tensors.append(tokens)
+
+    with torch.inference_mode():
+        # One warm-up batch for each encoder; warm-up time is reported separately.
+        warm_started = time.perf_counter()
+        model.encode_image(torch.stack(image_tensors[:1]).to("cpu"))
+        model.encode_text(token_tensors[0][:1].to("cpu"))
+        warmup_seconds = time.perf_counter() - warm_started
+
+    memory["after_preprocess_and_warmup"] = process_memory_mb()
+    image_vectors: list[list[float]] = []
+    text_vectors: list[list[float]] = []
+    image_encode_samples: list[float] = []
+    text_encode_samples: list[float] = []
+    memory["repeat_snapshots"] = []
+
+    for repeat_index in range(args.repeats):
+        current_images, image_times = _encode_batched(
+            model, image_tensors, "encode_image", args.batch_size, torch
+        )
+        current_texts, text_times = _encode_batched(
+            model, token_tensors, "encode_text", args.batch_size, torch
+        )
+        image_vectors, text_vectors = current_images, current_texts
+        image_encode_samples.extend(image_times)
+        text_encode_samples.extend(text_times)
+        memory["repeat_snapshots"].append(
+            {"repeat": repeat_index + 1, **process_memory_mb()}
+        )
+
+    asset_ids = [str(item["asset_id"]) for item in assets]
+    retrieval = evaluate_retrieval(
+        asset_ids, image_vectors, queries, text_vectors, top_ks=(1, 5, 10)
+    )
+    report = {
+        "schema_version": 1,
+        "model": {
+            "id": MODEL_ID,
+            "architecture": MODEL_NAME,
+            "parameter_count": 77_000_000,
+            "image_resolution": IMAGE_RESOLUTION,
+            "context_length": CONTEXT_LENGTH,
+            "checkpoint_file": checkpoint.name,
+            "checkpoint_size_bytes": checkpoint.stat().st_size,
+            "checkpoint_sha256": actual_sha256,
+            "weights_downloaded_by_tool": False,
+        },
+        "runtime": {
+            "python": sys.version.split()[0],
+            "torch": torch.__version__,
+            "device": "cpu",
+            "torch_threads": args.threads,
+            "batch_size": args.batch_size,
+            "repeats": args.repeats,
+            "network_blocked_during_model_load_and_inference": True,
+        },
+        "dataset": {
+            "sha256": sha256_file(dataset_path),
+            "asset_count": len(assets),
+            "query_count": len(queries),
+            "image_paths_and_query_text_omitted": True,
+        },
+        "performance": {
+            "model_load_seconds_including_imports": load_seconds,
+            "warmup_seconds": warmup_seconds,
+            "image_preprocess_ms_per_image": latency_summary(preprocess_ms),
+            "text_tokenize_ms_per_query": latency_summary(tokenize_samples_ms),
+            "image_encode_ms_per_image": latency_summary(image_encode_samples),
+            "text_encode_ms_per_query": latency_summary(text_encode_samples),
+            "images_per_second": (
+                len(assets) * args.repeats
+                / (sum(image_encode_samples) / 1000.0)
+                if sum(image_encode_samples) > 0 else None
+            ),
+            "queries_per_second": (
+                len(queries) * args.repeats
+                / (sum(text_encode_samples) / 1000.0)
+                if sum(text_encode_samples) > 0 else None
+            ),
+            "memory": memory,
+        },
+        "retrieval": retrieval,
+    }
+    output_path = Path(args.output).expanduser().resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return report
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", required=True, help="local clip_cn_rn50.pt path")
+    parser.add_argument("--dataset", required=True, help="local JSON dataset path")
+    parser.add_argument("--output", default="cn-clip-rn50-cpu-report.json")
+    parser.add_argument("--expected-sha256", default=EXPECTED_RN50_SHA256)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--threads", type=int, default=max(1, min(os.cpu_count() or 1, 8)))
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    if args.batch_size < 1 or args.repeats < 1 or args.threads < 1:
+        raise SystemExit("batch-size, repeats and threads must be positive integers")
+    report = run(args)
+    print(json.dumps({
+        "model": report["model"],
+        "dataset": report["dataset"],
+        "performance": report["performance"],
+        "retrieval": report["retrieval"]["summary"],
+        "output": str(Path(args.output).expanduser().resolve()),
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
