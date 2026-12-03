@@ -408,7 +408,7 @@ class Qwen3VLAdapter:
         handler = CaptureErrors()
         self._module_logger.addHandler(handler)
         try:
-            result = self._process(inputs)
+            result = self.embedder.process(inputs)
         finally:
             self._module_logger.removeHandler(handler)
             handler.close()

@@ -39,14 +39,17 @@ def test_retrieval_reports_rank_margin_hard_negatives_and_keyword_baseline():
     )
     summary = result["summary"]
     query = result["per_query"][0]
-    assert summary["recall_at_k"] == {"1": 1.0, "2": 1.0, "3": 1.0}
+    assert summary["hit_rate_at_k"] == {"1": 1.0, "2": 1.0, "3": 1.0}
     assert summary["mrr"] == 1.0
-    assert summary["query_hit_rate_at_k"] == summary["recall_at_k"]
+    assert summary["hit_rate_at_k_semantics"] == "query_fraction_with_at_least_one_relevant_asset_in_top_k"
+    assert "recall_at_k" not in summary
+    assert "query_hit_rate_at_k" not in summary
+    assert "recall_at_k" not in summary["keyword_baseline"]
     assert summary["hard_negative_top1_count"] == 0
     assert query["top1_asset_id"] == "a"
     assert query["best_relevant_rank"] == 1
     assert query["top1_top2_margin"] > 0
-    assert summary["keyword_baseline"]["recall_at_k"]["1"] == 0.0
+    assert summary["keyword_baseline"]["hit_rate_at_k"]["1"] == 0.0
     assert summary["keyword_baseline"]["mrr"] == 0.5
 
 

@@ -188,7 +188,9 @@ def test_run_benchmark_frame_aggregate_uses_common_retrieval_report_and_hides_qu
     assert report["embedding_kind"] == "frame_aggregate"
     assert report["dataset"]["assets"][0]["timestamps_ms"] == [1000, 2000]
     assert report["retrieval"]["summary"]["mrr"] == pytest.approx(1.0)
-    assert report["retrieval"]["summary"]["recall_at_k"]["1"] == 1.0
+    assert report["retrieval"]["summary"]["hit_rate_at_k"]["1"] == 1.0
+    assert "recall_at_k" not in report["retrieval"]["summary"]
+    assert "query_hit_rate_at_k" not in report["retrieval"]["summary"]
     assert report["retrieval"]["summary"]["ndcg_at_k"]["1"] == 1.0
     assert report["aggregation_policy"] == "mean_then_l2_normalize"
     serialized = (tmp_path / "report.json").read_text(encoding="utf-8")
@@ -224,7 +226,6 @@ def test_frame_aggregate_report_never_claims_native_video(tmp_path):
 
 
 def test_qwen_adapter_batches_text_image_and_native_video_inputs():
-    import logging
     from contextlib import nullcontext
 
     class FakeEmbedder:
@@ -236,7 +237,6 @@ def test_qwen_adapter_batches_text_image_and_native_video_inputs():
             return [[1.0, 0.0] for _ in inputs]
 
     adapter = object.__new__(Qwen3VLAdapter)
-    adapter._module_logger = logging.getLogger("test.qwen.batch.preprocessing")
     adapter.batch_size = 2
     adapter.instruction = "instruction"
     adapter.torch = type("FakeTorch", (), {

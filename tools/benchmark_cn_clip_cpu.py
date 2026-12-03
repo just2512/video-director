@@ -200,7 +200,7 @@ def evaluate_retrieval(
 
     ks = sorted({max(1, min(int(k), len(asset_ids))) for k in top_ks})
     per_query: list[dict[str, Any]] = []
-    recall_hits = {k: 0 for k in ks}
+    hit_rate_hits = {k: 0 for k in ks}
     ndcg_scores = {k: [] for k in ks}
     reciprocal_ranks: list[float] = []
     hard_negative_top1 = 0
@@ -253,7 +253,7 @@ def evaluate_retrieval(
             empty_relevance += 1
         for k in ks:
             if any(asset_id in relevant for asset_id in ranked_ids[:k]):
-                recall_hits[k] += 1
+                hit_rate_hits[k] += 1
             ndcg_scores[k].append(_ndcg_at_k(ranked_ids, relevance_grades, k))
         top1_is_hard_negative = bool(ranked_ids and ranked_ids[0] in hard_negatives)
         hard_negative_top1 += int(top1_is_hard_negative)
@@ -301,9 +301,8 @@ def evaluate_retrieval(
         "query_count": total,
         "asset_count": len(asset_ids),
         "embedding_dimension": dimension,
-        "recall_at_k": {str(k): recall_hits[k] / total for k in ks},
-        "query_hit_rate_at_k": {str(k): recall_hits[k] / total for k in ks},
-        "recall_at_k_semantics": "query_fraction_with_at_least_one_relevant_asset_in_top_k",
+        "hit_rate_at_k": {str(k): hit_rate_hits[k] / total for k in ks},
+        "hit_rate_at_k_semantics": "query_fraction_with_at_least_one_relevant_asset_in_top_k",
         "ndcg_at_k": {str(k): sum(ndcg_scores[k]) / total for k in ks},
         "mrr": sum(reciprocal_ranks) / total,
         "hard_negative_top1_count": hard_negative_top1,
@@ -341,7 +340,7 @@ def evaluate_retrieval(
         baseline_queries.append(query)
     if baseline_queries:
         baseline_rr: list[float] = []
-        baseline_hits = {k: 0 for k in ks}
+        baseline_hit_rate_hits = {k: 0 for k in ks}
         baseline_ndcg = {k: [] for k in ks}
         for query in baseline_queries:
             ranked_ids = [str(value) for value in query["keyword_baseline_ranked_asset_ids"]]
@@ -350,14 +349,13 @@ def evaluate_retrieval(
             baseline_rr.append(_reciprocal_rank(ranked_ids, relevant))
             for k in ks:
                 if any(value in relevant for value in ranked_ids[:k]):
-                    baseline_hits[k] += 1
+                    baseline_hit_rate_hits[k] += 1
                 baseline_ndcg[k].append(_ndcg_at_k(ranked_ids, grades, k))
         baseline_total = len(baseline_queries)
         summary["keyword_baseline"] = {
             "query_count": baseline_total,
-            "recall_at_k": {str(k): baseline_hits[k] / baseline_total for k in ks},
-            "query_hit_rate_at_k": {str(k): baseline_hits[k] / baseline_total for k in ks},
-            "recall_at_k_semantics": "query_fraction_with_at_least_one_relevant_asset_in_top_k",
+            "hit_rate_at_k": {str(k): baseline_hit_rate_hits[k] / baseline_total for k in ks},
+            "hit_rate_at_k_semantics": "query_fraction_with_at_least_one_relevant_asset_in_top_k",
             "ndcg_at_k": {str(k): sum(baseline_ndcg[k]) / baseline_total for k in ks},
             "mrr": sum(baseline_rr) / baseline_total,
         }
