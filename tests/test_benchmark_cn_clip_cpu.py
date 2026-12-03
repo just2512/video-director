@@ -84,3 +84,75 @@ def test_latency_summary_uses_per_sample_percentile():
     assert result["mean_ms"] == pytest.approx(22.0)
     assert result["median_ms"] == 3.0
     assert result["p95_ms"] == 100.0
+
+def test_frame_aggregation_mean_pools_and_normalizes_vectors():
+    from tools.benchmark_cn_clip_cpu import aggregate_frame_vectors
+
+    assert aggregate_frame_vectors([[1.0, 0.0], [0.0, 1.0]]) == pytest.approx(
+        [2 ** -0.5, 2 ** -0.5]
+    )
+    with pytest.raises(ValueError, match="at least one frame"):
+        aggregate_frame_vectors([])
+    with pytest.raises(ValueError, match="dimensions"):
+        aggregate_frame_vectors([[1.0, 0.0], [1.0]])
+
+
+def test_dataset_loader_preserves_timestamped_frames_and_accepts_single_image(tmp_path):
+    import json
+    from tools.benchmark_cn_clip_cpu import load_dataset
+
+    (tmp_path / "f1.jpg").write_bytes(b"frame-one")
+    (tmp_path / "f2.jpg").write_bytes(b"frame-two")
+    dataset = {
+        "assets": [
+            {"asset_id": "segment-a", "frames": [
+                {"timestamp_ms": 500, "image": "f1.jpg"},
+                {"timestamp_ms": 1500, "image": "f2.jpg"},
+            ]},
+            {"asset_id": "segment-b", "image": "f1.jpg"},
+        ],
+        "queries": [{
+            "query_id": "q1",
+            "text": "测试画面",
+            "relevant_asset_ids": ["segment-a"],
+            "hard_negative_asset_ids": ["segment-b"],
+        }],
+    }
+    path = tmp_path / "dataset.json"
+    path.write_text(json.dumps(dataset, ensure_ascii=False), encoding="utf-8")
+    assets, queries = load_dataset(path)
+
+    assert [frame["timestamp_ms"] for frame in assets[0]["_resolved_frames"]] == [500, 1500]
+    assert [frame["image_path"].name for frame in assets[0]["_resolved_frames"]] == ["f1.jpg", "f2.jpg"]
+    assert assets[1]["_resolved_frames"][0]["timestamp_ms"] == 0
+    assert queries[0]["relevant_asset_ids"] == ["segment-a"]
+
+
+def test_dataset_loader_rejects_out_of_order_frame_timestamps(tmp_path):
+    import json
+    from tools.benchmark_cn_clip_cpu import load_dataset
+
+    (tmp_path / "f.jpg").write_bytes(b"frame")
+    dataset = {
+        "assets": [{"asset_id": "segment-a", "frames": [
+            {"timestamp_ms": 1500, "image": "f.jpg"},
+            {"timestamp_ms": 500, "image": "f.jpg"},
+        ]}],
+        "queries": [{"query_id": "q1", "text": "测试"}],
+    }
+    path = tmp_path / "dataset.json"
+    path.write_text(json.dumps(dataset), encoding="utf-8")
+    with pytest.raises(ValueError, match="timestamps"):
+        load_dataset(path)
+
+
+def test_network_guard_blocks_socket_connect_and_restores_it():
+    import socket
+    from tools.benchmark_cn_clip_cpu import block_network
+
+    original_connect = socket.socket.connect
+    with block_network():
+        with socket.socket() as client:
+            with pytest.raises(RuntimeError, match="network access is disabled"):
+                client.connect(("127.0.0.1", 1))
+    assert socket.socket.connect is original_connect
