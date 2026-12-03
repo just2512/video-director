@@ -20,6 +20,13 @@ def test_twelvelabs_roles_are_provider_ready_only_when_configured():
     st = provider_matrix.state(
         "semantic_rerank", "visual.semantic_retrieve", cfg
     )
+    assert st.status == provider_matrix.MISSING
+    assert "未显式启用" in st.reason
+
+    cfg["opt_in_enabled"] = True
+    st = provider_matrix.state(
+        "semantic_rerank", "visual.semantic_retrieve", cfg
+    )
     assert st.status == provider_matrix.READY
 
     cfg2 = {
@@ -35,7 +42,8 @@ def test_twelvelabs_roles_missing_key_are_blocked():
     assert provider_matrix.state(
         "semantic_rerank",
         "visual.semantic_retrieve",
-        {"api_key": "", "base_url": "https://api.twelvelabs.io", "model": "marengo3.5"},
+        {"api_key": "", "base_url": "https://api.twelvelabs.io", "model": "marengo3.5",
+         "opt_in_enabled": True},
     ).status == provider_matrix.MISSING
     assert provider_matrix.state(
         "visual_qa",
