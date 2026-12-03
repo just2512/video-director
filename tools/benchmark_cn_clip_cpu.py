@@ -140,8 +140,24 @@ def evaluate_retrieval(
 
     for query, raw_text_vector in zip(queries, text_vectors):
         text_vector = normalize_vector(raw_text_vector)
-        relevant = set(query.get("relevant_asset_ids") or [])
-        hard_negatives = set(query.get("hard_negative_asset_ids") or [])
+        raw_relevant = query.get("relevant_asset_ids") or []
+        raw_hard_negatives = query.get("hard_negative_asset_ids") or []
+        if (
+            not isinstance(raw_relevant, list)
+            or not isinstance(raw_hard_negatives, list)
+            or any(not isinstance(value, str) or not value for value in raw_relevant + raw_hard_negatives)
+        ):
+            raise ValueError("relevant_asset_ids and hard_negative_asset_ids must be arrays of non-empty strings")
+        if len(raw_relevant) != len(set(raw_relevant)) or len(raw_hard_negatives) != len(set(raw_hard_negatives)):
+            raise ValueError("relevant and hard-negative asset labels must not contain duplicates")
+        relevant = set(raw_relevant)
+        hard_negatives = set(raw_hard_negatives)
+        overlap = relevant & hard_negatives
+        if overlap:
+            raise ValueError(
+                f"query {query.get('query_id', '<unknown>')} labels assets as both relevant and hard-negative: "
+                + ", ".join(sorted(overlap))
+            )
         unknown = (relevant | hard_negatives) - known_ids
         if unknown:
             raise ValueError(
@@ -219,10 +235,25 @@ def evaluate_retrieval(
         ),
     }
 
-    baseline_queries = [
-        query for query in queries
-        if isinstance(query.get("keyword_baseline_ranked_asset_ids"), list)
-    ]
+    baseline_queries = []
+    for query in queries:
+        if "keyword_baseline_ranked_asset_ids" not in query:
+            continue
+        baseline_ids = query["keyword_baseline_ranked_asset_ids"]
+        if (
+            not isinstance(baseline_ids, list)
+            or any(not isinstance(value, str) or not value for value in baseline_ids)
+        ):
+            raise ValueError("keyword_baseline_ranked_asset_ids must be an array of non-empty strings")
+        if len(baseline_ids) != len(set(baseline_ids)):
+            raise ValueError("keyword baseline rankings must not contain duplicate asset ids")
+        unknown_baseline = set(baseline_ids) - known_ids
+        if unknown_baseline:
+            raise ValueError(
+                f"query {query.get('query_id', '<unknown>')} keyword baseline references unknown assets: "
+                + ", ".join(sorted(unknown_baseline))
+            )
+        baseline_queries.append(query)
     if baseline_queries:
         baseline_rr: list[float] = []
         baseline_hits = {k: 0 for k in ks}
