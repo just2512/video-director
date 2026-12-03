@@ -211,3 +211,52 @@ def test_rejection_metrics_are_not_evaluated_without_explicit_thresholds():
     )
     assert result["summary"]["rejection_metrics"] == {"status": "NOT_EVALUATED"}
     assert result["per_query"][0]["accepted_by_threshold"] is None
+
+
+def test_retrieval_rejects_conflicting_or_malformed_ground_truth_labels():
+    base = {
+        "asset_ids": ["a", "b"],
+        "image_vectors": [[1.0, 0.0], [0.0, 1.0]],
+        "text_vectors": [[1.0, 0.0]],
+    }
+    with pytest.raises(ValueError, match="both relevant and hard-negative"):
+        evaluate_retrieval(
+            **base,
+            queries=[{
+                "query_id": "conflict",
+                "relevant_asset_ids": ["a"],
+                "hard_negative_asset_ids": ["a"],
+            }],
+        )
+    with pytest.raises(ValueError, match="arrays of non-empty strings"):
+        evaluate_retrieval(
+            **base,
+            queries=[{"query_id": "malformed", "relevant_asset_ids": "a"}],
+        )
+
+
+def test_keyword_baseline_rejects_unknown_or_duplicate_asset_ids():
+    args = {
+        "asset_ids": ["a", "b"],
+        "image_vectors": [[1.0, 0.0], [0.0, 1.0]],
+        "queries": [{"query_id": "q", "relevant_asset_ids": ["a"]}],
+        "text_vectors": [[1.0, 0.0]],
+    }
+    with pytest.raises(ValueError, match="keyword baseline references unknown assets"):
+        evaluate_retrieval(
+            **args,
+            queries=[{
+                "query_id": "q",
+                "relevant_asset_ids": ["a"],
+                "keyword_baseline_ranked_asset_ids": ["a", "missing"],
+            }],
+        )
+    with pytest.raises(ValueError, match="duplicate asset ids"):
+        evaluate_retrieval(
+            **args,
+            queries=[{
+                "query_id": "q",
+                "relevant_asset_ids": ["a"],
+                "keyword_baseline_ranked_asset_ids": ["a", "a"],
+            }],
+        )
