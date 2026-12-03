@@ -224,6 +224,7 @@ def test_frame_aggregate_report_never_claims_native_video(tmp_path):
 
 
 def test_qwen_adapter_batches_text_image_and_native_video_inputs():
+    import logging
     from contextlib import nullcontext
 
     class FakeEmbedder:
@@ -235,6 +236,7 @@ def test_qwen_adapter_batches_text_image_and_native_video_inputs():
             return [[1.0, 0.0] for _ in inputs]
 
     adapter = object.__new__(Qwen3VLAdapter)
+    adapter._module_logger = logging.getLogger("test.qwen.batch.preprocessing")
     adapter.batch_size = 2
     adapter.instruction = "instruction"
     adapter.torch = type("FakeTorch", (), {
