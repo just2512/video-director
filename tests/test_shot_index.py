@@ -1,4 +1,5 @@
 """Contract tests for deterministic FFmpeg shot indexing and cache invalidation."""
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -153,4 +154,49 @@ def test_cache_with_a_gap_between_shots_is_rejected_and_rebuilt(tmp_path, fake_f
     assert [(shot.start, shot.end) for shot in rebuilt.shots] == [
         (0.0, 2.0), (2.0, 6.0), (6.0, 10.0),
     ]
+    assert fake_ffmpeg["detect"] == 2
+
+
+
+def test_nonempty_corrupt_keyframe_invalidates_cache_and_rebuilds(tmp_path, fake_ffmpeg):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    frame_path = Path(first.shots[0].keyframe_path)
+    index_file = frame_path.parent.parent / "index.json"
+    payload = json.loads(index_file.read_text(encoding="utf-8"))
+
+    assert payload["shots"][0]["keyframe_sha256"] == hashlib.sha256(
+        frame_path.read_bytes()
+    ).hexdigest()
+
+    frame_path.write_bytes(b"corrupted-but-nonempty-jpeg")
+    assert frame_path.stat().st_size > 0
+
+    rebuilt = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert rebuilt.cache_hit is False
+    assert rebuilt.cache_key == first.cache_key
+    assert frame_path.read_bytes() == b"jpeg-fixture"
+    rebuilt_payload = json.loads(index_file.read_text(encoding="utf-8"))
+    assert rebuilt_payload["shots"][0]["keyframe_sha256"] == hashlib.sha256(
+        frame_path.read_bytes()
+    ).hexdigest()
+    assert fake_ffmpeg["detect"] == 2
+
+
+def test_legacy_cache_schema_without_frame_digests_is_rebuilt(tmp_path, fake_ffmpeg):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    index_file = Path(first.shots[0].keyframe_path).parent.parent / "index.json"
+    payload = json.loads(index_file.read_text(encoding="utf-8"))
+    payload["schema_version"] = 1
+    for shot in payload["shots"]:
+        shot.pop("keyframe_sha256", None)
+    index_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    rebuilt = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert rebuilt.cache_hit is False
     assert fake_ffmpeg["detect"] == 2
