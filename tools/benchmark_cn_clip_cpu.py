@@ -325,11 +325,11 @@ def load_dataset(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]
             if not isinstance(frame, dict) or not isinstance(frame.get("image"), str):
                 raise ValueError(f"asset {asset_id} frames need image paths")
             timestamp = frame.get("timestamp_ms", 0)
-            if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
-                raise ValueError(f"asset {asset_id} frame timestamp_ms must be numeric")
-            if not math.isfinite(float(timestamp)) or timestamp < 0 or timestamp < previous_timestamp:
-                raise ValueError(f"asset {asset_id} frame timestamps must be finite, non-negative and ordered")
-            previous_timestamp = int(timestamp)
+            if isinstance(timestamp, bool) or not isinstance(timestamp, int):
+                raise ValueError(f"asset {asset_id} frame timestamp_ms must be an integer")
+            if timestamp < 0 or timestamp <= previous_timestamp:
+                raise ValueError(f"asset {asset_id} frame timestamps must be non-negative and strictly increasing")
+            previous_timestamp = timestamp
             image_path = (path.parent / frame["image"]).resolve()
             if not image_path.is_file():
                 raise FileNotFoundError(f"image file not found for asset {asset_id}: {image_path}")
