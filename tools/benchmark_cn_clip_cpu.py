@@ -225,8 +225,13 @@ def process_memory_mb() -> dict[str, float | None]:
         counters.cb = ctypes.sizeof(counters)
         psapi = ctypes.WinDLL("psapi")
         kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        psapi.GetProcessMemoryInfo.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), ctypes.c_ulong
+        ]
+        psapi.GetProcessMemoryInfo.restype = ctypes.c_int
         ok = psapi.GetProcessMemoryInfo(
-            kernel32.GetCurrentProcess(),
+            kernel32.GetProcessCurrentProcess() if hasattr(kernel32, "GetProcessCurrentProcess") else kernel32.GetCurrentProcess(),
             ctypes.byref(counters),
             counters.cb,
         )
