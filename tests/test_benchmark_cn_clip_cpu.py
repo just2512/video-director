@@ -239,7 +239,6 @@ def test_keyword_baseline_rejects_unknown_or_duplicate_asset_ids():
     args = {
         "asset_ids": ["a", "b"],
         "image_vectors": [[1.0, 0.0], [0.0, 1.0]],
-        "queries": [{"query_id": "q", "relevant_asset_ids": ["a"]}],
         "text_vectors": [[1.0, 0.0]],
     }
     with pytest.raises(ValueError, match="keyword baseline references unknown assets"):
