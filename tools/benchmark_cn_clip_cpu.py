@@ -231,7 +231,7 @@ def process_memory_mb() -> dict[str, float | None]:
         ]
         psapi.GetProcessMemoryInfo.restype = ctypes.c_int
         ok = psapi.GetProcessMemoryInfo(
-            kernel32.GetProcessCurrentProcess() if hasattr(kernel32, "GetProcessCurrentProcess") else kernel32.GetCurrentProcess(),
+            kernel32.GetCurrentProcess(),
             ctypes.byref(counters),
             counters.cb,
         )
@@ -332,7 +332,7 @@ def _encode_batched(
     timings_ms: list[float] = []
     method = getattr(model, method_name)
     for batch in _batches(tensors, batch_size):
-        inputs = torch.stack(list(batch)) if method_name == "encode_image" else torch.cat(list(batch))
+        inputs = torch.stack(list(batch))
         started = time.perf_counter()
         with torch.inference_mode():
             encoded = method(inputs.to("cpu"))
@@ -388,30 +388,25 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         image_tensors.append(tensor)
 
     tokenize_samples_ms: list[float] = []
-    token_tensors = []
-    for query in _batches(list(zip(queries, query_texts)), args.batch_size):
-        batch_queries = [item[0] for item in query]
-        batch_texts = [item[1] for item in query]
-        started = time.perf_counter()
-        try:
-            tokens = clip.tokenize(
-                batch_texts, context_length=CONTEXT_LENGTH, truncate=False
-            )
-        except Exception as exc:
-            ids = ", ".join(str(item["query_id"]) for item in batch_queries)
-            raise ValueError(
-                f"RN50 tokenizer rejected query(es) {ids}; do not silently truncate. "
-                "Add a traceable short-query compression or splitting step first."
-            ) from exc
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
-        tokenize_samples_ms.extend([elapsed_ms / len(batch_texts)] * len(batch_texts))
-        token_tensors.append(tokens)
+    try:
+        token_started = time.perf_counter()
+        encoded_tokens = clip.tokenize(
+            query_texts, context_length=CONTEXT_LENGTH, truncate=False
+        )
+        token_elapsed_ms = (time.perf_counter() - token_started) * 1000.0
+        tokenize_samples_ms = [token_elapsed_ms / len(query_texts)] * len(query_texts)
+        token_tensors = [encoded_tokens[index] for index in range(len(query_texts))]
+    except Exception as exc:
+        raise ValueError(
+            "RN50 tokenizer rejected at least one query; do not silently truncate. "
+            "Add a traceable short-query compression or splitting step first."
+        ) from exc
 
     with torch.inference_mode():
         # One warm-up batch for each encoder; warm-up time is reported separately.
         warm_started = time.perf_counter()
         model.encode_image(torch.stack(image_tensors[:1]).to("cpu"))
-        model.encode_text(token_tensors[0][:1].to("cpu"))
+        model.encode_text(token_tensors[0].unsqueeze(0).to("cpu"))
         warmup_seconds = time.perf_counter() - warm_started
 
     memory["after_preprocess_and_warmup"] = process_memory_mb()
