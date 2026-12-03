@@ -107,6 +107,14 @@ def evaluate_retrieval(
     """Evaluate text-to-image retrieval with positive and hard-negative labels."""
     if len(asset_ids) != len(image_vectors) or not asset_ids:
         raise ValueError("asset ids and image vectors must be non-empty and aligned")
+    if min_top1_score is not None and (
+        not math.isfinite(min_top1_score) or not -1.0 <= min_top1_score <= 1.0
+    ):
+        raise ValueError("min_top1_score must be finite and within [-1, 1]")
+    if min_margin is not None and (
+        not math.isfinite(min_margin) or not 0.0 <= min_margin <= 2.0
+    ):
+        raise ValueError("min_margin must be finite and within [0, 2]")
     if len(queries) != len(text_vectors) or not queries:
         raise ValueError("queries and text vectors must be non-empty and aligned")
     if len(set(asset_ids)) != len(asset_ids):
