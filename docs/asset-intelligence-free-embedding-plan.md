@@ -186,8 +186,8 @@ T0 只读，不改生产代码、不删测试。审计结论必须区分 PASS / 
 首轮候选仅用于对照，不代表选型结论：
 
 - OFA-Sys Chinese-CLIP RN50：77M 参数、224 输入，作为低资源中文图文双编码器基线。固定 revision 为 b6105b749b09abbca05625f362e2c91920e9e816，权重文件 clip_cn_rn50.pt，预期 SHA-256 为 b196ee3ee528b70be1158ab1aafb1d2f1c801ad2d9ffb3bae31b0d305f82fc88。
-- Jina CLIP v2：多语言图文双编码器候选，模型规模约 865M，文本上限可到 8K token、图像输入 512×512；必须实测 CPU 内存和编码延迟。
-- Qwen3-VL-Embedding-2B：多模态嵌入候选，约 2B 参数，支持文本/图像/视频等输入；可用于评估原生视频嵌入路线，但 16GB CPU-only 环境是否可运行仍为 UNKNOWN。
+- SigLIP 2 Base（`google/siglip2-base-patch16-224`）：轻量级多语言图文双编码器对照组。只使用图像编码器逐帧编码并按 mean 聚合，类型为 `frame_aggregate`；不具备本规约所称的 `native_video` 接口。中文检索质量、token 上限、CPU 内存和延迟均以本机实测为准。
+- Qwen3-VL-Embedding-2B（`Qwen/Qwen3-VL-Embedding-2B`）：第一优先能力候选，支持文本/图像/视频输入。通过官方本地视频文件输入接口直接编码时标记 `native_video`；逐图编码后 mean 聚合时另标记 `frame_aggregate`。16GB CPU-only 环境的可运行性、速度和峰值内存目前仍为 UNKNOWN。
 - 可继续增加其他能够在本机离线运行的模型。参数量、模型卡宣称或公开 benchmark 均不能替代本项目真实数据测试。
 
 T1 必须完成：
@@ -211,6 +211,22 @@ python tools/benchmark_cn_clip_cpu.py `
 ```
 
 评测 JSON 至少包含 assets 与 queries。一个候选片段可用 frames 数组提供多帧及递增的 timestamp_ms；单张图像可用 image 字段作为单帧快捷形式。每个 query 需提供 query_id、中文文本、relevant_asset_ids 和 hard_negative_asset_ids；可选提供 keyword_baseline_ranked_asset_ids。工具逐帧编码后按 mean 向量聚合并重新 L2 normalize，明确标记 frame_aggregate，不声称原生视频时序理解。报告包含片段 ID、帧数/时间戳、模型指纹、数据集 SHA、冷启动/逐帧编码/聚合耗时、CPU 型号、内存采样及逐查询排序结果，不写入原始查询文本和媒体路径。可通过 --min-top1-score 和 --min-margin 显式提供探索性拒绝阈值，报告 false_accept / false_reject / correct_accept / correct_reject；不指定阈值时拒绝评估状态为 NOT_EVALUATED。任何阈值都必须在独立 hard-negative 集上校准，不得把工具提供阈值参数误解为模型已具备可靠拒绝能力。当前工具只对接 Chinese-CLIP RN50，不代表其他候选已实现或已通过测试。
+
+候选模型共用评测工具为 `tools/benchmark_local_embedding.py`，仅接受已存在的本机模型目录和本地数据路径，不下载权重、不调用云端服务：
+- SigLIP 2 Base：`--model siglip2 --input-mode frame_aggregate`，目录需包含 Transformers 模型与 Processor 文件。
+- Qwen3-VL-Embedding-2B：`--model qwen3-vl`，并通过 `--qwen-code-root` 指向本地 Qwen3-VL-Embedding 源码 checkout；`--input-mode frame_aggregate` 使用单张图片编码后 mean 聚合，`--input-mode native_video` 则将本地视频文件直接交给官方视频输入接口。工具显式强制 CPU、记录模型目录 SHA-256 和源码 commit（可取到时），并在编码前检查文本长度，避免上游默认截断。
+- 两种模式使用相同的 `assets` / `queries` 标签结构和公共检索指标；`native_video` 数据集的 asset 使用 `video` 本地文件路径，`frame_aggregate` 使用带递增 `timestamp_ms` 的 `frames` 数组。禁止 URL 输入。
+
+示例（模型目录、权重和模型运行依赖均在仓库外准备）：
+
+```powershell
+python tools/benchmark_local_embedding.py --model siglip2 --input-mode frame_aggregate --model-path "D:\models\siglip2-base-patch16-224" --dataset "D:\asset-eval\dataset.json" --output "D:\asset-eval\siglip2-report.json" --batch-size 1 --repeats 3 --threads 8
+python tools/benchmark_local_embedding.py --model qwen3-vl --input-mode native_video --model-path "D:\models\Qwen3-VL-Embedding-2B" --qwen-code-root "D:\src\Qwen3-VL-Embedding" --dataset "D:\asset-eval\video-dataset.json" --output "D:\asset-eval\qwen3-vl-native-report.json" --fps 1 --max-frames 16 --max-length 8192 --repeats 3 --threads 8
+```
+
+候选工具本身不包含 `torch`、`transformers` 或 Qwen 的安装器；需在本机单独准备相应运行环境。CI 只对 Fake Adapter 与数据契约运行测试，不安装或下载真实模型。SigLIP 2 的视频片段仅能以 `frame_aggregate` 报告；Qwen 原生视频路径才可以报告 `native_video`。
+
+**RN50 本机实测基线（维护者提供，2026-12-03）：** 使用个人真实项目的 8 段视频、5 条中文旁白和人工分级真值，报告 MRR=0.435、HitRate@1=0.2、HitRate@5=0.8、nDCG@5=0.436、hard-negative top1 rate=0.8；图像编码约 92ms/帧、文本约 40 条/秒、峰值 RSS 约 950MB。mean 聚合在该数据集上的 MRR=0.435，高于 max 聚合的 0.282。此为单项目小样本基线，不足以宣告 RN50 为最终主力，也不足以单独完成 T1。真实数据集、帧和报告保留在维护者本机，未提交仓库。
 
 验收输出：
 

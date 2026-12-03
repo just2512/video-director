@@ -1,49 +1,44 @@
 #!/usr/bin/env python3
-"""Offline CPU benchmark for the personal-use Chinese-CLIP RN50 candidate.
+"""Offline local-embedding benchmark for SigLIP 2 and Qwen3-VL-Embedding.
 
-Dataset JSON:
-{
-  "assets": [
-    {"asset_id": "frame-001", "image": "frames/frame-001.jpg"}
-  ],
-  "queries": [
-    {
-      "query_id": "shot-001",
-      "text": "一名男子推开木门走进昏暗房间",
-      "relevant_asset_ids": ["frame-001"],
-      "hard_negative_asset_ids": ["frame-002"],
-      "keyword_baseline_ranked_asset_ids": ["frame-001", "frame-002"]
-    }
-  ]
-}
+All model files, images and videos must already exist locally. No model or
+runtime dependency is downloaded by this tool. CI uses fake adapters only.
 
-Image paths are relative to the dataset file. The report omits query text and
-absolute paths. Model weights must already exist locally; network connections
-are blocked while loading and running inference.
+Input modes:
+- frame_aggregate: encode each image independently, then mean-pool and L2-normalize.
+- native_video: pass each local video file directly to a model video encoder.
+  This mode is supported only by Qwen3-VL-Embedding.
 """
 from __future__ import annotations
 
 import argparse
-import ctypes
 import hashlib
+import importlib
 import json
 import math
 import os
 import platform
-import socket
-import statistics
+import subprocess
 import sys
 import time
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
-EXPECTED_RN50_SHA256 = "b196ee3ee528b70be1158ab1aafb1d2f1c801ad2d9ffb3bae31b0d305f82fc88"
-MODEL_ID = "OFA-Sys/chinese-clip-rn50"
-MODEL_REVISION = "b6105b749b09abbca05625f362e2c91920e9e816"
-MODEL_NAME = "RN50"
-CONTEXT_LENGTH = 52
-IMAGE_RESOLUTION = 224
+from tools.benchmark_cn_clip_cpu import (
+    aggregate_frame_vectors,
+    block_network,
+    evaluate_retrieval,
+    normalize_vector,
+    process_memory_mb,
+)
+
+MODEL_SOURCES = {
+    "siglip2": "google/siglip2-base-patch16-224",
+    "qwen3-vl": "Qwen/Qwen3-VL-Embedding-2B",
+}
+DEFAULT_QUERY_INSTRUCTION = (
+    "Retrieve video segments that visually match the user's shot requirement."
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -54,352 +49,41 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def normalize_vector(vector: Sequence[float]) -> list[float]:
-    values = [float(value) for value in vector]
-    if not values or not all(math.isfinite(value) for value in values):
-        raise ValueError("embedding must contain finite numeric values")
-    norm = math.sqrt(sum(value * value for value in values))
-    if norm <= 1e-12:
-        raise ValueError("embedding norm is zero")
-    return [value / norm for value in values]
+def sha256_directory(path: Path) -> str:
+    """Fingerprint every regular model file by relative path and file digest."""
+    root = path.resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(f"model path must be an existing local directory: {root}")
+    digest = hashlib.sha256()
+    files = sorted(
+        item for item in root.rglob("*")
+        if item.is_file() and not item.is_symlink()
+    )
+    if not files:
+        raise ValueError(f"model directory contains no regular files: {root}")
+    for item in files:
+        relative = item.relative_to(root).as_posix()
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(bytes.fromhex(sha256_file(item)))
+    return digest.hexdigest()
 
 
-def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
-    if len(left) != len(right):
-        raise ValueError("embedding dimensions do not match")
-    a = normalize_vector(left)
-    b = normalize_vector(right)
-    return sum(x * y for x, y in zip(a, b))
+def resolve_local_file(dataset_dir: Path, raw_path: Any, *, field: str) -> Path:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError(f"{field} must be a non-empty local path")
+    lowered = raw_path.strip().lower()
+    if lowered.startswith(("http://", "https://", "file://", "s3://")):
+        raise ValueError(f"{field} must be a local path; URLs are not accepted")
+    resolved = (dataset_dir / raw_path).resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"{field} does not exist locally: {resolved}")
+    return resolved
 
 
-def aggregate_frame_vectors(vectors: Sequence[Sequence[float]]) -> list[float]:
-    """Mean-pool frame embeddings and L2-normalize the segment representation."""
-    if not vectors:
-        raise ValueError("a segment must contain at least one frame embedding")
-    normalized = [normalize_vector(vector) for vector in vectors]
-    dimensions = {len(vector) for vector in normalized}
-    if len(dimensions) != 1:
-        raise ValueError("frame embedding dimensions do not match")
-    dimension = next(iter(dimensions))
-    mean_vector = [
-        sum(vector[index] for vector in normalized) / len(normalized)
-        for index in range(dimension)
-    ]
-    return normalize_vector(mean_vector)
-
-
-def tokenize_queries(
-    clip_module: Any,
-    texts: Sequence[str],
-    *,
-    context_length: int = CONTEXT_LENGTH,
-) -> Any:
-    """Reject over-limit narration before the official tokenizer can truncate it."""
-    if context_length < 3:
-        raise ValueError("context_length must leave room for CLS, content and SEP")
-    tokenizer = getattr(clip_module, "_tokenizer", None)
-    if tokenizer is None or not callable(getattr(tokenizer, "tokenize", None)):
-        raise RuntimeError("Chinese-CLIP tokenizer API is unavailable; cannot verify text length")
-    max_content_tokens = context_length - 2
-    over_limit: list[str] = []
-    for index, text in enumerate(texts):
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError(f"query at index {index} has empty text")
-        token_count = len(tokenizer.tokenize(text))
-        if token_count > max_content_tokens:
-            over_limit.append(f"index={index}:tokens={token_count}")
-    if over_limit:
-        raise ValueError(
-            f"RN50 text limit is {max_content_tokens} content tokens; "
-            "over-limit queries were rejected without truncation: "
-            + ", ".join(over_limit)
-            + ". Prepare traceable short-query compression or split the narration into separate retrieval intents."
-        )
-    return clip_module.tokenize(texts, context_length=context_length)
-
-
-def _reciprocal_rank(ranked_ids: Sequence[str], relevant_ids: set[str]) -> float:
-    for position, asset_id in enumerate(ranked_ids, start=1):
-        if asset_id in relevant_ids:
-            return 1.0 / position
-    return 0.0
-
-
-def evaluate_retrieval(
-    asset_ids: Sequence[str],
-    image_vectors: Sequence[Sequence[float]],
-    queries: Sequence[dict[str, Any]],
-    text_vectors: Sequence[Sequence[float]],
-    top_ks: Sequence[int] = (1, 5, 10),
-    *,
-    min_top1_score: float | None = None,
-    min_margin: float | None = None,
-) -> dict[str, Any]:
-    """Evaluate text-to-image retrieval with positive and hard-negative labels."""
-    if len(asset_ids) != len(image_vectors) or not asset_ids:
-        raise ValueError("asset ids and image vectors must be non-empty and aligned")
-    if min_top1_score is not None and (
-        not math.isfinite(min_top1_score) or not -1.0 <= min_top1_score <= 1.0
-    ):
-        raise ValueError("min_top1_score must be finite and within [-1, 1]")
-    if min_margin is not None and (
-        not math.isfinite(min_margin) or not 0.0 <= min_margin <= 2.0
-    ):
-        raise ValueError("min_margin must be finite and within [0, 2]")
-    if len(queries) != len(text_vectors) or not queries:
-        raise ValueError("queries and text vectors must be non-empty and aligned")
-    if len(set(asset_ids)) != len(asset_ids):
-        raise ValueError("asset ids must be unique")
-
-    known_ids = set(asset_ids)
-    normalized_images = [normalize_vector(vector) for vector in image_vectors]
-    dimensions = {len(vector) for vector in normalized_images}
-    if len(dimensions) != 1:
-        raise ValueError("image embedding dimensions do not match")
-    dimension = next(iter(dimensions))
-    if any(len(vector) != dimension for vector in text_vectors):
-        raise ValueError("text and image embedding dimensions do not match")
-
-    ks = sorted({max(1, min(int(k), len(asset_ids))) for k in top_ks})
-    per_query: list[dict[str, Any]] = []
-    recall_hits = {k: 0 for k in ks}
-    reciprocal_ranks: list[float] = []
-    hard_negative_top1 = 0
-    empty_relevance = 0
-    rejection_enabled = min_top1_score is not None or min_margin is not None
-    rejection_counts = {"accepted": 0, "correct_accept": 0, "false_accept": 0, "false_reject": 0, "correct_reject": 0}
-
-    for query, raw_text_vector in zip(queries, text_vectors):
-        text_vector = normalize_vector(raw_text_vector)
-        raw_relevant = query.get("relevant_asset_ids") or []
-        raw_hard_negatives = query.get("hard_negative_asset_ids") or []
-        if (
-            not isinstance(raw_relevant, list)
-            or not isinstance(raw_hard_negatives, list)
-            or any(not isinstance(value, str) or not value for value in raw_relevant + raw_hard_negatives)
-        ):
-            raise ValueError("relevant_asset_ids and hard_negative_asset_ids must be arrays of non-empty strings")
-        if len(raw_relevant) != len(set(raw_relevant)) or len(raw_hard_negatives) != len(set(raw_hard_negatives)):
-            raise ValueError("relevant and hard-negative asset labels must not contain duplicates")
-        relevant = set(raw_relevant)
-        hard_negatives = set(raw_hard_negatives)
-        overlap = relevant & hard_negatives
-        if overlap:
-            raise ValueError(
-                f"query {query.get('query_id', '<unknown>')} labels assets as both relevant and hard-negative: "
-                + ", ".join(sorted(overlap))
-            )
-        unknown = (relevant | hard_negatives) - known_ids
-        if unknown:
-            raise ValueError(
-                f"query {query.get('query_id', '<unknown>')} references unknown assets: "
-                + ", ".join(sorted(unknown))
-            )
-        ranked = sorted(
-            (
-                (asset_id, sum(a * b for a, b in zip(text_vector, image_vector)))
-                for asset_id, image_vector in zip(asset_ids, normalized_images)
-            ),
-            key=lambda item: (-item[1], item[0]),
-        )
-        ranked_ids = [item[0] for item in ranked]
-        best_rank = next(
-            (index for index, asset_id in enumerate(ranked_ids, start=1) if asset_id in relevant),
-            None,
-        )
-        rr = 1.0 / best_rank if best_rank else 0.0
-        reciprocal_ranks.append(rr)
-        if not relevant:
-            empty_relevance += 1
-        for k in ks:
-            if any(asset_id in relevant for asset_id in ranked_ids[:k]):
-                recall_hits[k] += 1
-        top1_is_hard_negative = bool(ranked_ids and ranked_ids[0] in hard_negatives)
-        hard_negative_top1 += int(top1_is_hard_negative)
-        margin = ranked[0][1] - ranked[1][1] if len(ranked) > 1 else None
-        accepted: bool | None = None
-        if rejection_enabled:
-            accepted = (
-                (min_top1_score is None or ranked[0][1] >= min_top1_score)
-                and (min_margin is None or (margin is not None and margin >= min_margin))
-            )
-            expected_match = bool(relevant)
-            correct_top1 = bool(ranked_ids and ranked_ids[0] in relevant)
-            if accepted:
-                rejection_counts["accepted"] += 1
-                rejection_counts["correct_accept" if correct_top1 else "false_accept"] += 1
-            else:
-                rejection_counts["false_reject" if expected_match else "correct_reject"] += 1
-
-        detail = {
-            "query_id": str(query.get("query_id", "")),
-            "top1_asset_id": ranked_ids[0] if ranked_ids else None,
-            "top1_score": ranked[0][1] if ranked else None,
-            "top2_asset_id": ranked_ids[1] if len(ranked_ids) > 1 else None,
-            "top2_score": ranked[1][1] if len(ranked) > 1 else None,
-            "top1_top2_margin": margin,
-            "best_relevant_rank": best_rank,
-            "hard_negative_top1": top1_is_hard_negative,
-            "accepted_by_threshold": accepted,
-            "top10_asset_ids": ranked_ids[:10],
-        }
-        per_query.append(detail)
-
-    total = len(queries)
-    summary: dict[str, Any] = {
-        "query_count": total,
-        "asset_count": len(asset_ids),
-        "embedding_dimension": dimension,
-        "recall_at_k": {str(k): recall_hits[k] / total for k in ks},
-        "mrr": sum(reciprocal_ranks) / total,
-        "hard_negative_top1_count": hard_negative_top1,
-        "hard_negative_top1_rate": hard_negative_top1 / total,
-        "queries_without_positive_labels": empty_relevance,
-        "rejection_metrics": (
-            {
-                "status": "EVALUATED_EXPLORATORY_THRESHOLD",
-                "min_top1_score": min_top1_score,
-                "min_margin": min_margin,
-                **rejection_counts,
-            }
-            if rejection_enabled else {"status": "NOT_EVALUATED"}
-        ),
-    }
-
-    baseline_queries = []
-    for query in queries:
-        if "keyword_baseline_ranked_asset_ids" not in query:
-            continue
-        baseline_ids = query["keyword_baseline_ranked_asset_ids"]
-        if (
-            not isinstance(baseline_ids, list)
-            or any(not isinstance(value, str) or not value for value in baseline_ids)
-        ):
-            raise ValueError("keyword_baseline_ranked_asset_ids must be an array of non-empty strings")
-        if len(baseline_ids) != len(set(baseline_ids)):
-            raise ValueError("keyword baseline rankings must not contain duplicate asset ids")
-        unknown_baseline = set(baseline_ids) - known_ids
-        if unknown_baseline:
-            raise ValueError(
-                f"query {query.get('query_id', '<unknown>')} keyword baseline references unknown assets: "
-                + ", ".join(sorted(unknown_baseline))
-            )
-        baseline_queries.append(query)
-    if baseline_queries:
-        baseline_rr: list[float] = []
-        baseline_hits = {k: 0 for k in ks}
-        for query in baseline_queries:
-            ranked_ids = [str(value) for value in query["keyword_baseline_ranked_asset_ids"]]
-            relevant = set(query.get("relevant_asset_ids") or [])
-            baseline_rr.append(_reciprocal_rank(ranked_ids, relevant))
-            for k in ks:
-                if any(value in relevant for value in ranked_ids[:k]):
-                    baseline_hits[k] += 1
-        baseline_total = len(baseline_queries)
-        summary["keyword_baseline"] = {
-            "query_count": baseline_total,
-            "recall_at_k": {str(k): baseline_hits[k] / baseline_total for k in ks},
-            "mrr": sum(baseline_rr) / baseline_total,
-        }
-
-    return {"summary": summary, "per_query": per_query}
-
-
-def latency_summary(samples_ms: Sequence[float]) -> dict[str, float | int | None]:
-    values = [float(value) for value in samples_ms]
-    if not values:
-        return {"count": 0, "mean_ms": None, "median_ms": None, "p95_ms": None}
-    ordered = sorted(values)
-    p95_index = max(0, math.ceil(0.95 * len(ordered)) - 1)
-    return {
-        "count": len(values),
-        "mean_ms": statistics.fmean(values),
-        "median_ms": statistics.median(values),
-        "p95_ms": ordered[p95_index],
-    }
-
-
-def process_memory_mb() -> dict[str, float | None]:
-    """Return current and peak resident working-set measurements."""
-    if os.name == "nt":
-        class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-            _fields_ = [
-                ("cb", ctypes.c_ulong),
-                ("PageFaultCount", ctypes.c_ulong),
-                ("PeakWorkingSetSize", ctypes.c_size_t),
-                ("WorkingSetSize", ctypes.c_size_t),
-                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                ("PagefileUsage", ctypes.c_size_t),
-                ("PeakPagefileUsage", ctypes.c_size_t),
-            ]
-
-        counters = PROCESS_MEMORY_COUNTERS()
-        counters.cb = ctypes.sizeof(counters)
-        psapi = ctypes.WinDLL("psapi")
-        kernel32 = ctypes.WinDLL("kernel32")
-        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
-        psapi.GetProcessMemoryInfo.argtypes = [
-            ctypes.c_void_p, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), ctypes.c_ulong
-        ]
-        psapi.GetProcessMemoryInfo.restype = ctypes.c_int
-        ok = psapi.GetProcessMemoryInfo(
-            kernel32.GetCurrentProcess(),
-            ctypes.byref(counters),
-            counters.cb,
-        )
-        if not ok:
-            raise OSError("GetProcessMemoryInfo failed")
-        return {
-            "rss_mb": counters.WorkingSetSize / (1024 * 1024),
-            "peak_rss_mb": counters.PeakWorkingSetSize / (1024 * 1024),
-        }
-
-    status = Path("/proc/self/status")
-    if status.is_file():
-        values: dict[str, float] = {}
-        for line in status.read_text(encoding="utf-8").splitlines():
-            if line.startswith(("VmRSS:", "VmHWM:")):
-                key, raw = line.split(":", 1)
-                values[key] = float(raw.strip().split()[0]) / 1024.0
-        if "VmRSS" in values:
-            return {"rss_mb": values["VmRSS"], "peak_rss_mb": values.get("VmHWM")}
-
-    try:
-        import psutil  # type: ignore
-        info = psutil.Process().memory_info()
-        return {"rss_mb": info.rss / (1024 * 1024), "peak_rss_mb": None}
-    except Exception as exc:
-        raise RuntimeError("no supported process memory API is available") from exc
-
-
-@contextmanager
-def block_network() -> Iterable[None]:
-    """Fail closed if model loading or inference attempts an outbound socket."""
-    original_connect = socket.socket.connect
-    original_connect_ex = socket.socket.connect_ex
-    original_create_connection = socket.create_connection
-    original_sendto = socket.socket.sendto
-
-    def deny(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("network access is disabled during the local benchmark")
-
-    socket.socket.connect = deny  # type: ignore[assignment]
-    socket.socket.connect_ex = deny  # type: ignore[assignment]
-    socket.create_connection = deny  # type: ignore[assignment]
-    socket.socket.sendto = deny  # type: ignore[assignment]
-    try:
-        yield
-    finally:
-        socket.socket.connect = original_connect  # type: ignore[assignment]
-        socket.socket.connect_ex = original_connect_ex  # type: ignore[assignment]
-        socket.create_connection = original_create_connection  # type: ignore[assignment]
-        socket.socket.sendto = original_sendto  # type: ignore[assignment]
-
-
-def load_dataset(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def load_dataset(
+    path: Path, input_mode: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     assets = payload.get("assets")
     queries = payload.get("queries")
@@ -408,240 +92,495 @@ def load_dataset(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]
     if not isinstance(queries, list) or not queries:
         raise ValueError("dataset.queries must be a non-empty array")
 
-    seen: set[str] = set()
+    known_ids: set[str] = set()
     for asset in assets:
         if not isinstance(asset, dict):
             raise ValueError("each asset must be an object")
-        asset_id = str(asset.get("asset_id", ""))
-        if not asset_id or asset_id in seen:
+        asset_id = asset.get("asset_id")
+        if not isinstance(asset_id, str) or not asset_id.strip() or asset_id in known_ids:
             raise ValueError("each asset needs a unique non-empty asset_id")
-        seen.add(asset_id)
+        known_ids.add(asset_id)
+
+        if input_mode == "native_video":
+            asset["_resolved_video"] = resolve_local_file(
+                path.parent, asset.get("video"), field=f"asset {asset_id} video"
+            )
+            continue
+
         raw_frames = asset.get("frames")
-        if raw_frames is None and isinstance(asset.get("image"), str):
+        if raw_frames is None and "image" in asset:
             raw_frames = [{"timestamp_ms": 0, "image": asset["image"]}]
         if not isinstance(raw_frames, list) or not raw_frames:
             raise ValueError(f"asset {asset_id} needs image or a non-empty frames array")
         resolved_frames: list[dict[str, Any]] = []
         previous_timestamp = -1
         for frame in raw_frames:
-            if not isinstance(frame, dict) or not isinstance(frame.get("image"), str):
-                raise ValueError(f"asset {asset_id} frames need image paths")
+            if not isinstance(frame, dict):
+                raise ValueError(f"asset {asset_id} frames must be objects")
             timestamp = frame.get("timestamp_ms", 0)
             if isinstance(timestamp, bool) or not isinstance(timestamp, int):
-                raise ValueError(f"asset {asset_id} frame timestamp_ms must be an integer")
+                raise ValueError(f"asset {asset_id} timestamp_ms must be an integer")
             if timestamp < 0 or timestamp <= previous_timestamp:
-                raise ValueError(f"asset {asset_id} frame timestamps must be non-negative and strictly increasing")
+                raise ValueError(
+                    f"asset {asset_id} frame timestamps must be non-negative and strictly increasing"
+                )
             previous_timestamp = timestamp
-            image_path = (path.parent / frame["image"]).resolve()
-            if not image_path.is_file():
-                raise FileNotFoundError(f"image file not found for asset {asset_id}: {image_path}")
-            resolved_frames.append({"timestamp_ms": int(timestamp), "image_path": image_path})
+            resolved_frames.append({
+                "timestamp_ms": timestamp,
+                "image_path": resolve_local_file(
+                    path.parent, frame.get("image"), field=f"asset {asset_id} frame image"
+                ),
+            })
         asset["_resolved_frames"] = resolved_frames
 
-    query_ids: set[str] = set()
+    seen_query_ids: set[str] = set()
     for query in queries:
         if not isinstance(query, dict):
             raise ValueError("each query must be an object")
-        query_id = str(query.get("query_id", ""))
+        query_id = query.get("query_id")
         text = query.get("text")
-        if not query_id or query_id in query_ids or not isinstance(text, str) or not text.strip():
+        if (
+            not isinstance(query_id, str) or not query_id.strip()
+            or query_id in seen_query_ids
+            or not isinstance(text, str) or not text.strip()
+        ):
             raise ValueError("each query needs a unique query_id and non-empty text")
-        query_ids.add(query_id)
-        labels = set(query.get("relevant_asset_ids") or [])
-        labels |= set(query.get("hard_negative_asset_ids") or [])
-        if labels - seen:
-            raise ValueError(f"query {query_id} references unknown asset ids")
+        seen_query_ids.add(query_id)
+        for label_key in ("relevant_asset_ids", "hard_negative_asset_ids"):
+            labels = query.get(label_key, [])
+            if (
+                not isinstance(labels, list)
+                or any(not isinstance(value, str) or not value.strip() for value in labels)
+                or len(labels) != len(set(labels))
+            ):
+                raise ValueError(f"{label_key} must be an array of unique non-empty strings")
+            unknown = set(labels) - known_ids
+            if unknown:
+                raise ValueError(f"query {query_id} references unknown assets: {sorted(unknown)}")
     return assets, queries
 
-def _batches(items: Sequence[Any], batch_size: int) -> Iterable[Sequence[Any]]:
+
+def validate_mode(model_name: str, input_mode: str) -> None:
+    if model_name not in MODEL_SOURCES:
+        raise ValueError(f"unsupported model: {model_name}")
+    if input_mode not in {"frame_aggregate", "native_video"}:
+        raise ValueError(f"unsupported input mode: {input_mode}")
+    if input_mode == "native_video" and model_name != "qwen3-vl":
+        raise ValueError("native_video is supported only by the Qwen3-VL video input adapter")
+
+
+def _rows_to_vectors(output: Any) -> list[list[float]]:
+    if hasattr(output, "detach"):
+        output = output.detach().float().cpu().tolist()
+    elif hasattr(output, "tolist"):
+        output = output.tolist()
+    if not isinstance(output, list):
+        raise TypeError("embedding adapter must return a 2D list or tensor")
+    if output and isinstance(output[0], (int, float)):
+        output = [output]
+    return [normalize_vector(row) for row in output]
+
+
+def _batched(items: Sequence[Any], batch_size: int):
     for start in range(0, len(items), batch_size):
         yield items[start : start + batch_size]
 
 
-def _encode_batched(
-    model: Any,
-    tensors: Sequence[Any],
-    method_name: str,
-    batch_size: int,
-    torch: Any,
-) -> tuple[list[list[float]], list[float]]:
-    vectors: list[list[float]] = []
-    timings_ms: list[float] = []
-    method = getattr(model, method_name)
-    for batch in _batches(tensors, batch_size):
-        inputs = torch.stack(list(batch))
-        started = time.perf_counter()
-        with torch.inference_mode():
-            encoded = method(inputs.to("cpu"))
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
-        timings_ms.extend([elapsed_ms / len(batch)] * len(batch))
-        encoded = encoded.detach().float().cpu()
-        for row in encoded:
-            vectors.append(normalize_vector(row.tolist()))
-    return vectors, timings_ms
+class Siglip2Adapter:
+    """Transformers adapter using one local SigLIP 2 text/image model pair."""
 
+    def __init__(self, model_path: Path, batch_size: int):
+        import torch
+        from transformers import AutoModel, AutoProcessor
 
-def run(args: argparse.Namespace) -> dict[str, Any]:
-    checkpoint = Path(args.checkpoint).expanduser().resolve()
-    if not checkpoint.is_file():
-        raise FileNotFoundError(
-            "checkpoint must already exist locally; downloads are not performed by this tool"
+        with block_network():
+            self.processor = AutoProcessor.from_pretrained(
+                str(model_path), local_files_only=True
+            )
+            self.model = AutoModel.from_pretrained(
+                str(model_path), local_files_only=True
+            )
+        self.model.to("cpu").eval()
+        self.torch = torch
+        self.batch_size = batch_size
+        text_config = getattr(self.model.config, "text_config", None)
+        self.max_text_tokens = (
+            getattr(text_config, "max_position_embeddings", None)
+            or getattr(self.model.config, "max_position_embeddings", None)
         )
-    if checkpoint.name != "clip_cn_rn50.pt":
-        raise ValueError("RN50 checkpoint filename must be clip_cn_rn50.pt")
-    actual_sha256 = sha256_file(checkpoint)
-    expected = args.expected_sha256.lower()
-    if actual_sha256 != expected:
-        raise ValueError(
-            f"checkpoint SHA-256 mismatch: expected {expected}, got {actual_sha256}"
-        )
+        if not isinstance(self.max_text_tokens, int) or self.max_text_tokens < 2:
+            raise RuntimeError("SigLIP 2 tokenizer maximum length is unavailable in model config")
+        self.model_info = {
+            "model_id": MODEL_SOURCES["siglip2"],
+            "architecture": "SigLIP2 base patch16 224",
+            "runtime": "transformers",
+            "max_text_tokens": self.max_text_tokens,
+            "input_modes": ["frame_aggregate"],
+        }
 
+    def encode_texts(self, texts: Sequence[str]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        tokenizer = self.processor.tokenizer
+        for batch in _batched(texts, self.batch_size):
+            tokenized = tokenizer(
+                list(batch), add_special_tokens=True, padding=False, truncation=False
+            )
+            lengths = [len(row) for row in tokenized["input_ids"]]
+            if any(length > self.max_text_tokens for length in lengths):
+                raise ValueError(
+                    f"SigLIP 2 text limit is {self.max_text_tokens} tokens; "
+                    "over-limit query rejected without truncation"
+                )
+            inputs = self.processor(
+                text=list(batch), padding=True, truncation=False, return_tensors="pt"
+            )
+            with self.torch.inference_mode():
+                features = self.model.get_text_features(
+                    input_ids=inputs["input_ids"].to("cpu"),
+                    attention_mask=inputs.get("attention_mask").to("cpu")
+                    if inputs.get("attention_mask") is not None else None,
+                )
+            vectors.extend(_rows_to_vectors(features))
+        return vectors
+
+    def encode_images(self, image_paths: Sequence[Path]) -> list[list[float]]:
+        from PIL import Image
+
+        vectors: list[list[float]] = []
+        for batch_paths in _batched(image_paths, self.batch_size):
+            images = []
+            for image_path in batch_paths:
+                with Image.open(image_path) as image:
+                    images.append(image.convert("RGB").copy())
+            inputs = self.processor(images=images, return_tensors="pt")
+            with self.torch.inference_mode():
+                features = self.model.get_image_features(
+                    pixel_values=inputs["pixel_values"].to("cpu")
+                )
+            vectors.extend(_rows_to_vectors(features))
+        return vectors
+
+
+class Qwen3VLAdapter:
+    """Adapter for the official local Qwen3-VL-Embedding implementation."""
+
+    def __init__(
+        self,
+        model_path: Path,
+        code_root: Path,
+        *,
+        batch_size: int,
+        max_length: int,
+        fps: float,
+        max_frames: int,
+        instruction: str,
+    ):
+        import torch
+
+        module_file = code_root / "src" / "models" / "qwen3_vl_embedding.py"
+        if not module_file.is_file():
+            raise FileNotFoundError(
+                "qwen-code-root must contain src/models/qwen3_vl_embedding.py"
+            )
+        sys.path.insert(0, str(code_root))
+        try:
+            embedding_module = importlib.import_module("src.models.qwen3_vl_embedding")
+        except Exception as exc:
+            raise RuntimeError(
+                "failed to import the local Qwen3-VL-Embedding source; install its "
+                "runtime dependencies in the local environment first"
+            ) from exc
+        finally:
+            try:
+                sys.path.remove(str(code_root))
+            except ValueError:
+                pass
+
+        embedder_class = getattr(embedding_module, "Qwen3VLEmbedder", None)
+        if embedder_class is None:
+            raise RuntimeError("Qwen source does not expose Qwen3VLEmbedder")
+
+        # The upstream wrapper chooses CUDA whenever torch.cuda.is_available().
+        # Force the constructor onto CPU for a comparable CPU-only benchmark.
+        original_cuda_available = torch.cuda.is_available
+        torch.cuda.is_available = lambda: False
+        try:
+            with block_network():
+                self.embedder = embedder_class(
+                    model_name_or_path=str(model_path),
+                    max_length=max_length,
+                    fps=fps,
+                    max_frames=max_frames,
+                    torch_dtype=torch.float32,
+                    local_files_only=True,
+                )
+        finally:
+            torch.cuda.is_available = original_cuda_available
+
+        self.torch = torch
+        self.batch_size = batch_size
+        self.instruction = instruction
+        self.max_length = max_length
+        self.fps = fps
+        self.max_frames = max_frames
+        self.model_info = {
+            "model_id": MODEL_SOURCES["qwen3-vl"],
+            "architecture": "Qwen3-VL-Embedding-2B",
+            "runtime": "official Qwen3-VL-Embedding Transformers wrapper",
+            "max_text_tokens": max_length,
+            "input_modes": ["frame_aggregate", "native_video"],
+            "model_source_commit": self._source_commit(code_root),
+        }
+
+    @staticmethod
+    def _source_commit(code_root: Path) -> str | None:
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(code_root), "rev-parse", "HEAD"],
+                check=True, capture_output=True, text=True, timeout=5,
+            )
+            return result.stdout.strip() or None
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def _check_text_limit(self, text: str) -> None:
+        conversation = self.embedder.format_model_input(
+            text=text, instruction=self.instruction
+        )
+        token_ids = self.embedder.processor.apply_chat_template(
+            conversation, add_generation_prompt=True, tokenize=True
+        )
+        if len(token_ids) > self.max_length:
+            raise ValueError(
+                f"Qwen3-VL text input exceeds configured max_length={self.max_length}; "
+                "rejected before the upstream wrapper can truncate it"
+            )
+
+    def encode_texts(self, texts: Sequence[str]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for text in texts:
+            self._check_text_limit(text)
+            with self.torch.inference_mode(), block_network():
+                result = self.embedder.process([{
+                    "text": text,
+                    "instruction": self.instruction,
+                }])
+            vectors.extend(_rows_to_vectors(result))
+        return vectors
+
+    def encode_images(self, image_paths: Sequence[Path]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for image_path in image_paths:
+            with self.torch.inference_mode(), block_network():
+                result = self.embedder.process([{"image": str(image_path)}])
+            vectors.extend(_rows_to_vectors(result))
+        return vectors
+
+    def encode_videos(
+        self, video_paths: Sequence[Path], *, fps: float, max_frames: int
+    ) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for video_path in video_paths:
+            with self.torch.inference_mode(), block_network():
+                result = self.embedder.process([{
+                    "video": str(video_path),
+                    "fps": fps,
+                    "max_frames": max_frames,
+                }])
+            vectors.extend(_rows_to_vectors(result))
+        return vectors
+
+
+def create_adapter(args: argparse.Namespace):
+    validate_mode(args.model, args.input_mode)
+    model_path = Path(args.model_path).expanduser().resolve()
+    if not model_path.is_dir():
+        raise NotADirectoryError(f"model-path must be an existing local directory: {model_path}")
+    if args.model == "siglip2":
+        return Siglip2Adapter(model_path, args.batch_size)
+    if not args.qwen_code_root:
+        raise ValueError("--qwen-code-root is required for qwen3-vl")
+    return Qwen3VLAdapter(
+        model_path,
+        Path(args.qwen_code_root).expanduser().resolve(),
+        batch_size=args.batch_size,
+        max_length=args.max_length,
+        fps=args.fps,
+        max_frames=args.max_frames,
+        instruction=args.instruction,
+    )
+
+
+def run_benchmark(
+    args: argparse.Namespace,
+    *,
+    adapter_factory=create_adapter,
+) -> dict[str, Any]:
+    validate_mode(args.model, args.input_mode)
+    if args.batch_size < 1 or args.repeats < 1 or args.threads < 1:
+        raise ValueError("batch-size, repeats and threads must be positive integers")
+    if args.fps <= 0 or args.max_frames < 1 or args.max_length < 8:
+        raise ValueError("fps, max-frames and max-length must be positive and usable")
+
+    model_path = Path(args.model_path).expanduser().resolve()
+    model_sha256 = sha256_directory(model_path)
     dataset_path = Path(args.dataset).expanduser().resolve()
-    assets, queries = load_dataset(dataset_path)
-    frame_rows = [
-        {"asset_id": str(asset["asset_id"]), **frame}
-        for asset in assets
-        for frame in asset["_resolved_frames"]
-    ]
-    image_paths = [row["image_path"] for row in frame_rows]
+    assets, queries = load_dataset(dataset_path, args.input_mode)
     query_texts = [item["text"] for item in queries]
 
     memory: dict[str, Any] = {"before_model_load": process_memory_mb()}
-    import_started = time.perf_counter()
+    load_started = time.perf_counter()
     with block_network():
-        import torch
-        import cn_clip.clip as clip
-        from PIL import Image
-        torch.set_num_threads(args.threads)
-        model, preprocess = clip.load_from_name(
-            MODEL_NAME, device="cpu", download_root=str(checkpoint.parent)
-        )
-        model.eval()
-    load_seconds = time.perf_counter() - import_started
+        adapter = adapter_factory(args)
+    load_seconds = time.perf_counter() - load_started
+    torch_module = getattr(adapter, "torch", None)
+    if torch_module is not None:
+        torch_module.set_num_threads(args.threads)
     memory["after_model_load"] = process_memory_mb()
 
-    preprocess_ms: list[float] = []
-    image_tensors = []
-    for image_path in image_paths:
-        started = time.perf_counter()
-        with Image.open(image_path) as image:
-            tensor = preprocess(image.convert("RGB"))
-        preprocess_ms.append((time.perf_counter() - started) * 1000.0)
-        image_tensors.append(tensor)
-
-    tokenize_samples_ms: list[float] = []
-    token_started = time.perf_counter()
-    encoded_tokens = tokenize_queries(
-        clip, query_texts, context_length=CONTEXT_LENGTH
-    )
-    token_elapsed_ms = (time.perf_counter() - token_started) * 1000.0
-    tokenize_samples_ms = [token_elapsed_ms / len(query_texts)] * len(query_texts)
-    token_tensors = [encoded_tokens[index] for index in range(len(query_texts))]
-
+    # Warm-up is deliberately local and excluded from measured repetitions.
     with block_network():
-        with torch.inference_mode():
-            warm_started = time.perf_counter()
-            model.encode_image(torch.stack(image_tensors[:1]).to("cpu"))
-            model.encode_text(token_tensors[0].unsqueeze(0).to("cpu"))
-            warmup_seconds = time.perf_counter() - warm_started
+        adapter.encode_texts(query_texts[:1])
+        if args.input_mode == "native_video":
+            adapter.encode_videos(
+                [assets[0]["_resolved_video"]],
+                fps=args.fps,
+                max_frames=args.max_frames,
+            )
+        else:
+            adapter.encode_images([assets[0]["_resolved_frames"][0]["image_path"]])
+    memory["after_warmup"] = process_memory_mb()
 
-    memory["after_preprocess_and_warmup"] = process_memory_mb()
-    frame_vectors: list[list[float]] = []
     text_vectors: list[list[float]] = []
-    image_encode_samples: list[float] = []
-    text_encode_samples: list[float] = []
-    aggregate_samples: list[float] = []
-    memory["repeat_snapshots"] = []
-
-    for repeat_index in range(args.repeats):
-        with block_network():
-            current_frames, frame_times = _encode_batched(
-                model, image_tensors, "encode_image", args.batch_size, torch
-            )
-            current_texts, text_times = _encode_batched(
-                model, token_tensors, "encode_text", args.batch_size, torch
-            )
-        frame_vectors, text_vectors = current_frames, current_texts
-        image_encode_samples.extend(frame_times)
-        text_encode_samples.extend(text_times)
-        memory["repeat_snapshots"].append(
-            {"repeat": repeat_index + 1, **process_memory_mb()}
-        )
-
-    aggregate_started = time.perf_counter()
-    frame_offset = 0
     segment_vectors: list[list[float]] = []
-    segment_manifest: list[dict[str, Any]] = []
-    for asset in assets:
-        resolved_frames = asset["_resolved_frames"]
-        segment_frame_vectors = frame_vectors[frame_offset:frame_offset + len(resolved_frames)]
-        frame_offset += len(resolved_frames)
-        segment_vectors.append(aggregate_frame_vectors(segment_frame_vectors))
-        segment_manifest.append({
-            "asset_id": str(asset["asset_id"]),
-            "frame_count": len(resolved_frames),
-            "timestamps_ms": [frame["timestamp_ms"] for frame in resolved_frames],
-        })
-    aggregate_seconds = time.perf_counter() - aggregate_started
+    text_samples_ms: list[float] = []
+    visual_samples_ms: list[float] = []
+    aggregate_samples_ms: list[float] = []
+    repeat_memory: list[dict[str, Any]] = []
 
-    asset_ids = [str(item["asset_id"]) for item in assets]
+    for repeat in range(args.repeats):
+        started = time.perf_counter()
+        with block_network():
+            current_texts = adapter.encode_texts(query_texts)
+        elapsed = (time.perf_counter() - started) * 1000.0
+        text_samples_ms.extend([elapsed / len(query_texts)] * len(query_texts))
+        text_vectors = current_texts
+
+        if args.input_mode == "native_video":
+            video_paths = [asset["_resolved_video"] for asset in assets]
+            started = time.perf_counter()
+            with block_network():
+                current_segments = adapter.encode_videos(
+                    video_paths, fps=args.fps, max_frames=args.max_frames
+                )
+            elapsed = (time.perf_counter() - started) * 1000.0
+            visual_samples_ms.extend([elapsed / len(video_paths)] * len(video_paths))
+            segment_vectors = current_segments
+        else:
+            frame_rows = [
+                frame for asset in assets for frame in asset["_resolved_frames"]
+            ]
+            image_paths = [frame["image_path"] for frame in frame_rows]
+            started = time.perf_counter()
+            with block_network():
+                frame_vectors = adapter.encode_images(image_paths)
+            elapsed = (time.perf_counter() - started) * 1000.0
+            visual_samples_ms.extend([elapsed / len(image_paths)] * len(image_paths))
+
+            aggregate_started = time.perf_counter()
+            offset = 0
+            current_segments = []
+            for asset in assets:
+                count = len(asset["_resolved_frames"])
+                current_segments.append(
+                    aggregate_frame_vectors(frame_vectors[offset : offset + count])
+                )
+                offset += count
+            aggregate_samples_ms.append(
+                (time.perf_counter() - aggregate_started) * 1000.0 / len(assets)
+            )
+            segment_vectors = current_segments
+        repeat_memory.append({"repeat": repeat + 1, **process_memory_mb()})
+
+    asset_ids = [asset["asset_id"] for asset in assets]
     retrieval = evaluate_retrieval(
-        asset_ids, segment_vectors, queries, text_vectors, top_ks=(1, 5, 10),
-        min_top1_score=args.min_top1_score, min_margin=args.min_margin,
+        asset_ids,
+        segment_vectors,
+        queries,
+        text_vectors,
+        top_ks=(1, 5, 10),
     )
+    if args.input_mode == "native_video":
+        manifest = [
+            {
+                "asset_id": asset["asset_id"],
+                "kind": "native_video",
+                "fps": args.fps,
+                "max_frames": args.max_frames,
+            }
+            for asset in assets
+        ]
+    else:
+        manifest = [
+            {
+                "asset_id": asset["asset_id"],
+                "kind": "frame_aggregate",
+                "frame_count": len(asset["_resolved_frames"]),
+                "timestamps_ms": [
+                    frame["timestamp_ms"] for frame in asset["_resolved_frames"]
+                ],
+            }
+            for asset in assets
+        ]
+
     report = {
         "schema_version": 1,
+        "embedding_kind": args.input_mode,
         "model": {
-            "id": MODEL_ID,
-            "revision": MODEL_REVISION,
-            "architecture": MODEL_NAME,
-            "parameter_count": 77_000_000,
-            "image_resolution": IMAGE_RESOLUTION,
-            "context_length": CONTEXT_LENGTH,
-            "checkpoint_file": checkpoint.name,
-            "checkpoint_size_bytes": checkpoint.stat().st_size,
-            "checkpoint_sha256": actual_sha256,
+            **adapter.model_info,
+            "source": MODEL_SOURCES[args.model],
+            "local_model_directory_sha256": model_sha256,
+            "model_revision": args.model_revision or None,
             "weights_downloaded_by_tool": False,
+            "model_directory": "omitted",
         },
         "runtime": {
-            "python": sys.version.split()[0],
+            "python": platform.python_version(),
             "platform": platform.platform(),
             "cpu_model": platform.processor() or None,
             "logical_cpu_count": os.cpu_count(),
-            "torch": torch.__version__,
             "device": "cpu",
             "torch_threads": args.threads,
             "batch_size": args.batch_size,
             "repeats": args.repeats,
-            "python_socket_connections_blocked_during_model_load_and_inference": True,
+            "network_policy": "Python socket connections blocked during load and inference",
         },
         "dataset": {
             "sha256": sha256_file(dataset_path),
-            "segment_count": len(assets),
-            "frame_count": len(frame_rows),
+            "asset_count": len(assets),
             "query_count": len(queries),
-            "image_paths_and_query_text_omitted": True,
-            "segments": segment_manifest,
+            "query_texts_and_absolute_paths_omitted": True,
+            "assets": manifest,
         },
         "performance": {
             "model_load_seconds_including_imports": load_seconds,
-            "warmup_seconds": warmup_seconds,
-            "image_preprocess_ms_per_frame": latency_summary(preprocess_ms),
-            "text_tokenize_ms_per_query": latency_summary(tokenize_samples_ms),
-            "image_encode_ms_per_frame": latency_summary(image_encode_samples),
-            "text_encode_ms_per_query": latency_summary(text_encode_samples),
-            "frame_aggregate_policy": "mean_then_l2_normalize",
-            "frame_aggregate_ms_per_segment_total": aggregate_seconds * 1000.0,
-            "frame_aggregate_ms_per_segment": aggregate_seconds * 1000.0 / len(assets),
-            "frames_per_second": (
-                len(frame_rows) * args.repeats / (sum(image_encode_samples) / 1000.0)
-                if sum(image_encode_samples) > 0 else None
+            "text_encode_ms_per_query": {
+                "mean": sum(text_samples_ms) / len(text_samples_ms),
+                "samples": len(text_samples_ms),
+            },
+            "visual_encode_ms_per_asset_or_frame": {
+                "mean": sum(visual_samples_ms) / len(visual_samples_ms),
+                "samples": len(visual_samples_ms),
+            },
+            "frame_aggregate_ms_per_segment": (
+                sum(aggregate_samples_ms) / len(aggregate_samples_ms)
+                if aggregate_samples_ms else None
             ),
-            "queries_per_second": (
-                len(queries) * args.repeats / (sum(text_encode_samples) / 1000.0)
-                if sum(text_encode_samples) > 0 else None
-            ),
-            "memory": memory,
+            "memory": {
+                **memory,
+                "repeat_snapshots": repeat_memory,
+                "after_repeats": process_memory_mb(),
+            },
         },
         "retrieval": retrieval,
     }
@@ -653,27 +592,35 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     )
     return report
 
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", required=True, help="local clip_cn_rn50.pt path")
-    parser.add_argument("--dataset", required=True, help="local JSON dataset path")
-    parser.add_argument("--output", default="cn-clip-rn50-cpu-report.json")
-    parser.add_argument("--expected-sha256", default=EXPECTED_RN50_SHA256)
+    parser.add_argument("--model", choices=sorted(MODEL_SOURCES), required=True)
+    parser.add_argument(
+        "--input-mode", choices=("frame_aggregate", "native_video"),
+        default="frame_aggregate",
+    )
+    parser.add_argument("--model-path", required=True, help="existing local model directory")
+    parser.add_argument("--model-revision", default="", help="local model revision identifier")
+    parser.add_argument("--dataset", required=True, help="local JSON dataset")
+    parser.add_argument("--output", default="local-embedding-report.json")
+    parser.add_argument("--qwen-code-root", default="", help="local Qwen3-VL-Embedding source checkout")
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--threads", type=int, default=max(1, min(os.cpu_count() or 1, 8)))
-    parser.add_argument("--min-top1-score", type=float, default=None)
-    parser.add_argument("--min-margin", type=float, default=None)
+    parser.add_argument("--fps", type=float, default=1.0)
+    parser.add_argument("--max-frames", type=int, default=16)
+    parser.add_argument("--max-length", type=int, default=8192)
+    parser.add_argument("--instruction", default=DEFAULT_QUERY_INSTRUCTION)
     return parser
 
 
 def main() -> int:
     args = build_parser().parse_args()
-    if args.batch_size < 1 or args.repeats < 1 or args.threads < 1:
-        raise SystemExit("batch-size, repeats and threads must be positive integers")
-    report = run(args)
+    report = run_benchmark(args)
     print(json.dumps({
         "model": report["model"],
+        "embedding_kind": report["embedding_kind"],
         "dataset": report["dataset"],
         "performance": report["performance"],
         "retrieval": report["retrieval"]["summary"],
