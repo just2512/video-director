@@ -177,19 +177,50 @@ T0 必须检查 `matcher.py`、`planner.py`、CompositionIR、FilmDocument、时
 
 T0 只读，不改生产代码、不删测试。审计结论必须区分 PASS / REJECT / MISSING / UNKNOWN，并附文件/函数证据。
 
-### T1 — Windows 本机模型准入实测（T2 的前置条件）
+### T1 — 个人本地模型准入实测（T2 的前置条件）
 
-在 Windows 11、无独立 GPU、16GB RAM 的目标机器上，使用仓库外的临时验证脚本评估候选模型。CI 不下载大模型，权重不进入 Git。
+项目使用边界已由维护者明确：**仅个人本地使用，不向他人分享或再分发，不进行商业销售**。因此 T1 不再把模型代码、权重、tokenizer、预处理资产或依赖的许可证逐项审查作为准入门槛；不再输出许可证矩阵，也不因许可证字段缺失而排除可在个人环境本地运行的候选。仍需记录模型来源、revision 和权重 SHA-256，但目的仅为复现与文件完整性，不作为许可证审核。
 
-必须核查：
+目标环境：Windows 11、16GB RAM、无独立 GPU。候选模型必须支持本地推理；基础检索不能依赖收费 API、云服务免费额度或运行时联网。模型权重只保存在仓库外的本机模型目录，严禁提交到 Git。
 
-1. **许可证**：代码仓库、模型权重、tokenizer、预处理资产分别核实许可证和商业使用/再分发条件；保留来源链接、许可证文本和核查结论。
-2. **内存**：实测加载前后进程 RSS/Working Set、冷启动峰值、推理峰值、释放后内存表现。
-3. **延迟**：实测文本编码，以及一个片段多帧编码、聚合的实际耗时；记录硬件、Python/推理运行时、线程配置、模型精度和样本。
-4. **中文跨模态质量**：用本地真实素材和中文查询构造正样本、近似干扰项，比较关键词基线与向量检索排序；记录失败案例和纯动作时序边界。
-5. **可复现性**：模型权重运行时下载，校验固定 SHA-256；记录 tokenizer/model revision、依赖版本和下载来源。
+首轮候选仅用于对照，不代表选型结论：
 
-任何速度、内存和质量结论均以目标 Windows 机器实测为准。未通过许可证或本机实测，不进入项目依赖，不进入默认能力目录。
+- OFA-Sys Chinese-CLIP RN50：77M 参数、224 输入，作为低资源中文图文双编码器基线。固定 revision 为 b6105b749b09abbca05625f362e2c91920e9e816，权重文件 clip_cn_rn50.pt，预期 SHA-256 为 b196ee3ee528b70be1158ab1aafb1d2f1c801ad2d9ffb3bae31b0d305f82fc88。
+- Jina CLIP v2：多语言图文双编码器候选，模型规模约 865M，文本上限可到 8K token、图像输入 512×512；必须实测 CPU 内存和编码延迟。
+- Qwen3-VL-Embedding-2B：多模态嵌入候选，约 2B 参数，支持文本/图像/视频等输入；可用于评估原生视频嵌入路线，但 16GB CPU-only 环境是否可运行仍为 UNKNOWN。
+- 可继续增加其他能够在本机离线运行的模型。参数量、模型卡宣称或公开 benchmark 均不能替代本项目真实数据测试。
+
+T1 必须完成：
+
+1. 固定候选模型来源、revision、文件名、权重 SHA-256 和预处理参数；下载后本地重新校验。不得将模型权重、缓存或真实媒体数据提交到 Git。
+2. 在目标 Windows 环境记录冷启动加载时间、加载前后 RSS/Working Set、推理峰值内存、重复运行内存变化。
+3. 分别测单张关键帧图像编码、单条中文文本编码、批量吞吐和完整片段多帧编码耗时；记录 CPU 型号、线程配置、Python、推理运行时、模型精度和 batch size。
+4. 使用本项目真实关键帧、中文旁白和 hard-negative 干扰集，对比现有关键词基线与向量检索；输出 Recall@1/5/10、MRR、top1/top2 margin、hard-negative top1、误匹配和失败样本。不得以公开 benchmark 代替项目数据。
+5. 验证文本与图像编码器来自同一模型对、处于共享投影空间；核对向量维度、归一化、dtype 和图像预处理一致性。
+6. 核实 tokenizer 上限。长旁白必须生成可追溯检索短句或拆分意图；超限时明确报错或拆分，禁止静默截断。
+7. 区分模型能力边界：逐帧图像编码后聚合只能标记 frame_aggregate；只有直接处理视频时序的编码器才能标记 native_video。
+
+仓库内首个 RN50 本机测量工具为 tools/benchmark_cn_clip_cpu.py。它要求权重已存在于本机，不负责下载；模型加载和推理期间屏蔽网络；评测数据由维护者在本机准备，报告不写入查询原文和媒体绝对路径。调用示例：
+
+```powershell
+python tools/benchmark_cn_clip_cpu.py `
+  --checkpoint "D:\models\chinese-clip\clip_cn_rn50.pt" `
+  --dataset "D:\asset-eval\dataset.json" `
+  --output "D:\asset-eval\cn-clip-rn50-report.json" `
+  --batch-size 1 --repeats 3 --threads 8
+```
+
+评测 JSON 至少包含 assets（asset_id、关键帧相对路径）及 queries（query_id、中文文本、relevant_asset_ids、hard_negative_asset_ids）；可选提供 keyword_baseline_ranked_asset_ids。工具输出模型指纹、数据集 SHA、冷启动/编码耗时、内存采样及逐查询排序结果。当前工具只对接 Chinese-CLIP RN50，不代表其他候选已实现或已通过测试。
+
+验收输出：
+
+- MODEL_CANDIDATE_MATRIX：候选模型、本机可运行性、体量、输入限制、向量空间/能力类型、实测内存与速度。
+- MODEL_FINGERPRINT：模型来源、revision、文件名、SHA-256、预处理版本、tokenizer/context length。
+- CPU_BENCHMARK：硬件与运行时、冷启动、峰值 RSS、单次延迟、批量吞吐、重复运行内存记录及原始日志。
+- RETRIEVAL_EVAL：数据集版本、样本数、正样本与 hard negatives、关键词基线、top-k、MRR、margin、误匹配及拒绝统计。
+- LONG_TEXT_EVAL：token 上限、旁白压缩/切分方案和信息损失检查。
+
+T1 最终状态只允许 PASS / REJECT / MISSING / UNKNOWN。缺少目标 Windows 本机数据，或检索质量/CPU 资源适配未达到可用要求，不得进入 T2。许可证不作为个人使用场景的准入项。
 
 ### T2 — Embedding Provider 与新缓存（仅 T1 通过后）
 
