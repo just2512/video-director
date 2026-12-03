@@ -14,6 +14,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib
+import importlib.util
+from importlib import metadata as importlib_metadata
 import json
 import math
 import os
@@ -47,6 +49,13 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def package_version(distribution: str) -> str | None:
+    try:
+        return importlib_metadata.version(distribution)
+    except importlib_metadata.PackageNotFoundError:
+        return None
 
 
 def sha256_directory(path: Path) -> str:
@@ -170,6 +179,10 @@ def validate_mode(model_name: str, input_mode: str) -> None:
 
 
 def _rows_to_vectors(output: Any) -> list[list[float]]:
+    if hasattr(output, "pooler_output"):
+        output = output.pooler_output
+    elif isinstance(output, tuple) and output:
+        output = output[0]
     if hasattr(output, "detach"):
         output = output.detach().float().cpu().tolist()
     elif hasattr(output, "tolist"):
@@ -189,10 +202,11 @@ def _batched(items: Sequence[Any], batch_size: int):
 class Siglip2Adapter:
     """Transformers adapter using one local SigLIP 2 text/image model pair."""
 
-    def __init__(self, model_path: Path, batch_size: int):
+    def __init__(self, model_path: Path, batch_size: int, threads: int):
         import torch
         from transformers import AutoModel, AutoProcessor
 
+        torch.set_num_threads(threads)
         with block_network():
             self.processor = AutoProcessor.from_pretrained(
                 str(model_path), local_files_only=True
@@ -214,6 +228,7 @@ class Siglip2Adapter:
             "model_id": MODEL_SOURCES["siglip2"],
             "architecture": "SigLIP2 base patch16 224",
             "runtime": "transformers",
+            "dtype": "float32",
             "max_text_tokens": self.max_text_tokens,
             "input_modes": ["frame_aggregate"],
         }
@@ -253,10 +268,14 @@ class Siglip2Adapter:
                 with Image.open(image_path) as image:
                     images.append(image.convert("RGB").copy())
             inputs = self.processor(images=images, return_tensors="pt")
+            image_inputs = {
+                "pixel_values": inputs["pixel_values"].to("cpu")
+            }
+            for key in ("pixel_attention_mask", "spatial_shapes"):
+                if inputs.get(key) is not None:
+                    image_inputs[key] = inputs[key].to("cpu")
             with self.torch.inference_mode():
-                features = self.model.get_image_features(
-                    pixel_values=inputs["pixel_values"].to("cpu")
-                )
+                features = self.model.get_image_features(**image_inputs)
             vectors.extend(_rows_to_vectors(features))
         return vectors
 
@@ -274,6 +293,8 @@ class Qwen3VLAdapter:
         fps: float,
         max_frames: int,
         instruction: str,
+        threads: int,
+        dtype: str,
     ):
         import torch
 
@@ -282,10 +303,20 @@ class Qwen3VLAdapter:
             raise FileNotFoundError(
                 "qwen-code-root must contain src/models/qwen3_vl_embedding.py"
             )
+        # Load the exact requested source file under a private module name; do not
+        # accidentally resolve an unrelated top-level package named "src".
         sys.path.insert(0, str(code_root))
+        module_name = "video_director_qwen3_vl_embedding"
+        spec = importlib.util.spec_from_file_location(module_name, module_file)
+        if spec is None or spec.loader is None:
+            sys.path.remove(str(code_root))
+            raise RuntimeError("could not create an import spec for the local Qwen source")
+        embedding_module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = embedding_module
         try:
-            embedding_module = importlib.import_module("src.models.qwen3_vl_embedding")
+            spec.loader.exec_module(embedding_module)
         except Exception as exc:
+            sys.modules.pop(module_name, None)
             raise RuntimeError(
                 "failed to import the local Qwen3-VL-Embedding source; install its "
                 "runtime dependencies in the local environment first"
@@ -302,6 +333,10 @@ class Qwen3VLAdapter:
 
         # The upstream wrapper chooses CUDA whenever torch.cuda.is_available().
         # Force the constructor onto CPU for a comparable CPU-only benchmark.
+        dtype_map = {"float32": torch.float32, "bfloat16": torch.bfloat16}
+        if dtype not in dtype_map:
+            raise ValueError(f"unsupported Qwen CPU dtype: {dtype}")
+        torch.set_num_threads(threads)
         original_cuda_available = torch.cuda.is_available
         torch.cuda.is_available = lambda: False
         try:
@@ -311,7 +346,7 @@ class Qwen3VLAdapter:
                     max_length=max_length,
                     fps=fps,
                     max_frames=max_frames,
-                    torch_dtype=torch.float32,
+                    torch_dtype=dtype_map[dtype],
                     local_files_only=True,
                 )
         finally:
@@ -323,11 +358,13 @@ class Qwen3VLAdapter:
         self.max_length = max_length
         self.fps = fps
         self.max_frames = max_frames
+        self.dtype = dtype
         self.model_info = {
             "model_id": MODEL_SOURCES["qwen3-vl"],
             "architecture": "Qwen3-VL-Embedding-2B",
             "runtime": "official Qwen3-VL-Embedding Transformers wrapper",
             "max_text_tokens": max_length,
+            "dtype": dtype,
             "input_modes": ["frame_aggregate", "native_video"],
             "model_source_commit": self._source_commit(code_root),
         }
@@ -358,21 +395,24 @@ class Qwen3VLAdapter:
 
     def encode_texts(self, texts: Sequence[str]) -> list[list[float]]:
         vectors: list[list[float]] = []
-        for text in texts:
-            self._check_text_limit(text)
+        for batch in _batched(texts, self.batch_size):
+            for text in batch:
+                self._check_text_limit(text)
+            inputs = [
+                {"text": text, "instruction": self.instruction}
+                for text in batch
+            ]
             with self.torch.inference_mode(), block_network():
-                result = self.embedder.process([{
-                    "text": text,
-                    "instruction": self.instruction,
-                }])
+                result = self.embedder.process(inputs)
             vectors.extend(_rows_to_vectors(result))
         return vectors
 
     def encode_images(self, image_paths: Sequence[Path]) -> list[list[float]]:
         vectors: list[list[float]] = []
-        for image_path in image_paths:
+        for batch in _batched(image_paths, self.batch_size):
+            inputs = [{"image": str(image_path)} for image_path in batch]
             with self.torch.inference_mode(), block_network():
-                result = self.embedder.process([{"image": str(image_path)}])
+                result = self.embedder.process(inputs)
             vectors.extend(_rows_to_vectors(result))
         return vectors
 
@@ -380,13 +420,14 @@ class Qwen3VLAdapter:
         self, video_paths: Sequence[Path], *, fps: float, max_frames: int
     ) -> list[list[float]]:
         vectors: list[list[float]] = []
-        for video_path in video_paths:
+        for batch in _batched(video_paths, self.batch_size):
+            inputs = [{
+                "video": str(video_path),
+                "fps": fps,
+                "max_frames": max_frames,
+            } for video_path in batch]
             with self.torch.inference_mode(), block_network():
-                result = self.embedder.process([{
-                    "video": str(video_path),
-                    "fps": fps,
-                    "max_frames": max_frames,
-                }])
+                result = self.embedder.process(inputs)
             vectors.extend(_rows_to_vectors(result))
         return vectors
 
@@ -397,7 +438,7 @@ def create_adapter(args: argparse.Namespace):
     if not model_path.is_dir():
         raise NotADirectoryError(f"model-path must be an existing local directory: {model_path}")
     if args.model == "siglip2":
-        return Siglip2Adapter(model_path, args.batch_size)
+        return Siglip2Adapter(model_path, args.batch_size, args.threads)
     if not args.qwen_code_root:
         raise ValueError("--qwen-code-root is required for qwen3-vl")
     return Qwen3VLAdapter(
@@ -408,6 +449,8 @@ def create_adapter(args: argparse.Namespace):
         fps=args.fps,
         max_frames=args.max_frames,
         instruction=args.instruction,
+        threads=args.threads,
+        dtype=args.dtype,
     )
 
 
@@ -536,6 +579,9 @@ def run_benchmark(
     report = {
         "schema_version": 1,
         "embedding_kind": args.input_mode,
+        "aggregation_policy": (
+            "mean_then_l2_normalize" if args.input_mode == "frame_aggregate" else None
+        ),
         "model": {
             **adapter.model_info,
             "source": MODEL_SOURCES[args.model],
@@ -546,6 +592,9 @@ def run_benchmark(
         },
         "runtime": {
             "python": platform.python_version(),
+            "torch": getattr(getattr(adapter, "torch", None), "__version__", None),
+            "transformers": package_version("transformers"),
+            "pillow": package_version("Pillow"),
             "platform": platform.platform(),
             "cpu_model": platform.processor() or None,
             "logical_cpu_count": os.cpu_count(),
@@ -611,6 +660,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fps", type=float, default=1.0)
     parser.add_argument("--max-frames", type=int, default=16)
     parser.add_argument("--max-length", type=int, default=8192)
+    parser.add_argument(
+        "--dtype", choices=("float32", "bfloat16"), default="float32",
+        help="Qwen CPU weight dtype; bfloat16 lowers RAM use when CPU kernels support it",
+    )
     parser.add_argument("--instruction", default=DEFAULT_QUERY_INSTRUCTION)
     return parser
 

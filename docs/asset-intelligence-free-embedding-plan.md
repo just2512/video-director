@@ -195,7 +195,7 @@ T1 必须完成：
 1. 固定候选模型来源、revision、文件名、权重 SHA-256 和预处理参数；下载后本地重新校验。不得将模型权重、缓存或真实媒体数据提交到 Git。
 2. 在目标 Windows 环境记录冷启动加载时间、加载前后 RSS/Working Set、推理峰值内存、重复运行内存变化。
 3. 分别测单张关键帧图像编码、单条中文文本编码、批量吞吐和完整片段多帧编码耗时；记录 CPU 型号、线程配置、Python、推理运行时、模型精度和 batch size。
-4. 使用本项目真实关键帧、中文旁白和 hard-negative 干扰集，对比现有关键词基线与向量检索；输出 Recall@1/5/10、MRR、top1/top2 margin、hard-negative top1、误匹配和失败样本。不得以公开 benchmark 代替项目数据。
+4. 使用本项目真实关键帧、中文旁白和 hard-negative 干扰集，对比现有关键词基线与向量检索；输出 Recall/HitRate@1/5/10、MRR、分级相关性 nDCG@1/5/10、top1/top2 margin、hard-negative top1、完整候选排序/分数、误匹配和失败样本。不得以公开 benchmark 代替项目数据。
 5. 验证文本与图像编码器来自同一模型对、处于共享投影空间；核对向量维度、归一化、dtype 和图像预处理一致性。
 6. 核实 tokenizer 上限。长旁白必须生成可追溯检索短句或拆分意图；超限时明确报错或拆分，禁止静默截断。
 7. 区分模型能力边界：逐帧图像编码后聚合只能标记 frame_aggregate；只有直接处理视频时序的编码器才能标记 native_video。
@@ -210,7 +210,7 @@ python tools/benchmark_cn_clip_cpu.py `
   --batch-size 1 --repeats 3 --threads 8
 ```
 
-评测 JSON 至少包含 assets 与 queries。一个候选片段可用 frames 数组提供多帧及递增的 timestamp_ms；单张图像可用 image 字段作为单帧快捷形式。每个 query 需提供 query_id、中文文本、relevant_asset_ids 和 hard_negative_asset_ids；可选提供 keyword_baseline_ranked_asset_ids。工具逐帧编码后按 mean 向量聚合并重新 L2 normalize，明确标记 frame_aggregate，不声称原生视频时序理解。报告包含片段 ID、帧数/时间戳、模型指纹、数据集 SHA、冷启动/逐帧编码/聚合耗时、CPU 型号、内存采样及逐查询排序结果，不写入原始查询文本和媒体路径。可通过 --min-top1-score 和 --min-margin 显式提供探索性拒绝阈值，报告 false_accept / false_reject / correct_accept / correct_reject；不指定阈值时拒绝评估状态为 NOT_EVALUATED。任何阈值都必须在独立 hard-negative 集上校准，不得把工具提供阈值参数误解为模型已具备可靠拒绝能力。当前工具只对接 Chinese-CLIP RN50，不代表其他候选已实现或已通过测试。
+评测 JSON 至少包含 assets 与 queries。一个候选片段可用 frames 数组提供多帧及递增的 timestamp_ms；单张图像可用 image 字段作为单帧快捷形式。每个 query 需提供 query_id、中文文本、relevant_asset_ids 和 hard_negative_asset_ids；可选提供 keyword_baseline_ranked_asset_ids，以及 `relevance_grades` 对象（asset_id 到 0–3 整数等级，0=不相关、1=弱相关、2=相关、3=直接匹配）。等级大于 0 的素材必须与 relevant_asset_ids 完全一致；未提供等级对象时，旧数据向后兼容，相关素材统一按 1 级二值相关性计算。工具逐帧编码后按 mean 向量聚合并重新 L2 normalize，明确标记 frame_aggregate，不声称原生视频时序理解。报告包含片段 ID、帧数/时间戳、模型指纹、数据集 SHA、冷启动/逐帧编码/聚合耗时、CPU 型号、内存采样、完整逐查询候选排序/分数、MRR、Recall/HitRate@K、nDCG@K 及关键词基线指标，不写入原始查询文本和媒体路径。可通过 --min-top1-score 和 --min-margin 显式提供探索性拒绝阈值，报告 false_accept / false_reject / correct_accept / correct_reject；不指定阈值时拒绝评估状态为 NOT_EVALUATED。任何阈值都必须在独立 hard-negative 集上校准，不得把工具提供阈值参数误解为模型已具备可靠拒绝能力。当前工具只对接 Chinese-CLIP RN50，不代表其他候选已实现或已通过测试。
 
 候选模型共用评测工具为 `tools/benchmark_local_embedding.py`，仅接受已存在的本机模型目录和本地数据路径，不下载权重、不调用云端服务：
 - SigLIP 2 Base：`--model siglip2 --input-mode frame_aggregate`，目录需包含 Transformers 模型与 Processor 文件。
@@ -221,10 +221,10 @@ python tools/benchmark_cn_clip_cpu.py `
 
 ```powershell
 python tools/benchmark_local_embedding.py --model siglip2 --input-mode frame_aggregate --model-path "D:\models\siglip2-base-patch16-224" --dataset "D:\asset-eval\dataset.json" --output "D:\asset-eval\siglip2-report.json" --batch-size 1 --repeats 3 --threads 8
-python tools/benchmark_local_embedding.py --model qwen3-vl --input-mode native_video --model-path "D:\models\Qwen3-VL-Embedding-2B" --qwen-code-root "D:\src\Qwen3-VL-Embedding" --dataset "D:\asset-eval\video-dataset.json" --output "D:\asset-eval\qwen3-vl-native-report.json" --fps 1 --max-frames 16 --max-length 8192 --repeats 3 --threads 8
+python tools/benchmark_local_embedding.py --model qwen3-vl --input-mode native_video --model-path "D:\models\Qwen3-VL-Embedding-2B" --qwen-code-root "D:\src\Qwen3-VL-Embedding" --dataset "D:\asset-eval\video-dataset.json" --output "D:\asset-eval\qwen3-vl-native-report.json" --fps 1 --max-frames 16 --max-length 8192 --dtype bfloat16 --repeats 3 --threads 8
 ```
 
-候选工具本身不包含 `torch`、`transformers` 或 Qwen 的安装器；需在本机单独准备相应运行环境。CI 只对 Fake Adapter 与数据契约运行测试，不安装或下载真实模型。SigLIP 2 的视频片段仅能以 `frame_aggregate` 报告；Qwen 原生视频路径才可以报告 `native_video`。
+候选工具本身不包含 `torch`、`transformers` 或 Qwen 的安装器；需在本机单独准备相应运行环境。Qwen 的 `--dtype bfloat16` 可降低 2B 模型的内存占用，但实际 CPU kernel 支持与速度必须在目标机器验证；不兼容时改用 `float32`。CI 只对 Fake Adapter 与数据契约运行测试，不安装或下载真实模型。SigLIP 2 的视频片段仅能以 `frame_aggregate` 报告；Qwen 原生视频路径才可以报告 `native_video`。
 
 **RN50 本机实测基线（维护者提供，2026-12-03）：** 使用个人真实项目的 8 段视频、5 条中文旁白和人工分级真值，报告 MRR=0.435、HitRate@1=0.2、HitRate@5=0.8、nDCG@5=0.436、hard-negative top1 rate=0.8；图像编码约 92ms/帧、文本约 40 条/秒、峰值 RSS 约 950MB。mean 聚合在该数据集上的 MRR=0.435，高于 max 聚合的 0.282。此为单项目小样本基线，不足以宣告 RN50 为最终主力，也不足以单独完成 T1。真实数据集、帧和报告保留在维护者本机，未提交仓库。
 

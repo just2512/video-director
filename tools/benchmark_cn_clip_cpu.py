@@ -125,6 +125,44 @@ def _reciprocal_rank(ranked_ids: Sequence[str], relevant_ids: set[str]) -> float
     return 0.0
 
 
+def _validated_relevance_grades(
+    query: dict[str, Any],
+    known_ids: set[str],
+    relevant_ids: set[str],
+) -> dict[str, int]:
+    """Return 0..3 graded relevance, defaulting legacy binary labels to grade 1."""
+    raw = query.get("relevance_grades")
+    if raw is None:
+        return {asset_id: int(asset_id in relevant_ids) for asset_id in known_ids}
+    if not isinstance(raw, dict):
+        raise ValueError("relevance_grades must be an object mapping asset_id to integer grade")
+    grades: dict[str, int] = {asset_id: 0 for asset_id in known_ids}
+    for asset_id, grade in raw.items():
+        if not isinstance(asset_id, str) or asset_id not in known_ids:
+            raise ValueError(f"relevance_grades references unknown asset: {asset_id!r}")
+        if isinstance(grade, bool) or not isinstance(grade, int) or not 0 <= grade <= 3:
+            raise ValueError("relevance_grades values must be integer grades from 0 to 3")
+        grades[asset_id] = grade
+    positive_grade_ids = {asset_id for asset_id, grade in grades.items() if grade > 0}
+    if positive_grade_ids != relevant_ids:
+        raise ValueError(
+            "positive relevance_grades must exactly match relevant_asset_ids"
+        )
+    return grades
+
+
+def _ndcg_at_k(ranked_ids: Sequence[str], grades: dict[str, int], k: int) -> float:
+    def gain(grade: int, position: int) -> float:
+        return ((2 ** grade) - 1) / math.log2(position + 1)
+
+    dcg = sum(gain(grades.get(asset_id, 0), position)
+              for position, asset_id in enumerate(ranked_ids[:k], start=1))
+    ideal_grades = sorted(grades.values(), reverse=True)[:k]
+    idcg = sum(gain(grade, position)
+               for position, grade in enumerate(ideal_grades, start=1))
+    return dcg / idcg if idcg > 0 else 0.0
+
+
 def evaluate_retrieval(
     asset_ids: Sequence[str],
     image_vectors: Sequence[Sequence[float]],
@@ -163,6 +201,7 @@ def evaluate_retrieval(
     ks = sorted({max(1, min(int(k), len(asset_ids))) for k in top_ks})
     per_query: list[dict[str, Any]] = []
     recall_hits = {k: 0 for k in ks}
+    ndcg_scores = {k: [] for k in ks}
     reciprocal_ranks: list[float] = []
     hard_negative_top1 = 0
     empty_relevance = 0
@@ -195,6 +234,7 @@ def evaluate_retrieval(
                 f"query {query.get('query_id', '<unknown>')} references unknown assets: "
                 + ", ".join(sorted(unknown))
             )
+        relevance_grades = _validated_relevance_grades(query, known_ids, relevant)
         ranked = sorted(
             (
                 (asset_id, sum(a * b for a, b in zip(text_vector, image_vector)))
@@ -214,6 +254,7 @@ def evaluate_retrieval(
         for k in ks:
             if any(asset_id in relevant for asset_id in ranked_ids[:k]):
                 recall_hits[k] += 1
+            ndcg_scores[k].append(_ndcg_at_k(ranked_ids, relevance_grades, k))
         top1_is_hard_negative = bool(ranked_ids and ranked_ids[0] in hard_negatives)
         hard_negative_top1 += int(top1_is_hard_negative)
         margin = ranked[0][1] - ranked[1][1] if len(ranked) > 1 else None
@@ -242,6 +283,16 @@ def evaluate_retrieval(
             "hard_negative_top1": top1_is_hard_negative,
             "accepted_by_threshold": accepted,
             "top10_asset_ids": ranked_ids[:10],
+            "ndcg_at_k": {str(k): ndcg_scores[k][-1] for k in ks},
+            "ranking": [
+                {
+                    "asset_id": asset_id,
+                    "score": score,
+                    "relevance_grade": relevance_grades[asset_id],
+                    "hard_negative": asset_id in hard_negatives,
+                }
+                for asset_id, score in ranked
+            ],
         }
         per_query.append(detail)
 
@@ -251,6 +302,9 @@ def evaluate_retrieval(
         "asset_count": len(asset_ids),
         "embedding_dimension": dimension,
         "recall_at_k": {str(k): recall_hits[k] / total for k in ks},
+        "query_hit_rate_at_k": {str(k): recall_hits[k] / total for k in ks},
+        "recall_at_k_semantics": "query_fraction_with_at_least_one_relevant_asset_in_top_k",
+        "ndcg_at_k": {str(k): sum(ndcg_scores[k]) / total for k in ks},
         "mrr": sum(reciprocal_ranks) / total,
         "hard_negative_top1_count": hard_negative_top1,
         "hard_negative_top1_rate": hard_negative_top1 / total,
@@ -288,17 +342,23 @@ def evaluate_retrieval(
     if baseline_queries:
         baseline_rr: list[float] = []
         baseline_hits = {k: 0 for k in ks}
+        baseline_ndcg = {k: [] for k in ks}
         for query in baseline_queries:
             ranked_ids = [str(value) for value in query["keyword_baseline_ranked_asset_ids"]]
             relevant = set(query.get("relevant_asset_ids") or [])
+            grades = _validated_relevance_grades(query, known_ids, relevant)
             baseline_rr.append(_reciprocal_rank(ranked_ids, relevant))
             for k in ks:
                 if any(value in relevant for value in ranked_ids[:k]):
                     baseline_hits[k] += 1
+                baseline_ndcg[k].append(_ndcg_at_k(ranked_ids, grades, k))
         baseline_total = len(baseline_queries)
         summary["keyword_baseline"] = {
             "query_count": baseline_total,
             "recall_at_k": {str(k): baseline_hits[k] / baseline_total for k in ks},
+            "query_hit_rate_at_k": {str(k): baseline_hits[k] / baseline_total for k in ks},
+            "recall_at_k_semantics": "query_fraction_with_at_least_one_relevant_asset_in_top_k",
+            "ndcg_at_k": {str(k): sum(baseline_ndcg[k]) / baseline_total for k in ks},
             "mrr": sum(baseline_rr) / baseline_total,
         }
 

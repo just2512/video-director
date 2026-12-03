@@ -41,6 +41,7 @@ def test_retrieval_reports_rank_margin_hard_negatives_and_keyword_baseline():
     query = result["per_query"][0]
     assert summary["recall_at_k"] == {"1": 1.0, "2": 1.0, "3": 1.0}
     assert summary["mrr"] == 1.0
+    assert summary["query_hit_rate_at_k"] == summary["recall_at_k"]
     assert summary["hard_negative_top1_count"] == 0
     assert query["top1_asset_id"] == "a"
     assert query["best_relevant_rank"] == 1
@@ -63,6 +64,69 @@ def test_empty_positive_labels_are_reported_and_hard_negative_hit_is_counted():
     assert result["summary"]["queries_without_positive_labels"] == 1
     assert result["summary"]["mrr"] == 0.0
     assert result["summary"]["hard_negative_top1_count"] == 1
+
+
+def test_retrieval_reports_graded_ndcg_and_full_candidate_score_matrix():
+    result = evaluate_retrieval(
+        asset_ids=["a", "b", "c"],
+        image_vectors=[[1.0, 0.0], [0.9, 0.435889894], [0.0, 1.0]],
+        queries=[{
+            "query_id": "graded",
+            "relevant_asset_ids": ["a", "b"],
+            "hard_negative_asset_ids": ["c"],
+            "relevance_grades": {"a": 1, "b": 3, "c": 0},
+            "keyword_baseline_ranked_asset_ids": ["b", "a", "c"],
+        }],
+        text_vectors=[[1.0, 0.0]],
+        top_ks=(1, 2, 3),
+    )
+    detail = result["per_query"][0]
+    assert [item["asset_id"] for item in detail["ranking"]] == ["a", "b", "c"]
+    assert [item["relevance_grade"] for item in detail["ranking"]] == [1, 3, 0]
+    assert detail["ranking"][0]["hard_negative"] is False
+    assert result["summary"]["ndcg_at_k"]["3"] < 1.0
+    assert result["summary"]["keyword_baseline"]["ndcg_at_k"]["3"] == pytest.approx(1.0)
+    assert detail["ndcg_at_k"]["3"] == pytest.approx(
+        result["summary"]["ndcg_at_k"]["3"]
+    )
+
+
+def test_retrieval_defaults_legacy_binary_labels_to_grade_one():
+    result = evaluate_retrieval(
+        asset_ids=["a", "b"],
+        image_vectors=[[1.0, 0.0], [0.0, 1.0]],
+        queries=[{"query_id": "binary", "relevant_asset_ids": ["a"]}],
+        text_vectors=[[1.0, 0.0]],
+        top_ks=(1, 2),
+    )
+    assert result["summary"]["ndcg_at_k"] == {"1": 1.0, "2": 1.0}
+    assert result["per_query"][0]["ranking"][0]["relevance_grade"] == 1
+
+
+def test_retrieval_rejects_invalid_graded_relevance_truth():
+    base = {
+        "asset_ids": ["a", "b"],
+        "image_vectors": [[1.0, 0.0], [0.0, 1.0]],
+        "text_vectors": [[1.0, 0.0]],
+    }
+    with pytest.raises(ValueError, match="integer grades from 0 to 3"):
+        evaluate_retrieval(
+            **base,
+            queries=[{
+                "query_id": "bad-grade",
+                "relevant_asset_ids": ["a"],
+                "relevance_grades": {"a": True, "b": 0},
+            }],
+        )
+    with pytest.raises(ValueError, match="exactly match"):
+        evaluate_retrieval(
+            **base,
+            queries=[{
+                "query_id": "mismatched-truth",
+                "relevant_asset_ids": ["a"],
+                "relevance_grades": {"a": 0, "b": 1},
+            }],
+        )
 
 
 def test_retrieval_rejects_vector_dimension_mismatch_and_unknown_labels():

@@ -189,6 +189,8 @@ def test_run_benchmark_frame_aggregate_uses_common_retrieval_report_and_hides_qu
     assert report["dataset"]["assets"][0]["timestamps_ms"] == [1000, 2000]
     assert report["retrieval"]["summary"]["mrr"] == pytest.approx(1.0)
     assert report["retrieval"]["summary"]["recall_at_k"]["1"] == 1.0
+    assert report["retrieval"]["summary"]["ndcg_at_k"]["1"] == 1.0
+    assert report["aggregation_policy"] == "mean_then_l2_normalize"
     serialized = (tmp_path / "report.json").read_text(encoding="utf-8")
     assert "find asset A" not in serialized
     assert report["model"]["weights_downloaded_by_tool"] is False
@@ -219,3 +221,52 @@ def test_frame_aggregate_report_never_claims_native_video(tmp_path):
     assert report["embedding_kind"] == "frame_aggregate"
     assert all(item["kind"] == "frame_aggregate" for item in report["dataset"]["assets"])
     assert "fps" not in report["dataset"]["assets"][0]
+
+
+def test_qwen_adapter_batches_text_image_and_native_video_inputs():
+    from contextlib import nullcontext
+
+    class FakeEmbedder:
+        def __init__(self):
+            self.calls = []
+
+        def process(self, inputs):
+            self.calls.append(inputs)
+            return [[1.0, 0.0] for _ in inputs]
+
+    adapter = object.__new__(Qwen3VLAdapter)
+    adapter.batch_size = 2
+    adapter.instruction = "instruction"
+    adapter.torch = type("FakeTorch", (), {
+        "inference_mode": staticmethod(nullcontext),
+    })()
+    adapter.embedder = FakeEmbedder()
+    adapter._check_text_limit = lambda _text: None
+
+    assert len(adapter.encode_texts(["one", "two", "three"])) == 3
+    assert [len(batch) for batch in adapter.embedder.calls] == [2, 1]
+    adapter.embedder.calls.clear()
+
+    assert len(adapter.encode_images([
+        Path("one.jpg"), Path("two.jpg"), Path("three.jpg")
+    ])) == 3
+    assert [len(batch) for batch in adapter.embedder.calls] == [2, 1]
+    adapter.embedder.calls.clear()
+
+    assert len(adapter.encode_videos([
+        Path("one.mp4"), Path("two.mp4"), Path("three.mp4")
+    ], fps=1.0, max_frames=8)) == 3
+    assert [len(batch) for batch in adapter.embedder.calls] == [2, 1]
+    assert all(item["video"].endswith(".mp4") for batch in adapter.embedder.calls for item in batch)
+
+
+def test_rows_to_vectors_accepts_transformers_pooler_output_and_tuple():
+    from types import SimpleNamespace
+    from tools.benchmark_local_embedding import _rows_to_vectors
+
+    assert _rows_to_vectors(SimpleNamespace(pooler_output=[[3.0, 4.0]])) == [
+        pytest.approx([0.6, 0.8])
+    ]
+    assert _rows_to_vectors(([[0.0, 2.0]],)) == [
+        pytest.approx([0.0, 1.0])
+    ]
