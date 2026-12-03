@@ -100,6 +100,9 @@ def evaluate_retrieval(
     queries: Sequence[dict[str, Any]],
     text_vectors: Sequence[Sequence[float]],
     top_ks: Sequence[int] = (1, 5, 10),
+    *,
+    min_top1_score: float | None = None,
+    min_margin: float | None = None,
 ) -> dict[str, Any]:
     """Evaluate text-to-image retrieval with positive and hard-negative labels."""
     if len(asset_ids) != len(image_vectors) or not asset_ids:
@@ -124,6 +127,8 @@ def evaluate_retrieval(
     reciprocal_ranks: list[float] = []
     hard_negative_top1 = 0
     empty_relevance = 0
+    rejection_enabled = min_top1_score is not None or min_margin is not None
+    rejection_counts = {"accepted": 0, "correct_accept": 0, "false_accept": 0, "false_reject": 0, "correct_reject": 0}
 
     for query, raw_text_vector in zip(queries, text_vectors):
         text_vector = normalize_vector(raw_text_vector)
@@ -157,6 +162,20 @@ def evaluate_retrieval(
         top1_is_hard_negative = bool(ranked_ids and ranked_ids[0] in hard_negatives)
         hard_negative_top1 += int(top1_is_hard_negative)
         margin = ranked[0][1] - ranked[1][1] if len(ranked) > 1 else None
+        accepted: bool | None = None
+        if rejection_enabled:
+            accepted = (
+                (min_top1_score is None or ranked[0][1] >= min_top1_score)
+                and (min_margin is None or (margin is not None and margin >= min_margin))
+            )
+            expected_match = bool(relevant)
+            correct_top1 = bool(ranked_ids and ranked_ids[0] in relevant)
+            if accepted:
+                rejection_counts["accepted"] += 1
+                rejection_counts["correct_accept" if correct_top1 else "false_accept"] += 1
+            else:
+                rejection_counts["false_reject" if expected_match else "correct_reject"] += 1
+
         detail = {
             "query_id": str(query.get("query_id", "")),
             "top1_asset_id": ranked_ids[0] if ranked_ids else None,
@@ -166,6 +185,7 @@ def evaluate_retrieval(
             "top1_top2_margin": margin,
             "best_relevant_rank": best_rank,
             "hard_negative_top1": top1_is_hard_negative,
+            "accepted_by_threshold": accepted,
             "top10_asset_ids": ranked_ids[:10],
         }
         per_query.append(detail)
@@ -180,6 +200,15 @@ def evaluate_retrieval(
         "hard_negative_top1_count": hard_negative_top1,
         "hard_negative_top1_rate": hard_negative_top1 / total,
         "queries_without_positive_labels": empty_relevance,
+        "rejection_metrics": (
+            {
+                "status": "EVALUATED_EXPLORATORY_THRESHOLD",
+                "min_top1_score": min_top1_score,
+                "min_margin": min_margin,
+                **rejection_counts,
+            }
+            if rejection_enabled else {"status": "NOT_EVALUATED"}
+        ),
     }
 
     baseline_queries = [
@@ -488,7 +517,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     asset_ids = [str(item["asset_id"]) for item in assets]
     retrieval = evaluate_retrieval(
-        asset_ids, segment_vectors, queries, text_vectors, top_ks=(1, 5, 10)
+        asset_ids, segment_vectors, queries, text_vectors, top_ks=(1, 5, 10),
+        min_top1_score=args.min_top1_score, min_margin=args.min_margin,
     )
     report = {
         "schema_version": 1,
@@ -563,6 +593,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--threads", type=int, default=max(1, min(os.cpu_count() or 1, 8)))
+    parser.add_argument("--min-top1-score", type=float, default=None)
+    parser.add_argument("--min-margin", type=float, default=None)
     return parser
 
 
