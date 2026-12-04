@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline local-embedding benchmark for SigLIP 2 and Qwen3-VL-Embedding.
+"""Offline local-embedding benchmark for EmbeddingGemma 2, SigLIP 2 and Qwen3-VL-Embedding.
 
 All model files, images and videos must already exist locally. No model or
 runtime dependency is downloaded by this tool. CI uses fake adapters only.
@@ -27,17 +27,32 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
-from tools.benchmark_cn_clip_cpu import (
-    aggregate_frame_vectors,
-    block_network,
-    evaluate_retrieval,
-    normalize_vector,
-    process_memory_mb,
-    validate_query_asset_labels,
-    validate_query_type,
-)
+if __package__:
+    from .benchmark_cn_clip_cpu import (
+        aggregate_frame_vectors,
+        block_network,
+        evaluate_retrieval,
+        normalize_vector,
+        process_memory_mb,
+        validate_query_asset_labels,
+        validate_query_type,
+    )
+else:
+    from benchmark_cn_clip_cpu import (
+        aggregate_frame_vectors,
+        block_network,
+        evaluate_retrieval,
+        normalize_vector,
+        process_memory_mb,
+        validate_query_asset_labels,
+        validate_query_type,
+    )
+
+EMBEDDINGGEMMA2_MAX_TEXT_TOKENS = 8192
+
 
 MODEL_SOURCES = {
+    "embeddinggemma2": "google/embeddinggemma-2",
     "siglip2": "google/siglip2-base-patch16-224",
     "qwen3-vl": "Qwen/Qwen3-VL-Embedding-2B",
 }
@@ -277,6 +292,150 @@ class Siglip2Adapter:
         return vectors
 
 
+class EmbeddingGemma2Adapter:
+    """Sentence-Transformers adapter for EmbeddingGemma 2 text+vision on CPU.
+
+    The audio encoder is explicitly disabled. Image inputs are encoded in the
+    shared text/vision space. Video files are not reported as native_video:
+    this adapter uses the project's timestamped frame_aggregate input contract.
+    """
+
+    def __init__(self, model_path: Path, batch_size: int, threads: int):
+        import torch
+        from sentence_transformers import SentenceTransformer
+
+        torch.set_num_threads(threads)
+        with block_network():
+            self.model = SentenceTransformer(
+                str(model_path),
+                device="cpu",
+                model_kwargs={
+                    "torch_dtype": torch.float32,
+                    "local_files_only": True,
+                },
+                config_kwargs={"audio_config": None},
+            )
+
+        self.torch = torch
+        self.batch_size = batch_size
+        self.query_prompt_name = "SearchQuery"
+        prompts = getattr(self.model, "prompts", None)
+        if not isinstance(prompts, dict) or not isinstance(
+            prompts.get(self.query_prompt_name), str
+        ):
+            raise RuntimeError(
+                "EmbeddingGemma 2 checkpoint must expose its SearchQuery prompt"
+            )
+        self.query_prompt = prompts[self.query_prompt_name]
+
+        try:
+            first_module = self.model[0]
+        except (TypeError, IndexError, KeyError) as exc:
+            raise RuntimeError(
+                "EmbeddingGemma 2 SentenceTransformer has no first tokenizer module"
+            ) from exc
+        self.tokenizer = getattr(first_module, "tokenizer", None)
+        if self.tokenizer is None:
+            raise RuntimeError("EmbeddingGemma 2 tokenizer is unavailable")
+
+        declared_max_tokens = getattr(self.model, "max_seq_length", None)
+        if isinstance(declared_max_tokens, bool) or not isinstance(
+            declared_max_tokens, (int, float)
+        ) or not math.isfinite(declared_max_tokens) or declared_max_tokens < 8:
+            raise RuntimeError(
+                "EmbeddingGemma 2 SentenceTransformer max_seq_length is unavailable or invalid"
+            )
+        # SentenceTransformers 6.3 currently reports 1e30 for this checkpoint,
+        # although the supported shared text context is 8192 tokens. Cap both
+        # the adapter preflight and SentenceTransformer's actual tokenizer path.
+        self.max_text_tokens = min(
+            int(declared_max_tokens), EMBEDDINGGEMMA2_MAX_TEXT_TOKENS
+        )
+        self.model.max_seq_length = self.max_text_tokens
+        self.tokenizer.model_max_length = self.max_text_tokens
+        get_dimension = getattr(self.model, "get_embedding_dimension", None)
+        if not callable(get_dimension):
+            get_dimension = getattr(self.model, "get_sentence_embedding_dimension", None)
+        if not callable(get_dimension):
+            raise RuntimeError("EmbeddingGemma 2 embedding dimension API is unavailable")
+        dimension = get_dimension()
+        if dimension != 768:
+            raise RuntimeError(
+                f"EmbeddingGemma 2 native output dimension must be 768, got {dimension!r}"
+            )
+
+        self.model_info = {
+            "model_id": MODEL_SOURCES["embeddinggemma2"],
+            "architecture": "EmbeddingGemma 2 text+vision (audio encoder disabled)",
+            "runtime": "sentence-transformers",
+            "dtype": "float32",
+            "max_text_tokens": self.max_text_tokens,
+            "embedding_dimension": dimension,
+            "query_prompt_name": self.query_prompt_name,
+            "image_prompt": None,
+            "active_encoders": {"text": True, "vision": True, "audio": False},
+            "input_modes": ["frame_aggregate"],
+            "video_semantics": (
+                "This adapter scores timestamped image frames and mean-aggregates "
+                "them; it does not claim native_video temporal encoding."
+            ),
+        }
+
+    def _validate_query_lengths(self, texts: Sequence[str]) -> None:
+        prompted = [self.query_prompt + text for text in texts]
+        encoded = self.tokenizer(
+            prompted,
+            add_special_tokens=True,
+            padding=False,
+            truncation=False,
+        )
+        input_ids = encoded.get("input_ids")
+        if not isinstance(input_ids, list) or len(input_ids) != len(texts):
+            raise RuntimeError(
+                "EmbeddingGemma 2 tokenizer returned an unexpected batch shape"
+            )
+        if input_ids and isinstance(input_ids[0], int):
+            lengths = [len(input_ids)]
+        else:
+            lengths = [len(row) for row in input_ids]
+        too_long = [
+            length for length in lengths if length > self.max_text_tokens
+        ]
+        if too_long:
+            raise ValueError(
+                f"EmbeddingGemma 2 SearchQuery exceeds "
+                f"max_seq_length={self.max_text_tokens}; rejected without truncation"
+            )
+
+    def encode_texts(self, texts: Sequence[str]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for batch in _batched(texts, self.batch_size):
+            self._validate_query_lengths(batch)
+            encoded = self.model.encode(
+                list(batch),
+                prompt_name=self.query_prompt_name,
+                batch_size=self.batch_size,
+                convert_to_numpy=True,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+            vectors.extend(_rows_to_vectors(encoded))
+        return vectors
+
+    def encode_images(self, image_paths: Sequence[Path]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for batch in _batched(image_paths, self.batch_size):
+            encoded = self.model.encode(
+                [{"image": str(path)} for path in batch],
+                batch_size=self.batch_size,
+                convert_to_numpy=True,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+            vectors.extend(_rows_to_vectors(encoded))
+        return vectors
+
+
 class Qwen3VLAdapter:
     """Adapter for the official local Qwen3-VL-Embedding implementation."""
 
@@ -466,6 +625,8 @@ def create_adapter(args: argparse.Namespace):
         raise NotADirectoryError(f"model-path must be an existing local directory: {model_path}")
     if args.model == "siglip2":
         return Siglip2Adapter(model_path, args.batch_size, args.threads)
+    if args.model == "embeddinggemma2":
+        return EmbeddingGemma2Adapter(model_path, args.batch_size, args.threads)
     if not args.qwen_code_root:
         raise ValueError("--qwen-code-root is required for qwen3-vl")
     return Qwen3VLAdapter(
