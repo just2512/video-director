@@ -777,7 +777,7 @@
       }
     };
   }
-  function waitForPresentedVideoFrame(el,clip,desired,previousPresentedFrames,previousPresentedMediaTime,frameNumber,timelineTime){
+  function waitForPresentedVideoFrame(el,entry,clip,desired,previousPresentedFrames,previousPresentedMediaTime,frameNumber,timelineTime){
     var resolvePromise,rejectPromise,done=false,timer=0,callbackId=null;
     var sourceFps=finite(clip.source_fps,finite(state.fps,30));
     var timeTolerance=0.5/Math.max(1,sourceFps)+0.002;
@@ -857,6 +857,22 @@
       var frameAdvanced=Number.isFinite(presentedFrames)&&presentedFrames>previousPresentedFrames;
       var timeMatches=Number.isFinite(mediaTime)&&Math.abs(mediaTime-desired)<=timeTolerance;
       if(frameAdvanced&&timeMatches){
+        // requestVideoFrameCallback is the point at which Chromium has just
+        // presented this exact source frame. Copy it synchronously in the same
+        // callback stack; resolving the promise first leaves a microtask gap in
+        // which Chromium may drop HAVE_CURRENT_DATA near the end of a clip.
+        try{
+          if(!entry||!entry.active||el.style.display==='none'){
+            throw new Error('Clip '+clip.id+' was no longer active when its confirmed frame was captured');
+          }
+          syncRenderCaptureCanvas(entry,frameNumber);
+          if(entry.renderCaptureFrameNumber!==frameNumber){
+            throw new Error('Clip '+clip.id+' was no longer active when its confirmed frame was captured');
+          }
+        }catch(error){
+          finish(new Error('Clip '+clip.id+' failed to freeze its confirmed frame inside the RVFC callback: '+String(error&&error.message||error)));
+          return;
+        }
         finish(null,{mediaTime:mediaTime,presentedFrames:presentedFrames});
         return;
       }
@@ -944,7 +960,7 @@
         cancelInitialVideoFrameWait(entry);
         // Register before changing currentTime; after seeked, the requested frame
         // may already have reached the compositor and a late callback can hang.
-        frameWait=waitForPresentedVideoFrame(el,clip,desired,entry.lastPresentedFrames,entry.lastPresentedMediaTime,frameNumber,t);
+        frameWait=waitForPresentedVideoFrame(el,entry,clip,desired,entry.lastPresentedFrames,entry.lastPresentedMediaTime,frameNumber,t);
       }
       if(tag==='video'&&!needsSeek&&!Number.isFinite(entry.lastPresentedMediaTime)){
         var initialPresented=await awaitInitialVideoFrame(entry,desired);
