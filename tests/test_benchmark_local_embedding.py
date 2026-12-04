@@ -214,6 +214,46 @@ def test_embeddinggemma2_rejects_search_query_over_limit_before_encode(
         adapter.encode_texts(["a long Chinese query"])
 
 
+def test_embeddinggemma2_caps_unbounded_sentence_transformer_length_at_8192(monkeypatch, tmp_path):
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    class FakeTokenizer:
+        model_max_length = 10**30
+
+    class FakeModel:
+        prompts = {"SearchQuery": "prefix "}
+        max_seq_length = 10**30
+
+        def __init__(self):
+            self.tokenizer = FakeTokenizer()
+
+        def __getitem__(self, index):
+            return SimpleNamespace(tokenizer=self.tokenizer)
+
+        def get_embedding_dimension(self):
+            return 768
+
+    fake_model = FakeModel()
+    fake_sentence_transformers = types.ModuleType("sentence_transformers")
+    fake_sentence_transformers.SentenceTransformer = lambda *_a, **_kw: fake_model
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float32 = object()
+    fake_torch.set_num_threads = lambda _count: None
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_sentence_transformers)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    adapter = EmbeddingGemma2Adapter(model_dir, batch_size=1, threads=1)
+
+    assert adapter.max_text_tokens == 8192
+    assert fake_model.max_seq_length == 8192
+    assert fake_model.tokenizer.model_max_length == 8192
+    assert adapter.model_info["max_text_tokens"] == 8192
+
+
 def test_embeddinggemma2_frame_aggregate_uses_common_retrieval_report(tmp_path):
     dataset_path = _dataset(tmp_path)
     args = _args(tmp_path, dataset_path, model="embeddinggemma2", mode="frame_aggregate")

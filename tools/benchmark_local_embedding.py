@@ -48,6 +48,9 @@ else:
         validate_query_type,
     )
 
+EMBEDDINGGEMMA2_MAX_TEXT_TOKENS = 8192
+
+
 MODEL_SOURCES = {
     "embeddinggemma2": "google/embeddinggemma-2",
     "siglip2": "google/siglip2-base-patch16-224",
@@ -335,17 +338,27 @@ class EmbeddingGemma2Adapter:
         if self.tokenizer is None:
             raise RuntimeError("EmbeddingGemma 2 tokenizer is unavailable")
 
-        max_text_tokens = getattr(self.model, "max_seq_length", None)
-        if isinstance(max_text_tokens, bool) or not isinstance(max_text_tokens, int):
+        declared_max_tokens = getattr(self.model, "max_seq_length", None)
+        if isinstance(declared_max_tokens, bool) or not isinstance(
+            declared_max_tokens, (int, float)
+        ) or not math.isfinite(declared_max_tokens) or declared_max_tokens < 8:
             raise RuntimeError(
-                "EmbeddingGemma 2 SentenceTransformer max_seq_length is unavailable"
+                "EmbeddingGemma 2 SentenceTransformer max_seq_length is unavailable or invalid"
             )
-        if max_text_tokens < 8:
-            raise RuntimeError(
-                f"EmbeddingGemma 2 max_seq_length is invalid: {max_text_tokens}"
-            )
-        self.max_text_tokens = max_text_tokens
-        dimension = self.model.get_sentence_embedding_dimension()
+        # SentenceTransformers 6.3 currently reports 1e30 for this checkpoint,
+        # although the supported shared text context is 8192 tokens. Cap both
+        # the adapter preflight and SentenceTransformer's actual tokenizer path.
+        self.max_text_tokens = min(
+            int(declared_max_tokens), EMBEDDINGGEMMA2_MAX_TEXT_TOKENS
+        )
+        self.model.max_seq_length = self.max_text_tokens
+        self.tokenizer.model_max_length = self.max_text_tokens
+        get_dimension = getattr(self.model, "get_embedding_dimension", None)
+        if not callable(get_dimension):
+            get_dimension = getattr(self.model, "get_sentence_embedding_dimension", None)
+        if not callable(get_dimension):
+            raise RuntimeError("EmbeddingGemma 2 embedding dimension API is unavailable")
+        dimension = get_dimension()
         if dimension != 768:
             raise RuntimeError(
                 f"EmbeddingGemma 2 native output dimension must be 768, got {dimension!r}"
