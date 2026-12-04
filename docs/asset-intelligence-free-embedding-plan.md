@@ -226,7 +226,7 @@ python tools/benchmark_local_embedding.py --model qwen3-vl --input-mode native_v
 
 Qwen 的同一检索 instruction 必须同时用于文本、图片和视频向量编码，并随模型配置写入报告；禁止只给 query 加 instruction、让素材向量落在不同提示条件下。上游视觉预处理若记录 ERROR 并回退到 NULL 文本，适配器必须拒绝该次评分，禁止把回退向量当作有效图像/视频 embedding。候选工具本身不包含 `torch`、`transformers` 或 Qwen 的安装器；需在本机单独准备相应运行环境。Qwen 的 `--dtype bfloat16` 可降低 2B 模型的内存占用，但实际 CPU kernel 支持与速度必须在目标机器验证；不兼容时改用 `float32`。CI 只对 Fake Adapter 与数据契约运行测试，不安装或下载真实模型。SigLIP 2 的视频片段仅能以 `frame_aggregate` 报告；Qwen 原生视频路径才可以报告 `native_video`。
 
-**RN50 本机实测基线（维护者提供，2026-12-03）：** 本机权威文件 `D:\asset-eval\cn-clip-rn50-report-final.json` 的 summary 锁定为 MRR=0.4352、`hit_rate_at_k`=`{"1":0.2,"5":0.8,"8":1.0}`、hard-negative top1 rate=0.8。该权威文件没有 nDCG 字段；nDCG@5=0.436 是另存于 `cn-clip-rn50-truth-compare.json` 的离线补算结果，只作为补充证据，不得写成 report-final.json 已包含的字段，也不为补齐字段而重跑 embedding。另有本机测量：8 段视频、24 帧、5 条中文旁白；图像编码约 92ms/帧、文本约 40 条/秒、峰值 RSS 约 950MB。mean 聚合 MRR=0.4352，高于 max 聚合 MRR=0.282。人工标注真值由 Jerry 标注；生产 `match_assignments` 不是人工真值，标记 REJECT。该数据仅来自 1 个项目、5 条旁白，RN50 主力资格仍为 UNKNOWN。细粒度质感、动作、空间关系和物体状态样本仍需扩充。新增比较集应由人工真值标注；每个维度需覆盖多个独立片段/旁白，不能以单帧重复采样或程序 `match_assignments` 代替人工正负样本。真实数据集、帧和报告保留在维护者本机，未提交仓库。
+**RN50 本机实测基线（维护者提供，2026-12-03）：** 本机权威文件 `D:\asset-eval\cn-clip-rn50-report-final.json` 的 summary 锁定为 MRR=0.4352、`hit_rate_at_k`=`{"1":0.2,"5":0.8,"8":1.0}`、hard-negative top1 rate=0.8。该权威文件没有 nDCG 字段；nDCG@5=0.436 是另存于 `cn-clip-rn50-truth-compare.json` 的离线补算结果，只作为补充证据，不得写成 report-final.json 已包含的字段，也不为补齐字段而重跑 embedding。另有本机测量：8 段视频、24 帧、5 条中文旁白；图像编码约 92ms/帧、文本约 40 条/秒、峰值 RSS 约 950MB。mean 聚合 MRR=0.4352，高于 max 聚合 MRR=0.282。人工标注真值由 Jerry 标注；生产 `match_assignments` 不是人工真值，标记 REJECT。该数据仅来自 1 个项目、5 条旁白；本轮三模型对照选出 RN50 作为当前 CPU 主力基线候选，但跨项目泛化能力仍为 UNKNOWN。细粒度质感、动作、空间关系和物体状态样本仍需扩充。新增比较集应由人工真值标注；每个维度需覆盖多个独立片段/旁白，不能以单帧重复采样或程序 `match_assignments` 代替人工正负样本。真实数据集、帧和报告保留在维护者本机，未提交仓库。
 
 验收输出：
 
@@ -236,7 +236,26 @@ Qwen 的同一检索 instruction 必须同时用于文本、图片和视频向�
 - RETRIEVAL_EVAL：数据集版本、样本数、正样本与 hard negatives、关键词基线、top-k、MRR、margin、误匹配及拒绝统计。
 - LONG_TEXT_EVAL：token 上限、旁白压缩/切分方案和信息损失检查。
 
-T1 最终状态只允许 PASS / REJECT / MISSING / UNKNOWN。缺少目标 Windows 本机数据，或检索质量/CPU 资源适配未达到可用要求，不得进入 T2。许可证不作为个人使用场景的准入项。
+T1 各项验收状态只允许 PASS / REJECT / MISSING / UNKNOWN。维护者已于 2026-12-04 明确关闭本轮三模型对照；阶段关闭是范围管理决定，不等于 T1 整体 PASS，也不把未评估项升级为 PASS。具体实测结果与未完成项见下节。许可证不作为个人使用场景的准入项。
+
+### T1 维护者实测结论与阶段关闭（2026-12-04）
+
+同一份 Jerry 人工真值、同一目标机器条件（Windows 11、16GB RAM、CPU-only、无独立 GPU）完成 RN50 与 SigLIP 2 Base 对照；Qwen3-VL-Embedding-2B 的纯 CPU 运行因资源与延迟不适配而停止。该表是本机测试结果，不是公开 benchmark 的横向分数。
+
+| 模型 | MRR | HitRate@5 | 图像编码耗时 | 峰值内存 | 本轮结论 |
+|---|---:|---:|---:|---:|---|
+| Chinese-CLIP RN50 | 0.4352 | 0.8 | 约 92 ms/帧 | 约 950 MB | 当前 CPU 主力基线候选 |
+| SigLIP 2 Base | 0.3419 | 0.6 | 约 191 ms/帧 | 约 1.1 GB | 实测完成；中文检索指标低于 RN50，本轮不选 |
+| Qwen3-VL-Embedding-2B | 未完成 | 未完成 | 单查询分钟级 | 超过 4 GB | **REJECT（纯 CPU 环境）**；进程已终止并释放内存，不补造检索分数 |
+
+结论与边界：
+
+- 本轮选出 RN50 作为当前个人 CPU 环境的比较基线，不表示已接入生产 Retriever/Embedding Provider，也不证明跨项目泛化。
+- SigLIP 2 的运行与测量完成，但其本轮中文检索排序弱于 RN50，因此不作为当前主力候选。
+- Qwen3-VL 的纯 CPU 适配记 REJECT；不再在本轮启动重复测试。模型支持原生视频输入的接口能力，不改变其本机 CPU 资源结论。
+- Hugging Face 下载路径受阻，本轮使用 ModelScope 镜像获取所需文件；模型与数据仍保留在仓库外，不进入 Git。
+- 两份已完成报告中的拒绝指标均为 `NOT_EVALUATED`：自动拒绝阈值尚未校准，记 **MISSING**。真实 `query_type` 四类覆盖、长旁白压缩/切分及信息损失检查仍为 **MISSING/UNKNOWN**；当前人工真值仅覆盖 1 个项目、8 段素材、24 帧和 5 条中文查询，跨项目泛化仍为 **UNKNOWN**。
+- 因此：`RN50_CPU_BASELINE=PASS`（仅指本机对照基线测量）；`SIGLIP2_CPU_COMPARISON=PASS`（仅指测量已完成，模型选择结果为不选）；`QWEN3_VL_CPU_ONLY=REJECT`；整体 T1 模型准入与生产接入不改写为 PASS。T1 对照工作按维护者决定关闭；**T2 未启动，仍为 BLOCKED**。
 
 ### T2 — Embedding Provider 与新缓存（仅 T1 通过后）
 
@@ -294,8 +313,8 @@ P0' 先使用素材级 Retriever；后续 P0 只替换 Retriever 实现，不重
 
 - Marengo 3.5：保留为显式可选 Legacy Provider；默认禁用，不能成为基础链路依赖。
 - FrameVision：云端可选增强；无 Key/断网时基础检索与匹配仍须完整工作。
-- 免费 Embedding：当前尚未选型、尚未本机验证、尚未接入；T1 是 T2 的硬前置条件。
+- 免费 Embedding：当前未接入生产链路。T1 三模型对照已由维护者关闭；RN50 仅作为当前个人 CPU 比较基线候选，整体准入、拒绝校准和跨项目泛化仍保留 MISSING/UNKNOWN。T2 未启动，仍为 BLOCKED。
 - `frame_aggregate` 与 `native_video`：必须区分，缓存不得混用。
-- T0/T1/T2/P0/P0'：按本文件顺序和准入条件执行；P0 与 P0' 可在文件所有权确认后并行。
+- T0/T1/T2/P0/P0'：遵守既定顺序和准入条件；T1 本轮三模型对照已关闭，不代表整体准入 PASS；未经维护者重新授权，不启动 T2。P0 与 P0' 可在文件所有权确认后并行。
 - UNMATCHED：旧 CompositionIR gap 渲染与 FilmDocument 迁移行为存在已证实分叉；FilmDocument 表达及端到端行为仍为 BLOCKED，不能以旧链路测试替代新链路验收。
 - 本文件提交不代表任何代码任务已完成，也不代表本地工作区状态已核实。
