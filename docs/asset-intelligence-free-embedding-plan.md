@@ -187,7 +187,7 @@ T0 只读，不改生产代码、不删测试。审计结论必须区分 PASS / 
 
 - OFA-Sys Chinese-CLIP RN50：77M 参数、224 输入，作为低资源中文图文双编码器基线。固定 revision 为 b6105b749b09abbca05625f362e2c91920e9e816，权重文件 clip_cn_rn50.pt，预期 SHA-256 为 b196ee3ee528b70be1158ab1aafb1d2f1c801ad2d9ffb3bae31b0d305f82fc88。
 - SigLIP 2 Base（`google/siglip2-base-patch16-224`）：轻量级多语言图文双编码器对照组。只使用图像编码器逐帧编码并按 mean 聚合，类型为 `frame_aggregate`；不具备本规约所称的 `native_video` 接口。中文检索质量、token 上限、CPU 内存和延迟均以本机实测为准。
-- Qwen3-VL-Embedding-2B（`Qwen/Qwen3-VL-Embedding-2B`）：第一优先能力候选，支持文本/图像/视频输入。通过官方本地视频文件输入接口直接编码时标记 `native_video`；逐图编码后 mean 聚合时另标记 `frame_aggregate`。16GB CPU-only 环境的可运行性、速度和峰值内存目前仍为 UNKNOWN。
+- Qwen3-VL-Embedding-2B（`Qwen/Qwen3-VL-Embedding-2B`）：T1 初始优先对照候选，支持文本/图像/视频输入。通过官方本地视频文件输入接口直接编码时标记 `native_video`；逐图编码后 mean 聚合时另标记 `frame_aggregate`。维护者于 2026-12-04 在 16GB RAM / CPU-only 环境实测，进程内存超过 4GB、单查询达到分钟级，纯 CPU 适配结论为 **REJECT**；此前的 UNKNOWN 状态由本节后文的三模型实测结论更新，不代表 GPU 环境也已评估。
 - 可继续增加其他能够在本机离线运行的模型。参数量、模型卡宣称或公开 benchmark 均不能替代本项目真实数据测试。
 
 T1 必须完成：
