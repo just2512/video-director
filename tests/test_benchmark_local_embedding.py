@@ -8,6 +8,7 @@ import pytest
 
 from tools.benchmark_local_embedding import (
     MODEL_SOURCES,
+    EmbeddingGemma2Adapter,
     Qwen3VLAdapter,
     load_dataset,
     run_benchmark,
@@ -90,6 +91,154 @@ def _args(tmp_path: Path, dataset_path: Path, *, model="siglip2", mode="frame_ag
         max_length=8192,
         instruction="检索与镜头描述相关的视频素材",
     )
+
+
+
+def test_embeddinggemma2_is_frame_aggregate_only():
+    assert MODEL_SOURCES["embeddinggemma2"] == "google/embeddinggemma-2"
+    validate_mode("embeddinggemma2", "frame_aggregate")
+    with pytest.raises(ValueError, match="native_video is supported only"):
+        validate_mode("embeddinggemma2", "native_video")
+
+
+def test_embeddinggemma2_adapter_loads_cpu_text_vision_without_audio_and_uses_prompts(
+    tmp_path, monkeypatch
+):
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    calls = {"constructor": None, "encode": []}
+
+    class FakeTokenizer:
+        def __call__(self, texts, **kwargs):
+            assert kwargs["truncation"] is False
+            return {"input_ids": [[1, 2, 3] for _ in texts]}
+
+    class FakeModel:
+        prompts = {"SearchQuery": "task: search result | query: "}
+        max_seq_length = 8192
+
+        def __getitem__(self, index):
+            assert index == 0
+            return SimpleNamespace(tokenizer=FakeTokenizer())
+
+        def get_sentence_embedding_dimension(self):
+            return 768
+
+        def encode(self, values, **kwargs):
+            calls["encode"].append((values, kwargs))
+            return [[3.0, 4.0] for _ in values]
+
+    model = FakeModel()
+    fake_sentence_transformers = types.ModuleType("sentence_transformers")
+
+    def build_model(path, **kwargs):
+        calls["constructor"] = (path, kwargs)
+        return model
+
+    fake_sentence_transformers.SentenceTransformer = build_model
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float32 = object()
+    fake_torch.set_num_threads = lambda _count: None
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_sentence_transformers)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    adapter = EmbeddingGemma2Adapter(model_dir, batch_size=2, threads=2)
+
+    path, kwargs = calls["constructor"]
+    assert path == str(model_dir.resolve())
+    assert kwargs["device"] == "cpu"
+    assert kwargs["config_kwargs"] == {"audio_config": None}
+    assert kwargs["model_kwargs"]["local_files_only"] is True
+    assert kwargs["model_kwargs"]["torch_dtype"] is fake_torch.float32
+    assert adapter.model_info["active_encoders"] == {
+        "text": True, "vision": True, "audio": False
+    }
+    assert adapter.model_info["input_modes"] == ["frame_aggregate"]
+
+    text_vectors = adapter.encode_texts(["\u4e00\u8f86\u7ea2\u8272\u6c7d\u8f66\u884c\u9a76\u5728\u5c71\u8def\u4e0a"])
+    assert text_vectors == [pytest.approx([0.6, 0.8])]
+    text_values, text_kwargs = calls["encode"][-1]
+    assert text_values == ["\u4e00\u8f86\u7ea2\u8272\u6c7d\u8f66\u884c\u9a76\u5728\u5c71\u8def\u4e0a"]
+    assert text_kwargs["prompt_name"] == "SearchQuery"
+    assert text_kwargs["normalize_embeddings"] is True
+
+    image_vectors = adapter.encode_images([Path("frame.jpg")])
+    assert image_vectors == [pytest.approx([0.6, 0.8])]
+    image_values, image_kwargs = calls["encode"][-1]
+    assert image_values == [{"image": "frame.jpg"}]
+    assert "prompt_name" not in image_kwargs
+    assert image_kwargs["normalize_embeddings"] is True
+
+
+def test_embeddinggemma2_rejects_search_query_over_limit_before_encode(
+    tmp_path, monkeypatch
+):
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    class FakeTokenizer:
+        def __call__(self, texts, **kwargs):
+            # The SearchQuery prefix is included in the measured token count.
+            return {"input_ids": [[1, 2, 3, 4, 5, 6, 7, 8, 9] for _ in texts]}
+
+    class FakeModel:
+        prompts = {"SearchQuery": "prefix "}
+        max_seq_length = 8
+
+        def __getitem__(self, index):
+            return SimpleNamespace(tokenizer=FakeTokenizer())
+
+        def get_sentence_embedding_dimension(self):
+            return 768
+
+        def encode(self, *_args, **_kwargs):
+            raise AssertionError("over-limit query must be rejected before encode")
+
+    fake_sentence_transformers = types.ModuleType("sentence_transformers")
+    fake_sentence_transformers.SentenceTransformer = lambda *_a, **_kw: FakeModel()
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float32 = object()
+    fake_torch.set_num_threads = lambda _count: None
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_sentence_transformers)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    adapter = EmbeddingGemma2Adapter(model_dir, batch_size=1, threads=1)
+    with pytest.raises(ValueError, match="rejected without truncation"):
+        adapter.encode_texts(["a long Chinese query"])
+
+
+def test_embeddinggemma2_frame_aggregate_uses_common_retrieval_report(tmp_path):
+    dataset_path = _dataset(tmp_path)
+    args = _args(tmp_path, dataset_path, model="embeddinggemma2", mode="frame_aggregate")
+    fake = FakeAdapter()
+    report = run_benchmark(args, adapter_factory=lambda _args: fake)
+
+    assert report["embedding_kind"] == "frame_aggregate"
+    assert report["model"]["source"] == "google/embeddinggemma-2"
+    assert report["retrieval"]["summary"]["mrr"] == pytest.approx(1.0)
+    assert report["dataset"]["assets"][0]["kind"] == "frame_aggregate"
+    assert report["model"]["weights_downloaded_by_tool"] is False
+
+
+def test_benchmark_local_embedding_cli_runs_as_direct_script():
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, str(root / "tools" / "benchmark_local_embedding.py"), "--help"],
+        cwd=root, capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "embeddinggemma2" in result.stdout
+    assert "EmbeddingGemma 2" in result.stdout
 
 
 def test_native_video_is_not_allowed_for_siglip2_or_frame_aggregate_alias():
