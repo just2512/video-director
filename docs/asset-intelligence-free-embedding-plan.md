@@ -177,19 +177,85 @@ T0 必须检查 `matcher.py`、`planner.py`、CompositionIR、FilmDocument、时
 
 T0 只读，不改生产代码、不删测试。审计结论必须区分 PASS / REJECT / MISSING / UNKNOWN，并附文件/函数证据。
 
-### T1 — Windows 本机模型准入实测（T2 的前置条件）
+### T1 — 个人本地模型准入实测（T2 的前置条件）
 
-在 Windows 11、无独立 GPU、16GB RAM 的目标机器上，使用仓库外的临时验证脚本评估候选模型。CI 不下载大模型，权重不进入 Git。
+项目使用边界已由维护者明确：**仅个人本地使用，不向他人分享或再分发，不进行商业销售**。因此 T1 不再把模型代码、权重、tokenizer、预处理资产或依赖的许可证逐项审查作为准入门槛；不再输出许可证矩阵，也不因许可证字段缺失而排除可在个人环境本地运行的候选。仍需记录模型来源、revision 和权重 SHA-256，但目的仅为复现与文件完整性，不作为许可证审核。
 
-必须核查：
+目标环境：Windows 11、16GB RAM、无独立 GPU。候选模型必须支持本地推理；基础检索不能依赖收费 API、云服务免费额度或运行时联网。模型权重只保存在仓库外的本机模型目录，严禁提交到 Git。
 
-1. **许可证**：代码仓库、模型权重、tokenizer、预处理资产分别核实许可证和商业使用/再分发条件；保留来源链接、许可证文本和核查结论。
-2. **内存**：实测加载前后进程 RSS/Working Set、冷启动峰值、推理峰值、释放后内存表现。
-3. **延迟**：实测文本编码，以及一个片段多帧编码、聚合的实际耗时；记录硬件、Python/推理运行时、线程配置、模型精度和样本。
-4. **中文跨模态质量**：用本地真实素材和中文查询构造正样本、近似干扰项，比较关键词基线与向量检索排序；记录失败案例和纯动作时序边界。
-5. **可复现性**：模型权重运行时下载，校验固定 SHA-256；记录 tokenizer/model revision、依赖版本和下载来源。
+首轮候选仅用于对照，不代表选型结论：
 
-任何速度、内存和质量结论均以目标 Windows 机器实测为准。未通过许可证或本机实测，不进入项目依赖，不进入默认能力目录。
+- OFA-Sys Chinese-CLIP RN50：77M 参数、224 输入，作为低资源中文图文双编码器基线。固定 revision 为 b6105b749b09abbca05625f362e2c91920e9e816，权重文件 clip_cn_rn50.pt，预期 SHA-256 为 b196ee3ee528b70be1158ab1aafb1d2f1c801ad2d9ffb3bae31b0d305f82fc88。
+- SigLIP 2 Base（`google/siglip2-base-patch16-224`）：轻量级多语言图文双编码器对照组。只使用图像编码器逐帧编码并按 mean 聚合，类型为 `frame_aggregate`；不具备本规约所称的 `native_video` 接口。中文检索质量、token 上限、CPU 内存和延迟均以本机实测为准。
+- Qwen3-VL-Embedding-2B（`Qwen/Qwen3-VL-Embedding-2B`）：T1 初始优先对照候选，支持文本/图像/视频输入。通过官方本地视频文件输入接口直接编码时标记 `native_video`；逐图编码后 mean 聚合时另标记 `frame_aggregate`。维护者于 2026-12-04 在 16GB RAM / CPU-only 环境实测，进程内存超过 4GB、单查询达到分钟级，纯 CPU 适配结论为 **REJECT**；此前的 UNKNOWN 状态由本节后文的三模型实测结论更新，不代表 GPU 环境也已评估。
+- 可继续增加其他能够在本机离线运行的模型。参数量、模型卡宣称或公开 benchmark 均不能替代本项目真实数据测试。
+
+T1 必须完成：
+
+1. 固定候选模型来源、revision、文件名、权重 SHA-256 和预处理参数；下载后本地重新校验。不得将模型权重、缓存或真实媒体数据提交到 Git。
+2. 在目标 Windows 环境记录冷启动加载时间、加载前后 RSS/Working Set、推理峰值内存、重复运行内存变化。
+3. 分别测单张关键帧图像编码、单条中文文本编码、批量吞吐和完整片段多帧编码耗时；记录 CPU 型号、线程配置、Python、推理运行时、模型精度和 batch size。
+4. 使用本项目真实关键帧、中文旁白和 hard-negative 干扰集，对比现有关键词基线与向量检索；输出 HitRate@1/5/10、MRR、分级相关性 nDCG@1/5/10、top1/top2 margin、hard-negative top1、完整候选排序/分数、误匹配和失败样本。不得以公开 benchmark 代替项目数据。
+5. 验证文本与图像编码器来自同一模型对、处于共享投影空间；核对向量维度、归一化、dtype 和图像预处理一致性。
+6. 核实 tokenizer 上限。长旁白必须生成可追溯检索短句或拆分意图；超限时明确报错或拆分，禁止静默截断。
+7. 区分模型能力边界：逐帧图像编码后聚合只能标记 frame_aggregate；只有直接处理视频时序的编码器才能标记 native_video。
+
+仓库内首个 RN50 本机测量工具为 tools/benchmark_cn_clip_cpu.py。它要求权重已存在于本机，不负责下载；在模型加载、warm-up 和编码调用期间屏蔽常见 Python TCP/UDP socket 连接入口（不是操作系统级网络防火墙）；评测数据由维护者在本机准备，报告不写入查询原文和媒体绝对路径。调用示例：
+
+```powershell
+python tools/benchmark_cn_clip_cpu.py `
+  --checkpoint "D:\models\chinese-clip\clip_cn_rn50.pt" `
+  --dataset "D:\asset-eval\dataset.json" `
+  --output "D:\asset-eval\cn-clip-rn50-report.json" `
+  --batch-size 1 --repeats 3 --threads 8
+```
+
+评测 JSON 至少包含 assets 与 queries。一个候选片段可用 frames 数组提供多帧及递增的 timestamp_ms；单张图像可用 image 字段作为单帧快捷形式。每个 query 需提供 query_id、中文文本、relevant_asset_ids 和 hard_negative_asset_ids；可选提供 keyword_baseline_ranked_asset_ids，以及 `relevance_grades` 对象（asset_id 到 0–3 整数等级，0=不相关、1=弱相关、2=相关、3=直接匹配）。 新增 query 分类字段 `query_type`，每条 query 只标记一个主要区分维度：`surface_texture`（表面质感）、`action`（动作）、`spatial_relation`（空间关系）或 `object_state`（物体状态）；其他类型可填 `other`。旧数据缺少该字段时归入 `unclassified`，不阻断兼容，但 `query_type_coverage.missing_required_types` 会列出缺少的四个必测维度。等级大于 0 的素材必须与 relevant_asset_ids 完全一致；未提供等级对象时，旧数据向后兼容，相关素材统一按 1 级二值相关性计算。工具逐帧编码后按 mean 向量聚合并重新 L2 normalize，明确标记 frame_aggregate，不声称原生视频时序理解。报告包含片段 ID、帧数/时间戳、模型指纹、数据集 SHA、冷启动/逐帧编码/聚合耗时、CPU 型号、内存采样、完整逐查询候选排序/分数、MRR、HitRate@K、nDCG@K 及关键词基线指标，不写入原始查询文本和媒体路径。 同时按 `query_type` 汇总 HitRate@K、MRR、nDCG@K 和 hard-negative top1；关键词基线使用同样分组，以便识别各类样本的质量短板。 其中 `hit_rate_at_k` 的定义固定为：全部 query 中，Top-K 至少命中一个 relevant_asset_id 的 query 比例；没有正样本的 query 计为未命中，不表示按相关素材总数计算的传统 Recall。可通过 --min-top1-score 和 --min-margin 显式提供探索性拒绝阈值，报告 false_accept / false_reject / correct_accept / correct_reject；不指定阈值时拒绝评估状态为 NOT_EVALUATED。任何阈值都必须在独立 hard-negative 集上校准，不得把工具提供阈值参数误解为模型已具备可靠拒绝能力。当前工具只对接 Chinese-CLIP RN50，不代表其他候选已实现或已通过测试。
+
+候选模型共用评测工具为 `tools/benchmark_local_embedding.py`，仅接受已存在的本机模型目录和本地数据路径，不下载权重、不调用云端服务：
+- SigLIP 2 Base：`--model siglip2 --input-mode frame_aggregate`，目录需包含 Transformers 模型与 Processor 文件。
+- Qwen3-VL-Embedding-2B：`--model qwen3-vl`，并通过 `--qwen-code-root` 指向本地 Qwen3-VL-Embedding 源码 checkout；`--input-mode frame_aggregate` 使用单张图片编码后 mean 聚合，`--input-mode native_video` 则将本地视频文件直接交给官方视频输入接口。工具显式强制 CPU、记录模型目录 SHA-256 和源码 commit（可取到时），并在编码前检查文本长度，避免上游默认截断。
+- 两种模式使用相同的 `assets` / `queries` 标签结构和公共检索指标；`native_video` 数据集的 asset 使用 `video` 本地文件路径，`frame_aggregate` 使用带递增 `timestamp_ms` 的 `frames` 数组。禁止 URL 输入。
+
+示例（模型目录、权重和模型运行依赖均在仓库外准备）：
+
+```powershell
+python tools/benchmark_local_embedding.py --model siglip2 --input-mode frame_aggregate --model-path "D:\models\siglip2-base-patch16-224" --dataset "D:\asset-eval\dataset.json" --output "D:\asset-eval\siglip2-report.json" --batch-size 1 --repeats 3 --threads 8
+python tools/benchmark_local_embedding.py --model qwen3-vl --input-mode native_video --model-path "D:\models\Qwen3-VL-Embedding-2B" --qwen-code-root "D:\src\Qwen3-VL-Embedding" --dataset "D:\asset-eval\video-dataset.json" --output "D:\asset-eval\qwen3-vl-native-report.json" --fps 1 --max-frames 16 --max-length 8192 --dtype bfloat16 --repeats 3 --threads 8
+```
+
+Qwen 的同一检索 instruction 必须同时用于文本、图片和视频向量编码，并随模型配置写入报告；禁止只给 query 加 instruction、让素材向量落在不同提示条件下。上游视觉预处理若记录 ERROR 并回退到 NULL 文本，适配器必须拒绝该次评分，禁止把回退向量当作有效图像/视频 embedding。候选工具本身不包含 `torch`、`transformers` 或 Qwen 的安装器；需在本机单独准备相应运行环境。Qwen 的 `--dtype bfloat16` 可降低 2B 模型的内存占用，但实际 CPU kernel 支持与速度必须在目标机器验证；不兼容时改用 `float32`。CI 只对 Fake Adapter 与数据契约运行测试，不安装或下载真实模型。SigLIP 2 的视频片段仅能以 `frame_aggregate` 报告；Qwen 原生视频路径才可以报告 `native_video`。
+
+**RN50 本机实测基线（维护者提供，2026-12-03）：** 本机权威文件 `D:\asset-eval\cn-clip-rn50-report-final.json` 的 summary 锁定为 MRR=0.4352、`hit_rate_at_k`=`{"1":0.2,"5":0.8,"8":1.0}`、hard-negative top1 rate=0.8。该权威文件没有 nDCG 字段；nDCG@5=0.436 是另存于 `cn-clip-rn50-truth-compare.json` 的离线补算结果，只作为补充证据，不得写成 report-final.json 已包含的字段，也不为补齐字段而重跑 embedding。另有本机测量：8 段视频、24 帧、5 条中文旁白；图像编码约 92ms/帧、文本约 40 条/秒、峰值 RSS 约 950MB。mean 聚合 MRR=0.4352，高于 max 聚合 MRR=0.282。人工标注真值由 Jerry 标注；生产 `match_assignments` 不是人工真值，标记 REJECT。该数据仅来自 1 个项目、5 条旁白；本轮三模型对照选出 RN50 作为当前 CPU 主力基线候选，但跨项目泛化能力仍为 UNKNOWN。细粒度质感、动作、空间关系和物体状态样本仍需扩充。新增比较集应由人工真值标注；每个维度需覆盖多个独立片段/旁白，不能以单帧重复采样或程序 `match_assignments` 代替人工正负样本。真实数据集、帧和报告保留在维护者本机，未提交仓库。
+
+验收输出：
+
+- MODEL_CANDIDATE_MATRIX：候选模型、本机可运行性、体量、输入限制、向量空间/能力类型、实测内存与速度。
+- MODEL_FINGERPRINT：模型来源、revision、文件名、SHA-256、预处理版本、tokenizer/context length。
+- CPU_BENCHMARK：硬件与运行时、冷启动、峰值 RSS、单次延迟、批量吞吐、重复运行内存记录及原始日志。
+- RETRIEVAL_EVAL：数据集版本、样本数、正样本与 hard negatives、关键词基线、top-k、MRR、margin、误匹配及拒绝统计。
+- LONG_TEXT_EVAL：token 上限、旁白压缩/切分方案和信息损失检查。
+
+T1 各项验收状态只允许 PASS / REJECT / MISSING / UNKNOWN。维护者已于 2026-12-04 明确关闭本轮三模型对照；阶段关闭是范围管理决定，不等于 T1 整体 PASS，也不把未评估项升级为 PASS。具体实测结果与未完成项见下节。许可证不作为个人使用场景的准入项。
+
+### T1 维护者实测结论与阶段关闭（2026-12-04）
+
+同一份 Jerry 人工真值、同一目标机器条件（Windows 11、16GB RAM、CPU-only、无独立 GPU）完成 RN50 与 SigLIP 2 Base 对照；Qwen3-VL-Embedding-2B 的纯 CPU 运行因资源与延迟不适配而停止。该表是本机测试结果，不是公开 benchmark 的横向分数。
+
+| 模型 | MRR | HitRate@5 | 图像编码耗时 | 峰值内存 | 本轮结论 |
+|---|---:|---:|---:|---:|---|
+| Chinese-CLIP RN50 | 0.4352 | 0.8 | 约 92 ms/帧 | 约 950 MB | 当前 CPU 主力基线候选 |
+| SigLIP 2 Base | 0.3419 | 0.6 | 约 191 ms/帧 | 约 1.1 GB | 实测完成；中文检索指标低于 RN50，本轮不选 |
+| Qwen3-VL-Embedding-2B | 未完成 | 未完成 | 单查询分钟级 | 超过 4 GB | **REJECT（纯 CPU 环境）**；进程已终止并释放内存，不补造检索分数 |
+
+结论与边界：
+
+- 本轮选出 RN50 作为当前个人 CPU 环境的比较基线，不表示已接入生产 Retriever/Embedding Provider，也不证明跨项目泛化。
+- SigLIP 2 的运行与测量完成，但其本轮中文检索排序弱于 RN50，因此不作为当前主力候选。
+- Qwen3-VL 的纯 CPU 适配记 REJECT；不再在本轮启动重复测试。模型支持原生视频输入的接口能力，不改变其本机 CPU 资源结论。
+- Hugging Face 下载路径受阻，本轮使用 ModelScope 镜像获取所需文件；模型与数据仍保留在仓库外，不进入 Git。
+- 两份已完成报告中的拒绝指标均为 `NOT_EVALUATED`：自动拒绝阈值尚未校准，记 **MISSING**。真实 `query_type` 四类覆盖、长旁白压缩/切分及信息损失检查仍为 **MISSING/UNKNOWN**；当前人工真值仅覆盖 1 个项目、8 段素材、24 帧和 5 条中文查询，跨项目泛化仍为 **UNKNOWN**。
+- 因此：`RN50_CPU_BASELINE=PASS`（仅指本机对照基线测量）；`SIGLIP2_CPU_COMPARISON=PASS`（仅指测量已完成，模型选择结果为不选）；`QWEN3_VL_CPU_ONLY=REJECT`；整体 T1 模型准入与生产接入不改写为 PASS。T1 对照工作按维护者决定关闭；**T2 未启动，仍为 BLOCKED**。
 
 ### T2 — Embedding Provider 与新缓存（仅 T1 通过后）
 
@@ -247,8 +313,8 @@ P0' 先使用素材级 Retriever；后续 P0 只替换 Retriever 实现，不重
 
 - Marengo 3.5：保留为显式可选 Legacy Provider；默认禁用，不能成为基础链路依赖。
 - FrameVision：云端可选增强；无 Key/断网时基础检索与匹配仍须完整工作。
-- 免费 Embedding：当前尚未选型、尚未本机验证、尚未接入；T1 是 T2 的硬前置条件。
+- 免费 Embedding：当前未接入生产链路。T1 三模型对照已由维护者关闭；RN50 仅作为当前个人 CPU 比较基线候选，整体准入、拒绝校准和跨项目泛化仍保留 MISSING/UNKNOWN。T2 未启动，仍为 BLOCKED。
 - `frame_aggregate` 与 `native_video`：必须区分，缓存不得混用。
-- T0/T1/T2/P0/P0'：按本文件顺序和准入条件执行；P0 与 P0' 可在文件所有权确认后并行。
+- T0/T1/T2/P0/P0'：遵守既定顺序和准入条件；T1 本轮三模型对照已关闭，不代表整体准入 PASS；未经维护者重新授权，不启动 T2。P0 与 P0' 可在文件所有权确认后并行。
 - UNMATCHED：旧 CompositionIR gap 渲染与 FilmDocument 迁移行为存在已证实分叉；FilmDocument 表达及端到端行为仍为 BLOCKED，不能以旧链路测试替代新链路验收。
 - 本文件提交不代表任何代码任务已完成，也不代表本地工作区状态已核实。
