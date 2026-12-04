@@ -114,9 +114,16 @@ def test_video_frame_timeout_contains_bounded_seek_and_presentation_telemetry():
     assert "},12000);" in helper
     assert "var playback=el.play();" in helper
     assert "frame-play-requested" in helper and "frame-play-started" in helper
-    assert "try{el.pause();}catch(_){}" in helper
+    assert "if(error){try{el.pause();}catch(_){}}" in helper
     assert "frameWait.startPlayback();" in prepare
     assert prepare.index("frameWait.mark('seeked-resolved')") < prepare.index("frameWait.startPlayback();") < prepare.index("await frameWait.promise")
+    assert "syncRenderCaptureCanvas(entry,frameNumber);" in prepare
+    presented_index = prepare.index("await frameWait.promise")
+    capture_index = prepare.index("syncRenderCaptureCanvas(entry,frameNumber);", presented_index)
+    pause_index = prepare.index("try{el.pause();}catch(_){}", capture_index)
+    assert presented_index < capture_index < pause_index
+    assert "renderCaptureFrameNumber===frameNumber" in runtime
+    assert "syncRenderCaptureCanvas(entry,message.frame);" in runtime
     assert "'play','playing','pause'" in helper
     render_frame = runtime[runtime.index("async function renderFrame"):runtime.index("function pause()", runtime.index("async function renderFrame"))]
     # Preserve the complete bounded telemetry envelope across the iframe bridge;

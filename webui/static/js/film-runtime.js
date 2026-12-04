@@ -195,7 +195,7 @@
       maskHost:maskHost,hostElement:maskHost,
       fade:parseClipFade(clip.attrs&&clip.attrs.fade),baseOpacity:clamp(finite(clip.attrs&&clip.attrs.opacity,finite(el.style.opacity||1,1)),0,1),
       renderCaptureCanvas:null,
-      lastPresentedFrames:NaN,lastPresentedMediaTime:NaN,initialFrameCallbackId:null,initialFramePromise:null,initialFrameResolve:null};
+      lastPresentedFrames:NaN,lastPresentedMediaTime:NaN,renderCaptureFrameNumber:null,initialFrameCallbackId:null,initialFramePromise:null,initialFrameResolve:null};
     byId[clip.id]=entry;
     // Register before assigning src; this captures the first frame even when it
     // arrives before prepareFrameEntry begins its exact-time seek.
@@ -826,8 +826,10 @@
     function finish(error,metadata){
       if(done)return;
       done=true;cleanup();
-      // A confirmed frame or a failed wait must never leave an offline-render video playing.
-      try{el.pause();}catch(_){}
+      // Keep a successfully presented frame alive until prepareFrameEntry copies it
+      // into the offline capture canvas. Pausing inside RVFC can drop HAVE_CURRENT_DATA
+      // on Chromium near the end of a short clip. Failed waits still stop playback.
+      if(error){try{el.pause();}catch(_){}}
       if(error)rejectPromise(error);else resolvePromise(metadata||null);
     }
     function requestNext(){
@@ -986,6 +988,10 @@
         if(Number.isFinite(presented.presentedFrames))entry.lastPresentedFrames=presented.presentedFrames;
         entry.lastPresentedMediaTime=presented.mediaTime;
       }
+      // Copy the exact RVFC-confirmed frame synchronously before pausing. Waiting
+      // for sibling clips can otherwise let this video advance or discard its frame.
+      syncRenderCaptureCanvas(entry,frameNumber);
+      try{el.pause();}catch(_){}
     }else if(tag==='img'){
       if(!el.complete)await waitForEvent(el,'load',12000);
       if(!el.complete||!el.naturalWidth||!el.naturalHeight){
@@ -1107,11 +1113,15 @@
       });
     });
   }
-  function syncRenderCaptureCanvas(entry){
+  function syncRenderCaptureCanvas(entry,frameNumber){
     if(!entry||!entry.clip||entry.clip.tag!=='video'||!entry.el)return;
     var video=entry.el,canvas=entry.renderCaptureCanvas;
     if(!entry.active||video.style.display==='none'){
       if(canvas)canvas.style.display='none';
+      return;
+    }
+    if(canvas&&Number.isFinite(frameNumber)&&entry.renderCaptureFrameNumber===frameNumber){
+      canvas.style.display='block';
       return;
     }
     if(video.readyState<2||!video.videoWidth||!video.videoHeight){
@@ -1167,6 +1177,7 @@
     )){
       video.parentNode.insertBefore(canvas,video.nextSibling);
     }
+    if(Number.isFinite(frameNumber))entry.renderCaptureFrameNumber=frameNumber;
   }
   async function renderFrame(message){
     state.renderMode=true;state.playing=false;
@@ -1195,7 +1206,7 @@
       await Promise.all(jobs);
       state.tracks.forEach(function(track){
         track.clips.forEach(function(entry){
-          if(entry&&entry.clip&&entry.clip.tag==='video')syncRenderCaptureCanvas(entry);
+          if(entry&&entry.clip&&entry.clip.tag==='video')syncRenderCaptureCanvas(entry,message.frame);
         });
       });
       await nextFrame();await nextFrame();
