@@ -865,7 +865,7 @@
           if(!entry||!entry.active||el.style.display==='none'){
             throw new Error('Clip '+clip.id+' was no longer active when its confirmed frame was captured');
           }
-          syncRenderCaptureCanvas(entry,frameNumber);
+          syncRenderCaptureCanvas(entry,frameNumber,metadata);
           if(entry.renderCaptureFrameNumber!==frameNumber){
             throw new Error('Clip '+clip.id+' was no longer active when its confirmed frame was captured');
           }
@@ -1129,7 +1129,7 @@
       });
     });
   }
-  function syncRenderCaptureCanvas(entry,frameNumber){
+  function syncRenderCaptureCanvas(entry,frameNumber,presentedFrameMetadata){
     if(!entry||!entry.clip||entry.clip.tag!=='video'||!entry.el)return;
     var video=entry.el,canvas=entry.renderCaptureCanvas;
     if(!entry.active||video.style.display==='none'){
@@ -1140,8 +1140,19 @@
       canvas.style.display='block';
       return;
     }
-    if(video.readyState<2||!video.videoWidth||!video.videoHeight){
-      throw new Error('视频片段 '+String(entry.clip.id||'(unknown)')+' 在帧确认后没有可绘制的解码图像');
+    // An RVFC-confirmed callback proves a frame was submitted to the compositor.
+    // Chromium can report HAVE_METADATA at the end of a short clip while that
+    // just-presented frame remains drawable. For that callback, try drawImage
+    // directly and use RVFC dimensions as fallback; ordinary callers still require
+    // HAVE_CURRENT_DATA. drawImage is the final fail-closed validity check.
+    var frameWidth=Number(video.videoWidth),frameHeight=Number(video.videoHeight);
+    if(presentedFrameMetadata){
+      if(!Number.isFinite(frameWidth)||frameWidth<1)frameWidth=Number(presentedFrameMetadata.width);
+      if(!Number.isFinite(frameHeight)||frameHeight<1)frameHeight=Number(presentedFrameMetadata.height);
+    }
+    if((!presentedFrameMetadata&&video.readyState<2)||!Number.isFinite(frameWidth)||frameWidth<1
+        ||!Number.isFinite(frameHeight)||frameHeight<1){
+      throw new Error('Video clip '+String(entry.clip.id||'(unknown)')+' has no drawable dimensions after frame confirmation');
     }
     if(!canvas){
       canvas=document.createElement('canvas');
@@ -1151,8 +1162,8 @@
       canvas.setAttribute('data-render-capture-for',String(entry.clip.id||''));
       entry.renderCaptureCanvas=canvas;
     }
-    if(canvas.width!==video.videoWidth)canvas.width=video.videoWidth;
-    if(canvas.height!==video.videoHeight)canvas.height=video.videoHeight;
+    if(canvas.width!==frameWidth)canvas.width=frameWidth;
+    if(canvas.height!==frameHeight)canvas.height=frameHeight;
     var context=canvas.getContext('2d');
     if(!context)throw new Error('视频片段 '+String(entry.clip.id||'(unknown)')+' 无法创建离线帧捕获 canvas');
     context.clearRect(0,0,canvas.width,canvas.height);

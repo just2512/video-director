@@ -114,7 +114,7 @@ def test_video_frame_timeout_contains_bounded_seek_and_presentation_telemetry():
     confirmed_branch = helper[helper.index("if(frameAdvanced&&timeMatches)"):]
     assert "function waitForPresentedVideoFrame(el,entry,clip," in helper
     assert "waitForPresentedVideoFrame(el,entry,clip,desired,entry.lastPresentedFrames" in prepare
-    assert confirmed_branch.index("syncRenderCaptureCanvas(entry,frameNumber);") < confirmed_branch.index("finish(null,{mediaTime:mediaTime,presentedFrames:presentedFrames});")
+    assert confirmed_branch.index("syncRenderCaptureCanvas(entry,frameNumber,metadata);") < confirmed_branch.index("finish(null,{mediaTime:mediaTime,presentedFrames:presentedFrames});")
     assert "entry.renderCaptureFrameNumber!==frameNumber" in confirmed_branch
     assert "},12000);" in helper
     assert "var playback=el.play();" in helper
@@ -136,6 +136,9 @@ def test_video_frame_timeout_contains_bounded_seek_and_presentation_telemetry():
         "entry.renderCaptureFrameNumber=frameNumber;"
     )
     assert "entry.renderCaptureFrameNumber===frameNumber" in capture
+    assert "function syncRenderCaptureCanvas(entry,frameNumber,presentedFrameMetadata)" in capture
+    assert "!presentedFrameMetadata&&video.readyState<2" in capture
+    assert "presentedFrameMetadata.width" in capture and "presentedFrameMetadata.height" in capture
     assert "'play','playing','pause'" in helper
     render_frame = runtime[runtime.index("async function renderFrame"):runtime.index("function pause()", runtime.index("async function renderFrame"))]
     # Preserve the complete bounded telemetry envelope across the iframe bridge;
