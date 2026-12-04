@@ -11,7 +11,7 @@ def test_video_seek_registers_and_validates_a_presented_frame_before_screenshot(
     assert "if(!state.renderMode&&(forceSeek||!entry.active||drift>(state.playing?0.45:0.04)))" in sync_media
     helper = runtime[runtime.index("function waitForPresentedVideoFrame"):runtime.index("function nextFrame()", runtime.index("function waitForPresentedVideoFrame"))]
     prepare = runtime[runtime.index("async function prepareFrameEntry"):runtime.index("function renderFrame", runtime.index("async function prepareFrameEntry"))]
-    assert "frameWait=waitForPresentedVideoFrame(el,clip,desired,entry.lastPresentedFrames,entry.lastPresentedMediaTime,frameNumber,t);" in prepare
+    assert "frameWait=waitForPresentedVideoFrame(el,entry,clip,desired,entry.lastPresentedFrames,entry.lastPresentedMediaTime,frameNumber,t);" in prepare
     assert "el.currentTime=desired;" in prepare
     assert "requestVideoFrameCallback" in helper
     assert "metadata.mediaTime" in helper
@@ -21,7 +21,7 @@ def test_video_seek_registers_and_validates_a_presented_frame_before_screenshot(
     assert "var frameAdvanced=Number.isFinite(presentedFrames)&&presentedFrames>previousPresentedFrames;" in helper
     assert "var baseline=await awaitInitialVideoFrame(entry,baselineTime);" in prepare
     assert "缺少有效初始呈现帧计数" in prepare
-    assert prepare.index("awaitInitialVideoFrame(entry,baselineTime)") < prepare.index("waitForPresentedVideoFrame(el,clip,desired,entry.lastPresentedFrames,entry.lastPresentedMediaTime,frameNumber,t)")
+    assert prepare.index("awaitInitialVideoFrame(entry,baselineTime)") < prepare.index("waitForPresentedVideoFrame(el,entry,clip,desired,entry.lastPresentedFrames,entry.lastPresentedMediaTime,frameNumber,t)")
     assert "function startInitialVideoFrameWait(entry)" in runtime
     assert "function cancelInitialVideoFrameWait(entry)" in runtime
     make_clip = runtime[runtime.index("function makeClip(track,clip)"):runtime.index("function pauseAll()", runtime.index("function makeClip(track,clip)"))]
@@ -39,7 +39,7 @@ def test_video_seek_registers_and_validates_a_presented_frame_before_screenshot(
     assert "var confirmedTolerance=0.5/Math.max(1,sourceFps)+0.002;" in prepare
     assert "seekThreshold=Math.max(0.001,0.5/Math.max(1,sourceFps))" in prepare
     assert helper.index("requestNext();") < helper.index("return {")
-    assert prepare.index("waitForPresentedVideoFrame(el,clip,desired,entry.lastPresentedFrames,entry.lastPresentedMediaTime,frameNumber,t)") < prepare.index("el.currentTime=desired")
+    assert prepare.index("waitForPresentedVideoFrame(el,entry,clip,desired,entry.lastPresentedFrames,entry.lastPresentedMediaTime,frameNumber,t)") < prepare.index("el.currentTime=desired")
     assert "await frameWait.promise" in prepare
     assert "等待新的呈现帧超时" in helper
     event_helpers = runtime[runtime.index("function mediaFailureDescription"):runtime.index("function startInitialVideoFrameWait")]
@@ -111,6 +111,11 @@ def test_video_frame_timeout_contains_bounded_seek_and_presentation_telemetry():
     assert "frameWait.mark('seeked-resolved')" in prepare
     # Preserve the existing wait deadline and success predicate; telemetry must not weaken acceptance.
     assert "if(frameAdvanced&&timeMatches)" in helper
+    confirmed_branch = helper[helper.index("if(frameAdvanced&&timeMatches)"):]
+    assert "function waitForPresentedVideoFrame(el,entry,clip," in helper
+    assert "waitForPresentedVideoFrame(el,entry,clip,desired,entry.lastPresentedFrames" in prepare
+    assert confirmed_branch.index("syncRenderCaptureCanvas(entry,frameNumber,metadata);") < confirmed_branch.index("finish(null,{mediaTime:mediaTime,presentedFrames:presentedFrames});")
+    assert "entry.renderCaptureFrameNumber!==frameNumber" in confirmed_branch
     assert "},12000);" in helper
     assert "var playback=el.play();" in helper
     assert "frame-play-requested" in helper and "frame-play-started" in helper
@@ -131,6 +136,9 @@ def test_video_frame_timeout_contains_bounded_seek_and_presentation_telemetry():
         "entry.renderCaptureFrameNumber=frameNumber;"
     )
     assert "entry.renderCaptureFrameNumber===frameNumber" in capture
+    assert "function syncRenderCaptureCanvas(entry,frameNumber,presentedFrameMetadata)" in capture
+    assert "!presentedFrameMetadata&&video.readyState<2" in capture
+    assert "presentedFrameMetadata.width" in capture and "presentedFrameMetadata.height" in capture
     assert "'play','playing','pause'" in helper
     render_frame = runtime[runtime.index("async function renderFrame"):runtime.index("function pause()", runtime.index("async function renderFrame"))]
     # Preserve the complete bounded telemetry envelope across the iframe bridge;
