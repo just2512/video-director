@@ -93,6 +93,22 @@ def test_sampling_and_detection_parameters_invalidate_cache(tmp_path, fake_ffmpe
     assert fake_ffmpeg["detect"] == 2
 
 
+def test_ffmpeg_version_change_invalidates_cache(tmp_path, fake_ffmpeg, monkeypatch):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    monkeypatch.setattr(
+        shot_index, "_tool_version", lambda _ffmpeg: "ffmpeg version n8.0"
+    )
+    second = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert second.cache_hit is False
+    assert second.cache_key != first.cache_key
+    assert fake_ffmpeg["detect"] == 2
+    assert fake_ffmpeg["extract"] == 6
+
+
 def test_minimum_shot_duration_filters_nearby_and_tail_cuts():
     boundaries = shot_index._build_boundaries(
         [0.1, 1.0, 1.2, 9.7, 9.9], 10.0, 0.5,
