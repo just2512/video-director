@@ -1069,7 +1069,18 @@ def _film_render_worker(run_id: str, project_id: str, expected_revision: str, fp
             step_update(run_id, active_step, "FAILED", detail=str(exc)[:200])
         except Exception:
             pass
-        finish_run(run_id, FAILED, error=str(exc)[:1200])
+        failure_result = {}
+        telemetry = getattr(exc, "frame_capture_telemetry", None)
+        if isinstance(telemetry, list):
+            records = [record for record in telemetry[:8] if isinstance(record, dict)]
+            try:
+                encoded_records = json.dumps(records, ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError):
+                records = []
+                encoded_records = ""
+            if records and len(encoded_records) <= 16000:
+                failure_result["frame_capture_telemetry"] = records
+        finish_run(run_id, FAILED, result=failure_result, error=str(exc)[:1200])
 
 
 def run_render_async(project_id: str, kind: str = "draft") -> str:

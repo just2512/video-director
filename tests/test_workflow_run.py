@@ -215,3 +215,51 @@ def test_director_retry_falls_back_to_persisted_metadata_for_legacy_params(monke
     assert run_id == "run-retry-legacy-metadata"
     assert captured["spec"]["project_name"] == "历史项目名称"
     assert captured["spec"]["project_type"] == "旧项目类型"
+
+
+def test_film_render_worker_persists_frame_capture_telemetry_separately(_iso_storage, monkeypatch):
+    from video_director import film_render, workflow_run as wf
+
+    telemetry = [{
+        "clipId": "big-buck-bunny",
+        "frame": 95,
+        "time": 7.916667,
+        "readyState": 1,
+        "videoWidth": 0,
+        "videoHeight": 0,
+    }]
+    error_message = "第 95 帧失败：视频片段 big-buck-bunny 在帧确认后没有可绘制的解码图像"
+
+    def fail_render(*_args, **_kwargs):
+        error = film_render.FilmRenderError("FRAME_RENDER_FAILED", error_message, 500)
+        error.frame_capture_telemetry = telemetry
+        raise error
+
+    monkeypatch.setattr(film_render, "render_project_film", fail_render)
+    run_id = wf.start_run("film_render_final", project_id="wf-telemetry", steps=["render", "verify"])
+
+    wf._film_render_worker(run_id, "wf-telemetry", "revision-1", 30)
+
+    saved = wf.get_run(run_id)
+    assert saved["status"] == wf.FAILED
+    assert saved["error"] == error_message
+    assert saved["result"] == {"frame_capture_telemetry": telemetry}
+
+
+def test_film_render_worker_keeps_empty_result_without_frame_telemetry(_iso_storage, monkeypatch):
+    from video_director import film_render, workflow_run as wf
+
+    error_message = "原始渲染失败"
+
+    def fail_render(*_args, **_kwargs):
+        raise film_render.FilmRenderError("FRAME_RENDER_FAILED", error_message, 500)
+
+    monkeypatch.setattr(film_render, "render_project_film", fail_render)
+    run_id = wf.start_run("film_render_final", project_id="wf-no-telemetry", steps=["render", "verify"])
+
+    wf._film_render_worker(run_id, "wf-no-telemetry", "revision-1", 30)
+
+    saved = wf.get_run(run_id)
+    assert saved["status"] == wf.FAILED
+    assert saved["error"] == error_message
+    assert saved["result"] == {}
