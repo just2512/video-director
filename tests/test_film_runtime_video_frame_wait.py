@@ -124,6 +124,13 @@ def test_video_frame_timeout_contains_bounded_seek_and_presentation_telemetry():
     assert presented_index < capture_index < pause_index
     assert "renderCaptureFrameNumber===frameNumber" in runtime
     assert "syncRenderCaptureCanvas(entry,message.frame);" in runtime
+    capture = runtime[runtime.index("function syncRenderCaptureCanvas"):runtime.index(
+        "async function renderFrame", runtime.index("function syncRenderCaptureCanvas")
+    )]
+    assert capture.index("context.drawImage(video,0,0,canvas.width,canvas.height);") < capture.index(
+        "entry.renderCaptureFrameNumber=frameNumber;"
+    )
+    assert "entry.renderCaptureFrameNumber===frameNumber" in capture
     assert "'play','playing','pause'" in helper
     render_frame = runtime[runtime.index("async function renderFrame"):runtime.index("function pause()", runtime.index("async function renderFrame"))]
     # Preserve the complete bounded telemetry envelope across the iframe bridge;
