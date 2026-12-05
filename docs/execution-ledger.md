@@ -1986,5 +1986,5 @@ All listed runs checked out `ad713e5cbaa633717a4d9151f17b259b9c1aea70`:
 ### Current disposition
 
 - P0 cache validation and P0' retrieval evidence/ranking boundary are integrated; exact-main local focused tests pass as recorded above.
-- Current main's full hosted gate has not completed at this snapshot. No overall delivery closure is claimed until its exact-main result is known.
+- The default code/test gates on exact main SHA `9af84a307f351a385b32deb3b508021d33e53a95` subsequently completed PASS: Full Python/browser 2,173 passed, 2 skipped, 0 failures and 0 errors; Studio release gate PASS; W1/W2/W3/W4/W5/W7/W8, Product IA, Windows-native and YAML PASS. The explicit NVIDIA live token-stream job was SKIPPED, not PASS. PR #197 then merged this evidence ledger as docs-only commit `38a165d9a8890e8032e8e4b46746a3327488e923`; no product source changed in that docs merge. This default-CI result does not close T1 rejection calibration/cross-project generalization, T2 admission, or FilmDocument-level UNMATCHED.
 - No further code batch is opened without a reproducible defect and confirmed file ownership. Do not start T2 or FilmDocument-level UNMATCHED work without their explicit admission/product gates.
