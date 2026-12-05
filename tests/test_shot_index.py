@@ -211,6 +211,24 @@ def _create_directory_redirect(link: Path, target: Path):
         pytest.skip("Symbolic link creation is unavailable")
 
 
+def test_cache_root_parent_redirect_is_rejected_before_writing_outside_root(
+    tmp_path, fake_ffmpeg,
+):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    external_parent = tmp_path / "external-cache-parent"
+    external_parent.mkdir()
+    redirected_parent = tmp_path / "redirected-cache-parent"
+    _create_directory_redirect(redirected_parent, external_parent)
+    requested_cache_root = redirected_parent / "cache-root"
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index.build_shot_index(video, requested_cache_root)
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert not (external_parent / "cache-root").exists()
+
+
 def test_cache_key_directory_junction_is_rejected_without_reading_target(
     tmp_path, fake_ffmpeg,
 ):

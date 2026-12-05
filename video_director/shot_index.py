@@ -227,30 +227,46 @@ def _is_cache_redirect(path: Path) -> bool:
     return bool(is_junction and is_junction())
 
 
-def _ensure_cache_directory(path: Path, *, parents: bool = False) -> None:
-    if _is_cache_redirect(path):
+def _ensure_cache_path_has_no_redirects(path: Path) -> None:
+    """Reject redirected ancestors as well as a redirected cache leaf.
+
+    Checking only the cache root itself is insufficient: an ordinary directory
+    below a symlink/Junction parent still resolves outside the caller's intended
+    cache location. Walk the absolute path component-by-component without
+    resolving it, so each reparse point is detected before traversing further.
+    """
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    if not absolute.anchor:
         raise ShotIndexError(
-            "CACHE_PATH_UNSAFE",
-            f"Cache directory cannot be a symlink or reparse point: {path}",
+            "CACHE_PATH_UNSAFE", f"Cache path is not absolute after normalization: {path}"
         )
+    current = Path(absolute.anchor)
+    for component in absolute.parts[1:]:
+        current = current / component
+        if _is_cache_redirect(current):
+            raise ShotIndexError(
+                "CACHE_PATH_UNSAFE",
+                f"Cache path cannot traverse a symlink or reparse point: {current}",
+            )
+
+
+def _ensure_cache_directory(path: Path, *, parents: bool = False) -> None:
+    _ensure_cache_path_has_no_redirects(path)
     try:
         path.mkdir(parents=parents, exist_ok=True)
     except OSError as exc:
         raise ShotIndexError(
             "CACHE_PATH_UNSAFE", f"Cannot safely create cache directory {path}: {exc}"
         ) from exc
-    if _is_cache_redirect(path) or not path.is_dir():
+    _ensure_cache_path_has_no_redirects(path)
+    if not path.is_dir():
         raise ShotIndexError(
             "CACHE_PATH_UNSAFE", f"Cache path is not a regular directory: {path}"
         )
 
 
 def _ensure_cache_file(path: Path) -> None:
-    if _is_cache_redirect(path):
-        raise ShotIndexError(
-            "CACHE_PATH_UNSAFE",
-            f"Cache file cannot be a symlink or reparse point: {path}",
-        )
+    _ensure_cache_path_has_no_redirects(path)
     try:
         metadata = path.lstat()
     except FileNotFoundError:
@@ -266,11 +282,7 @@ def _ensure_cache_file(path: Path) -> None:
 
 
 def _ensure_cache_frames_are_local(frame_dir: Path) -> None:
-    if _is_cache_redirect(frame_dir):
-        raise ShotIndexError(
-            "CACHE_PATH_UNSAFE",
-            f"Frame directory cannot be a symlink or reparse point: {frame_dir}",
-        )
+    _ensure_cache_path_has_no_redirects(frame_dir)
     try:
         entries = list(frame_dir.iterdir())
     except OSError as exc:
