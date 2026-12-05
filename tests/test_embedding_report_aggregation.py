@@ -183,3 +183,24 @@ def test_metric_coverage_exposes_when_ndcg_exists_for_only_one_project(tmp_path)
         "queries_with_metric": 2,
         "missing_project_ids": ["pyramid"],
     }
+
+
+
+def test_rejects_boolean_query_count_and_hard_negative_count(tmp_path):
+    bad_query_count = _report("1" * 64, [1], [False])
+    bad_query_count["retrieval"]["summary"]["query_count"] = True
+    with pytest.raises(ReportError, match="query_count"):
+        aggregate_report_entries([{
+            "project_id": "p",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "bad-query-count.json", bad_query_count),
+        }])
+
+    bad_hard_count = _report("1" * 64, [1], [False])
+    bad_hard_count["retrieval"]["summary"]["hard_negative_top1_count"] = True
+    with pytest.raises(ReportError, match="hard-negative count must be an integer"):
+        aggregate_report_entries([{
+            "project_id": "p",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "bad-hard-negative-count.json", bad_hard_count),
+        }])

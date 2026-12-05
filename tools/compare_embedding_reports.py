@@ -86,8 +86,19 @@ def _model_identity(report: dict[str, Any], model_label: str) -> dict[str, Any]:
         if value in (None, ""):
             missing.append(name)
 
-    if weights_sha256 is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", str(weights_sha256)):
+    if weights_sha256 is not None and (
+        not isinstance(weights_sha256, str)
+        or not re.fullmatch(r"[0-9a-fA-F]{64}", weights_sha256)
+    ):
         raise ReportError(f"{model_label}: weights/model-directory SHA-256 is malformed")
+    for field_name, value in (
+        ("model_id", model_id),
+        ("revision", revision),
+        ("preprocess_version", model.get("preprocess_version") or report.get("preprocess_version")),
+        ("sampling_policy", model.get("sampling_policy") or report.get("sampling_policy")),
+    ):
+        if value is not None and not isinstance(value, str):
+            raise ReportError(f"{model_label}: {field_name} must be a string when present")
 
     # Aggregate only reports that identify the same model and weight content.
     # Missing preprocessing/sampling metadata is retained as MISSING below.
@@ -131,7 +142,10 @@ def _parse_report(report: dict[str, Any], project_id: str, model_label: str) -> 
     if not isinstance(per_query, list) or not per_query:
         raise ReportError(f"{project_id}/{model_label}: retrieval.per_query must be a non-empty array")
 
-    query_count = int(summary.get("query_count", dataset.get("query_count", len(per_query))))
+    query_count_value = summary.get("query_count", dataset.get("query_count", len(per_query)))
+    if isinstance(query_count_value, bool) or not isinstance(query_count_value, int) or query_count_value < 1:
+        raise ReportError(f"{project_id}/{model_label}: query_count must be a positive integer")
+    query_count = query_count_value
     if query_count != len(per_query):
         raise ReportError(
             f"{project_id}/{model_label}: query_count={query_count} does not match per_query length={len(per_query)}"
@@ -206,8 +220,11 @@ def _parse_report(report: dict[str, Any], project_id: str, model_label: str) -> 
 
     hard_negative_count = sum(hard_negative_flags)
     reported_hard_count = summary.get("hard_negative_top1_count")
-    if reported_hard_count is not None and int(reported_hard_count) != hard_negative_count:
-        raise ReportError(f"{project_id}/{model_label}: hard-negative count disagrees with per-query labels")
+    if reported_hard_count is not None:
+        if isinstance(reported_hard_count, bool) or not isinstance(reported_hard_count, int):
+            raise ReportError(f"{project_id}/{model_label}: hard-negative count must be an integer")
+        if reported_hard_count != hard_negative_count:
+            raise ReportError(f"{project_id}/{model_label}: hard-negative count disagrees with per-query labels")
 
     missing_query_types = sorted(set(REQUIRED_QUERY_TYPES) - set(query_types))
     rejection = summary.get("rejection_metrics") or {}
