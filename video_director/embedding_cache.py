@@ -12,7 +12,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import stat
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -188,6 +191,66 @@ def _from_dict(payload: dict) -> tuple[SegmentEmbedding, str]:
 
 
 
+def _is_cache_redirect(path: Path) -> bool:
+    """Detect symlinks and Windows reparse points without following them."""
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ValueError(f"cannot safely inspect embedding cache path {path}: {exc}") from exc
+    if stat.S_ISLNK(metadata.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if getattr(metadata, "st_file_attributes", 0) & reparse_flag:
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction and is_junction())
+
+
+def _ensure_cache_path_has_no_redirects(path: Path) -> None:
+    """Reject redirected ancestors before creating, reading, or replacing entries."""
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    if not absolute.anchor:
+        raise ValueError(f"embedding cache path is not absolute: {path}")
+    current = Path(absolute.anchor)
+    for component in absolute.parts[1:]:
+        current = current / component
+        if _is_cache_redirect(current):
+            raise ValueError(
+                f"embedding cache path cannot traverse a symlink or reparse point: {current}"
+            )
+
+
+def _ensure_cache_directory(path: Path) -> None:
+    _ensure_cache_path_has_no_redirects(path)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"cannot safely create embedding cache directory {path}: {exc}") from exc
+    _ensure_cache_path_has_no_redirects(path)
+    try:
+        metadata = path.lstat()
+    except OSError as exc:
+        raise ValueError(f"cannot safely inspect embedding cache directory {path}: {exc}") from exc
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise ValueError(f"embedding cache namespace is not a regular directory: {path}")
+
+
+def _ensure_cache_file(path: Path) -> bool:
+    """Return whether a regular cache file exists; reject all redirections."""
+    _ensure_cache_path_has_no_redirects(path)
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ValueError(f"cannot safely inspect embedding cache file {path}: {exc}") from exc
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError(f"embedding cache entry is not a regular file: {path}")
+    return True
+
+
 class EmbeddingCache:
     """File-backed cache keyed by the full fingerprint.
 
@@ -208,34 +271,31 @@ class EmbeddingCache:
 
     def exists(self, key: str) -> bool:
         try:
-            return self._path(key).is_file()
-        except ValueError:
+            return _ensure_cache_file(self._path(key))
+        except (OSError, ValueError):
             return False
 
     def read(self, key: str) -> Optional[SegmentEmbedding]:
         try:
             path = self._path(key)
-        except ValueError:
-            return None
-        if not path.is_file():
-            return None
-        try:
+            if not _ensure_cache_file(path):
+                return None
             payload = json.loads(path.read_text(encoding="utf-8"))
             segment, asset_sha256 = _from_dict(payload)
+            if payload["cache_key"] != key:
+                return None
+            recomputed = cache_key(
+                asset_sha256=asset_sha256,
+                segment_start_ms=segment.segment_start_ms,
+                segment_end_ms=segment.segment_end_ms,
+                kind=segment.kind,
+                meta=segment.meta,
+            )
         except (
             OSError, UnicodeError, ValueError, KeyError, TypeError,
             json.JSONDecodeError,
         ):
             return None
-        if payload["cache_key"] != key:
-            return None
-        recomputed = cache_key(
-            asset_sha256=asset_sha256,
-            segment_start_ms=segment.segment_start_ms,
-            segment_end_ms=segment.segment_end_ms,
-            kind=segment.kind,
-            meta=segment.meta,
-        )
         if recomputed != key:
             return None
         return segment
@@ -250,10 +310,33 @@ class EmbeddingCache:
         )
         if recomputed != key:
             raise ValueError("segment fingerprint does not match the provided cache key")
-        self._namespace_dir().mkdir(parents=True, exist_ok=True)
+
+        namespace = self._namespace_dir()
+        _ensure_cache_directory(namespace)
+        path = self._path(key)
+        _ensure_cache_file(path)
+
         payload = _to_dict(segment, asset_sha256=asset_sha256, key=key)
-        self._path(key).write_text(
+        serialized = (
             json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            + "\n",
-            encoding="utf-8",
+            + chr(10)
         )
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{key}.", suffix=".tmp", dir=namespace
+        )
+        temporary_path = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                stream.write(serialized)
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Recheck immediately before atomic replacement. os.replace replaces
+            # a destination symlink itself; it never writes through that symlink.
+            _ensure_cache_path_has_no_redirects(namespace)
+            _ensure_cache_file(path)
+            os.replace(temporary_path, path)
+        finally:
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
