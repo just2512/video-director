@@ -802,7 +802,7 @@ def test_film_studio_ctrl_drag_roll_trim_updates_persisted_timeline(tmp_path, mo
                 assert trim_store["busy"] is False and trim_store["pendingTransaction"] is None
 
                 # Undo and redo the committed Trim as one exact history transaction.
-                trim_after_text = film_path.read_text(encoding="utf-8")
+                trim_after_text = film_path.read_bytes().decode("utf-8")
                 undo_request_count = len(history_requests)
                 undo_response_count = len(history_responses)
                 with page.expect_request(
@@ -835,7 +835,7 @@ def test_film_studio_ctrl_drag_roll_trim_updates_persisted_timeline(tmp_path, mo
                     page, project_id, "undo", trim_after["rev"], trim_before["rev"],
                     history_requests[undo_request_count:], history_responses[undo_response_count:],
                 )
-                assert film_path.read_text(encoding="utf-8") == trim_before["text"]
+                assert film_path.read_bytes().decode("utf-8") == trim_before["text"]
 
                 redo_request_count = len(history_requests)
                 redo_response_count = len(history_responses)
@@ -869,7 +869,7 @@ def test_film_studio_ctrl_drag_roll_trim_updates_persisted_timeline(tmp_path, mo
                     page, project_id, "redo", trim_before["rev"], trim_after["rev"],
                     history_requests[redo_request_count:], history_responses[redo_response_count:],
                 )
-                assert film_path.read_text(encoding="utf-8") == trim_after_text
+                assert film_path.read_bytes().decode("utf-8") == trim_after_text
 
                 # Trimming back in must remain supported after extending the same source window.
                 second_trim_box = trim_handle.bounding_box()
