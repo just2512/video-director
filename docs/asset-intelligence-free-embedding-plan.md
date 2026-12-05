@@ -1,8 +1,8 @@
 # Asset Intelligence：零付费 API 的素材语义检索实施规约
 
-> 状态：执行基线草案（2026-12-01）
+> 状态：执行基线（状态同步至 2026-12-05）
 >
-> 本文固化技术边界、任务顺序、文件所有权和验收要求。它不是代码完成声明；T0/T1 未通过前，不得把候选模型或接口标记为已实现。
+> T2 模型无关基础设施已获维护者明确授权并合入 main；这不等同于 T1 整体通过，也不代表真实模型适配器、权重或生产推理能力已通过准入。
 
 ## 1. 产品硬约束
 
@@ -23,7 +23,7 @@
 
 文本编码器与图像/视频编码器必须来自同一个模型对，并处于同一可比较的语义向量空间。禁止将不同模型、不同权重版本或不同预处理空间的向量直接计算余弦相似度。
 
-## 3. 缓存与模型指纹契约（T1 通过后实施）
+## 3. 缓存与模型指纹契约（T2 模型无关基础设施已落地；真实模型绑定仍受 T1 门禁约束）
 
 ### 3.1 不复用旧 Marengo 缓存
 
@@ -255,15 +255,27 @@ T1 各项验收状态只允许 PASS / REJECT / MISSING / UNKNOWN。维护者已�
 - Qwen3-VL 的纯 CPU 适配记 REJECT；不再在本轮启动重复测试。模型支持原生视频输入的接口能力，不改变其本机 CPU 资源结论。
 - Hugging Face 下载路径受阻，本轮使用 ModelScope 镜像获取所需文件；模型与数据仍保留在仓库外，不进入 Git。
 - 两份已完成报告中的拒绝指标均为 `NOT_EVALUATED`：自动拒绝阈值尚未校准，记 **MISSING**。真实 `query_type` 四类覆盖、长旁白压缩/切分及信息损失检查仍为 **MISSING/UNKNOWN**；当前人工真值仅覆盖 1 个项目、8 段素材、24 帧和 5 条中文查询，跨项目泛化仍为 **UNKNOWN**。
-- 因此：`RN50_CPU_BASELINE=PASS`（仅指本机对照基线测量）；`SIGLIP2_CPU_COMPARISON=PASS`（仅指测量已完成，模型选择结果为不选）；`QWEN3_VL_CPU_ONLY=REJECT`；整体 T1 模型准入与生产接入不改写为 PASS。T1 对照工作按维护者决定关闭；**T2 未启动，仍为 BLOCKED**。
+- 因此：`RN50_CPU_BASELINE=PASS`（仅指本机对照基线测量）；`SIGLIP2_CPU_COMPARISON=PASS`（仅指测量已完成，模型选择结果为不选）；`QWEN3_VL_CPU_ONLY=REJECT`；整体 T1 模型准入与生产接入不改写为 PASS。T1 对照工作按维护者决定关闭；**T2 模型无关基础设施已获明确授权并合入 main，但不改变 T1 的 MISSING/UNKNOWN 状态。**
 
-### T2 — Embedding Provider 与新缓存（仅 T1 通过后）
+### T2 — Embedding Provider 与新缓存（模型无关基础设施已落地；真实模型接入仍受 T1 准入约束）
 
-- 新建独立 Embedding Provider 模块和模型无关缓存 schema。
-- 先实现模型对一致性、逐帧向量、指纹隔离、校验和 Fake Embedder 测试。
-- `visual_qa.py` 只做最小接线；它含 Marengo 现有调用与缓存，不与其他任务并行修改。
-- 不提前写死具体模型名、维度、token 上限或性能数据。
-- 真实模型文件按需下载并校验哈希，不进 Git；CI 仅运行 Fake Embedder 测试。
+**已落地范围（维护者 2026-12-05 明确授权）：**
+
+- `video_director/segment_embedding.py`：逐帧向量数据模型，区分 `frame_aggregate` 与 `native_video`。
+- `video_director/embedding_cache.py`：schema-v2 独立 `embedding_cache/` 命名空间，缓存指纹覆盖资产、片段、采样、预处理和模型元数据；不复用 Marengo 缓存。
+- `video_director/embedding_provider.py`：Provider Protocol、注册表及本地 Provider 状态。
+- `visual_qa.py`：增加 `local_semantic_score()` 注入点；没有 Provider 时返回 `None`，不替代默认确定性基线。
+- `tests/test_embedding.py`：Fake Embedder 测试；CI 不下载真实模型。
+- PR #204 已合入 main：源 HEAD `82d8fbaf614a2331638dcd86b822b03b37fd2224`，main 合并提交 `f3655b42533fe3cb350a485af620a289ac60e65c`。该 SHA 的 Full hosted regression、Studio gate、并行工作流、Product IA、Windows native publication 和 workflow syntax 检查均为 PASS（2026-12-05）。
+
+**尚未落地 / 不可推定的范围：**
+
+- 当前没有默认注册的真实模型 Provider；没有已注册实现时，状态仍为 `LOCAL_EMBEDDER_UNCONFIGURED`。注入函数不证明默认检索链路已经启用向量召回。
+- RN50、SigLIP、Qwen 尚未成为已准入生产 Provider；具体权重、维度、token 上限和性能参数未写死。
+- T1 整体模型准入、拒绝阈值校准、四类 query 覆盖、长旁白信息损失和跨项目泛化仍为 MISSING/UNKNOWN。T2 合入不改变这些状态。
+- 真实模型适配、注册和生产调用须满足 T1 证据并另行获得维护者授权；模型文件与本机数据不得进入 Git。
+
+CI 继续只用 Fake Embedder 验证数据契约，不下载真实模型。
 
 ### P0 — 镜头级索引
 
@@ -313,8 +325,9 @@ P0' 先使用素材级 Retriever；后续 P0 只替换 Retriever 实现，不重
 
 - Marengo 3.5：保留为显式可选 Legacy Provider；默认禁用，不能成为基础链路依赖。
 - FrameVision：云端可选增强；无 Key/断网时基础检索与匹配仍须完整工作。
-- 免费 Embedding：当前未接入生产链路。T1 三模型对照已由维护者关闭；RN50 仅作为当前个人 CPU 比较基线候选，整体准入、拒绝校准和跨项目泛化仍保留 MISSING/UNKNOWN。T2 未启动，仍为 BLOCKED。
+- T2 模型无关基础设施：**PASS（限定范围）**。PR #204 已合入 main；数据模型、Provider Protocol/注册表、schema-v2 独立缓存、`visual_qa.local_semantic_score` 注入点、Fake Embedder 测试及对应 main SHA 的 CI 均已通过。该状态不代表真实模型 Provider 已注册或生产向量检索已启用。
+- 真实本地 Embedding 模型接入：**BLOCKED / MISSING / UNKNOWN**。RN50 仍只是个人 CPU 比较基线候选；T1 整体准入、拒绝校准和跨项目泛化未通过。PR #204 合入不代表真实模型 Provider、权重或生产路由已经完成。
 - `frame_aggregate` 与 `native_video`：必须区分，缓存不得混用。
-- T0/T1/T2/P0/P0'：遵守既定顺序和准入条件；T1 本轮三模型对照已关闭，不代表整体准入 PASS；未经维护者重新授权，不启动 T2。P0 与 P0' 可在文件所有权确认后并行。
+- T0/T1/T2/P0/P0'：T2 模型无关基础设施已在维护者明确授权后落地；真实模型 Provider、权重和生产路由仍遵守 T1 准入及重新授权要求。P0 与 P0' 可在文件所有权确认后并行。
 - UNMATCHED：旧 CompositionIR gap 渲染与 FilmDocument 迁移行为存在已证实分叉；FilmDocument 表达及端到端行为仍为 BLOCKED，不能以旧链路测试替代新链路验收。
 - 本文件提交不代表任何代码任务已完成，也不代表本地工作区状态已核实。
