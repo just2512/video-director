@@ -11,6 +11,8 @@ from video_director.embedding_cache import EmbeddingCache, cache_key
 from video_director.embedding_provider import (
     LOCAL_EMBEDDER_READY,
     LOCAL_EMBEDDER_UNCONFIGURED,
+    encode_frame_aggregate,
+    encode_native_video,
     get_provider,
     local_embedder_state,
     register_provider,
@@ -65,7 +67,6 @@ class FakeEmbedder:
         asset_id,
         segment_start_ms,
         segment_end_ms,
-        kind,
     ) -> SegmentEmbedding:
         dim = self._meta.dimension
         frames = tuple(
@@ -79,7 +80,7 @@ class FakeEmbedder:
             asset_id=asset_id,
             segment_start_ms=segment_start_ms,
             segment_end_ms=segment_end_ms,
-            kind=kind,
+            kind="frame_aggregate",
             frames=frames,
             meta=self._meta,
         )
@@ -122,17 +123,134 @@ def test_text_segment_similarity_rejects_mismatched_pair():
 def test_segment_preserves_per_frame_vectors(tmp_path):
     meta = _meta(dimension=2)
     provider = FakeEmbedder(meta)
-    segment = provider.encode_frames(
+    segment = encode_frame_aggregate(
+        provider,
         [tmp_path / "f0.jpg", tmp_path / "f1.jpg"],
         [1000, 2500],
         asset_id="a",
         segment_start_ms=0,
         segment_end_ms=5000,
-        kind="frame_aggregate",
     )
     assert segment.frame_timestamps_ms() == (1000, 2500)
     assert len(segment.frames) == 2
     assert segment.frames[0].vector != segment.frames[1].vector
+
+
+def test_frame_encoder_cannot_label_image_aggregation_as_native_video(tmp_path):
+    class MislabelledFrameEmbedder(FakeEmbedder):
+        def encode_frames(
+            self,
+            image_paths,
+            timestamps_ms,
+            *,
+            asset_id,
+            segment_start_ms,
+            segment_end_ms,
+        ):
+            segment = super().encode_frames(
+                image_paths,
+                timestamps_ms,
+                asset_id=asset_id,
+                segment_start_ms=segment_start_ms,
+                segment_end_ms=segment_end_ms,
+            )
+            return SegmentEmbedding(
+                asset_id=segment.asset_id,
+                segment_start_ms=segment.segment_start_ms,
+                segment_end_ms=segment.segment_end_ms,
+                kind="native_video",
+                frames=segment.frames,
+                meta=segment.meta,
+            )
+
+    with pytest.raises(ValueError, match="frame_aggregate"):
+        encode_frame_aggregate(
+            MislabelledFrameEmbedder(_meta()),
+            [tmp_path / "f0.jpg"],
+            [1500],
+            asset_id="asset_1",
+            segment_start_ms=1000,
+            segment_end_ms=3000,
+        )
+
+
+def test_native_video_requires_a_direct_video_encoder(tmp_path):
+    with pytest.raises(TypeError, match="direct native-video"):
+        encode_native_video(
+            FakeEmbedder(_meta()),
+            tmp_path / "source.mp4",
+            asset_id="asset_1",
+            segment_start_ms=1000,
+            segment_end_ms=3000,
+        )
+
+
+def test_native_video_uses_direct_video_encoder_without_frame_fallback(tmp_path):
+    class FakeNativeVideoEmbedder(FakeEmbedder):
+        def __init__(self, meta):
+            super().__init__(meta)
+            self.video_calls = 0
+
+        def encode_video(
+            self,
+            video_path,
+            *,
+            asset_id,
+            segment_start_ms,
+            segment_end_ms,
+        ):
+            self.video_calls += 1
+            midpoint = (segment_start_ms + segment_end_ms) // 2
+            return SegmentEmbedding(
+                asset_id=asset_id,
+                segment_start_ms=segment_start_ms,
+                segment_end_ms=segment_end_ms,
+                kind="native_video",
+                frames=(FrameEmbedding(midpoint, (1.0, 0.0)),),
+                meta=self._meta,
+            )
+
+    provider = FakeNativeVideoEmbedder(_meta())
+    result = encode_native_video(
+        provider,
+        tmp_path / "source.mp4",
+        asset_id="asset_1",
+        segment_start_ms=1000,
+        segment_end_ms=3000,
+    )
+
+    assert provider.video_calls == 1
+    assert result.kind == "native_video"
+    assert result.frame_timestamps_ms() == (2000,)
+
+
+def test_native_video_encoder_cannot_return_frame_aggregate(tmp_path):
+    class MislabelledNativeVideoEmbedder(FakeEmbedder):
+        def encode_video(
+            self,
+            video_path,
+            *,
+            asset_id,
+            segment_start_ms,
+            segment_end_ms,
+        ):
+            return SegmentEmbedding(
+                asset_id=asset_id,
+                segment_start_ms=segment_start_ms,
+                segment_end_ms=segment_end_ms,
+                kind="frame_aggregate",
+                frames=(FrameEmbedding(segment_start_ms, (1.0, 0.0)),),
+                meta=self._meta,
+            )
+
+    with pytest.raises(ValueError, match="kind='native_video'"):
+        encode_native_video(
+            MislabelledNativeVideoEmbedder(_meta()),
+            tmp_path / "source.mp4",
+            asset_id="asset_1",
+            segment_start_ms=1000,
+            segment_end_ms=3000,
+        )
 
 
 # --- cache roundtrip + fingerprinting ---
