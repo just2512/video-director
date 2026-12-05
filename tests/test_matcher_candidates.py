@@ -1,4 +1,6 @@
 """P0' multi-candidate retrieval, global assignment and explicit unmatched tests."""
+
+from itertools import product
 from video_director.matcher import (
     Candidate,
     CandidateRetriever,
@@ -156,3 +158,57 @@ def test_candidate_retriever_adapter_is_the_replaceable_material_boundary():
     assert constraints["must_show"] == ["咖啡杯"]
     assert constraints["must_not_show"] == ["酒瓶"]
     assert constraints["evaluation"] == "NOT_EVALUATED_BY_DETERMINISTIC_METADATA_RETRIEVER"
+
+
+def test_global_assignment_matches_exhaustive_oracle_for_all_small_candidate_graphs():
+    """Exhaustively check cardinality-first, then normalized-score assignment.
+
+    Two scenes and three assets produce 729 possible sparse/dense weighted
+    candidate graphs when each edge is absent, weak, or strong. The oracle
+    enumerates every legal assignment; the Hungarian result must be optimal.
+    """
+    scene_ids = ["S1", "S2"]
+    asset_ids = ["A", "B", "C"]
+    edge_values = (None, 0.25, 0.75)
+
+    for graph in product(edge_values, repeat=len(scene_ids) * len(asset_ids)):
+        candidates_by_scene = {}
+        normalized = {}
+        offset = 0
+        for sid in scene_ids:
+            row = graph[offset:offset + len(asset_ids)]
+            offset += len(asset_ids)
+            candidates = [
+                Candidate(aid, score_components={"evidence": score})
+                for aid, score in zip(asset_ids, row)
+                if score is not None
+            ]
+            candidates_by_scene[sid] = candidates
+            scale = max((candidate.score for candidate in candidates), default=0.0)
+            if scale > 0:
+                for candidate in candidates:
+                    normalized[(sid, candidate.asset_id)] = candidate.score / scale
+
+        actual = _global_unique_assignment(
+            [{"id": sid} for sid in scene_ids], candidates_by_scene,
+        )
+        assert len(actual) == len(set(actual.values()))
+        assert all((sid, aid) in normalized and normalized[(sid, aid)] > 0
+                   for sid, aid in actual.items())
+
+        best_cardinality = -1
+        best_weight = -1.0
+        for choices in product([None, *asset_ids], repeat=len(scene_ids)):
+            selected = [(sid, aid) for sid, aid in zip(scene_ids, choices) if aid]
+            if len({aid for _, aid in selected}) != len(selected):
+                continue
+            if any((sid, aid) not in normalized for sid, aid in selected):
+                continue
+            cardinality = len(selected)
+            weight = sum(normalized[(sid, aid)] for sid, aid in selected)
+            if (cardinality, weight) > (best_cardinality, best_weight):
+                best_cardinality, best_weight = cardinality, weight
+
+        actual_weight = sum(normalized[(sid, aid)] for sid, aid in actual.items())
+        assert len(actual) == best_cardinality
+        assert abs(actual_weight - best_weight) < 1e-9
