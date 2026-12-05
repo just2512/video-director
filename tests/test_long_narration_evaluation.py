@@ -175,18 +175,24 @@ def test_report_never_contains_original_or_retrieval_text():
         assert unit["text"] not in serialized
 
 
-def test_cli_writes_only_sanitized_report(tmp_path):
+def test_cli_writes_only_sanitized_report(tmp_path, capsys):
     manifest_path = tmp_path / "manifest.json"
     output_path = tmp_path / "sanitized-report.json"
     manifest_path.write_text(json.dumps(_manifest(), ensure_ascii=False), encoding="utf-8")
 
     result = main(["--manifest", str(manifest_path), "--output", str(output_path)])
-    report = json.loads(output_path.read_text(encoding="utf-8"))
+    report_text = output_path.read_text(encoding="utf-8")
+    report = json.loads(report_text)
+    console_text = capsys.readouterr().out
 
     assert result == 0
     assert report["status"] == "PASS"
     assert report["manifest_sha256"]
-    assert _manifest()["queries"][0]["original_text"] not in output_path.read_text(encoding="utf-8")
+    assert _manifest()["queries"][0]["original_text"] not in report_text
+    assert str(manifest_path) not in report_text
+    assert str(output_path) not in report_text
+    assert str(manifest_path) not in console_text
+    assert str(output_path) not in console_text
 
 def test_cli_refuses_to_overwrite_annotation_manifest(tmp_path):
     manifest_path = tmp_path / "manifest.json"

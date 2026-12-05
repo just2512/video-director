@@ -358,7 +358,6 @@ def main(argv: list[str] | None = None) -> int:
         "status": report["status"],
         "manifest_sha256": manifest_sha256,
         "summary": report["summary"],
-        "output": str(output),
     }, ensure_ascii=False))
     return {"PASS": 0, "MISSING": 2, "REJECT": 3}[report["status"]]
 
