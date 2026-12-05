@@ -315,6 +315,23 @@ PR #215 已合入 main（合并提交 `fe12bdabd236efbee84e0408e8cea7173f987fc4`
 
 以上状态不得因聚合器、评估器、文档或 CI 通过而升级。生产 Provider、权重及生产路由仍未获准接入。
 
+### 长旁白信息保真评估器：工具已合入，真实评估仍未完成（2026-12-05）
+
+PR #217 已合入 main（合并提交 `3f23de6dc64e2a65be619c56d1e1ed7312778c38`；代码候选 HEAD `4ac4dc870b48bc1ed13e5a46389939e62dd95c33`），新增：
+
+- `tools/evaluate_long_narration.py`：标准库 CLI，读取仓库外的人工标注 manifest，输出脱敏 JSON 评估报告。
+- `tests/test_long_narration_evaluation.py`：覆盖事实遗漏、关键事实遗漏、拆分/原文策略、token 超限、tokenizer 截断、模型/Tokenizer 指纹缺失、人工复核未完成及脱敏输出。
+- manifest 绑定模型 revision 或权重 SHA-256、Tokenizer revision 或 SHA-256、预处理版本、有效 token 上限、项目/源视频/query ID、原文 token 数、压缩/拆分策略、人工必需事实及各检索单元保留的事实 ID。
+- 评估器拒绝未保留的必需事实、token 超限和 tokenizer 截断；对指纹不完整、人工复核未完成、或没有实际超过模型 token 上限的长旁白样本保持 MISSING。
+- CLI 不将原始旁白、检索单元文本或媒体路径写入报告/标准输出，也禁止输出路径覆盖源 manifest。原文、媒体、标注、manifest 和报告均保留在维护者本机，不进入 Git。
+
+**状态与边界：**
+
+- 工具代码和自动化测试已合入；PR 精确 HEAD 的 Full hosted regression 与 Parallel governance 均通过。该结果只证明工具交付及测试，不证明真实长旁白信息已被保留。
+- 当前没有真实、完成独立人工复核的长旁白 manifest；没有可据以评估实际压缩/拆分信息损失的样本。因此 `LONG_TEXT_EVAL` 继续为 **MISSING**，不得因工具存在或 CI 通过改为 PASS。
+- 人工事实标注和保留映射是评估输入，不是模型自动推断结果。报告无法自行证明标注语义正确，也不衡量 embedding 召回质量、hard-negative 拒绝可靠性、跨项目泛化或生产 Provider 准入。
+- T1 生产模型准入继续 **BLOCKED**；拒绝可靠性继续 **MISSING**；跨项目泛化继续 **UNKNOWN**。PR #217 不修改模型权重、生产 Provider、Matcher、Planner 或路由。
+
 ### T2 — Embedding Provider 与新缓存（模型无关基础设施已落地；真实模型接入仍受 T1 准入约束）
 
 **已落地范围（维护者 2026-12-05 明确授权）：**
