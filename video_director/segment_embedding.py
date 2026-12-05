@@ -101,16 +101,45 @@ def model_pair_compatible(text_meta: EmbeddingMeta, image_meta: EmbeddingMeta) -
     return True
 
 
-def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
-    if len(left) != len(right):
-        raise ValueError("embedding dimensions do not match")
-    if not left or not right:
+def _unit_normalize(vector: Sequence[float]) -> Tuple[float, ...]:
+    """Validate and normalize without squaring unscaled large float values."""
+    try:
+        values = tuple(vector)
+    except TypeError as exc:
+        raise ValueError("embedding must be a numeric sequence") from exc
+    if not values:
         raise ValueError("embedding must be non-empty")
-    denom_left = math.sqrt(sum(value * value for value in left))
-    denom_right = math.sqrt(sum(value * value for value in right))
-    if denom_left <= 1e-12 or denom_right <= 1e-12:
+    if any(not _is_finite_number(value) for value in values):
+        raise ValueError("embedding vector must contain finite numeric values")
+
+    numeric = tuple(float(value) for value in values)
+    scale = max(abs(value) for value in numeric)
+    if scale == 0.0:
         raise ValueError("embedding norm is zero")
-    return sum(a * b for a, b in zip(left, right)) / (denom_left * denom_right)
+    scaled = tuple(value / scale for value in numeric)
+    scaled_norm = math.sqrt(sum(value * value for value in scaled))
+    # Compare the true norm to the legacy near-zero threshold without forming
+    # scale * scaled_norm, which itself could overflow for large finite vectors.
+    if scale <= 1e-12 / scaled_norm:
+        raise ValueError("embedding norm is zero")
+    return tuple(value / scaled_norm for value in scaled)
+
+
+def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
+    """Return cosine similarity for finite numeric vectors without overflow."""
+    try:
+        left_values = tuple(left)
+        right_values = tuple(right)
+    except TypeError as exc:
+        raise ValueError("embedding vectors must be numeric sequences") from exc
+    if len(left_values) != len(right_values):
+        raise ValueError("embedding dimensions do not match")
+    normalized_left = _unit_normalize(left_values)
+    normalized_right = _unit_normalize(right_values)
+    score = sum(a * b for a, b in zip(normalized_left, normalized_right))
+    # Floating-point roundoff can place a mathematically bounded cosine a few
+    # ulps outside its valid range.
+    return max(-1.0, min(1.0, score))
 
 
 def text_segment_similarity(
