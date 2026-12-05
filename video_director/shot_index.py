@@ -299,10 +299,26 @@ def build_shot_index(
     media = Path(video_path)
     if not media.is_file():
         raise ShotIndexError("SOURCE_NOT_FOUND", f"视频文件不存在：{media}")
-    if not math.isfinite(scene_threshold) or not 0 < scene_threshold < 1:
-        raise ShotIndexError("INVALID_SCENE_THRESHOLD", "scene_threshold 必须在 (0, 1) 内")
-    if not math.isfinite(min_shot_duration) or min_shot_duration < 0:
-        raise ShotIndexError("INVALID_MIN_SHOT_DURATION", "min_shot_duration 不能小于 0")
+    if (
+        isinstance(scene_threshold, bool)
+        or not isinstance(scene_threshold, (int, float))
+        or not math.isfinite(scene_threshold)
+        or not 0 < scene_threshold < 1
+    ):
+        raise ShotIndexError(
+            "INVALID_SCENE_THRESHOLD",
+            "scene_threshold must be a finite number in (0, 1)",
+        )
+    if (
+        isinstance(min_shot_duration, bool)
+        or not isinstance(min_shot_duration, (int, float))
+        or not math.isfinite(min_shot_duration)
+        or min_shot_duration < 0
+    ):
+        raise ShotIndexError(
+            "INVALID_MIN_SHOT_DURATION",
+            "min_shot_duration must be a finite non-negative number",
+        )
     if isinstance(keyframe_width, bool) or not isinstance(keyframe_width, int) or keyframe_width < 16:
         raise ShotIndexError("INVALID_KEYFRAME_WIDTH", "keyframe_width 必须至少为 16")
 
