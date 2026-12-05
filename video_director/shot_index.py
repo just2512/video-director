@@ -383,6 +383,10 @@ def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key:
                 or shot.end <= shot.start
                 or shot.end > duration + 1e-5
                 or not shot.start <= shot.keyframe_timestamp <= shot.end
+                or abs(
+                    shot.keyframe_timestamp
+                    - round((shot.start + shot.end) / 2.0, 6)
+                ) > 1e-5
             ):
                 return None
             previous_end = shot.end
