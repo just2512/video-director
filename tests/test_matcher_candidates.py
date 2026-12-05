@@ -124,6 +124,34 @@ def test_llm_candidate_is_preserved_as_provenance_without_sequential_fallback():
 
 
 
+def test_llm_only_candidate_marks_unmeasured_channels_separately():
+    scenes = [{"id": "S1", "text": "scene"}]
+    assets = {"opaque": _asset("opaque", "clip.mp4")}
+    candidates_out = []
+
+    # The generic filename "clip" has only incidental one-character overlap
+    # with "scene"; an unused-asset preference must not promote it to evidence.
+    assert retrieve_candidates("scene", assets) == []
+
+    assignments = match_assets(
+        scenes,
+        assets,
+        lambda _prompt: '{"assignments":[{"scene_id":"S1","asset_id":"opaque"}]}',
+        candidate_results_out=candidates_out,
+    )
+
+    assert assignments == {"S1": "opaque"}
+    candidate = candidates_out[0]["candidates"][0]
+    status = candidate["score_component_status"]
+    assert status["keyword_overlap"] == "NOT_EVALUATED"
+    assert status["filename_metadata_overlap"] == "NOT_EVALUATED"
+    assert status["description_overlap"] == "NOT_EVALUATED"
+    assert status["embedding"] == "NOT_INTEGRATED"
+    assert status["ocr"] == "NOT_INTEGRATED"
+    assert status["asr"] == "NOT_INTEGRATED"
+    assert status["llm_rank_preference"] == "RANKING_ADJUSTMENT"
+
+
 def test_global_assignment_maximizes_match_count_before_raw_score():
     scenes = [{"id": "S1"}, {"id": "S2"}]
     candidates = {
@@ -158,6 +186,39 @@ def test_candidate_retriever_adapter_is_the_replaceable_material_boundary():
     assert constraints["must_show"] == ["咖啡杯"]
     assert constraints["must_not_show"] == ["酒瓶"]
     assert constraints["evaluation"] == "NOT_EVALUATED_BY_DETERMINISTIC_METADATA_RETRIEVER"
+
+
+def test_candidate_exposes_scored_and_not_integrated_channels():
+    assets = {
+        "with-description": _asset(
+            "with-description", "coffee-close.mp4",
+            description="\u5496\u5561\u5e97\u5185\u666f", keywords=["\u5496\u5561\u7279\u5199"],
+        ),
+        "without-description": _asset(
+            "without-description", "coffee-shop.mp4",
+            description="", keywords=["\u5496\u5561\u7279\u5199"],
+        ),
+    }
+    candidates = {
+        item.asset_id: item
+        for item in retrieve_candidates("\u5496\u5561\u7279\u5199", assets)
+    }
+
+    with_description = candidates["with-description"]
+    without_description = candidates["without-description"]
+    assert "filename_metadata_overlap" in with_description.score_components
+    assert with_description.score_component_status["keyword_overlap"] == "EVALUATED"
+    assert with_description.score_component_status["filename_metadata_overlap"] == "EVALUATED"
+    assert with_description.score_component_status["description_overlap"] == "EVALUATED"
+    assert without_description.score_component_status["description_overlap"] == "NOT_PROVIDED"
+    for channel in ("embedding", "ocr", "asr"):
+        assert with_description.score_component_status[channel] == "NOT_INTEGRATED"
+    serialized = with_description.to_dict()
+    assert serialized["score_component_status"] == with_description.score_component_status
+    assert with_description.score == 2.6
+    assert with_description.score == sum(with_description.score_components.values())
+    assert "unused_asset_preference" not in with_description.provenance["evidence"]
+    assert "unused_asset_preference" in with_description.provenance["ranking_adjustments"]
 
 
 def test_global_assignment_matches_exhaustive_oracle_for_all_small_candidate_graphs():
