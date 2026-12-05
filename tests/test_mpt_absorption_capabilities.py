@@ -145,14 +145,16 @@ class TestGenerationRequest:
         """§39 CacheKey：reference/首末帧进入 input_fingerprint（指纹差异）。
 
         Fingerprinting is the unit under test. Keep the real generation/compiler/
-        manifest path, but replace Chromium screenshot I/O with a deterministic
-        file write: launching a browser six times here adds no coverage and can
-        hang or crash the shared self-hosted runner during the full suite.
+        manifest path, but isolate both external boundaries: the graphic planner
+        must use its deterministic rule fallback (no LLM request), and Chromium
+        screenshot I/O is replaced with a deterministic file write. This test is
+        about cache identity, not provider availability or browser startup.
         """
-        from video_director import config, generation
+        from video_director import config, generation, llm_provider
         from video_director.graphics import render as graphics_render
 
         monkeypatch.setattr(config, "composer_storage_root", lambda: tmp_path)
+        monkeypatch.setattr(llm_provider, "get_llm", lambda: None)
 
         def write_test_frame(html, out_path, width, height, frame=0):
             with open(out_path, "wb") as rendered_frame:
