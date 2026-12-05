@@ -161,6 +161,41 @@ def test_non_object_cache_structure_forces_rebuild(tmp_path, fake_ffmpeg, corrup
     assert fake_ffmpeg["detect"] == 2
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("index", 0.5),
+        ("index", "0"),
+        ("index", False),
+        ("duration", "10.0"),
+        ("duration", 10 ** 400),
+        ("start", "0.0"),
+        ("start", 10 ** 400),
+        ("end", "2.0"),
+        ("keyframe_timestamp", "1.0"),
+        ("keyframe_timestamp", False),
+    ],
+)
+def test_cache_rejects_coercible_but_schema_invalid_numeric_values(
+    tmp_path, fake_ffmpeg, field, value,
+):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    index_file = tmp_path / "cache" / "shot-index" / first.cache_key / "index.json"
+    payload = json.loads(index_file.read_text(encoding="utf-8"))
+    if field == "duration":
+        payload[field] = value
+    else:
+        payload["shots"][0][field] = value
+    index_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    rebuilt = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert rebuilt.cache_hit is False
+    assert fake_ffmpeg["detect"] == 2
+
+
 def test_cache_records_schema_and_fingerprint(tmp_path, fake_ffmpeg):
     video = tmp_path / "source.mp4"
     video.write_bytes(b"video-content")

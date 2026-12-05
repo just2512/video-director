@@ -207,6 +207,17 @@ def _cache_key(
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _finite_json_number(value: object) -> Optional[float]:
+    """Return a finite JSON number; reject booleans, strings and overflow."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key: str) -> Optional[ShotIndex]:
     try:
         data = json.loads(index_path.read_text(encoding="utf-8"))
@@ -220,9 +231,22 @@ def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key:
             or not isinstance(data.get("shots"), list)
         ):
             return None
+        duration_value = _finite_json_number(data.get("duration"))
+        if duration_value is None:
+            return None
         shots = []
         for item in data["shots"]:
             if not isinstance(item, dict):
+                return None
+            index_value = item.get("index")
+            if isinstance(index_value, bool) or not isinstance(index_value, int):
+                return None
+            time_values = (
+                _finite_json_number(item.get("start")),
+                _finite_json_number(item.get("end")),
+                _finite_json_number(item.get("keyframe_timestamp")),
+            )
+            if any(value is None for value in time_values):
                 return None
             name = item.get("keyframe_file")
             if not isinstance(name, str) or Path(name).name != name:
@@ -240,13 +264,13 @@ def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key:
             ):
                 return None
             shots.append(Shot(
-                index=int(item["index"]),
-                start=float(item["start"]),
-                end=float(item["end"]),
-                keyframe_timestamp=float(item["keyframe_timestamp"]),
+                index=index_value,
+                start=time_values[0],
+                end=time_values[1],
+                keyframe_timestamp=time_values[2],
                 keyframe_path=str(frame),
             ))
-        duration = float(data["duration"])
+        duration = duration_value
         if not math.isfinite(duration) or duration <= 0 or not shots:
             return None
         previous_end = 0.0
