@@ -140,6 +140,27 @@ def test_invalid_parameters_are_rejected_before_subprocess(tmp_path, monkeypatch
     assert exc.value.code == "INVALID_SCENE_THRESHOLD"
 
 
+@pytest.mark.parametrize("corruption", ["non_object_root", "non_object_shot"])
+def test_non_object_cache_structure_forces_rebuild(tmp_path, fake_ffmpeg, corruption):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    index_file = Path(first.shots[0].keyframe_path).parent.parent / "index.json"
+    payload = json.loads(index_file.read_text(encoding="utf-8"))
+
+    if corruption == "non_object_root":
+        payload = []
+    else:
+        payload["shots"][0] = []
+    index_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    rebuilt = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert rebuilt.cache_hit is False
+    assert len(rebuilt.shots) == len(first.shots)
+    assert fake_ffmpeg["detect"] == 2
+
+
 def test_cache_records_schema_and_fingerprint(tmp_path, fake_ffmpeg):
     video = tmp_path / "source.mp4"
     video.write_bytes(b"video-content")
