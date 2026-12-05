@@ -32,6 +32,7 @@ from loguru import logger
 from video_director import config
 from video_director import model_config
 from video_director import provider_matrix
+from video_director.segment_embedding import text_segment_similarity
 
 
 VERDICTS = (
@@ -620,3 +621,19 @@ def save_scene_report(project_id: str, scene_reports: Sequence[Mapping[str, Any]
         encoding="utf-8",
     )
     return path
+
+
+def local_semantic_score(scene_text: str, segment: Any, provider: Any = None) -> Optional[float]:
+    """Score scene text against a local segment embedding via one model pair (T2).
+
+    Minimal wiring for the local (non-Marengo) embedding path. Returns ``None``
+    when no local provider is configured so callers keep the deterministic
+    keyword/concept baseline instead of silently trusting a cloud provider. The
+    underlying similarity re-checks that the text and segment vectors come from
+    the same model pair before computing cosine.
+    """
+    if provider is None:
+        return None
+    text_meta = provider.fingerprint()
+    text_vector = provider.encode_text(scene_text)
+    return text_segment_similarity(text_vector, text_meta, segment)
