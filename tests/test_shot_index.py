@@ -351,6 +351,26 @@ def test_cache_with_a_gap_between_shots_is_rejected_and_rebuilt(tmp_path, fake_f
 
 
 
+def test_cache_with_non_midpoint_keyframe_timestamp_is_rejected_and_rebuilt(
+    tmp_path, fake_ffmpeg,
+):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    index_file = tmp_path / "cache" / "shot-index" / first.cache_key / "index.json"
+    payload = json.loads(index_file.read_text(encoding="utf-8"))
+
+    # Keep the timestamp within the shot bounds so range-only validation is insufficient.
+    payload["shots"][0]["keyframe_timestamp"] = 1.25
+    index_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    rebuilt = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert rebuilt.cache_hit is False
+    assert [shot.keyframe_timestamp for shot in rebuilt.shots] == [1.0, 4.0, 8.0]
+    assert fake_ffmpeg["detect"] == 2
+
+
 def test_nonempty_corrupt_keyframe_invalidates_cache_and_rebuilds(tmp_path, fake_ffmpeg):
     video = tmp_path / "source.mp4"
     video.write_bytes(b"video-content")
