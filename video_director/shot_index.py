@@ -210,6 +210,8 @@ def _cache_key(
 def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key: str) -> Optional[ShotIndex]:
     try:
         data = json.loads(index_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
         if (
             data.get("schema_version") != CACHE_SCHEMA_VERSION
             or data.get("algorithm_version") != ALGORITHM_VERSION
@@ -220,6 +222,8 @@ def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key:
             return None
         shots = []
         for item in data["shots"]:
+            if not isinstance(item, dict):
+                return None
             name = item.get("keyframe_file")
             if not isinstance(name, str) or Path(name).name != name:
                 return None
