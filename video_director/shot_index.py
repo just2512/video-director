@@ -303,7 +303,7 @@ def build_shot_index(
         raise ShotIndexError("INVALID_SCENE_THRESHOLD", "scene_threshold 必须在 (0, 1) 内")
     if not math.isfinite(min_shot_duration) or min_shot_duration < 0:
         raise ShotIndexError("INVALID_MIN_SHOT_DURATION", "min_shot_duration 不能小于 0")
-    if isinstance(keyframe_width, bool) or keyframe_width < 16:
+    if isinstance(keyframe_width, bool) or not isinstance(keyframe_width, int) or keyframe_width < 16:
         raise ShotIndexError("INVALID_KEYFRAME_WIDTH", "keyframe_width 必须至少为 16")
 
     ffmpeg = ffmpeg_path or _resolve_ffmpeg()

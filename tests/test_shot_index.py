@@ -216,3 +216,22 @@ def test_legacy_cache_schema_without_frame_digests_is_rebuilt(tmp_path, fake_ffm
 
     assert rebuilt.cache_hit is False
     assert fake_ffmpeg["detect"] == 2
+
+
+@pytest.mark.parametrize("keyframe_width", [True, False, 15, 16.5, "640", None])
+def test_non_integer_or_too_small_keyframe_width_is_rejected_before_subprocess(
+    tmp_path, monkeypatch, keyframe_width,
+):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    monkeypatch.setattr(
+        shot_index.subprocess, "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not run")),
+    )
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index.build_shot_index(
+            video, tmp_path / "cache", keyframe_width=keyframe_width,
+        )
+
+    assert exc.value.code == "INVALID_KEYFRAME_WIDTH"
