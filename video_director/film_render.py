@@ -534,6 +534,30 @@ def _frame_capture_error(
     return error
 
 
+def _wait_for_render_frame(page, frame_number: int, telemetry: _FrameCaptureTelemetryBuffer) -> None:
+    """Wait for the iframe acknowledgement without discarding telemetry on timeout."""
+    try:
+        page.wait_for_function(
+            "(frame) => window.__lastFrameReady === frame",
+            arg=frame_number,
+            timeout=20000,
+        )
+    except Exception as exc:
+        # The iframe may emit the failure diagnostic but fail to deliver its
+        # acknowledgement. Preserve the existing render error contract while
+        # retaining those diagnostics instead of losing them in Playwright's
+        # generic timeout wrapper.
+        if telemetry.for_frame(frame_number):
+            raise _frame_capture_error(
+                "FILM_RENDER_FAILED",
+                f"影片渲染失败：{exc}",
+                500,
+                telemetry,
+                frame_number,
+            ) from exc
+        raise
+
+
 def _fmt(value: float) -> str:
     return f"{value:.6f}".rstrip("0").rstrip(".") or "0"
 
