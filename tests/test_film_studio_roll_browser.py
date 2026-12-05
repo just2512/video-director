@@ -802,7 +802,7 @@ def test_film_studio_ctrl_drag_roll_trim_updates_persisted_timeline(tmp_path, mo
                 assert trim_store["busy"] is False and trim_store["pendingTransaction"] is None
 
                 # Undo and redo the committed Trim as one exact history transaction.
-                trim_after_text = film_path.read_text(encoding="utf-8")
+                trim_after_text = film_path.read_bytes().decode("utf-8")
                 undo_request_count = len(history_requests)
                 undo_response_count = len(history_responses)
                 with page.expect_request(
@@ -835,7 +835,7 @@ def test_film_studio_ctrl_drag_roll_trim_updates_persisted_timeline(tmp_path, mo
                     page, project_id, "undo", trim_after["rev"], trim_before["rev"],
                     history_requests[undo_request_count:], history_responses[undo_response_count:],
                 )
-                assert film_path.read_text(encoding="utf-8") == trim_before["text"]
+                assert film_path.read_bytes().decode("utf-8") == trim_before["text"]
 
                 redo_request_count = len(history_requests)
                 redo_response_count = len(history_responses)
@@ -869,7 +869,7 @@ def test_film_studio_ctrl_drag_roll_trim_updates_persisted_timeline(tmp_path, mo
                     page, project_id, "redo", trim_before["rev"], trim_after["rev"],
                     history_requests[redo_request_count:], history_responses[redo_response_count:],
                 )
-                assert film_path.read_text(encoding="utf-8") == trim_after_text
+                assert film_path.read_bytes().decode("utf-8") == trim_after_text
 
                 # Trimming back in must remain supported after extending the same source window.
                 second_trim_box = trim_handle.bounding_box()
@@ -961,14 +961,25 @@ def test_film_studio_ctrl_drag_roll_trim_updates_persisted_timeline(tmp_path, mo
                                 and fd.clip_end(duplicate) > float(existing["attrs"]["at"]) + 0.001)
 
                 # The clip context menu must invoke the same undoable duplicate transaction.
-                page.locator('#fs-timeline .fs-clip[data-clip="' + duplicate["id"] + '"]').click(button="right")
-                page.locator('.fs-context-menu [data-context-action="duplicate"]').wait_for(state="visible", timeout=5000)
-                page.locator('.fs-context-menu [data-context-action="duplicate"]').click()
-                page.wait_for_function(
-                    "() => document.querySelector('#fs-toast-stack')?.textContent.includes('已粘贴 1 个片段')",
+                # A toast can still be visible from the preceding keyboard paste, so it
+                # is not evidence that this second transaction has committed. Wait for
+                # this action's authoritative edit response before reading FilmDocument.
+                before_context_duplicate = fd.read_project_film(project_id)
+                with page.expect_response(
+                    lambda response: response.request.method == "POST"
+                    and response.url.endswith("/api/editor/film/edit"),
                     timeout=15000,
-                )
+                ) as duplicate_response_info:
+                    page.locator('#fs-timeline .fs-clip[data-clip="' + duplicate["id"] + '"]').click(button="right")
+                    page.locator('.fs-context-menu [data-context-action="duplicate"]').wait_for(state="visible", timeout=5000)
+                    page.locator('.fs-context-menu [data-context-action="duplicate"]').click()
+                duplicate_response = duplicate_response_info.value
+                assert duplicate_response.status == 200
+                duplicate_response_body = duplicate_response.json()
+                assert duplicate_response_body.get("ok") is True, duplicate_response_body
                 duplicated_again = fd.read_project_film(project_id)
+                assert duplicated_again["rev"] == duplicate_response_body.get("rev"), duplicate_response_body
+                assert duplicated_again["rev"] != before_context_duplicate["rev"]
                 assert sum(len(track["clips"]) for track in duplicated_again["doc"]["tracks"]) == before_count + 2
 
 
