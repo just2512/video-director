@@ -240,19 +240,22 @@ T1 各项验收状态只允许 PASS / REJECT / MISSING / UNKNOWN。维护者已�
 
 ### T1 维护者实测结论与阶段关闭（2026-12-04）
 
-同一份 Jerry 人工真值、同一目标机器条件（Windows 11、16GB RAM、CPU-only、无独立 GPU）完成 RN50 与 SigLIP 2 Base 对照；Qwen3-VL-Embedding-2B 的纯 CPU 运行因资源与延迟不适配而停止。该表是本机测试结果，不是公开 benchmark 的横向分数。
+同一份 Jerry 人工真值、同一目标机器条件（Windows 11、16GB RAM、CPU-only、无独立 GPU）完成 RN50、SigLIP 2 Base 与 EmbeddingGemma 2 对照；Qwen3-VL-Embedding-2B 的纯 CPU 运行因资源与延迟不适配而停止。该表是本机测试结果，不是公开 benchmark 的横向分数。
 
 | 模型 | MRR | HitRate@5 | 图像编码耗时 | 峰值内存 | 本轮结论 |
 |---|---:|---:|---:|---:|---|
 | Chinese-CLIP RN50 | 0.4352 | 0.8 | 约 92 ms/帧 | 约 950 MB | 当前 CPU 主力基线候选 |
 | SigLIP 2 Base | 0.3419 | 0.6 | 约 191 ms/帧 | 约 1.1 GB | 实测完成；中文检索指标低于 RN50，本轮不选 |
 | Qwen3-VL-Embedding-2B | 未完成 | 未完成 | 单查询分钟级 | 超过 4 GB | **REJECT（纯 CPU 环境）**；进程已终止并释放内存，不补造检索分数 |
+| EmbeddingGemma 2 | 0.4317 | 0.80 | 约 10 s/帧 | 约 2.6 GB | 实测完成（PR #185）；检索指标与 RN50 持平但 CPU 成本高约两个数量级，不选 |
 
 结论与边界：
 
 - 本轮选出 RN50 作为当前个人 CPU 环境的比较基线，不表示已接入生产 Retriever/Embedding Provider，也不证明跨项目泛化。
 - SigLIP 2 的运行与测量完成，但其本轮中文检索排序弱于 RN50，因此不作为当前主力候选。
 - Qwen3-VL 的纯 CPU 适配记 REJECT；不再在本轮启动重复测试。模型支持原生视频输入的接口能力，不改变其本机 CPU 资源结论。
+- EmbeddingGemma 2（PR #185）对比结果补入本表：MRR 0.4317 / HitRate@5 0.80 与 RN50 持平，但单帧编码约 10 s、峰值内存约 2.6 GB，本轮不选。该结果来自同一批 8 段素材、24 帧、5 条查询，不推断其他项目表现。
+- 关键区分力信号：RN50 与 EmbeddingGemma 2 在 5 条查询的 hard-negative 上均有 4/5 的 Top-1 被困难负例占据。当前核心短板不是模型接口而是相似干扰下的区分能力；应先扩充真实标注集，而不是继续增加模型适配器。
 - Hugging Face 下载路径受阻，本轮使用 ModelScope 镜像获取所需文件；模型与数据仍保留在仓库外，不进入 Git。
 - 两份已完成报告中的拒绝指标均为 `NOT_EVALUATED`：自动拒绝阈值尚未校准，记 **MISSING**。真实 `query_type` 四类覆盖、长旁白压缩/切分及信息损失检查仍为 **MISSING/UNKNOWN**；当前人工真值仅覆盖 1 个项目、8 段素材、24 帧和 5 条中文查询，跨项目泛化仍为 **UNKNOWN**。
 - 因此：`RN50_CPU_BASELINE=PASS`（仅指本机对照基线测量）；`SIGLIP2_CPU_COMPARISON=PASS`（仅指测量已完成，模型选择结果为不选）；`QWEN3_VL_CPU_ONLY=REJECT`；整体 T1 模型准入与生产接入不改写为 PASS。T1 对照工作按维护者决定关闭；**T2 模型无关基础设施已获明确授权并合入 main，但不改变 T1 的 MISSING/UNKNOWN 状态。**
