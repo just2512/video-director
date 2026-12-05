@@ -9,10 +9,20 @@ video timing directly. The two kinds must never share a cache namespace.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Sequence, Tuple
 
 VALID_KINDS = ("frame_aggregate", "native_video")
+
+
+def _is_finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError):
+        return False
 
 
 @dataclass(frozen=True)
@@ -37,6 +47,23 @@ class EmbeddingMeta:
     preprocess_version: str
     sampling_policy: str
     shot_split_version: str
+
+    def __post_init__(self) -> None:
+        for name in (
+            "provider", "model_id", "model_version", "dtype",
+            "preprocess_version", "sampling_policy", "shot_split_version",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a non-empty string")
+        if not isinstance(self.weights_sha256, str) or re.fullmatch(
+            r"[0-9a-f]{64}", self.weights_sha256
+        ) is None:
+            raise ValueError("weights_sha256 must be a lowercase SHA-256 hex digest")
+        if type(self.dimension) is not int or self.dimension <= 0:
+            raise ValueError("dimension must be a positive integer")
+        if type(self.normalized) is not bool:
+            raise ValueError("normalized must be a boolean")
 
     def fingerprint(self) -> dict:
         return {
@@ -113,25 +140,40 @@ class SegmentEmbedding:
     meta: EmbeddingMeta
 
     def __post_init__(self) -> None:
+        if not isinstance(self.asset_id, str) or not self.asset_id.strip():
+            raise ValueError("asset_id must be a non-empty string")
         if self.kind not in VALID_KINDS:
             raise ValueError(f"kind must be one of {VALID_KINDS}, got {self.kind!r}")
-        if self.segment_end_ms <= self.segment_start_ms:
-            raise ValueError("segment_end_ms must be greater than segment_start_ms")
-        if not self.frames:
-            raise ValueError("a segment must contain at least one frame embedding")
-        seen: set = set()
+        if (
+            type(self.segment_start_ms) is not int
+            or type(self.segment_end_ms) is not int
+            or self.segment_start_ms < 0
+            or self.segment_end_ms <= self.segment_start_ms
+        ):
+            raise ValueError(
+                "segment bounds must be non-negative integer milliseconds with end > start"
+            )
+        if not isinstance(self.meta, EmbeddingMeta):
+            raise ValueError("meta must be an EmbeddingMeta")
+        if not isinstance(self.frames, tuple) or not self.frames:
+            raise ValueError("frames must be a non-empty tuple of FrameEmbedding values")
+        previous_timestamp = -1
         for frame in self.frames:
-            if frame.timestamp_ms < 0:
-                raise ValueError("frame timestamp_ms must be non-negative")
-            if frame.timestamp_ms in seen:
-                raise ValueError("frame timestamp_ms must be unique within a segment")
-            seen.add(frame.timestamp_ms)
-            if len(frame.vector) != self.meta.dimension:
+            if not isinstance(frame, FrameEmbedding):
+                raise ValueError("frames must contain only FrameEmbedding values")
+            if type(frame.timestamp_ms) is not int or frame.timestamp_ms < 0:
+                raise ValueError("frame timestamp_ms must be a non-negative integer")
+            if not self.segment_start_ms <= frame.timestamp_ms <= self.segment_end_ms:
+                raise ValueError("frame timestamp_ms must fall within the segment bounds")
+            if frame.timestamp_ms <= previous_timestamp:
+                raise ValueError("frame timestamps must be strictly increasing")
+            previous_timestamp = frame.timestamp_ms
+            if not isinstance(frame.vector, tuple) or len(frame.vector) != self.meta.dimension:
                 raise ValueError(
-                    f"frame vector dimension {len(frame.vector)} != meta dimension {self.meta.dimension}"
+                    f"frame vector dimension must equal meta dimension {self.meta.dimension}"
                 )
-            if not all(math.isfinite(value) for value in frame.vector):
-                raise ValueError("frame vector must contain finite values")
+            if any(not _is_finite_number(value) for value in frame.vector):
+                raise ValueError("frame vector must contain finite numeric values")
 
     def frame_timestamps_ms(self) -> Tuple[int, ...]:
         return tuple(frame.timestamp_ms for frame in self.frames)
