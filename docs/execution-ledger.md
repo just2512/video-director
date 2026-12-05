@@ -1948,3 +1948,43 @@ All listed runs checked out `ad713e5cbaa633717a4d9151f17b259b9c1aea70`:
 - Classifier output: `LIVE_STREAM_ACCEPTANCE=BLOCKED_ENDPOINT`. The actual Film AI token-stream test was SKIPPED because the provider probe did not yield a non-empty token. No live SSE ordering, approval-safety, or Film AI integration result was produced. No live JUnit artifact exists because the test never started; the classifier log is the retained evidence. Do not report this as a product-code FAIL or a model PASS.
 - Current disposition: `NVIDIA_LIVE_PROVIDER_ACCEPTANCE=BLOCKED_ENDPOINT` after two hosted attempts. Stop automatic retries; further calls would repeat a 210-second wait without new diagnostic evidence. The secret was present, so this is not a missing-secret/configuration result. Resolution requires the NVIDIA endpoint/service to respond to the configured model request; once independently confirmed available, a new explicitly authorized live acceptance may be run.
 - No product source, workflow, or test was changed. The only follow-up is this evidence reconciliation. Default CI remains PASS; both documented product delivery plans remain closed. Other external boundaries are unchanged: user-production-media performance `MISSING`; user-machine model-config preservation `UNKNOWN`.
+
+
+## 79. 2026-12-05 P0/P0' incremental retrieval hardening and exact-main reconciliation
+
+### Exact main and integrated code batches
+
+- Main at this reconciliation: `9af84a307f351a385b32deb3b508021d33e53a95`.
+- P0 malformed shot-index cache structures: PR #194 (`174db0b5b8af12b9c05eca6add46e7d09c3229ed`) merged as `af302760b71e9b5de8ae09bd5b7ae80fd564e567`. Owned files: `video_director/shot_index.py`, `tests/test_shot_index.py`. The cache loader now rejects non-object JSON roots and non-object shot rows as cache misses, allowing the index to rebuild instead of raising `AttributeError`.
+- P0' retrieval evidence boundary: PR #196 (`db169e1e3dcfec417292feba9861a7d6fc109b94`) merged as `9af84a307f351a385b32deb3b508021d33e53a95`. Owned files: `video_director/matcher.py`, `tests/test_matcher_candidates.py`. Content evidence is now separated from reuse/LLM ranking adjustments; generic filename tokens cannot independently manufacture retrieval evidence; score-channel status distinguishes evaluated, not provided, not evaluated and not integrated inputs. Weak positive content candidates remain available for later calibrated ranking/rejection; no uncalibrated rejection threshold was added.
+- The earlier P0 cache-version invalidation branch is already integrated by PR #189 (`ef694bb3805fdb190232ae654945bb1785224301`); the P0 numeric-parameter contract is already integrated by PR #193. They were not reimplemented in this batch.
+
+### Exact-SHA local evidence
+
+- PR #194 candidate `174db0b5...`: `tests/test_shot_index.py`, `tests/test_shot_index_numeric_parameters.py`, `tests/test_assets_shot_index.py`: 35 passed, 0 skipped; compile and diff checks passed.
+- PR #196 candidate `db169e1...`: `tests/test_matcher_candidates.py`, `tests/test_matcher_provenance.py`, `tests/test_material_match_planner.py`, `tests/test_source_usage_policy.py`, `tests/test_visual_qa_default_chain.py`, `tests/test_vision_provider_matrix.py`: 34 passed, 0 skipped; compile and diff checks passed.
+- After both merges, the same P0 suite on exact main `9af84a3...` passed 35 tests, 0 skipped. The same P0' suite on exact main `9af84a3...` passed 34 tests, 0 skipped. Both post-merge worktree checks were clean; `compileall` and `git diff --check` passed.
+- A supplementary full local pytest attempt on the PR #196 worktree was stopped before a final report after repeated failure markers and test-log artifact generation. It is `UNKNOWN/INCOMPLETE`, not PASS and not a final failure result. The generated log artifact was restored and the worktree returned clean. Do not substitute the focused 69 passing tests for a full local-suite result.
+
+### Exact-SHA hosted evidence and W2 history
+
+- PR #194 exact candidate: Governance run `47471440454` PASS; Full hosted run `47471440549` PASS, including Full Python/browser and Studio release gate. NVIDIA live-provider validation was SKIPPED and is not counted as PASS.
+- PR #196 exact candidate: Governance run `47473753281` PASS; Full hosted run `47473753372` PASS (Full Python/browser job `145528218746`, Studio gate job `145528218394`). The Ready-event Governance runs `47474695701` and `47474698025` also PASS. The explicit NVIDIA real token-stream job was SKIPPED.
+- On intermediate main `af302760...`, Full hosted run `47472897962` failed the W2 browser assertion in `tests/test_film_studio_roll_browser.py::test_film_studio_ctrl_drag_roll_trim_updates_persisted_timeline` (`#t=2,7` expected, `#t=2,6` observed). This failure remains part of the evidence history and is not erased by other SHA results.
+- On current main `9af84a3...`, the parallel W2 timeline lane `145531451031` passed. The Product IA workflow `47474756999`, parallel workstream workflow `47474756979`, Windows-native workflow `47474756983`, and YAML workflow `47474756984` passed. The Studio release gate job `145531451297` passed. Full Python/browser job `145531451042` in Full hosted run `47474756994` completed PASS: 2,173 passed, 2 skipped, 0 failures and 0 errors (487.41 seconds). The explicit NVIDIA live token-stream job `145533971580` was SKIPPED and is not counted as PASS. All default code, studio, parallel, IA, native and YAML gates listed here are tied to exact main SHA `9af84a307f351a385b32deb3b508021d33e53a95`.
+- PR #166 remains Draft with `LOCAL_ACCEPTANCE=MISSING`; its remote checks do not replace local acceptance. PR #122 owns the relevant timeline implementation paths and remains blocked by open issue #123. Do not change or merge those paths outside their ownership and issue gate.
+- A local Windows diagnostic of the W2 browser test reached the Roll commit and Undo/Redo flow, then failed at the later full-document text comparison because `read_text()` normalized CRLF/LF. That is a newline-preservation test issue addressed by the byte-preserving comparison in #166; it is not evidence that the Roll product commit itself failed on that local run. Keep this separate from the intermediate-main hosted `#t=2,6` failure above.
+
+### T0/T1/T2 and remaining P0' boundary
+
+- Marengo 3.5 remains an explicit optional Legacy Provider and default-disabled; a saved key alone does not opt in. FrameVision remains a cloud-only optional enhancement; absence of provider credentials does not make the base deterministic matcher depend on it.
+- A live `semantic_cache.json` file was not found in the inspected storage locations: live cache presence/schema validation is MISSING. The legacy Marengo video cache key does not isolate configured model/version and is REJECT for reuse as the new model-agnostic local embedding cache.
+- T1 comparison disposition remains unchanged: RN50 is only a personal CPU comparison baseline, not production Retriever/Embedding Provider admission or cross-project evidence; SigLIP 2 was measured but not selected; Qwen3-VL CPU-only was REJECTED. T1 admission, rejection calibration and cross-project generalization remain MISSING/UNKNOWN. T2 remains BLOCKED and was not started.
+- P0 ShotIndex currently exposes shot time boundaries, duration and midpoint JPEG paths. It does not produce shot-level semantic labels or vectors. Repeating an asset-level score across every shot would create false segment-level precision; shot-level Retriever integration therefore remains MISSING until an allowed and validated semantic evidence source exists. No embedding model, paid API or FrameVision dependency was introduced.
+- P0' `must_show`/`must_not_show` visual verification remains NOT_EVALUATED by the deterministic metadata retriever. Calibrated rejection and cross-project generalization remain MISSING/UNKNOWN. Matching-layer `UNMATCHED` exists, but FilmDocument/timeline/preview/export behavior remains BLOCKED pending product contract and end-to-end acceptance. These statuses are not upgraded by this ledger entry.
+
+### Current disposition
+
+- P0 cache validation and P0' retrieval evidence/ranking boundary are integrated; exact-main local focused tests pass as recorded above.
+- Current main's full hosted gate has not completed at this snapshot. No overall delivery closure is claimed until its exact-main result is known.
+- No further code batch is opened without a reproducible defect and confirmed file ownership. Do not start T2 or FilmDocument-level UNMATCHED work without their explicit admission/product gates.
