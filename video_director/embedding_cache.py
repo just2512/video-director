@@ -16,6 +16,7 @@ import os
 import re
 import stat
 import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -251,6 +252,25 @@ def _ensure_cache_file(path: Path) -> bool:
     return True
 
 
+def _atomic_replace_cache_entry(source: Path, destination: Path) -> None:
+    """Atomically publish a cache entry, retrying transient Windows replace contention."""
+    max_attempts = 8 if os.name == "nt" else 1
+    for attempt in range(max_attempts):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError:
+            # Concurrent writers can briefly contend while replacing the same
+            # existing file on Windows. Retry only while the destination remains
+            # a verified regular file; never retry through a redirected path.
+            if os.name != "nt" or attempt + 1 >= max_attempts:
+                raise
+            _ensure_cache_path_has_no_redirects(destination.parent)
+            if not _ensure_cache_file(destination):
+                raise
+            time.sleep(min(0.005 * (2 ** attempt), 0.08))
+
+
 class EmbeddingCache:
     """File-backed cache keyed by the full fingerprint.
 
@@ -334,7 +354,7 @@ class EmbeddingCache:
             # a destination symlink itself; it never writes through that symlink.
             _ensure_cache_path_has_no_redirects(namespace)
             _ensure_cache_file(path)
-            os.replace(temporary_path, path)
+            _atomic_replace_cache_entry(temporary_path, path)
         finally:
             try:
                 temporary_path.unlink()

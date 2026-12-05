@@ -2,7 +2,9 @@
 
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Lock
 
 import pytest
 
@@ -126,4 +128,48 @@ def test_cache_write_preserves_previous_entry_when_atomic_replace_fails(monkeypa
         cache.write(asset_sha256="b" * 64, key=key, segment=_segment())
 
     assert cache_file.read_bytes() == original_bytes
+    assert list(cache_file.parent.glob(f".{key}.*.tmp")) == []
+
+
+def test_cache_concurrent_writers_publish_only_complete_entries(monkeypatch, tmp_path):
+    """Concurrent writers must prepare separate files before atomic publication."""
+    cache = EmbeddingCache(tmp_path / "cache")
+    key = _key()
+    workers = 4
+    ready_to_publish = Barrier(workers)
+    real_replace = os.replace
+    seen_sources = set()
+    replace_calls = []
+    call_lock = Lock()
+
+    def synchronized_replace(source, destination):
+        source_path = Path(source)
+        with call_lock:
+            first_attempt = source_path not in seen_sources
+            seen_sources.add(source_path)
+            replace_calls.append((source_path, Path(destination)))
+        # Force every writer to finish serialization before any first publish.
+        if first_attempt:
+            ready_to_publish.wait(timeout=10)
+        return real_replace(source, destination)
+
+    monkeypatch.setattr("video_director.embedding_cache.os.replace", synchronized_replace)
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(
+                cache.write,
+                asset_sha256="b" * 64,
+                key=key,
+                segment=_segment(),
+            )
+            for _ in range(workers)
+        ]
+        for future in futures:
+            future.result(timeout=15)
+
+    cache_file = tmp_path / "cache" / "embedding_cache" / f"{key}.json"
+    assert len(seen_sources) == workers
+    assert all(destination == cache_file for _source, destination in replace_calls)
+    assert cache.read(key) == _segment()
     assert list(cache_file.parent.glob(f".{key}.*.tmp")) == []
