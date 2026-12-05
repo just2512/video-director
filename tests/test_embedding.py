@@ -223,6 +223,91 @@ def test_cache_write_rejects_wrong_key(tmp_path):
         cache.write(asset_sha256="ab" * 32, key="wrong-key", segment=segment)
 
 
+def _write_cache_entry(tmp_path):
+    meta = _meta(dimension=2)
+    cache = EmbeddingCache(tmp_path)
+    segment = _segment(meta)
+    asset_sha256 = "b" * 64
+    key = cache_key(
+        asset_sha256=asset_sha256,
+        segment_start_ms=segment.segment_start_ms,
+        segment_end_ms=segment.segment_end_ms,
+        kind=segment.kind,
+        meta=meta,
+    )
+    cache.write(asset_sha256=asset_sha256, key=key, segment=segment)
+    path = tmp_path / "embedding_cache" / f"{key}.json"
+    return cache, key, path
+
+
+def test_cache_read_rejects_embedded_key_mismatch(tmp_path):
+    cache, key, path = _write_cache_entry(tmp_path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["cache_key"] = "0" * 64
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert cache.read(key) is None
+
+
+@pytest.mark.parametrize(
+    ("field_path", "value"),
+    [
+        (("frames", 0, "timestamp_ms"), 1000.5),
+        (("frames", 0, "timestamp_ms"), "1000"),
+        (("frames", 0, "timestamp_ms"), True),
+        (("frames", 0, "vector", 0), True),
+        (("embedding_meta", "dimension"), "2"),
+        (("embedding_meta", "normalized"), "false"),
+    ],
+)
+def test_cache_read_rejects_coercible_non_schema_values(tmp_path, field_path, value):
+    cache, key, path = _write_cache_entry(tmp_path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    target = payload
+    for component in field_path[:-1]:
+        target = target[component]
+    target[field_path[-1]] = value
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert cache.read(key) is None
+
+
+def test_cache_read_rejects_non_digest_key_without_path_access(tmp_path):
+    cache = EmbeddingCache(tmp_path)
+
+    assert cache.exists("../outside-cache") is False
+    assert cache.read("../outside-cache") is None
+
+
+def test_segment_rejects_out_of_order_frame_timestamps():
+    meta = _meta(dimension=2)
+    with pytest.raises(ValueError):
+        SegmentEmbedding(
+            asset_id="asset_1",
+            segment_start_ms=1000,
+            segment_end_ms=3000,
+            kind="frame_aggregate",
+            frames=(
+                FrameEmbedding(2000, (1.0, 0.0)),
+                FrameEmbedding(1500, (0.0, 1.0)),
+            ),
+            meta=meta,
+        )
+
+
+def test_segment_rejects_frame_timestamp_outside_segment():
+    meta = _meta(dimension=2)
+    with pytest.raises(ValueError):
+        SegmentEmbedding(
+            asset_id="asset_1",
+            segment_start_ms=1000,
+            segment_end_ms=3000,
+            kind="frame_aggregate",
+            frames=(FrameEmbedding(3500, (1.0, 0.0)),),
+            meta=meta,
+        )
+
+
 # --- provider registry + state ---
 
 
