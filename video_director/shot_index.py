@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -207,6 +208,93 @@ def _cache_key(
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _is_cache_redirect(path: Path) -> bool:
+    """Reject symlinks and Windows reparse points, including directory junctions."""
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ShotIndexError(
+            "CACHE_PATH_UNSAFE", f"Cannot inspect cache path {path}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(metadata.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if getattr(metadata, "st_file_attributes", 0) & reparse_flag:
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction and is_junction())
+
+
+def _ensure_cache_directory(path: Path, *, parents: bool = False) -> None:
+    if _is_cache_redirect(path):
+        raise ShotIndexError(
+            "CACHE_PATH_UNSAFE",
+            f"Cache directory cannot be a symlink or reparse point: {path}",
+        )
+    try:
+        path.mkdir(parents=parents, exist_ok=True)
+    except OSError as exc:
+        raise ShotIndexError(
+            "CACHE_PATH_UNSAFE", f"Cannot safely create cache directory {path}: {exc}"
+        ) from exc
+    if _is_cache_redirect(path) or not path.is_dir():
+        raise ShotIndexError(
+            "CACHE_PATH_UNSAFE", f"Cache path is not a regular directory: {path}"
+        )
+
+
+def _ensure_cache_file(path: Path) -> None:
+    if _is_cache_redirect(path):
+        raise ShotIndexError(
+            "CACHE_PATH_UNSAFE",
+            f"Cache file cannot be a symlink or reparse point: {path}",
+        )
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ShotIndexError(
+            "CACHE_PATH_UNSAFE", f"Cannot inspect cache file {path}: {exc}"
+        ) from exc
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ShotIndexError(
+            "CACHE_PATH_UNSAFE", f"Cache entry is not a regular file: {path}"
+        )
+
+
+def _ensure_cache_frames_are_local(frame_dir: Path) -> None:
+    if _is_cache_redirect(frame_dir):
+        raise ShotIndexError(
+            "CACHE_PATH_UNSAFE",
+            f"Frame directory cannot be a symlink or reparse point: {frame_dir}",
+        )
+    try:
+        entries = list(frame_dir.iterdir())
+    except OSError as exc:
+        raise ShotIndexError(
+            "CACHE_PATH_UNSAFE", f"Cannot inspect frame directory {frame_dir}: {exc}"
+        ) from exc
+    for entry in entries:
+        if _is_cache_redirect(entry):
+            raise ShotIndexError(
+                "CACHE_PATH_UNSAFE",
+                f"Frame entry cannot be a symlink or reparse point: {entry}",
+            )
+        try:
+            metadata = entry.lstat()
+        except OSError as exc:
+            raise ShotIndexError(
+                "CACHE_PATH_UNSAFE", f"Cannot inspect frame entry {entry}: {exc}"
+            ) from exc
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ShotIndexError(
+                "CACHE_PATH_UNSAFE", f"Frame entry is not a regular file: {entry}"
+            )
+
+
 def _finite_json_number(value: object) -> Optional[float]:
     """Return a finite JSON number; reject booleans, strings and overflow."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -358,9 +446,17 @@ def build_shot_index(
     version = _tool_version(ffmpeg)
     key = _cache_key(asset_sha256, version, scene_threshold, min_shot_duration, keyframe_width)
 
-    root = Path(cache_dir) / "shot-index" / key
+    cache_root = Path(cache_dir)
+    _ensure_cache_directory(cache_root, parents=True)
+    shot_index_root = cache_root / "shot-index"
+    _ensure_cache_directory(shot_index_root)
+    root = shot_index_root / key
+    _ensure_cache_directory(root)
     index_path = root / "index.json"
+    _ensure_cache_file(index_path)
     frame_dir = root / "frames"
+    _ensure_cache_directory(frame_dir)
+    _ensure_cache_frames_are_local(frame_dir)
     cached = _read_cache(index_path, frame_dir, asset_sha256, key)
     if cached is not None:
         return cached
@@ -376,6 +472,7 @@ def build_shot_index(
         midpoint = round((start + end) / 2.0, 6)
         filename = f"shot-{index:05d}.jpg"
         frame_path = frame_dir / filename
+        _ensure_cache_file(frame_path)
         _extract_keyframe(media, ffmpeg, midpoint, keyframe_width, frame_path)
         frame_sha256 = _sha256_file(
             frame_path, error_code="CACHE_FRAME_UNREADABLE"
@@ -402,5 +499,6 @@ def build_shot_index(
         "keyframe_policy": f"midpoint-width-{keyframe_width}-v1",
         "shots": cached_shots,
     }
+    _ensure_cache_file(index_path)
     _write_cache(index_path, payload)
     return ShotIndex(asset_sha256, key, duration, tuple(shots), False)
