@@ -18,7 +18,11 @@ LOCAL_EMBEDDER_READY = "LOCAL_EMBEDDER_READY"
 
 
 class EmbeddingProvider(Protocol):
-    """Encodes text and frames/video into a single shared vector space."""
+    """Encodes text and still frames into one shared semantic vector space.
+
+    `encode_frames` is exclusively a frame_aggregate operation. It must never
+    label image-frame aggregation as native_video.
+    """
 
     def fingerprint(self) -> EmbeddingMeta:
         """Return the model-pair fingerprint used for every produced embedding."""
@@ -36,10 +40,74 @@ class EmbeddingProvider(Protocol):
         asset_id: str,
         segment_start_ms: int,
         segment_end_ms: int,
-        kind: str,
     ) -> SegmentEmbedding:
-        """Encode keyframes independently and return a per-frame segment record."""
+        """Encode still frames and return a frame_aggregate segment."""
         ...
+
+
+class NativeVideoEmbeddingProvider(EmbeddingProvider, Protocol):
+    """Optional provider capability that consumes the source video directly."""
+
+    def encode_video(
+        self,
+        video_path: Path,
+        *,
+        asset_id: str,
+        segment_start_ms: int,
+        segment_end_ms: int,
+    ) -> SegmentEmbedding:
+        """Encode a source video segment without routing through still frames."""
+        ...
+
+
+def encode_frame_aggregate(
+    provider: EmbeddingProvider,
+    image_paths: Sequence[Path],
+    timestamps_ms: Sequence[int],
+    *,
+    asset_id: str,
+    segment_start_ms: int,
+    segment_end_ms: int,
+) -> SegmentEmbedding:
+    """Run the still-frame path and reject providers that mislabel its result."""
+    segment = provider.encode_frames(
+        image_paths,
+        timestamps_ms,
+        asset_id=asset_id,
+        segment_start_ms=segment_start_ms,
+        segment_end_ms=segment_end_ms,
+    )
+    if not isinstance(segment, SegmentEmbedding) or segment.kind != "frame_aggregate":
+        raise ValueError(
+            "encode_frames must return kind='frame_aggregate'; native_video "
+            "requires a direct encode_video capability"
+        )
+    return segment
+
+
+def encode_native_video(
+    provider: EmbeddingProvider,
+    video_path: Path,
+    *,
+    asset_id: str,
+    segment_start_ms: int,
+    segment_end_ms: int,
+) -> SegmentEmbedding:
+    """Run only a provider's direct-video capability; never fall back to frames."""
+    encoder = getattr(provider, "encode_video", None)
+    if not callable(encoder):
+        raise TypeError("provider does not implement direct native-video encoding")
+    segment = encoder(
+        video_path,
+        asset_id=asset_id,
+        segment_start_ms=segment_start_ms,
+        segment_end_ms=segment_end_ms,
+    )
+    if not isinstance(segment, SegmentEmbedding) or segment.kind != "native_video":
+        raise ValueError(
+            "encode_video must return kind='native_video' from direct video input"
+        )
+    return segment
 
 
 _REGISTRY: dict[str, EmbeddingProvider] = {}
