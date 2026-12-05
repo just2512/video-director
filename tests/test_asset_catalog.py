@@ -384,11 +384,9 @@ class TestAssetLibrary:
 
         entry = ac.import_asset(fixtures["img"])
         original_root = config.composer_storage_root()
-        external_root = tmp_path / "external-composer"
-        original_root.rename(external_root)
         root_link = tmp_path / "composer-link"
         try:
-            root_link.symlink_to(external_root, target_is_directory=True)
+            root_link.symlink_to(original_root, target_is_directory=True)
         except (OSError, NotImplementedError):
             pytest.skip("当前运行环境不支持创建符号链接")
         monkeypatch.setattr(config, "composer_storage_root", lambda: root_link)
@@ -397,8 +395,8 @@ class TestAssetLibrary:
         assert result["ok"] is False
         assert result["code"] == "ASSET_PATH_INVALID"
         stored_path = Path(entry["file"])
-        assert (external_root / stored_path.relative_to(original_root)).is_file()
-        catalog_path = external_root / "assets" / "catalog.json"
+        assert (original_root / stored_path.relative_to(original_root)).is_file()
+        catalog_path = original_root / "assets" / "catalog.json"
         assert entry["asset_id"] in json.loads(catalog_path.read_text(encoding="utf-8"))
 
         # The batch endpoint must translate lock-acquisition failures into the
@@ -406,7 +404,7 @@ class TestAssetLibrary:
         batch_result = ac.delete_assets([entry["asset_id"]])
         assert batch_result["ok"] is False
         assert batch_result["code"] == "ASSET_PATH_INVALID"
-        assert (external_root / stored_path.relative_to(original_root)).is_file()
+        assert (original_root / stored_path.relative_to(original_root)).is_file()
         assert entry["asset_id"] in json.loads(catalog_path.read_text(encoding="utf-8"))
 
 
@@ -772,14 +770,16 @@ def _asset_manifest_process_writer(project_id, row, started, finished, errors):
         finished.set()
 
 
-def test_project_manifest_process_writer_serializes_with_library_deletion(_iso, fixtures):
+def test_project_manifest_process_writer_serializes_with_library_deletion(_iso, fixtures, monkeypatch):
     """OS-process manifest writers share the catalog lock with library deletion."""
     import multiprocessing
     from video_director import asset_catalog as ac
 
     entry = ac.import_asset(fixtures["img"])
     project_id = "al-process-reference-delete-race"
-    context = multiprocessing.get_context("fork")
+    storage_root = config.composer_storage_root()
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage_root))
+    context = multiprocessing.get_context("spawn")
     started = context.Event()
     finished = context.Event()
     errors = context.Queue()
