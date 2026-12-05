@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from pathlib import Path
 
 import pytest
@@ -30,7 +32,8 @@ FILM_HTML = """<!doctype html>
 
 def _write_film(project_id: str, source: str) -> None:
     project_dir = config.project_dir(project_id)
-    (project_dir / film_document.FILM_NAME).write_text(source, encoding="utf-8")
+    # write_bytes 保持 LF：Windows write_text 转 CRLF 会让 revision 漂移（fd 按原始字节算哈希）
+    (project_dir / film_document.FILM_NAME).write_bytes(source.encode("utf-8"))
 
 
 def test_project_context_uses_film_revision_without_requiring_composition(tmp_path, monkeypatch):
@@ -250,6 +253,7 @@ def test_all_legacy_pipeline_and_renderer_entrypoints_fail_closed_for_film_proje
     assert not render_workdir.exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows 创建 symlink 需开发者模式/管理员权限（WinError 1314）")
 def test_dangling_film_symlink_never_reactivates_legacy_authority(tmp_path, monkeypatch):
     monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(tmp_path / "storage"))
     project_id = "context-dangling-film-link"
