@@ -82,3 +82,89 @@ def test_unmatched_slot_only_counts_in_its_own_track():
     # the real video clip is not an unmatched slot
     video_ids = [clip["id"] for clip in tracks["video-main"]["clips"] if clip["tag"] != "unmatched"]
     assert video_ids == ["clip-a"]
+
+def test_unmatched_move_preserves_identity_requirement_reason_and_duration():
+    doc = fd.parse_film(UNMATCHED_SAMPLE)
+    expanded, _ = fd.apply_ops(doc, [{
+        "op": "track_add", "track_id": "video-broll", "label": "B-roll", "index": 1,
+    }])
+    original_requirement = fd.unmatched_slots(expanded)[0]["attrs"]["data-unmatched-requirement"]
+
+    moved, normalized = fd.apply_ops(expanded, [{
+        "op": "move", "clip": "u1", "track_id": "video-broll", "at": 6.0,
+    }])
+
+    slot = fd.unmatched_slots(moved)[0]
+    assert slot["id"] == "u1"
+    assert slot["tag"] == "unmatched"
+    assert next(track["id"] for track in moved["tracks"] if slot in track["clips"]) == "video-broll"
+    assert slot["attrs"]["at"] == "6"
+    assert slot["attrs"]["data-unmatched-duration"] == "3.5"
+    assert slot["attrs"]["data-unmatched-requirement"] == original_requirement
+    assert slot["attrs"]["data-unmatched-reason"] == "NO_CANDIDATE"
+    assert "src" not in slot["attrs"]
+    assert "data-asset-id" not in slot["attrs"]
+    assert normalized == [{"op": "move", "clip": "u1", "track_id": "video-broll", "at": "6"}]
+
+
+def test_unmatched_trim_start_updates_only_position_and_explicit_duration():
+    doc = fd.parse_film(UNMATCHED_SAMPLE)
+    original_requirement = fd.unmatched_slots(doc)[0]["attrs"]["data-unmatched-requirement"]
+
+    trimmed, normalized = fd.apply_ops(doc, [{
+        "op": "trim", "clip": "u1", "edge": "start", "at": 5.0,
+    }])
+
+    slot = fd.unmatched_slots(trimmed)[0]
+    assert slot["id"] == "u1"
+    assert slot["tag"] == "unmatched"
+    assert slot["attrs"]["at"] == "5"
+    assert slot["attrs"]["data-unmatched-duration"] == "2.5"
+    assert slot["attrs"]["data-unmatched-requirement"] == original_requirement
+    assert slot["attrs"]["data-unmatched-reason"] == "NO_CANDIDATE"
+    assert "src" not in slot["attrs"]
+    assert normalized == [{"op": "trim", "clip": "u1", "edge": "start", "at": "5"}]
+    restored = fd.parse_film(fd.serialize_film(trimmed))
+    assert fd.unmatched_slots(restored)[0]["attrs"]["data-unmatched-duration"] == "2.5"
+
+
+def test_unmatched_trim_end_updates_only_explicit_duration():
+    doc = fd.parse_film(UNMATCHED_SAMPLE)
+    original_requirement = fd.unmatched_slots(doc)[0]["attrs"]["data-unmatched-requirement"]
+
+    trimmed, normalized = fd.apply_ops(doc, [{
+        "op": "trim", "clip": "u1", "edge": "end", "end": 6.0,
+    }])
+
+    slot = fd.unmatched_slots(trimmed)[0]
+    assert slot["id"] == "u1"
+    assert slot["attrs"]["at"] == "4"
+    assert slot["attrs"]["data-unmatched-duration"] == "2"
+    assert slot["attrs"]["data-unmatched-requirement"] == original_requirement
+    assert slot["attrs"]["data-unmatched-reason"] == "NO_CANDIDATE"
+    assert "src" not in slot["attrs"]
+    assert normalized == [{"op": "trim", "clip": "u1", "edge": "end", "end": "6"}]
+
+
+def test_unmatched_trim_rejects_zero_or_negative_duration_without_mutating_input():
+    import pytest
+
+    doc = fd.parse_film(UNMATCHED_SAMPLE)
+    before = fd.serialize_film(doc)
+    with pytest.raises(fd.FilmError):
+        fd.apply_ops(doc, [{"op": "trim", "clip": "u1", "edge": "end", "end": 4.0}])
+    assert fd.serialize_film(doc) == before
+
+
+def test_unmatched_split_is_explicitly_rejected_before_any_mutation():
+    import pytest
+
+    doc = fd.parse_film(UNMATCHED_SAMPLE)
+    before = fd.serialize_film(doc)
+
+    with pytest.raises(fd.FilmError) as exc:
+        fd.apply_ops(doc, [{"op": "split", "clip": "u1", "at": 5.0, "new_id": "u1-right"}])
+
+    assert exc.value.code == "UNMATCHED_SPLIT_UNSUPPORTED"
+    assert fd.serialize_film(doc) == before
+    assert [slot["id"] for slot in fd.unmatched_slots(doc)] == ["u1"]

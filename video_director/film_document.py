@@ -2610,6 +2610,12 @@ def apply_ops(
         elif kind == "split":
             track, clip = _find_clip(out, str(op.get("clip") or ""))
             _ensure_unlocked(track, clip)
+            if clip.get("tag") == "unmatched":
+                raise FilmError(
+                    "UNMATCHED_SPLIT_UNSUPPORTED",
+                    "UNMATCHED slots cannot be split in v1; keep one stable requirement identity",
+                    422,
+                )
             attrs = clip["attrs"]
             at = _number(op.get("at"), "split at", 0)
             start, duration = _number(attrs.get("at", 0), "at", 0), clip_duration(clip)
@@ -2653,6 +2659,25 @@ def apply_ops(
             track, clip = _find_clip(out, str(op.get("clip") or ""))
             _ensure_unlocked(track, clip)
             attrs = clip["attrs"]
+            if clip.get("tag") == "unmatched":
+                edge = str(op.get("edge") or "")
+                start = _number(attrs.get("at", 0), "at", 0)
+                duration = clip_duration(clip)
+                if duration is None or duration <= 0:
+                    raise FilmError("INVALID_UNMATCHED_DURATION", "UNMATCHED slots require a positive explicit duration", 422)
+                old_end = start + duration
+                if edge == "start":
+                    new_start = _number(op.get("at"), "trim start", start + 0.001, old_end - 0.001)
+                    attrs["at"] = _fmt(new_start)
+                    attrs["data-unmatched-duration"] = _fmt(old_end - new_start)
+                    normalized.append({"op": "trim", "clip": clip["id"], "edge": "start", "at": _fmt(new_start)})
+                elif edge == "end":
+                    new_end = _number(op.get("end"), "trim end", start + 0.001, old_end - 0.001)
+                    attrs["data-unmatched-duration"] = _fmt(new_end - start)
+                    normalized.append({"op": "trim", "clip": clip["id"], "edge": "end", "end": _fmt(new_end)})
+                else:
+                    raise FilmError("INVALID_TRIM_EDGE", "trim edge must be start or end", 422)
+                continue
             edge = str(op.get("edge") or "")
             start = _number(attrs.get("at", 0), "at", 0)
             duration = clip_duration(clip)
