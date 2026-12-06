@@ -4334,9 +4334,23 @@ window.filmStudioCopyClips=function(){
     if(resultBox)resultBox.hidden=true;
     showStatus('正在提交 film.html revision '+revision+' 的 MP4 导出任务……');
     try{
-      var started=await apiPost('/api/editor/film/render',{project_id:pid,expected_revision:revision});
+      var renderRequest={project_id:pid,expected_revision:revision};
+      var started=await apiPost('/api/editor/film/render',renderRequest);
+      if(started&&!started.ok&&started.code==='UNMATCHED_SLOTS_PRESENT'&&Array.isArray(started.unmatched_slots)&&started.unmatched_slots.length>0&&started.unmatched_slots.every(function(item){return item.code==='UNMATCHED_SLOT_PRESENT';})){
+        var slotSummary=started.unmatched_slots.map(function(item){
+          return String(item.clip_id||'')+': '+String(item.requirement||'\u672a\u586b\u5199\u9700\u6c42');
+        }).join(String.fromCharCode(10));
+        var confirmed=window.confirm(
+          '\u6b63\u5f0f\u5bfc\u51fa\u5df2\u88ab UNMATCHED \u95e8\u7981\u963b\u65ad\u3002'+String.fromCharCode(10)+String.fromCharCode(10)+slotSummary+
+          String.fromCharCode(10)+String.fromCharCode(10)+'\u662f\u5426\u660e\u786e\u751f\u6210\u72ec\u7acb\u7684\u201c\u975e\u6700\u7ec8\u5360\u4f4d\u9884\u89c8 / NON_FINAL\u201d\uff1f\u8be5\u6587\u4ef6\u4e0d\u662f\u6b63\u5f0f\u6210\u7247\uff0c\u4e0d\u80fd\u4f5c\u4e3a Final \u4ea4\u4ed8\u3002'
+        );
+        if(confirmed){
+          renderRequest.unmatched_export_mode='placeholder';
+          started=await apiPost('/api/editor/film/render',renderRequest);
+        }
+      }
       if(!started||!started.ok||!started.run_id){
-        showStatus((started&&started.error)||'导出任务启动失败。','error');S.rendering=false;return;
+        showStatus((started&&started.error)||'\u5bfc\u51fa\u4efb\u52a1\u542f\u52a8\u5931\u8d25','error');S.rendering=false;return;
       }
       showStatus('导出任务已启动。文档 revision：'+revision+'；渲染进度可从任务状态查看。');
       var terminal=false,readFailures=0;
@@ -4353,15 +4367,16 @@ window.filmStudioCopyClips=function(){
           terminal=true;S.rendering=false;
           var out=run.result||{},path=out.mp4_path||'';
           if(S.projectId===pid&&path&&link&&resultBox){
+            var nonFinal=out.delivery_status==='NON_FINAL'||out.finalizable===false;
             link.href='/file?path='+encodeURIComponent(path);
-            link.textContent=out.current===false?'打开该版本 MP4（文档已更新）':'打开 MP4';
+            link.textContent=nonFinal?'\u6253\u5f00\u975e\u6700\u7ec8\u5360\u4f4d\u9884\u89c8\uff08NON_FINAL\uff09':(out.current===false?'\u6253\u5f00\u8be5\u7248\u672c MP4\uff08\u6587\u6863\u5df2\u66f4\u65b0\uff09':'\u6253\u5f00 MP4');
             var resultText=$('fs-render-result-text');
-            var revisionStatus=String(out.revision_status||(out.current===false?'STALE':'CURRENT')).toUpperCase();if(revisionStatus!=='CURRENT'&&revisionStatus!=='STALE')revisionStatus=out.current===false?'STALE':'CURRENT';if(resultText)resultText.textContent=(out.width||'—')+'×'+(out.height||'—')+' · '+(Number(out.duration||0).toFixed(2))+' 秒 · revision '+(out.rendered_revision||revision)+' · 版本状态 '+revisionStatus+' · QC '+(out.qc_status||'UNKNOWN');
+            var revisionStatus=String(out.revision_status||(out.current===false?'STALE':'CURRENT')).toUpperCase();if(revisionStatus!=='CURRENT'&&revisionStatus!=='STALE')revisionStatus=out.current===false?'STALE':'CURRENT';if(resultText)resultText.textContent=(nonFinal?'\u975e\u6700\u7ec8\u5360\u4f4d\u9884\u89c8 / NON_FINAL | ':'')+(out.width||'—')+'×'+(out.height||'—')+' · '+(Number(out.duration||0).toFixed(2))+' 秒 · revision '+(out.rendered_revision||revision)+' · 版本状态 '+revisionStatus+' · QC '+(out.qc_status||'UNKNOWN');
             var qcLink=$('fs-qc-download'),qcPath=out.qc_report_path||'';
             if(qcLink){
               qcLink.hidden=!qcPath;
               qcLink.href=qcPath?'/file?path='+encodeURIComponent(qcPath):'#';
-              qcLink.textContent=out.qc_status==='PASS'?'打开 QC 记录（PASS）':(out.qc_status==='WARNING'?'打开 QC 记录（有警告）':'打开 QC 记录');
+              qcLink.textContent=nonFinal?'\u6253\u5f00\u975e\u6700\u7ec8 QC \u8bb0\u5f55\uff08NON_FINAL\uff09':(out.qc_status==='PASS'?'\u6253\u5f00 QC \u8bb0\u5f55\uff08PASS\uff09':(out.qc_status==='WARNING'?'\u6253\u5f00 QC \u8bb0\u5f55\uff08\u6709\u8b66\u544a\uff09':'\u6253\u5f00 QC \u8bb0\u5f55'));
             }
             resultBox.hidden=false;
           }
@@ -4370,7 +4385,9 @@ window.filmStudioCopyClips=function(){
             var qcWarnings=Array.isArray(out.warnings)
               ?out.warnings.map(function(item){return String(item||'').trim();}).filter(Boolean).join('；'):'';
             var exportRevision=out.rendered_revision||revision;
-            if(out.current===false){
+            if(out.delivery_status==='NON_FINAL'||out.finalizable===false){
+              showStatus('\u975e\u6700\u7ec8\u5360\u4f4d\u9884\u89c8\u5df2\u751f\u6210\uff08NON_FINAL\uff09\uff0c\u5305\u542b\u672a\u5339\u914d\u955c\u5934\uff1a'+(Array.isArray(out.unmatched_slot_ids)?out.unmatched_slot_ids.join('\u3001'):'')+'\u3002\u8be5\u6587\u4ef6\u4e0d\u53ef\u4f5c\u4e3a Final \u6b63\u5f0f\u4ea4\u4ed8\u3002');
+            }else if(out.current===false){
               showStatus('MP4 已完成，但导出期间影片文档发生变化。成片对应 revision '+exportRevision+'，不是当前 revision。'
                 +(qcStatus==='WARNING'?'此外 QC 有警告：'+(qcWarnings||'请打开 QC 记录检查')+'。':''));
             }else if(qcStatus==='WARNING'){

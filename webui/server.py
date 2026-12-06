@@ -1267,12 +1267,13 @@ class Handler(BaseHTTPRequestHandler):
 
             if route == "/api/editor/film/render":
                 requested_mode = payload.get("unmatched_export_mode")
-                if requested_mode not in (None, "final"):
+                if requested_mode not in (None, "final", "placeholder"):
                     raise fd.FilmError(
                         "UNMATCHED_EXPORT_MODE_UNSUPPORTED",
-                        "\u5f53\u524d\u4ec5\u652f\u6301\u6b63\u5f0f\u5bfc\u51fa\uff1b\u672a\u5339\u914d\u955c\u5934\u5360\u4f4d\u5bfc\u51fa\u5c1a\u672a\u5b9e\u73b0\u3002",
+                        "unmatched_export_mode must be final or placeholder",
                         422,
                     )
+                unmatched_export_mode = requested_mode or "final"
                 state = fd.read_project_film(pid)
                 if not state.get("exists"):
                     raise fd.FilmError("FILM_NOT_INITIALIZED", "请先初始化 film.html。", 409)
@@ -1290,9 +1291,13 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(raw_fps, bool) or not isinstance(raw_fps, int) or not 1 <= raw_fps <= 60:
                     raise fd.FilmError("INVALID_FPS", "帧率必须是 1–60 的整数。", 422)
                 from video_director import workflow_run as vd_wf
-                run_id = vd_wf.run_film_render_async(pid, expected_revision, fps=raw_fps)
+                run_id = vd_wf.run_film_render_async(
+                    pid, expected_revision, fps=raw_fps,
+                    unmatched_export_mode=unmatched_export_mode,
+                )
                 self._send_json({"ok": True, "run_id": run_id, "project_id": pid,
-                                 "expected_revision": expected_revision}, 202)
+                                 "expected_revision": expected_revision,
+                                 "delivery_mode": "NON_FINAL" if unmatched_export_mode == "placeholder" else "FINAL"}, 202)
                 return True
 
             if route == "/api/editor/film/insert-asset":
