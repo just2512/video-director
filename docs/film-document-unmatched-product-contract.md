@@ -147,7 +147,15 @@ QC payload 不得复制来源路径、URL、凭据或真实素材 ID。普通媒
 | QC rules | valid/invalid 两类 blocker 规则和完整定位 | 纯规则模块独立实施中；生产 wiring 仍缺 |
 | Default export guard | 默认 409，render run / Renderer 前阻断，revision 安全 | MERGED（PR #228；主线已集成） |
 | Explicit placeholder export | slate 渲染、NON_FINAL 元数据和 QC 不误报 PASS | MERGED（PR #238；显式 NON_FINAL 模式） |
-| Migration | gap 与 unmatched 语义区分，历史时长/状态无损或显式告警 | MISSING（main；W3 gap 分支未合入，CI 待验） |
+| Migration | gap 与 unmatched 语义区分，历史时长/状态无损或显式告警 | UNKNOWN（PR #242 已合并至 8019900b；post-merge Full CI 重跑中） |
+
+当前 Migration 记录补充（2026-12-06）：
+
+- PR #242 已合并为主线 commit 8019900b83f93448647e9e38524053281c55da09。
+- PR HEAD 4d842b5b7ab10dc15e26447db5b053869f5041a3 的 Full hosted regression 曾通过：2,376 passed、0 failures、0 errors、2 skipped；Studio、W3 lifecycle/export/QC、focused storage、YAML 和最新 PR-event governance 均通过。
+- PR HEAD 与 merge commit 的 Git tree 对象相同：9e5297ff743acb3e4d36b2dd4329ba75b60e4e42。
+- 但 merge SHA 的 post-merge Full regression 首次执行中，Playwright 测试触发 45 秒 faulthandler 诊断，随后进程以 exit 139 段错误退出，未产出 junit.xml。同一 merge SHA 的 Full job attempt 2 正在重新验收。
+- 因此 Migration 的主线集成状态目前记录为 UNKNOWN；不得把 PR-head PASS 外推为 post-merge Full CI PASS，也不得将该 UNKNOWN 改为 PASS，直到 merge SHA 的重跑产生完整 JUnit 并成功结束。
 
 验收结果只允许使用：
 
