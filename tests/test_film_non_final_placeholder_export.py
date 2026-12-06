@@ -360,20 +360,37 @@ def test_non_final_qc_temporary_path_traversal_is_rejected(tmp_path):
 def test_real_renderer_emits_non_final_unmatched_preview_without_final_artifacts(
     tmp_path, monkeypatch
 ):
-    from video_director import config, film_document as fd
+    from video_director import config, film_document as fd, prober, renderer
     from video_director.film_render import render_project_film
 
     monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(tmp_path / "composer"))
-    # The executable is part of the local project toolchain. Expose its existing
-    # directory to this pytest process and its subprocesses without changing the
-    # machine-wide PATH.
-    repository_root = Path(__file__).resolve().parents[4]
-    bundled_media_bin = repository_root / "release" / "bin"
-    assert (bundled_media_bin / "ffmpeg.exe").is_file()
-    assert (bundled_media_bin / "ffprobe.exe").is_file()
+    # Resolve the repository-bundled Windows tools when present; hosted Linux
+    # uses its provisioned system FFmpeg. Keep all PATH changes scoped to pytest.
+    if os.name == "nt":
+        for ancestor in Path(__file__).resolve().parents:
+            bundled_media_bin = ancestor / "release" / "bin"
+            if (bundled_media_bin / "ffmpeg.exe").is_file():
+                monkeypatch.setenv(
+                    "PATH",
+                    str(bundled_media_bin) + os.pathsep + os.environ.get("PATH", ""),
+                )
+                break
+    ffmpeg_value = renderer._ffmpeg()
+    ffmpeg_path = Path(ffmpeg_value)
+    if not ffmpeg_path.is_file():
+        import shutil
+        resolved = shutil.which(str(ffmpeg_value))
+        assert resolved is not None, "production FFmpeg resolver did not resolve an executable"
+        ffmpeg_path = Path(resolved)
+    assert ffmpeg_path.is_file()
+    ffprobe = prober._resolve_ffprobe()
+    assert ffprobe is not None, "production ffprobe resolver did not resolve an executable"
+    ffprobe_path = Path(ffprobe)
+    assert ffprobe_path.is_file()
+    media_bin_dirs = list(dict.fromkeys([str(ffmpeg_path.parent), str(ffprobe_path.parent)]))
     monkeypatch.setenv(
         "PATH",
-        str(bundled_media_bin) + os.pathsep + os.environ.get("PATH", ""),
+        os.pathsep.join(media_bin_dirs + [os.environ.get("PATH", "")]),
     )
     project_id = "non-final-placeholder-render"
     project_root = config.project_dir(project_id)
