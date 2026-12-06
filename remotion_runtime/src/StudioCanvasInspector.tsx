@@ -476,7 +476,9 @@ const buildTimelineSurfaceModel = (
         id:clipId,
         trackId:id,
         tag,
-        title:String(clipAttrs.title || clipId),
+        title:String(clipAttrs.title || (tag === "unmatched" ? "\u672a\u5339\u914d\u7d20\u6750" : clipId)),
+        unmatchedRequirement:String(clipAttrs["data-unmatched-requirement"] || ""),
+        unmatchedReason:String(clipAttrs["data-unmatched-reason"] || "UNSPECIFIED"),
         at,
         left:filmTimelineMath.clipLeft(at,scale),
         width:filmTimelineMath.clipWidth(clipDuration,scale,24,2,0,false),
@@ -1237,8 +1239,14 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; emptyMessage
   return (
     <div data-react-clip-inspector="true" data-clip-form-id={formClipId}>
       <div className="fs-inspector-description">
-        <strong>{clip.id}</strong><br />{clip.tag}<br />{attrs.src || ""}
+        <strong>{clip.id}</strong><br />{clip.tag}<br />{clip.tag === "unmatched" ? "" : (attrs.src || "")}
       </div>
+      {clip.tag === "unmatched" ? <section className="fs-inspector-section fs-unmatched-inspector" data-unmatched-inspector={clip.id}>
+        <strong>{"\u672a\u5339\u914d\u7d20\u6750 \u00b7 \u5f85\u8865\u955c\u5934"}</strong>
+        <p className="fs-unmatched-requirement">{String(attrs["data-unmatched-requirement"] || "\u9700\u6c42\u6587\u672c\u7f3a\u5931")}</p>
+        <p className="fs-unmatched-reason">{"\u539f\u56e0\uff1a"}{String(attrs["data-unmatched-reason"] || "UNSPECIFIED")}</p>
+        <p className="fs-inspector-description">{"\u8fd9\u662f\u65f6\u95f4\u7ebf\u5360\u4f4d\uff0c\u4e0d\u4ee3\u8868\u771f\u5b9e\u7d20\u6750\u3002\u66ff\u6362\u4e3a\u53ef\u8bbf\u95ee\u7d20\u6750\u524d\uff0c\u6b64\u955c\u5934\u4ecd\u5c5e\u4e8e\u672a\u89e3\u51b3\u72b6\u6001\u3002"}</p>
+      </section> : null}
       <div className="fs-inspector-section">
         <label className="fs-inspector-field">
           时间位置（秒）
@@ -1276,7 +1284,7 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; emptyMessage
             </label>
           </>
         )}
-        {clip.duration != null && (
+        {clip.duration != null && clip.tag !== "unmatched" && (
           <>
             <label className="fs-inspector-field">
               淡入（秒）
@@ -1296,7 +1304,7 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; emptyMessage
             onChange={(event) => update("title", event.currentTarget.value)} />
         </label>
       </div>
-      {clip.tag!=="audio" ? <section className="fs-inspector-section fs-keyframe-editor" data-film-keyframe-editor="true">
+      {clip.tag!=="audio" && clip.tag!=="unmatched" ? <section className="fs-inspector-section fs-keyframe-editor" data-film-keyframe-editor="true">
         <h4>视觉关键帧</h4>
         <p className="fs-inspector-description">关键帧使用片段相对时间。拖动曲线节点调整时间和值；缓动由右侧节点决定。修改后点击“应用片段属性”。</p>
         <input type="hidden" id="fs-field-keyframes" readOnly value={keyframeDirty?JSON.stringify(keyframeChannels):(clip.attrs["data-film-keyframes"]||"")} />
@@ -2271,6 +2279,7 @@ const TimelineSurface: React.FC<{model: FilmTimelineSurfaceModel}> = React.memo(
           {track.clips.map((clip) => (
             <div
               className={"fs-clip" +
+                (clip.tag === "unmatched" ? " fs-clip-unmatched" : "") +
                 (selectedIds.includes(clip.id) ? " fs-clip-selected" : "") +
                 (clip.locked ? " fs-clip-locked" : "") +
                 (activeDragIds?.includes(clip.id) ? " fs-dragging" : "") +
@@ -2301,7 +2310,9 @@ const TimelineSurface: React.FC<{model: FilmTimelineSurfaceModel}> = React.memo(
                 outline:previewForClip(clip.id)?.removed ? "2px dashed #e5a23d" : undefined,
                 outlineOffset:previewForClip(clip.id)?.removed ? "-2px" : undefined,
               }}
-              title={clip.title}
+              title={clip.tag === "unmatched"
+                ? "\u672a\u5339\u914d\u7d20\u6750\uff1a" + clip.unmatchedRequirement + " \u00b7 \u539f\u56e0\uff1a" + clip.unmatchedReason
+                : clip.title}
               key={clip.id}
               onClick={event => window.filmStudioClickClip?.(clip.id,event.nativeEvent)}
               onContextMenu={event => {
@@ -2490,8 +2501,13 @@ const TimelineSurface: React.FC<{model: FilmTimelineSurfaceModel}> = React.memo(
                   borderRight:"2px solid rgba(255,255,255,.82)",
                 }}
               /> : null}
-              <span className="fs-clip-title">{clip.title}</span>
-              <span className="fs-clip-subtitle">{clip.atLabel}{clip.durationLabel}</span>
+              {clip.tag === "unmatched" ? <>
+                <span className="fs-clip-title">{"\u672a\u5339\u914d\u7d20\u6750 \u00b7 " + (clip.unmatchedRequirement || "\u9700\u6c42\u6587\u672c\u7f3a\u5931")}</span>
+                <span className="fs-clip-subtitle">{clip.atLabel}{clip.durationLabel}{" \u00b7 "}{clip.unmatchedReason}</span>
+              </> : <>
+                <span className="fs-clip-title">{clip.title}</span>
+                <span className="fs-clip-subtitle">{clip.atLabel}{clip.durationLabel}</span>
+              </>}
             </div>
           ))}
           {(crossTrackGhostsByTrack.get(track.id) || []).map((clip) => {
