@@ -1721,7 +1721,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(data)
                 return True
         except fd.FilmError as exc:
-            self._send_json({"ok": False, "code": exc.code, "error": str(exc)}, exc.status)
+            response = {"ok": False, "code": exc.code, "error": str(exc)}
+            details = getattr(exc, "details", None)
+            if isinstance(details, dict):
+                response.update(details)
+            self._send_json(response, exc.status)
             return True
         except ValueError as exc:
             # validate_project_id 等输入校验抛原生 ValueError：这是客户端错误，

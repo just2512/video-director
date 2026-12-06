@@ -1432,25 +1432,45 @@ def _publish_render_artifacts(
             report_backup.unlink(missing_ok=True)
 
 def render_project_film(project_id: str, expected_revision: str, fps: int | None = None) -> dict:
-    """Render a pinned film.html revision to MP4; inherit its saved FPS unless overridden."""
+    """Render a pinned FilmDocument only when its current document is exportable."""
     pid = fd.validate_project_id(project_id)
-    state = fd.read_project_film(pid)
-    if not state.get("exists"):
-        raise FilmRenderError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html。", 409)
-    revision = state["rev"]
     if not isinstance(expected_revision, str) or not expected_revision.strip():
         raise FilmRenderError(
             "INVALID_REVISION",
-            "导出必须指定从 film.status 获取的非空 expected_revision。",
+            "导出必须指定从 film.status 获取的非空 expected_revision",
             400,
         )
     expected_revision = expected_revision.strip()
-    if revision != expected_revision:
-        raise FilmRenderError(
-            "REVISION_CONFLICT",
-            f"影片文档已变化：提交版本 {expected_revision}，当前版本 {revision}；请重新载入后导出。",
-            409,
-        )
+
+    # This public entry is used by both the CLI and the web worker. Repeat the
+    # preflight here so direct callers cannot bypass the async route's guard.
+    with fd.project_lock(pid):
+        state = fd.read_project_film(pid)
+        if not state.get("exists"):
+            raise FilmRenderError(
+                "FILM_NOT_INITIALIZED",
+                "当前项目尚未初始化 film.html",
+                409,
+            )
+        revision = state["rev"]
+        if revision != expected_revision:
+            raise FilmRenderError(
+                "REVISION_CONFLICT",
+                f"影片文档已发生变化：提交版本 {expected_revision}，当前版本 {revision}；请重新载入后导出",
+                409,
+            )
+
+        from video_director.film_unmatched_qc import build_unmatched_qc_issues
+
+        blockers = build_unmatched_qc_issues(state["doc"])
+        if blockers:
+            error = FilmRenderError(
+                "UNMATCHED_SLOTS_PRESENT",
+                "正式导出已阻断：FilmDocument 仍包含未匹配镜头",
+                409,
+            )
+            error.details = {"unmatched_slots": blockers}
+            raise error
 
     doc = state["doc"]
     if fps is None:
