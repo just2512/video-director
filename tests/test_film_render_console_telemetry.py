@@ -7,6 +7,7 @@ from video_director.film_render import (
     _FRAME_CAPTURE_TELEMETRY_MAX_CHARS,
     _FrameCaptureTelemetryBuffer,
     _frame_capture_error,
+    _wait_for_render_frame,
 )
 
 
@@ -126,3 +127,42 @@ def test_failure_attaches_sanitized_telemetry_without_changing_error_semantics()
     assert str(error) == "original frame failure"
     assert error.frame_capture_telemetry == buffer.for_frame(7)
     assert "decoder failed" not in json.dumps(error.frame_capture_telemetry)
+
+
+class _TimeoutPage:
+    def __init__(self, error):
+        self.error = error
+
+    def wait_for_function(self, *_args, **_kwargs):
+        raise self.error
+
+
+def test_render_ack_timeout_retains_matching_frame_telemetry():
+    buffer = _FrameCaptureTelemetryBuffer()
+    buffer.begin_frame(95)
+    _emit(buffer, _payload(frame=95, clipId="big-buck-bunny"))
+    page_error = RuntimeError("frame acknowledgement timed out")
+
+    try:
+        _wait_for_render_frame(_TimeoutPage(page_error), 95, buffer)
+    except Exception as error:
+        assert error.code == "FILM_RENDER_FAILED"
+        assert error.status == 500
+        assert str(error) == "影片渲染失败：frame acknowledgement timed out"
+        assert error.frame_capture_telemetry == buffer.for_frame(95)
+        assert error.__cause__ is page_error
+    else:
+        raise AssertionError("expected render failure when frame acknowledgement times out")
+
+
+def test_render_ack_timeout_without_telemetry_preserves_original_exception():
+    buffer = _FrameCaptureTelemetryBuffer()
+    buffer.begin_frame(95)
+    page_error = RuntimeError("frame acknowledgement timed out")
+
+    try:
+        _wait_for_render_frame(_TimeoutPage(page_error), 95, buffer)
+    except RuntimeError as error:
+        assert error is page_error
+    else:
+        raise AssertionError("expected original Playwright failure")
