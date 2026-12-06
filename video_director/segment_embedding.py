@@ -214,11 +214,16 @@ class SegmentEmbedding:
         the aggregated comparison vector on demand.
         """
         dim = self.meta.dimension
+        # Scale every frame by one shared maximum before summing. Finite input
+        # values can still overflow during a direct sum (e.g. 1e308 + 1e308).
+        scale = max(abs(value) for frame in self.frames for value in frame.vector)
+        if scale == 0.0:
+            raise ValueError("mean-pooled embedding norm is zero")
         mean = [
-            sum(frame.vector[i] for frame in self.frames) / len(self.frames)
+            sum(frame.vector[i] / scale for frame in self.frames) / len(self.frames)
             for i in range(dim)
         ]
         norm = math.sqrt(sum(value * value for value in mean))
-        if norm <= 1e-12:
+        if norm == 0.0 or scale <= 1e-12 / norm:
             raise ValueError("mean-pooled embedding norm is zero")
         return tuple(value / norm for value in mean)

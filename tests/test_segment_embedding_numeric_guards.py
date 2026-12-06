@@ -63,3 +63,38 @@ def test_text_segment_similarity_rejects_non_finite_query_vector():
 def test_cosine_similarity_rejects_empty_or_near_zero_vectors(vector):
     with pytest.raises(ValueError):
         cosine_similarity(vector, (1.0, 0.0))
+
+
+def test_mean_pool_is_stable_for_large_finite_frame_vectors():
+    meta = _meta()
+    segment = SegmentEmbedding(
+        asset_id="asset_1",
+        segment_start_ms=0,
+        segment_end_ms=2000,
+        kind="frame_aggregate",
+        frames=(
+            FrameEmbedding(500, (1e308, 0.0)),
+            FrameEmbedding(1500, (1e308, 0.0)),
+        ),
+        meta=meta,
+    )
+
+    assert segment.mean_pool() == pytest.approx((1.0, 0.0))
+
+
+def test_mean_pool_rejects_exact_cancellation():
+    meta = _meta()
+    segment = SegmentEmbedding(
+        asset_id="asset_1",
+        segment_start_ms=0,
+        segment_end_ms=2000,
+        kind="frame_aggregate",
+        frames=(
+            FrameEmbedding(500, (1.0, 0.0)),
+            FrameEmbedding(1500, (-1.0, 0.0)),
+        ),
+        meta=meta,
+    )
+
+    with pytest.raises(ValueError, match="norm is zero"):
+        segment.mean_pool()
