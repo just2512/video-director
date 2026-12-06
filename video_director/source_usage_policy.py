@@ -108,11 +108,18 @@ def asset_id(asset: Any) -> str:
 def source_kind(asset: Any) -> str:
     if isinstance(asset, Mapping):
         raw = asset.get("source") or ""
-        prov = asset.get("provider") or (asset.get("provenance") or {}).get("provider") or ""
+        provenance = asset.get("provenance")
+        provenance_provider = (
+            provenance.get("provider") if isinstance(provenance, Mapping) else ""
+        )
+        prov = asset.get("provider") or provenance_provider or ""
     else:
         raw = getattr(asset, "source", "") or ""
-        prov = getattr(asset, "provenance", None) or {}
-        prov = prov.get("provider") if isinstance(prov, Mapping) else ""
+        provenance = getattr(asset, "provenance", None)
+        prov = (
+            provenance.get("provider") if isinstance(provenance, Mapping) else ""
+        )
+        prov = prov or getattr(asset, "provider", "") or ""
     raw = str(raw).strip().lower()
     prov = str(prov).strip().lower()
     if raw in {"user", "uploaded", "local"}:

@@ -143,3 +143,22 @@ def test_reserved_global_assignments_are_not_reused_as_policy_alternatives():
         reserved_asset_ids_by_scene={"S01": ["b"], "S02": ["a"]},
     )
     assert result == {"S01": "a", "S02": "b"}
+
+
+
+def test_source_kind_treats_malformed_mapping_provenance_as_unknown_not_exception():
+    from video_director.source_usage_policy import source_kind, source_provider
+
+    asset = {"asset_id": "a", "source": "", "provenance": "legacy-provider-string"}
+    assert source_kind(asset) == "unknown"
+    assert source_provider(asset) == ""
+
+
+def test_source_kind_prefers_explicit_source_when_provenance_shape_is_invalid():
+    from video_director.source_usage_policy import source_kind
+
+    assert source_kind({
+        "asset_id": "a",
+        "source": "uploaded",
+        "provenance": ["unexpected", "shape"],
+    }) == "uploaded"
