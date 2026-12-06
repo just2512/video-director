@@ -57,7 +57,7 @@ def test_word_subtitle_cues_move_trim_preview_and_persist(tmp_path, monkeypatch)
                 page_errors: list[str] = []
                 page.on("pageerror", lambda error: page_errors.append(str(error)))
                 response = page.goto(
-                    f"http://127.0.0.1:{server.server_port}/", wait_until="networkidle"
+                    f"http://127.0.0.1:{server.server_port}/", wait_until="domcontentloaded"
                 )
                 assert response and response.status == 200
                 page.wait_for_function(
