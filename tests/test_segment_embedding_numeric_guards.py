@@ -1,5 +1,6 @@
 """Numeric-boundary tests for model-agnostic embedding similarity."""
 import math
+from dataclasses import replace
 
 import pytest
 
@@ -98,3 +99,23 @@ def test_mean_pool_rejects_exact_cancellation():
 
     with pytest.raises(ValueError, match="norm is zero"):
         segment.mean_pool()
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["preprocess_version", "sampling_policy", "shot_split_version"],
+)
+def test_text_segment_similarity_rejects_incompatible_pipeline_fingerprint(field):
+    text_meta = _meta()
+    image_meta = replace(text_meta, **{field: "different-" + field})
+    segment = SegmentEmbedding(
+        asset_id="asset_1",
+        segment_start_ms=1000,
+        segment_end_ms=3000,
+        kind="frame_aggregate",
+        frames=(FrameEmbedding(2000, (1.0, 0.0)),),
+        meta=image_meta,
+    )
+
+    with pytest.raises(ValueError, match="different model pairs"):
+        text_segment_similarity((1.0, 0.0), text_meta, segment)

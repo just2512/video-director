@@ -95,6 +95,9 @@ def model_pair_compatible(text_meta: EmbeddingMeta, image_meta: EmbeddingMeta) -
         "dimension",
         "dtype",
         "normalized",
+        "preprocess_version",
+        "sampling_policy",
+        "shot_split_version",
     ):
         if getattr(text_meta, key) != getattr(image_meta, key):
             return False
