@@ -117,6 +117,7 @@
     else if(clip.tag==='img')el=document.createElement('img');
     else if(clip.tag==='iframe')el=document.createElement('iframe');
     else if(clip.tag==='unmatched')el=document.createElement('div');
+    else if(clip.tag==='gap')el=document.createElement('div');
     else return null;
     if(clip.tag==='iframe'){
       el.addEventListener('load',function(){
@@ -147,6 +148,13 @@
       el.setAttribute('title',String(clip.attrs&&clip.attrs.title||'影片页面'));
       el.setAttribute('sandbox','allow-scripts');
       el.style.border='0';
+    }else if(clip.tag==='gap'){
+      el.classList.add('fs-runtime-gap');
+      el.setAttribute('role','img');
+      el.setAttribute('aria-label','有意留白（黑场）');
+      el.style.backgroundColor='rgb(0,0,0)';
+      el.style.border='0';
+      el.style.pointerEvents='none';
     }else if(clip.tag==='unmatched'){
       var unmatchedAttrs=clip.attrs||{};
       var requirement=String(unmatchedAttrs['data-unmatched-requirement']||'\u9700\u6c42\u6587\u672c\u7f3a\u5931');
@@ -167,7 +175,7 @@
       el.appendChild(status);el.appendChild(text);el.appendChild(detail);
     }
     // An unresolved slot is a visible diagnostic, not user-styled media. Do not let legacy clip styles hide or move its slate.
-    if(clip.tag!=='unmatched')safeStyle(clip.attrs&&clip.attrs.style,el);
+    if(clip.tag!=='unmatched'&&clip.tag!=='gap')safeStyle(clip.attrs&&clip.attrs.style,el);
     var compositionMask=String(clip.attrs&&clip.attrs['data-film-mask-space']||'')==='composition'
       &&(clip.tag==='video'||clip.tag==='img');
     var maskHost=null;
@@ -220,7 +228,7 @@
     // Register before assigning src; this captures the first frame even when it
     // arrives before prepareFrameEntry begins its exact-time seek.
     if(clip.tag==='video')startInitialVideoFrameWait(entry);
-    if(src&&clip.tag!=='unmatched')el.src=src;
+    if(src&&clip.tag!=='unmatched'&&clip.tag!=='gap')el.src=src;
     return entry;
   }
   function pauseAll(){
@@ -539,7 +547,7 @@
       }
       entry.active=true;return;
     }
-    if(tag==='img'||tag==='unmatched'){entry.active=true;return;}
+    if(tag==='img'||tag==='unmatched'||tag==='gap'){entry.active=true;return;}
     var desired=mediaTime(clip,t),speed=clamp(finite(attrs.speed,1),0.25,4);
     el.playbackRate=speed;
     var baseVolume=clamp(finite(attrs.volume,1),0,1);
@@ -565,7 +573,8 @@
     state.tracks.forEach(function(track){
       track.clips.forEach(function(entry){
         var clip=entry.clip,at=finite(clip.at,0),end=clip.end;
-        var active=at<=state.time&&(end==null||state.time<end||(!state.renderMode&&Math.abs(state.time-end)<0.0001));
+        var isIntentionalGap=entry.clip.tag==='gap';
+        var active=at<=state.time&&(end==null||state.time<end||(!isIntentionalGap&&!state.renderMode&&Math.abs(state.time-end)<0.0001));
         syncMedia(entry,state.time,active,!!forceSeek);
       });
     });

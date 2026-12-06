@@ -949,6 +949,9 @@ def _runtime_payload(project_id: str, state: dict, base_url: str, resource_snaps
     payload["head_html"] = state["doc"].get("head_html", "")
     for track in payload.get("tracks", []):
         for clip in track.get("clips", []):
+            if clip.get("tag") in {"gap", "unmatched"}:
+                clip["media_url"] = None
+                continue
             source = str((clip.get("attrs") or {}).get("src") or "")
             raw_path, marker, fragment = source.partition("#")
             clip["media_url"] = (
