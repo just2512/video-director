@@ -116,6 +116,7 @@
     else if(clip.tag==='audio')el=document.createElement('audio');
     else if(clip.tag==='img')el=document.createElement('img');
     else if(clip.tag==='iframe')el=document.createElement('iframe');
+    else if(clip.tag==='unmatched')el=document.createElement('div');
     else return null;
     if(clip.tag==='iframe'){
       el.addEventListener('load',function(){
@@ -142,12 +143,31 @@
       el.playbackRate=clamp(finite(clip.attrs&&clip.attrs.speed,1),0.25,4);
     }else if(clip.tag==='img'){
       el.alt=String(clip.attrs&&clip.attrs.alt||'');el.draggable=false;el.style.objectFit='contain';
-    }else{
+    }else if(clip.tag==='iframe'){
       el.setAttribute('title',String(clip.attrs&&clip.attrs.title||'影片页面'));
       el.setAttribute('sandbox','allow-scripts');
       el.style.border='0';
+    }else if(clip.tag==='unmatched'){
+      var unmatchedAttrs=clip.attrs||{};
+      var requirement=String(unmatchedAttrs['data-unmatched-requirement']||'\u9700\u6c42\u6587\u672c\u7f3a\u5931');
+      var reason=String(unmatchedAttrs['data-unmatched-reason']||'UNSPECIFIED');
+      el.classList.add('fs-runtime-unmatched');
+      el.setAttribute('role','img');
+      el.setAttribute('aria-label','\u672a\u5339\u914d\u7d20\u6750\uff1a'+requirement);
+      el.setAttribute('data-unmatched-reason',reason.slice(0,200));
+      var status=document.createElement('span');
+      status.className='fs-runtime-unmatched-status';
+      status.textContent='\u672a\u5339\u914d\u7d20\u6750 \u00b7 \u5f85\u8865\u955c\u5934';
+      var text=document.createElement('strong');
+      text.className='fs-runtime-unmatched-requirement';
+      text.textContent=requirement;
+      var detail=document.createElement('small');
+      detail.className='fs-runtime-unmatched-reason';
+      detail.textContent='\u539f\u56e0\uff1a'+reason;
+      el.appendChild(status);el.appendChild(text);el.appendChild(detail);
     }
-    safeStyle(clip.attrs&&clip.attrs.style,el);
+    // An unresolved slot is a visible diagnostic, not user-styled media. Do not let legacy clip styles hide or move its slate.
+    if(clip.tag!=='unmatched')safeStyle(clip.attrs&&clip.attrs.style,el);
     var compositionMask=String(clip.attrs&&clip.attrs['data-film-mask-space']||'')==='composition'
       &&(clip.tag==='video'||clip.tag==='img');
     var maskHost=null;
@@ -200,7 +220,7 @@
     // Register before assigning src; this captures the first frame even when it
     // arrives before prepareFrameEntry begins its exact-time seek.
     if(clip.tag==='video')startInitialVideoFrameWait(entry);
-    if(src)el.src=src;
+    if(src&&clip.tag!=='unmatched')el.src=src;
     return entry;
   }
   function pauseAll(){
@@ -501,7 +521,7 @@
       if(tag==='video'||tag==='audio'){try{el.pause();}catch(_){}}
       return;
     }
-    el.style.display='block';
+    el.style.display=tag==='unmatched'?'flex':'block';
     var fadeFactor=clipFadeAt(entry,t);
     var transformOpacity=applyFilmTransform(entry,t);
     applyFilmMaskKeyframes(entry,t);
@@ -519,7 +539,7 @@
       }
       entry.active=true;return;
     }
-    if(tag==='img'){entry.active=true;return;}
+    if(tag==='img'||tag==='unmatched'){entry.active=true;return;}
     var desired=mediaTime(clip,t),speed=clamp(finite(attrs.speed,1),0.25,4);
     el.playbackRate=speed;
     var baseVolume=clamp(finite(attrs.volume,1),0,1);
