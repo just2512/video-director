@@ -128,7 +128,7 @@ MAX_RENDER_FRAMES = 18_000
 MAX_STAGE_EDGE = 3840
 _MEDIA_CHUNK = 64 * 1024
 _RENDER_WORKDIR_RE = re.compile(r"^\.film-render-([0-9a-f]{64})-(\d+)-(\d+)\.work$")
-_QC_TEMP_RE = re.compile(r"^\.film-final-([0-9a-f]{64})\.json\.(\d+)\.(\d+)\.tmp$")
+_QC_TEMP_RE = re.compile(r"^\.film-(?:final|non-final)-([0-9a-f]{64})\.json\.(\d+)\.(\d+)\.tmp$")
 _DELETE_TEMP_RE = re.compile(r"^\.film-delete-(\d+)-(\d+)\.tmp$")
 
 
@@ -292,7 +292,7 @@ def _recover_render_publication(project_root: Path, workdir: Path, revision: str
         not isinstance(payload, dict)
         or isinstance(schema_version, bool)
         or not isinstance(schema_version, int)
-        or schema_version not in {1, 2}
+        or schema_version not in {1, 2, 3}
         or not isinstance(revision, str)
         or not re.fullmatch(r"[0-9a-f]{64}", revision)
         or payload.get("revision") != revision
@@ -300,10 +300,20 @@ def _recover_render_publication(project_root: Path, workdir: Path, revision: str
         or not isinstance(payload.get("had_report"), bool)
     ):
         raise RuntimeError("render publication journal is invalid")
+    artifact_kind = "final"
+    if schema_version == 3:
+        artifact_kind = payload.get("artifact_kind")
+        expected_output_name = f"film-non-final-{revision}.mp4" if artifact_kind == "non-final" else None
+        expected_report_name = f"film-non-final-{revision}.json" if artifact_kind == "non-final" else None
+        if (
+            expected_output_name is None
+            or payload.get("output_name") != expected_output_name
+            or payload.get("report_name") != expected_report_name
+        ):
+            raise RuntimeError("render publication journal artifact kind or names are invalid")
     qc_temp_name = payload.get("qc_temp_name")
-    # Schema v1 journals predate mandatory QC-temp tracking. Preserve their
-    # historical null/empty representation; schema v2 must name the exact
-    # transaction-owned temporary file so recovery cannot silently skip it.
+    # v1/v2 are historical final-only journals. v3 records an allowlisted
+    # artifact kind and exact names so recovery cannot cross namespaces.
     if schema_version == 1 and qc_temp_name in (None, ""):
         qc_temp_name = None
     else:
@@ -313,14 +323,17 @@ def _recover_render_publication(project_root: Path, workdir: Path, revision: str
             or Path(qc_temp_name).name != qc_temp_name
             or qc_temp_match.group(1) != revision
             or int(qc_temp_match.group(2)) != pid
+            or not qc_temp_name.startswith(f".film-{artifact_kind}-")
         ):
             raise RuntimeError("render publication journal QC temporary path is invalid")
     phase = payload.get("phase")
-    output = project_root / "render" / f"film-final-{revision}.mp4"
-    report = project_root / "qc" / f"film-final-{revision}.json"
+    output = project_root / "render" / f"film-{artifact_kind}-{revision}.mp4"
+    report = project_root / "qc" / f"film-{artifact_kind}-{revision}.json"
     for parent in (output.parent, report.parent):
         if parent.is_symlink() or not parent.is_dir():
             raise RuntimeError(f"render artifact directory is missing or unsafe: {parent.name}")
+    if output.is_symlink() or report.is_symlink():
+        raise RuntimeError("render artifact target is a symlink")
 
     if phase == "prepared":
         # Validate every required backup before changing either published artifact.
@@ -1299,10 +1312,12 @@ def _qc_report_status(checks):
     return "PASS"
 
 
-def _write_qc_report(project_id: str, report: dict) -> Path:
+def _write_qc_report(project_id: str, report: dict, artifact_kind: str = "final") -> Path:
+    if artifact_kind not in {"final", "non-final"}:
+        raise ValueError("unsupported render artifact kind")
     qc_dir = config.project_dir(project_id) / "qc"
     qc_dir.mkdir(parents=True, exist_ok=True)
-    report_path = qc_dir / f"film-final-{report['source_revision']}.json"
+    report_path = qc_dir / f"film-{artifact_kind}-{report['source_revision']}.json"
     temporary = report_path.with_name(report_path.name + f".{os.getpid()}.{time.time_ns()}.tmp")
     try:
         temporary.write_text(
@@ -1326,12 +1341,21 @@ def _publish_render_artifacts(
     report: dict,
     temp_root: Path,
     resource_snapshot=None,
+    artifact_kind: str = "final",
 ) -> tuple[Path, dict]:
-    """Publish MP4/QC as a revision transaction with crash-recoverable rollback."""
+    """Publish MP4/QC in an allowlisted artifact namespace with crash recovery."""
+    if not isinstance(artifact_kind, str) or artifact_kind not in {"final", "non-final"}:
+        raise ValueError("unsupported render artifact kind")
     project_root = config.project_dir(project_id)
+    render_dir = project_root / "render"
+    expected_output = render_dir / f"film-{artifact_kind}-{revision}.mp4"
+    if output != expected_output:
+        raise ValueError("render output path does not match artifact kind")
     qc_dir = project_root / "qc"
     qc_dir.mkdir(parents=True, exist_ok=True)
-    report_path = qc_dir / f"film-final-{revision}.json"
+    if render_dir.is_symlink() or qc_dir.is_symlink() or not render_dir.is_dir() or not qc_dir.is_dir():
+        raise FilmRenderError("UNSAFE_ARTIFACT_DIRECTORY", "render or QC artifact directory is unsafe", 409)
+    report_path = qc_dir / f"film-{artifact_kind}-{revision}.json"
     qc_temp = qc_dir / f".{report_path.name}.{os.getpid()}.{time.time_ns()}.tmp"
     output_backup = temp_root / "previous-output.mp4"
     report_backup = temp_root / "previous-qc.json"
@@ -1347,6 +1371,8 @@ def _publish_render_artifacts(
         _fsync_file(output_temp)
         _fsync_file(qc_temp)
         with fd.project_lock(project_id):
+            if output.is_symlink() or report_path.is_symlink():
+                raise FilmRenderError("UNSAFE_ARTIFACT_TARGET", "render artifact target is a symlink", 409)
             if resource_snapshot is not None:
                 try:
                     resource_snapshot.validate_sources()
@@ -1373,7 +1399,7 @@ def _publish_render_artifacts(
             # Backups must be durable before the prepared journal can authorize rollback.
             _fsync_directory(temp_root)
             transaction = {
-                "schema_version": 2,
+                "schema_version": 2 if artifact_kind == "final" else 3,
                 "revision": revision,
                 "phase": "prepared",
                 "had_output": had_output,
@@ -1382,6 +1408,12 @@ def _publish_render_artifacts(
                 "report_backup": _file_metadata(report_backup) if had_report else None,
                 "qc_temp_name": qc_temp.name,
             }
+            if artifact_kind == "non-final":
+                transaction.update({
+                    "artifact_kind": "non-final",
+                    "output_name": output.name,
+                    "report_name": report_path.name,
+                })
             _write_publish_journal(temp_root, transaction)
             output_published = False
             report_published = False
@@ -1438,7 +1470,12 @@ def _publish_render_artifacts(
             output_backup.unlink(missing_ok=True)
             report_backup.unlink(missing_ok=True)
 
-def render_project_film(project_id: str, expected_revision: str, fps: int | None = None) -> dict:
+def render_project_film(
+    project_id: str,
+    expected_revision: str,
+    fps: int | None = None,
+    unmatched_export_mode: str = "final",
+) -> dict:
     """Render only the exact, exportable FilmDocument revision requested by the caller."""
     pid = fd.validate_project_id(project_id)
     if not isinstance(expected_revision, str) or not expected_revision.strip():
@@ -1448,6 +1485,8 @@ def render_project_film(project_id: str, expected_revision: str, fps: int | None
             400,
         )
     expected_revision = expected_revision.strip()
+    if not isinstance(unmatched_export_mode, str) or unmatched_export_mode not in {"final", "placeholder"}:
+        raise FilmRenderError("UNMATCHED_EXPORT_MODE_UNSUPPORTED", "unsupported unmatched export mode", 422)
 
     # This public entry is also used directly by CLI callers. Recheck under the
     # same project lock as FilmDocument edits so no caller can bypass the gate.
@@ -1466,12 +1505,26 @@ def render_project_film(project_id: str, expected_revision: str, fps: int | None
         from video_director.film_unmatched_qc import build_unmatched_qc_issues
 
         unmatched_issues = build_unmatched_qc_issues(state["doc"])
-        if unmatched_issues:
+        invalid_unmatched = [item for item in unmatched_issues if item.get("code") != "UNMATCHED_SLOT_PRESENT"]
+        if unmatched_export_mode == "final" and unmatched_issues:
             raise FilmRenderError(
                 "UNMATCHED_SLOTS_PRESENT",
                 "\u6b63\u5f0f\u5bfc\u51fa\u5df2\u963b\u65ad\uff1aFilmDocument \u4ecd\u5305\u542b\u672a\u5339\u914d\u955c\u5934\u3002",
                 409,
                 details={"unmatched_slots": unmatched_issues},
+            )
+        if unmatched_export_mode == "placeholder" and invalid_unmatched:
+            raise FilmRenderError(
+                "UNMATCHED_SLOT_INVALID",
+                "UNMATCHED slot contains invalid fields and cannot be rendered.",
+                422,
+                details={"unmatched_slots": invalid_unmatched},
+            )
+        if unmatched_export_mode == "placeholder" and not unmatched_issues:
+            raise FilmRenderError(
+                "PLACEHOLDER_REQUIRES_UNMATCHED",
+                "NON_FINAL placeholder export requires at least one valid UNMATCHED slot.",
+                422,
             )
 
     doc = state["doc"]
@@ -1516,8 +1569,11 @@ def render_project_film(project_id: str, expected_revision: str, fps: int | None
                     )
 
     fps_dir = config.project_dir(pid) / "render"
+    if fps_dir.is_symlink():
+        raise FilmRenderError("UNSAFE_ARTIFACT_DIRECTORY", "render artifact directory is a symlink", 409)
     fps_dir.mkdir(parents=True, exist_ok=True)
-    output = fps_dir / f"film-final-{revision}.mp4"
+    artifact_kind = "non-final" if unmatched_export_mode == "placeholder" else "final"
+    output = fps_dir / f"film-{artifact_kind}-{revision}.mp4"
     temp_root = fps_dir / f".film-render-{revision}-{os.getpid()}-{time.time_ns()}.work"
     temp_root.mkdir(parents=True, exist_ok=False)
     try:
@@ -1688,7 +1744,7 @@ def render_project_film(project_id: str, expected_revision: str, fps: int | None
         qc_checks.append({"name": "deterministic_frames", "status": "PASS"})
         qc_report = {
             "schema_version": 1,
-            "status": _qc_report_status(qc_checks),
+            "status": "NON_FINAL" if artifact_kind == "non-final" else _qc_report_status(qc_checks),
             "revision_status": revision_status,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "project_id": pid,
@@ -1720,8 +1776,17 @@ def render_project_film(project_id: str, expected_revision: str, fps: int | None
             "checks": qc_checks,
             "warnings": warnings,
         }
+        if artifact_kind == "non-final":
+            qc_report.update({
+                "artifact_kind": "non-final",
+                "delivery_status": "NON_FINAL",
+                "finalizable": False,
+                "unmatched_slot_ids": [item["clip_id"] for item in unmatched_issues],
+                "unmatched_diagnostics": unmatched_issues,
+            })
         qc_path, after = _publish_render_artifacts(
-            pid, revision, output_temp, output, qc_report, temp_root, resource_snapshot
+            pid, revision, output_temp, output, qc_report, temp_root,
+            resource_snapshot, artifact_kind=artifact_kind,
         )
         return {
             "ok": True, "project_id": pid, "mp4_path": str(output),
@@ -1733,6 +1798,13 @@ def render_project_film(project_id: str, expected_revision: str, fps: int | None
             "determinism_status": "PASS", "determinism_samples": determinism_samples,
             "qc_status": qc_report["status"], "qc_report_path": str(qc_path),
             "audio_signal_status": audio_qc["status"], "warnings": warnings,
+            **({
+                "artifact_kind": "non-final",
+                "delivery_status": "NON_FINAL",
+                "finalizable": False,
+                "unmatched_slot_ids": [item["clip_id"] for item in unmatched_issues],
+                "unmatched_diagnostics": unmatched_issues,
+            } if artifact_kind == "non-final" else {}),
         }
     except FilmRenderError:
         raise
