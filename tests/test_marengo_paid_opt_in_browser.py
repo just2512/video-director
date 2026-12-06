@@ -64,6 +64,13 @@ def test_saved_marengo_key_stays_off_until_user_checks_and_saves_paid_opt_in(tmp
                 page.wait_for_function(
                     "Array.isArray(window.MODEL_ROLES) && Array.isArray(window.RENDER_ROLES)"
                 )
+                # The settings redesign intentionally keeps API fields in a
+                # collapsed native <details> section until the user expands it.
+                # Exercise that path before interacting with the paid opt-in.
+                page.locator("#pane-settings details.settings-section").first.locator(
+                    "summary"
+                ).click()
+                page.locator("#mc-semantic_rerank-opt-in").wait_for(state="visible")
 
                 assert page.locator("#mc-semantic_rerank-key").input_value() == "（已保存）"
                 assert page.locator("#mc-semantic_rerank-opt-in").is_checked() is False

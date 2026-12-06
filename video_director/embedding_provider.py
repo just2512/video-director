@@ -1,0 +1,137 @@
+# -*- coding: utf-8 -*-
+"""Model-agnostic embedding provider interface and registry (T2).
+
+A provider is a single model pair that encodes text and images (or video) into
+one shared semantic space. No model id, dimension, token limit or performance
+figure is hardcoded here — those belong to the configured provider's own
+fingerprint, which must be recorded with every embedding.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional, Protocol, Sequence
+
+from .segment_embedding import EmbeddingMeta, SegmentEmbedding
+
+LOCAL_EMBEDDER_UNCONFIGURED = "LOCAL_EMBEDDER_UNCONFIGURED"
+LOCAL_EMBEDDER_READY = "LOCAL_EMBEDDER_READY"
+
+
+class EmbeddingProvider(Protocol):
+    """Encodes text and still frames into one shared semantic vector space.
+
+    `encode_frames` is exclusively a frame_aggregate operation. It must never
+    label image-frame aggregation as native_video.
+    """
+
+    def fingerprint(self) -> EmbeddingMeta:
+        """Return the model-pair fingerprint used for every produced embedding."""
+        ...
+
+    def encode_text(self, text: str) -> tuple[float, ...]:
+        """Encode one text query into the shared space."""
+        ...
+
+    def encode_frames(
+        self,
+        image_paths: Sequence[Path],
+        timestamps_ms: Sequence[int],
+        *,
+        asset_id: str,
+        segment_start_ms: int,
+        segment_end_ms: int,
+    ) -> SegmentEmbedding:
+        """Encode still frames and return a frame_aggregate segment."""
+        ...
+
+
+class NativeVideoEmbeddingProvider(EmbeddingProvider, Protocol):
+    """Optional provider capability that consumes the source video directly."""
+
+    def encode_video(
+        self,
+        video_path: Path,
+        *,
+        asset_id: str,
+        segment_start_ms: int,
+        segment_end_ms: int,
+    ) -> SegmentEmbedding:
+        """Encode a source video segment without routing through still frames."""
+        ...
+
+
+def encode_frame_aggregate(
+    provider: EmbeddingProvider,
+    image_paths: Sequence[Path],
+    timestamps_ms: Sequence[int],
+    *,
+    asset_id: str,
+    segment_start_ms: int,
+    segment_end_ms: int,
+) -> SegmentEmbedding:
+    """Run the still-frame path and reject providers that mislabel its result."""
+    segment = provider.encode_frames(
+        image_paths,
+        timestamps_ms,
+        asset_id=asset_id,
+        segment_start_ms=segment_start_ms,
+        segment_end_ms=segment_end_ms,
+    )
+    if not isinstance(segment, SegmentEmbedding) or segment.kind != "frame_aggregate":
+        raise ValueError(
+            "encode_frames must return kind='frame_aggregate'; native_video "
+            "requires a direct encode_video capability"
+        )
+    return segment
+
+
+def encode_native_video(
+    provider: EmbeddingProvider,
+    video_path: Path,
+    *,
+    asset_id: str,
+    segment_start_ms: int,
+    segment_end_ms: int,
+) -> SegmentEmbedding:
+    """Run only a provider's direct-video capability; never fall back to frames."""
+    encoder = getattr(provider, "encode_video", None)
+    if not callable(encoder):
+        raise TypeError("provider does not implement direct native-video encoding")
+    segment = encoder(
+        video_path,
+        asset_id=asset_id,
+        segment_start_ms=segment_start_ms,
+        segment_end_ms=segment_end_ms,
+    )
+    if not isinstance(segment, SegmentEmbedding) or segment.kind != "native_video":
+        raise ValueError(
+            "encode_video must return kind='native_video' from direct video input"
+        )
+    return segment
+
+
+_REGISTRY: dict[str, EmbeddingProvider] = {}
+
+
+def register_provider(name: str, provider: EmbeddingProvider) -> None:
+    if not name or not isinstance(name, str):
+        raise ValueError("provider name must be a non-empty string")
+    _REGISTRY[name] = provider
+
+
+def get_provider(name: str) -> Optional[EmbeddingProvider]:
+    return _REGISTRY.get(name)
+
+
+def local_embedder_state(configured_name: Optional[str]) -> str:
+    """Map a configured local model name to a concrete capability state.
+
+    ``LOCAL_EMBEDDER_READY`` requires both a configured name and a registered
+    provider; anything short of that is ``LOCAL_EMBEDDER_UNCONFIGURED`` so callers
+    never fall through to a paid cloud provider silently.
+    """
+    if not configured_name:
+        return LOCAL_EMBEDDER_UNCONFIGURED
+    if configured_name not in _REGISTRY:
+        return LOCAL_EMBEDDER_UNCONFIGURED
+    return LOCAL_EMBEDDER_READY

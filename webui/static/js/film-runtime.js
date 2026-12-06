@@ -1,7 +1,7 @@
 /* Multi-track browser preview from the authoritative film.html projection. */
 (function(){
   'use strict';
-  var state={data:null,time:0,playing:false,renderMode:false,inspectMode:false,originTime:0,originClock:0,lastParentUpdate:0,rev:'',seekId:0,tracks:[],duration:0,raf:0};
+  var state={data:null,time:0,playing:false,renderMode:false,inspectMode:false,originTime:0,originClock:0,lastParentUpdate:0,rev:'',seekId:0,tracks:[],duration:0,raf:0,currentRenderFrame:NaN};
   var stage=document.getElementById('stage'),viewport=document.getElementById('viewport'),notice=document.getElementById('notice');
   var byId=Object.create(null);
   function finite(v,fallback){var n=Number(v);return Number.isFinite(n)?n:fallback;}
@@ -1152,6 +1152,40 @@
     }
     if((!presentedFrameMetadata&&video.readyState<2)||!Number.isFinite(frameWidth)||frameWidth<1
         ||!Number.isFinite(frameHeight)||frameHeight<1){
+      // Diagnostic-only evidence for a failed, confirmed-frame capture. Keep
+      // media paths and source URLs out of the log; emit bounded valid JSON.
+      try{
+        var MAX_TELEMETRY_JSON_CHARS=2000;
+        var mediaError=video.error||null;
+        var captureTelemetry={
+          clipId:String(entry.clip&&entry.clip.id||'unknown').slice(0,200),
+          readyState:video.readyState,
+          videoWidth:video.videoWidth,
+          videoHeight:video.videoHeight,
+          currentTime:video.currentTime,
+          duration:video.duration,
+          ended:video.ended,
+          paused:video.paused,
+          seeking:video.seeking,
+          networkState:video.networkState,
+          mediaError:mediaError?{code:mediaError.code,message:String(mediaError.message||'').slice(0,256)}:null,
+          lastPresentedFrames:entry.lastPresentedFrames,
+          lastPresentedMediaTime:entry.lastPresentedMediaTime,
+          frame:state.currentRenderFrame,
+          time:state.time,
+          performanceNowMs:performance.now()
+        };
+        var serializedTelemetry=JSON.stringify(captureTelemetry);
+        if(serializedTelemetry.length>MAX_TELEMETRY_JSON_CHARS){
+          serializedTelemetry=JSON.stringify({
+            clipId:String(entry.clip&&entry.clip.id||'unknown').slice(0,200),
+            frame:state.currentRenderFrame,
+            time:state.time,
+            telemetryTruncated:true
+          });
+        }
+        console.log('MEDIA_FRAME_CAPTURE_TELEMETRY='+serializedTelemetry);
+      }catch(_){}
       throw new Error('Video clip '+String(entry.clip.id||'(unknown)')+' has no drawable dimensions after frame confirmation');
     }
     if(!canvas){
@@ -1210,6 +1244,7 @@
     state.renderMode=true;state.playing=false;
     if(state.raf)cancelAnimationFrame(state.raf);state.raf=0;
     state.time=clamp(finite(message.time,0),0,state.duration);
+    state.currentRenderFrame=finite(message.frame,NaN);
     renderTime(state.time,true);
     try{
       var jobs=[];

@@ -1,0 +1,206 @@
+# -*- coding: utf-8 -*-
+"""Tests for sanitised, status-preserving multi-project embedding report aggregation."""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from tools.compare_embedding_reports import ReportError, aggregate_report_entries
+
+
+def _report(dataset_sha: str, ranks: list[int], hard: list[bool], model_id: str = "OFA-Sys/chinese-clip-rn50"):
+    count = len(ranks)
+    per_query = []
+    for index, (rank, is_hard) in enumerate(zip(ranks, hard)):
+        per_query.append({
+            "query_id": f"Q{index + 1}",
+            "query_type": "surface_texture" if index == 0 else "unclassified",
+            "best_relevant_rank": rank,
+            "hard_negative_top1": is_hard,
+            "ndcg_at_k": {"5": 0.9 if rank == 1 else 0.6},
+            "top1_score": 0.5,
+            "top1_top2_margin": 0.01,
+        })
+    hit = {
+        str(k): sum(rank <= k for rank in ranks) / count
+        for k in (1, 5)
+    }
+    reciprocal = sum(1 / rank for rank in ranks) / count
+    hard_count = sum(hard)
+    return {
+        "schema_version": 1,
+        "model": {
+            "id": model_id,
+            "revision": "rev-1",
+            "checkpoint_sha256": "a" * 64,
+            "preprocess_version": "p1",
+            "sampling_policy": "three-frame-mean",
+        },
+        "dataset": {
+            "sha256": dataset_sha,
+            "query_count": count,
+            "asset_count": 4,
+            "frame_count": 12,
+            "segments": [],
+        },
+        "retrieval": {
+            "summary": {
+                "query_count": count,
+                "asset_count": 4,
+                "mrr": reciprocal,
+                "hit_rate_at_k": hit,
+                "ndcg_at_k": {
+                    "5": sum(q["ndcg_at_k"]["5"] for q in per_query) / count
+                },
+                "hard_negative_top1_count": hard_count,
+                "rejection_metrics": {"status": "NOT_EVALUATED"},
+            },
+            "per_query": per_query,
+        },
+    }
+
+
+def _write_report(tmp_path, name, data):
+    path = tmp_path / name
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return str(path)
+
+
+def test_aggregates_projects_with_macro_and_query_weighted_metrics(tmp_path):
+    digest_a = "1" * 64
+    digest_b = "2" * 64
+    reports = [
+        {
+            "project_id": "pyramid",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "pyramid.json", _report(digest_a, [1, 2], [False, True])),
+        },
+        {
+            "project_id": "changyuchun",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "changyuchun.json", _report(digest_b, [1, 1, 2, 3], [False, False, True, False])),
+        },
+    ]
+    result = aggregate_report_entries(reports)
+    aggregate = result["model_aggregates"][0]
+
+    assert result["project_count"] == 2
+    assert aggregate["project_count"] == 2
+    assert aggregate["query_count"] == 6
+    assert aggregate["project_macro_mean"]["mrr"] == pytest.approx((0.75 + (1 + 1 + 0.5 + 1 / 3) / 4) / 2)
+    assert aggregate["query_weighted_mean"]["mrr"] == pytest.approx((0.75 * 2 + (1 + 1 + 0.5 + 1 / 3)) / 6)
+    assert aggregate["cross_project_generalization_status"] == "UNKNOWN"
+    assert aggregate["rejection_reliability_status"] == "MISSING"
+    assert aggregate["query_type_coverage_status"] == "MISSING"
+    assert aggregate["aggregation_status"] == "EXPLORATORY_ONLY"
+    assert aggregate["fingerprint_status"] == "MISSING"
+
+
+def test_refuses_model_comparison_when_project_dataset_hashes_differ(tmp_path):
+    reports = [
+        {
+            "project_id": "pyramid",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "rn50.json", _report("1" * 64, [1], [False])),
+        },
+        {
+            "project_id": "pyramid",
+            "model_label": "Gemma",
+            "path": _write_report(tmp_path, "gemma.json", _report("2" * 64, [1], [False], model_id="google/embeddinggemma-2")),
+        },
+    ]
+    with pytest.raises(ReportError, match="different dataset"):
+        aggregate_report_entries(reports)
+
+
+def test_rejects_summary_that_disagrees_with_per_query_ranks(tmp_path):
+    data = _report("1" * 64, [1, 2], [False, True])
+    data["retrieval"]["summary"]["mrr"] = 0.99
+    reports = [{"project_id": "p", "model_label": "RN50", "path": _write_report(tmp_path, "bad.json", data)}]
+    with pytest.raises(ReportError, match="mrr disagrees"):
+        aggregate_report_entries(reports)
+
+
+def test_output_does_not_copy_input_paths_query_ids_or_query_text(tmp_path):
+    report_path = _write_report(tmp_path, "secret-local-report.json", _report("1" * 64, [1], [False]))
+    result = aggregate_report_entries([
+        {"project_id": "pyramid", "model_label": "RN50", "path": report_path}
+    ])
+    serialized = json.dumps(result)
+    assert str(tmp_path) not in serialized
+    assert "Q1" not in serialized
+    assert "query_id" not in serialized
+    assert "NOT_EVALUATED" in serialized
+    assert result["qualification"]["model_admission_status"] == "BLOCKED"
+    assert result["qualification"]["cross_project_generalization_status"] == "UNKNOWN"
+
+
+def test_does_not_merge_different_weight_fingerprints_under_one_model_label(tmp_path):
+    reports = [
+        {
+            "project_id": "p1",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "one.json", _report("1" * 64, [1], [False])),
+        },
+        {
+            "project_id": "p2",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "two.json", _report("2" * 64, [1], [False])),
+        },
+    ]
+    data = _report("2" * 64, [1], [False])
+    data["model"]["checkpoint_sha256"] = "b" * 64
+    reports[1]["path"] = _write_report(tmp_path, "two-different-model.json", data)
+    result = aggregate_report_entries(reports)
+    assert len(result["model_aggregates"]) == 2
+
+
+
+def test_metric_coverage_exposes_when_ndcg_exists_for_only_one_project(tmp_path):
+    complete = _report("1" * 64, [1, 2], [False, True])
+    partial = _report("2" * 64, [1, 2], [False, True])
+    partial["retrieval"]["summary"].pop("ndcg_at_k")
+    for query in partial["retrieval"]["per_query"]:
+        query.pop("ndcg_at_k")
+
+    result = aggregate_report_entries([
+        {
+            "project_id": "pyramid",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "pyramid-report.json", partial),
+        },
+        {
+            "project_id": "changyuchun",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "changyuchun-report.json", complete),
+        },
+    ])
+    aggregate = result["model_aggregates"][0]
+    assert aggregate["metric_coverage"]["ndcg@5"] == {
+        "projects_with_metric": 1,
+        "total_projects": 2,
+        "queries_with_metric": 2,
+        "missing_project_ids": ["pyramid"],
+    }
+
+
+
+def test_rejects_boolean_query_count_and_hard_negative_count(tmp_path):
+    bad_query_count = _report("1" * 64, [1], [False])
+    bad_query_count["retrieval"]["summary"]["query_count"] = True
+    with pytest.raises(ReportError, match="query_count"):
+        aggregate_report_entries([{
+            "project_id": "p",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "bad-query-count.json", bad_query_count),
+        }])
+
+    bad_hard_count = _report("1" * 64, [1], [False])
+    bad_hard_count["retrieval"]["summary"]["hard_negative_top1_count"] = True
+    with pytest.raises(ReportError, match="hard-negative count must be an integer"):
+        aggregate_report_entries([{
+            "project_id": "p",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "bad-hard-negative-count.json", bad_hard_count),
+        }])

@@ -1,6 +1,7 @@
 """Contract tests for deterministic FFmpeg shot indexing and cache invalidation."""
 import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -140,6 +141,182 @@ def test_invalid_parameters_are_rejected_before_subprocess(tmp_path, monkeypatch
     assert exc.value.code == "INVALID_SCENE_THRESHOLD"
 
 
+@pytest.mark.parametrize("corruption", ["non_object_root", "non_object_shot"])
+def test_non_object_cache_structure_forces_rebuild(tmp_path, fake_ffmpeg, corruption):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    index_file = Path(first.shots[0].keyframe_path).parent.parent / "index.json"
+    payload = json.loads(index_file.read_text(encoding="utf-8"))
+
+    if corruption == "non_object_root":
+        payload = []
+    else:
+        payload["shots"][0] = []
+    index_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    rebuilt = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert rebuilt.cache_hit is False
+    assert len(rebuilt.shots) == len(first.shots)
+    assert fake_ffmpeg["detect"] == 2
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("index", 0.5),
+        ("index", "0"),
+        ("index", False),
+        ("duration", "10.0"),
+        ("duration", 10 ** 400),
+        ("start", "0.0"),
+        ("start", 10 ** 400),
+        ("end", "2.0"),
+        ("keyframe_timestamp", "1.0"),
+        ("keyframe_timestamp", False),
+    ],
+)
+def test_cache_rejects_coercible_but_schema_invalid_numeric_values(
+    tmp_path, fake_ffmpeg, field, value,
+):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    index_file = tmp_path / "cache" / "shot-index" / first.cache_key / "index.json"
+    payload = json.loads(index_file.read_text(encoding="utf-8"))
+    if field == "duration":
+        payload[field] = value
+    else:
+        payload["shots"][0][field] = value
+    index_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    rebuilt = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert rebuilt.cache_hit is False
+    assert fake_ffmpeg["detect"] == 2
+
+
+def _create_directory_redirect(link: Path, target: Path):
+    if os.name == "nt":
+        # A Junction needs no Developer Mode privilege and is not reported by
+        # Path.is_symlink(); the production guard must inspect reparse points.
+        command = f'cmd /c mklink /J "{link}" "{target}" >NUL'
+        if os.system(command) != 0:
+            pytest.skip("Windows directory junction creation is unavailable")
+        return
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symbolic link creation is unavailable")
+
+
+def test_cache_root_parent_redirect_is_rejected_before_writing_outside_root(
+    tmp_path, fake_ffmpeg,
+):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    external_parent = tmp_path / "external-cache-parent"
+    external_parent.mkdir()
+    redirected_parent = tmp_path / "redirected-cache-parent"
+    _create_directory_redirect(redirected_parent, external_parent)
+    requested_cache_root = redirected_parent / "cache-root"
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index.build_shot_index(video, requested_cache_root)
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert not (external_parent / "cache-root").exists()
+
+
+def test_cache_key_directory_junction_is_rejected_without_reading_target(
+    tmp_path, fake_ffmpeg,
+):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    cache_root = tmp_path / "cache" / "shot-index" / first.cache_key
+    external_root = tmp_path / "external-cache-key"
+    cache_root.rename(external_root)
+    external_index = external_root / "index.json"
+    original_index = external_index.read_bytes()
+    _create_directory_redirect(cache_root, external_root)
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert external_index.read_bytes() == original_index
+    assert all(Path(shot.keyframe_path).is_file() for shot in first.shots)
+
+
+def test_frames_directory_junction_is_rejected_before_cache_read_or_write(
+    tmp_path, fake_ffmpeg,
+):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    frame_dir = Path(first.shots[0].keyframe_path).parent
+    external_frames = tmp_path / "external-frames"
+    frame_dir.rename(external_frames)
+    original_frames = {
+        item.name: item.read_bytes()
+        for item in external_frames.iterdir()
+        if item.is_file()
+    }
+    _create_directory_redirect(frame_dir, external_frames)
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert {
+        item.name: item.read_bytes()
+        for item in external_frames.iterdir()
+        if item.is_file()
+    } == original_frames
+
+
+def test_cache_index_symlink_is_rejected_without_reading_target(tmp_path, fake_ffmpeg):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    index_file = tmp_path / "cache" / "shot-index" / first.cache_key / "index.json"
+    external_index = tmp_path / "external-index.json"
+    index_file.replace(external_index)
+    original = external_index.read_bytes()
+    try:
+        index_file.symlink_to(external_index)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symbolic link creation is unavailable")
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert external_index.read_bytes() == original
+
+
+def test_keyframe_symlink_is_rejected_without_hashing_target(tmp_path, fake_ffmpeg):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    frame_file = Path(first.shots[0].keyframe_path)
+    external_frame = tmp_path / "external-frame.jpg"
+    frame_file.replace(external_frame)
+    original = external_frame.read_bytes()
+    try:
+        frame_file.symlink_to(external_frame)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symbolic link creation is unavailable")
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert external_frame.read_bytes() == original
+
+
 def test_cache_records_schema_and_fingerprint(tmp_path, fake_ffmpeg):
     video = tmp_path / "source.mp4"
     video.write_bytes(b"video-content")
@@ -172,6 +349,26 @@ def test_cache_with_a_gap_between_shots_is_rejected_and_rebuilt(tmp_path, fake_f
     ]
     assert fake_ffmpeg["detect"] == 2
 
+
+
+def test_cache_with_non_midpoint_keyframe_timestamp_is_rejected_and_rebuilt(
+    tmp_path, fake_ffmpeg,
+):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    index_file = tmp_path / "cache" / "shot-index" / first.cache_key / "index.json"
+    payload = json.loads(index_file.read_text(encoding="utf-8"))
+
+    # Keep the timestamp within the shot bounds so range-only validation is insufficient.
+    payload["shots"][0]["keyframe_timestamp"] = 1.25
+    index_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    rebuilt = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert rebuilt.cache_hit is False
+    assert [shot.keyframe_timestamp for shot in rebuilt.shots] == [1.0, 4.0, 8.0]
+    assert fake_ffmpeg["detect"] == 2
 
 
 def test_nonempty_corrupt_keyframe_invalidates_cache_and_rebuilds(tmp_path, fake_ffmpeg):

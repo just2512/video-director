@@ -81,6 +81,13 @@ def _expand_scene_text(scene_text: str) -> set:
     return expanded
 
 
+_FILENAME_KEYWORD_STOP_WORDS = {
+    "clip", "clips", "video", "videos", "movie", "movies", "media",
+    "file", "files", "output", "export", "render", "recording",
+    "recordings", "untitled",
+}
+
+
 def _filename_keywords(asset: AssetRef) -> List[str]:
     """零依赖素材语义来源：从文件名 stem 提取中文关键词候选。
 
@@ -98,7 +105,7 @@ def _filename_keywords(asset: AssetRef) -> List[str]:
     # 英文/数字片段（用 - _ 空格 分隔）
     for seg in re.split(r"[-_\s]+", stem):
         s = seg.strip().lower()
-        if re.match(r"^[a-z]{3,}$", s):
+        if re.match(r"^[a-z]{3,}$", s) and s not in _FILENAME_KEYWORD_STOP_WORDS:
             kw.add(s)
     return list(kw)
 
@@ -112,6 +119,7 @@ class Candidate:
     end: Optional[float] = None
     score_components: Dict[str, float] = field(default_factory=dict)
     provenance: Dict[str, Any] = field(default_factory=dict)
+    score_component_status: Dict[str, str] = field(default_factory=dict)
 
     @property
     def score(self) -> float:
@@ -124,25 +132,35 @@ class Candidate:
             "end": self.end,
             "score": self.score,
             "score_components": dict(self.score_components),
+            "score_component_status": dict(self.score_component_status),
             "provenance": dict(self.provenance),
         }
 
 
 def _score_asset(scene_text: str, asset: AssetRef) -> Dict[str, float]:
     expanded = _expand_scene_text(scene_text)
-    sources = list(asset.keywords)
-    sources += [k for k in _filename_keywords(asset) if k not in sources]
+    asset_keywords = list(asset.keywords)
+    filename_keywords = [
+        keyword for keyword in _filename_keywords(asset)
+        if keyword not in asset_keywords
+    ]
 
-    keyword_score = 0.0
-    for tag in sources:
-        chars = [c for c in tag if not c.isspace()]
-        if not chars:
-            continue
-        hits = sum(1 for c in chars if c in expanded)
-        if hits == len(chars):
-            keyword_score += 2.0
-        elif hits > 0:
-            keyword_score += hits / len(chars)
+    def overlap_score(tags: Sequence[str]) -> float:
+        score = 0.0
+        for tag in tags:
+            chars = [c for c in tag if not c.isspace()]
+            if not chars:
+                continue
+            hits = sum(1 for c in chars if c in expanded)
+            if hits == len(chars):
+                score += 2.0
+            elif hits > 0:
+                score += hits / len(chars)
+        return score
+
+    keyword_score = overlap_score(asset_keywords)
+    filename_score = overlap_score(filename_keywords)
+    sources = asset_keywords + filename_keywords
 
     blob = " ".join(sources) + " " + (asset.description or "")
     concept_score = sum(
@@ -156,10 +174,31 @@ def _score_asset(scene_text: str, asset: AssetRef) -> Dict[str, float]:
 
     return {
         "keyword_overlap": round(keyword_score, 6),
+        "filename_metadata_overlap": round(filename_score, 6),
         "concept_bridge": round(concept_score, 6),
         "description_overlap": round(description_score, 6),
     }
 
+
+def _score_component_status(asset: AssetRef) -> Dict[str, str]:
+    """Distinguish evaluated zero scores from missing or unintegrated channels."""
+    return {
+        "keyword_overlap": (
+            "EVALUATED" if any(str(item).strip() for item in asset.keywords)
+            else "NOT_PROVIDED"
+        ),
+        "filename_metadata_overlap": (
+            "EVALUATED" if _filename_keywords(asset) else "NOT_PROVIDED"
+        ),
+        "concept_bridge": "EVALUATED",
+        "description_overlap": (
+            "EVALUATED" if str(asset.description or "").strip()
+            else "NOT_PROVIDED"
+        ),
+        "embedding": "NOT_INTEGRATED",
+        "ocr": "NOT_INTEGRATED",
+        "asr": "NOT_INTEGRATED",
+    }
 
 def retrieve_candidates(
     scene_requirement: str | dict,
@@ -186,17 +225,31 @@ def retrieve_candidates(
         if not has_signal:
             continue
         components = _score_asset(scene_text, asset)
+        component_status = _score_component_status(asset)
         if aid not in used:
             components["unused_asset_preference"] = 0.5
+            component_status["unused_asset_preference"] = "RANKING_ADJUSTMENT"
         candidate = Candidate(
             asset_id=aid,
             start=0.0,
             end=(float(asset.duration) if asset.duration and asset.duration > 0 else None),
             score_components=components,
+            score_component_status=component_status,
             provenance={
                 "source": "deterministic",
                 "index_version": "asset-text-v1",
-                "evidence": [key for key, value in components.items() if value > 0],
+                "evidence": [
+                    key for key, value in components.items()
+                    if value > 0 and key != "unused_asset_preference"
+                ],
+                "ranking_adjustments": [
+                    key for key in components if key == "unused_asset_preference"
+                ],
+                "score_sources": {
+                    "keyword_overlap": ["asset_keywords"],
+                    "filename_metadata_overlap": ["filename_stem"],
+                    "description_overlap": ["asset_description"],
+                },
                 "constraints": {
                     "must_show": list(scene_requirement.get("must_show") or []) if isinstance(scene_requirement, dict) else [],
                     "must_not_show": list(scene_requirement.get("must_not_show") or []) if isinstance(scene_requirement, dict) else [],
@@ -204,7 +257,14 @@ def retrieve_candidates(
                 },
             },
         )
-        if candidate.score > 0.5:
+        # A ranking preference is not retrieval evidence. Keep the positive
+        # evidence gate independent from reuse/ordering adjustments. P0' keeps
+        # weak positive candidates for later calibrated ranking/rejection.
+        evidence_score = sum(
+            float(value) for key, value in components.items()
+            if key != "unused_asset_preference"
+        )
+        if evidence_score > 0.0:
             candidates.append(candidate)
 
     candidates.sort(key=lambda item: (-item.score, item.asset_id))
@@ -422,12 +482,23 @@ def match_assets(
                 highest = max((item.score for item in current), default=0.0)
                 components = dict(existing.score_components) if existing else {}
                 components["llm_rank_preference"] = highest + 1.0
+                component_status = dict(existing.score_component_status) if existing else {
+                    "keyword_overlap": "NOT_EVALUATED",
+                    "filename_metadata_overlap": "NOT_EVALUATED",
+                    "concept_bridge": "NOT_EVALUATED",
+                    "description_overlap": "NOT_EVALUATED",
+                    "embedding": "NOT_INTEGRATED",
+                    "ocr": "NOT_INTEGRATED",
+                    "asr": "NOT_INTEGRATED",
+                }
+                component_status["llm_rank_preference"] = "RANKING_ADJUSTMENT"
                 duration = assets[aid].duration
                 llm_candidate = Candidate(
                     asset_id=aid,
                     start=0.0,
                     end=(float(duration) if duration and duration > 0 else None),
                     score_components=components,
+                    score_component_status=component_status,
                     provenance={
                         "source": "llm",
                         "index_version": "llm-match-v1",

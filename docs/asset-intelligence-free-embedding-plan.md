@@ -1,8 +1,8 @@
 # Asset Intelligence：零付费 API 的素材语义检索实施规约
 
-> 状态：执行基线草案（2026-12-01）
+> 状态：执行基线（状态同步至 2026-12-05）
 >
-> 本文固化技术边界、任务顺序、文件所有权和验收要求。它不是代码完成声明；T0/T1 未通过前，不得把候选模型或接口标记为已实现。
+> T2 模型无关基础设施已获维护者明确授权并合入 main；这不等同于 T1 整体通过，也不代表真实模型适配器、权重或生产推理能力已通过准入。
 
 ## 1. 产品硬约束
 
@@ -23,7 +23,7 @@
 
 文本编码器与图像/视频编码器必须来自同一个模型对，并处于同一可比较的语义向量空间。禁止将不同模型、不同权重版本或不同预处理空间的向量直接计算余弦相似度。
 
-## 3. 缓存与模型指纹契约（T1 通过后实施）
+## 3. 缓存与模型指纹契约（T2 模型无关基础设施已落地；真实模型绑定仍受 T1 门禁约束）
 
 ### 3.1 不复用旧 Marengo 缓存
 
@@ -240,30 +240,117 @@ T1 各项验收状态只允许 PASS / REJECT / MISSING / UNKNOWN。维护者已�
 
 ### T1 维护者实测结论与阶段关闭（2026-12-04）
 
-同一份 Jerry 人工真值、同一目标机器条件（Windows 11、16GB RAM、CPU-only、无独立 GPU）完成 RN50 与 SigLIP 2 Base 对照；Qwen3-VL-Embedding-2B 的纯 CPU 运行因资源与延迟不适配而停止。该表是本机测试结果，不是公开 benchmark 的横向分数。
+同一份 Jerry 人工真值、同一目标机器条件（Windows 11、16GB RAM、CPU-only、无独立 GPU）完成 RN50、SigLIP 2 Base 与 EmbeddingGemma 2 对照；Qwen3-VL-Embedding-2B 的纯 CPU 运行因资源与延迟不适配而停止。该表是本机测试结果，不是公开 benchmark 的横向分数。
 
 | 模型 | MRR | HitRate@5 | 图像编码耗时 | 峰值内存 | 本轮结论 |
 |---|---:|---:|---:|---:|---|
 | Chinese-CLIP RN50 | 0.4352 | 0.8 | 约 92 ms/帧 | 约 950 MB | 当前 CPU 主力基线候选 |
 | SigLIP 2 Base | 0.3419 | 0.6 | 约 191 ms/帧 | 约 1.1 GB | 实测完成；中文检索指标低于 RN50，本轮不选 |
 | Qwen3-VL-Embedding-2B | 未完成 | 未完成 | 单查询分钟级 | 超过 4 GB | **REJECT（纯 CPU 环境）**；进程已终止并释放内存，不补造检索分数 |
+| EmbeddingGemma 2 | 0.4317 | 0.80 | 约 10 s/帧 | 约 2.6 GB | 实测完成（PR #185）；检索指标与 RN50 持平但 CPU 成本高约两个数量级，不选 |
 
 结论与边界：
 
 - 本轮选出 RN50 作为当前个人 CPU 环境的比较基线，不表示已接入生产 Retriever/Embedding Provider，也不证明跨项目泛化。
 - SigLIP 2 的运行与测量完成，但其本轮中文检索排序弱于 RN50，因此不作为当前主力候选。
 - Qwen3-VL 的纯 CPU 适配记 REJECT；不再在本轮启动重复测试。模型支持原生视频输入的接口能力，不改变其本机 CPU 资源结论。
+- EmbeddingGemma 2（PR #185）对比结果补入本表：MRR 0.4317 / HitRate@5 0.80 与 RN50 持平，但单帧编码约 10 s、峰值内存约 2.6 GB，本轮不选。该结果来自同一批 8 段素材、24 帧、5 条查询，不推断其他项目表现。
+- 关键区分力信号：RN50 与 EmbeddingGemma 2 在 5 条查询的 hard-negative 上均有 4/5 的 Top-1 被困难负例占据。当前核心短板不是模型接口而是相似干扰下的区分能力；应先扩充真实标注集，而不是继续增加模型适配器。
 - Hugging Face 下载路径受阻，本轮使用 ModelScope 镜像获取所需文件；模型与数据仍保留在仓库外，不进入 Git。
 - 两份已完成报告中的拒绝指标均为 `NOT_EVALUATED`：自动拒绝阈值尚未校准，记 **MISSING**。真实 `query_type` 四类覆盖、长旁白压缩/切分及信息损失检查仍为 **MISSING/UNKNOWN**；当前人工真值仅覆盖 1 个项目、8 段素材、24 帧和 5 条中文查询，跨项目泛化仍为 **UNKNOWN**。
-- 因此：`RN50_CPU_BASELINE=PASS`（仅指本机对照基线测量）；`SIGLIP2_CPU_COMPARISON=PASS`（仅指测量已完成，模型选择结果为不选）；`QWEN3_VL_CPU_ONLY=REJECT`；整体 T1 模型准入与生产接入不改写为 PASS。T1 对照工作按维护者决定关闭；**T2 未启动，仍为 BLOCKED**。
+- 因此：`RN50_CPU_BASELINE=PASS`（仅指本机对照基线测量）；`SIGLIP2_CPU_COMPARISON=PASS`（仅指测量已完成，模型选择结果为不选）；`QWEN3_VL_CPU_ONLY=REJECT`；整体 T1 模型准入与生产接入不改写为 PASS。T1 对照工作按维护者决定关闭；**T2 模型无关基础设施已获明确授权并合入 main，但不改变 T1 的 MISSING/UNKNOWN 状态。**
 
-### T2 — Embedding Provider 与新缓存（仅 T1 通过后）
+### A1 多项目补充实测与当前裁定（2026-12-05）
 
-- 新建独立 Embedding Provider 模块和模型无关缓存 schema。
-- 先实现模型对一致性、逐帧向量、指纹隔离、校验和 Fake Embedder 测试。
-- `visual_qa.py` 只做最小接线；它含 Marengo 现有调用与缓存，不与其他任务并行修改。
-- 不提前写死具体模型名、维度、token 上限或性能数据。
-- 真实模型文件按需下载并校验哈希，不进 Git；CI 仅运行 Fake Embedder 测试。
+维护者补充第二项目“常遇春墓”的 RN50 / EmbeddingGemma 2 同集对照。两项目报告均来自 Windows 11、CPU-only、本地权重与本地媒体；模型报告分别绑定各自数据集 SHA-256。下表按原始 per-query 排名/人工真值报告复核，数值只代表对应项目和这批查询，不代表生产检索质量。
+
+| 项目 | 模型 | Query / Asset / Frame | MRR | HitRate@1 | nDCG@5 | Hard-negative Top-1 |
+|---|---|---:|---:|---:|---:|---:|
+| 金字塔 | Chinese-CLIP RN50 | 5 / 8 / 24 | 0.4352 | 0.20 | 原始主报告未提供 | 4/5 |
+| 金字塔 | EmbeddingGemma 2 | 5 / 8 / 24 | 0.4317 | 0.20 | 0.4895 | 4/5 |
+| 常遇春墓 | Chinese-CLIP RN50 | 7 / 8 / 24 | 0.8857 | 0.8571 | 0.8701 | 1/7 |
+| 常遇春墓 | EmbeddingGemma 2 | 7 / 8 / 24 | 0.7381 | 0.5714 | 0.7665 | 3/7 |
+
+对应本机报告：
+- 金字塔数据集 SHA-256：`5fcd8505b1ca7189d62a83551d515bb9fdfeeb71f8f7d3e327009b23c74144e3`。
+- 常遇春墓数据集 SHA-256：`2c365bea0b09376fa47d6a57b2140d404cf0d8e6f5897e34c18f0583902042db`。
+- 报告文件、真实媒体、人工标签及 manifest 均保留在维护者本机 `D:\asset-eval\`，不得提交仓库。
+
+对两项目现有查询做描述性合并，按 query 数加权的 MRR 为 RN50 0.6980、EmbeddingGemma 2 0.6104；按项目等权的宏平均 MRR 分别为 0.6605、0.5849。12 条查询中，RN50 hard-negative Top-1 为 5/12，Gemma 为 7/12。该汇总用于检查现有证据，不是独立跨项目泛化测试：项目只有两个、查询只有 12 条，且查询类型/难度分布没有完成分层控制。
+
+**聚合证据存在明确缺口：**
+- 12 条查询全部仍标记为 `unclassified`；`surface_texture`、`action`、`spatial_relation`、`object_state` 四类必测覆盖全部 MISSING。
+- 两项目的原始报告均为 `rejection_metrics.status=NOT_EVALUATED`。
+- 模型指纹字段仍不完整：RN50 报告未提供可供跨项目核验的预处理版本、采样策略及显式输入模式；Gemma 报告未提供 model revision、预处理版本和采样策略。因此合并结果只能标记 `EXPLORATORY_ONLY`，不能据此声称模型指纹完全一致。
+- RN50 金字塔报告的权威 `report-final.json` 未包含 nDCG 字段；补充文件中的 nDCG 不能回填为原始报告已有字段。当前 RN50 nDCG@5 的项目覆盖为 1/2，不能计算完整两项目平均 nDCG。
+
+### 拒绝机制：工具已合入，真实校准仍未完成（2026-12-05）
+
+两项目的 top-1 正误分数有重叠。维护者对现有 7 条常遇春墓查询做的探索性阈值检查显示：RN50 在零 False Accept 的阈值附近只有 CA=2、FR=4；EmbeddingGemma 2 只有 CA=2、FR=2。该结果只有 7 条样本，未使用独立校准集和 held-out 集，不能称为可靠阈值或正式校准结果。
+
+PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`），新增模型无关的拒绝校准评估器，修正标准 FPR/FNR 分母，按项目/源视频分组拆分校准与 held-out 数据，并把阈值绑定模型权重、预处理、采样和输入类型指纹。该交付只是评估工具：
+- 未生成 RN50 或 Gemma 生产阈值；
+- 未接入 Matcher / 生产路由；
+- 没有可用的独立、足量人工 hard-negative 校准集；
+- 当前拒绝可靠性继续记 **MISSING**，不得把探索性 CA/FR 结果提升为 PASS。
+
+### FilmDocument UNMATCHED：首批数据表示已合入，端到端仍未完成（2026-12-05）
+
+PR #215 已合入 main（合并提交 `fe12bdabd236efbee84e0408e8cea7173f987fc4`），在 FilmDocument 中加入独立 unmatched timeline slot 数据表示及相应序列化/解析测试。它不等于完整产品链路：
+- 不得把 `UNMATCHED` 等同于有意留白的 `IntentionalGap`，也不得为占位对象伪造真实 `asset_id`。
+- 预览的占位画面与定位、Studio 补素材/手动替换 UI、QC 对未匹配数量和位置的检查、Renderer 的占位策略、正式导出默认阻断及显式占位导出规则，仍需分别实现和验收。
+- 迁移往返与历史 CompositionIR gap 的语义边界仍需单独覆盖。旧 CompositionIR gap 的黑帧渲染能力不能替代 FilmDocument 行为。
+- 因此状态只能描述为“FilmDocument 数据层首批交付已合入”；FilmDocument UNMATCHED 全链路继续 **BLOCKED / MISSING**，不能宣称已闭环。
+
+### 当前 T1 / 拒绝 / 泛化最终裁定（2026-12-05）
+
+| 门禁 | 当前状态 | 依据 |
+|---|---|---|
+| RN50 CPU 对照基线 | PASS（限定两批本机测量） | 两项目报告可复核 |
+| RN50 生产模型准入 | **BLOCKED** | 两项目样本量不足、四类 query 缺失、指纹字段不足 |
+| 拒绝阈值可靠性 | **MISSING** | 原始报告 NOT_EVALUATED；没有独立 hard-negative 校准与 held-out 验证 |
+| 跨项目泛化 | **UNKNOWN** | 仅两个项目、12 条查询，不能作生产泛化结论 |
+| FilmDocument UNMATCHED 数据层 | PASS（限定首批表示） | PR #215 已合入 |
+| FilmDocument UNMATCHED 全链路 | **BLOCKED / MISSING** | Preview、QC、Renderer、Export、Studio UI 和迁移仍未闭环 |
+
+以上状态不得因聚合器、评估器、文档或 CI 通过而升级。生产 Provider、权重及生产路由仍未获准接入。
+
+### 长旁白信息保真评估器：工具已合入，真实评估仍未完成（2026-12-05）
+
+PR #217 已合入 main（合并提交 `3f23de6dc64e2a65be619c56d1e1ed7312778c38`；代码候选 HEAD `4ac4dc870b48bc1ed13e5a46389939e62dd95c33`），新增：
+
+- `tools/evaluate_long_narration.py`：标准库 CLI，读取仓库外的人工标注 manifest，输出脱敏 JSON 评估报告。
+- `tests/test_long_narration_evaluation.py`：覆盖事实遗漏、关键事实遗漏、拆分/原文策略、token 超限、tokenizer 截断、模型/Tokenizer 指纹缺失、人工复核未完成及脱敏输出。
+- manifest 绑定模型 revision 或权重 SHA-256、Tokenizer revision 或 SHA-256、预处理版本、有效 token 上限、项目/源视频/query ID、原文 token 数、压缩/拆分策略、人工必需事实及各检索单元保留的事实 ID。
+- 评估器拒绝未保留的必需事实、token 超限和 tokenizer 截断；对指纹不完整、人工复核未完成、或没有实际超过模型 token 上限的长旁白样本保持 MISSING。
+- CLI 不将原始旁白、检索单元文本或媒体路径写入报告/标准输出，也禁止输出路径覆盖源 manifest。原文、媒体、标注、manifest 和报告均保留在维护者本机，不进入 Git。
+
+**状态与边界：**
+
+- 工具代码和自动化测试已合入；PR 精确 HEAD 的 Full hosted regression 与 Parallel governance 均通过。该结果只证明工具交付及测试，不证明真实长旁白信息已被保留。
+- 当前没有真实、完成独立人工复核的长旁白 manifest；没有可据以评估实际压缩/拆分信息损失的样本。因此 `LONG_TEXT_EVAL` 继续为 **MISSING**，不得因工具存在或 CI 通过改为 PASS。
+- 人工事实标注和保留映射是评估输入，不是模型自动推断结果。报告无法自行证明标注语义正确，也不衡量 embedding 召回质量、hard-negative 拒绝可靠性、跨项目泛化或生产 Provider 准入。
+- T1 生产模型准入继续 **BLOCKED**；拒绝可靠性继续 **MISSING**；跨项目泛化继续 **UNKNOWN**。PR #217 不修改模型权重、生产 Provider、Matcher、Planner 或路由。
+
+### T2 — Embedding Provider 与新缓存（模型无关基础设施已落地；真实模型接入仍受 T1 准入约束）
+
+**已落地范围（维护者 2026-12-05 明确授权）：**
+
+- `video_director/segment_embedding.py`：逐帧向量数据模型，区分 `frame_aggregate` 与 `native_video`。
+- `video_director/embedding_cache.py`：schema-v2 独立 `embedding_cache/` 命名空间，缓存指纹覆盖资产、片段、采样、预处理和模型元数据；不复用 Marengo 缓存。
+- `video_director/embedding_provider.py`：Provider Protocol、注册表及本地 Provider 状态。
+- `visual_qa.py`：增加 `local_semantic_score()` 注入点；没有 Provider 时返回 `None`，不替代默认确定性基线。
+- `tests/test_embedding.py`：Fake Embedder 测试；CI 不下载真实模型。
+- PR #204 已合入 main：源 HEAD `82d8fbaf614a2331638dcd86b822b03b37fd2224`，main 合并提交 `f3655b42533fe3cb350a485af620a289ac60e65c`。该 SHA 的 Full hosted regression、Studio gate、并行工作流、Product IA、Windows native publication 和 workflow syntax 检查均为 PASS（2026-12-05）。
+
+**尚未落地 / 不可推定的范围：**
+
+- 当前没有默认注册的真实模型 Provider；没有已注册实现时，状态仍为 `LOCAL_EMBEDDER_UNCONFIGURED`。注入函数不证明默认检索链路已经启用向量召回。
+- RN50、SigLIP、Qwen 尚未成为已准入生产 Provider；具体权重、维度、token 上限和性能参数未写死。
+- T1 整体模型准入、拒绝阈值校准、四类 query 覆盖、长旁白信息损失和跨项目泛化仍为 MISSING/UNKNOWN。T2 合入不改变这些状态。
+- 真实模型适配、注册和生产调用须满足 T1 证据并另行获得维护者授权；模型文件与本机数据不得进入 Git。
+
+CI 继续只用 Fake Embedder 验证数据契约，不下载真实模型。
 
 ### P0 — 镜头级索引
 
@@ -313,8 +400,13 @@ P0' 先使用素材级 Retriever；后续 P0 只替换 Retriever 实现，不重
 
 - Marengo 3.5：保留为显式可选 Legacy Provider；默认禁用，不能成为基础链路依赖。
 - FrameVision：云端可选增强；无 Key/断网时基础检索与匹配仍须完整工作。
-- 免费 Embedding：当前未接入生产链路。T1 三模型对照已由维护者关闭；RN50 仅作为当前个人 CPU 比较基线候选，整体准入、拒绝校准和跨项目泛化仍保留 MISSING/UNKNOWN。T2 未启动，仍为 BLOCKED。
+- T2 模型无关基础设施：**PASS（限定范围）**。PR #204 已合入 main；数据模型、Provider Protocol/注册表、schema-v2 独立缓存、`visual_qa.local_semantic_score` 注入点、Fake Embedder 测试及对应 main SHA 的 CI 均已通过。该状态不代表真实模型 Provider 已注册或生产向量检索已启用。
+- 真实本地 Embedding 模型接入：**BLOCKED / MISSING / UNKNOWN**。RN50 仍只是个人 CPU 比较基线候选；T1 整体准入、拒绝校准和跨项目泛化未通过。PR #204 合入不代表真实模型 Provider、权重或生产路由已经完成。
 - `frame_aggregate` 与 `native_video`：必须区分，缓存不得混用。
-- T0/T1/T2/P0/P0'：遵守既定顺序和准入条件；T1 本轮三模型对照已关闭，不代表整体准入 PASS；未经维护者重新授权，不启动 T2。P0 与 P0' 可在文件所有权确认后并行。
+- T0/T1/T2/P0/P0'：T2 模型无关基础设施已在维护者明确授权后落地；真实模型 Provider、权重和生产路由仍遵守 T1 准入及重新授权要求。P0 与 P0' 可在文件所有权确认后并行。
 - UNMATCHED：旧 CompositionIR gap 渲染与 FilmDocument 迁移行为存在已证实分叉；FilmDocument 表达及端到端行为仍为 BLOCKED，不能以旧链路测试替代新链路验收。
 - 本文件提交不代表任何代码任务已完成，也不代表本地工作区状态已核实。
+
+### FilmDocument UNMATCHED downstream implementation contract
+
+???????? [`film-document-unmatched-product-contract.md`](film-document-unmatched-product-contract.md)????? canonical `tag="unmatched"` ?????? intentional gap ??????????????????????????????????????? NON_FINAL ?????????????????????????????????

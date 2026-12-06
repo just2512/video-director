@@ -20,7 +20,7 @@ from video_director.project_lock import project_lock, validate_project_id
 FILM_NAME = "film.html"
 HISTORY_NAME = ".film-history.json"
 MIGRATION_NAME = "film-migration.json"
-CLIP_TAGS = {"iframe", "video", "img", "audio"}
+CLIP_TAGS = {"iframe", "video", "img", "audio", "unmatched"}
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 SETTABLE_FIELDS = {"at", "src", "speed", "volume", "volume_envelope", "fade", "style", "class", "overrides", "muted", "title", "alt", "lang", "dir", "size", "data-film-keyframes"}
 AI_SETTABLE_FIELDS = {"at", "speed", "volume", "volume_envelope", "fade", "style", "class", "muted", "title", "data-film-keyframes"}
@@ -88,6 +88,10 @@ def _validate_src_syntax(src: Any) -> str:
 
 
 def clip_duration(clip: dict) -> float | None:
+    if clip.get("tag") == "unmatched":
+        # An unmatched slot has no source asset; its duration is explicit.
+        raw = (clip.get("attrs") or {}).get("data-unmatched-duration")
+        return None if raw is None else _number(raw, "data-unmatched-duration", 0.0)
     attrs = clip.get("attrs") or {}
     src_in, src_out = _source_range(str(attrs.get("src") or ""))
     if src_out is None:
@@ -99,6 +103,76 @@ def clip_duration(clip: dict) -> float | None:
 def clip_end(clip: dict) -> float | None:
     duration = clip_duration(clip)
     return None if duration is None else _number(clip["attrs"].get("at", 0), "at", 0) + duration
+
+
+def create_unmatched_slot(
+    requirement: str,
+    duration: float,
+    *,
+    at: float = 0.0,
+    reason: str = "NO_CANDIDATE",
+    clip_id: str | None = None,
+) -> dict:
+    """Build a first-class unmatched timeline slot (a shot requirement without a usable asset).
+
+    The slot carries an explicit duration and the unmet requirement; it must never
+    fabricate a ``src`` or ``data-asset-id``. The representation is lossless across
+    save/reopen and is distinct from an intentional gap.
+    """
+    if not isinstance(requirement, str) or not requirement.strip():
+        raise FilmError("INVALID_UNMATCHED", "unmatched slot 需要非空的镜头需求", 400)
+    if len(requirement) > 2000:
+        raise FilmError("INVALID_UNMATCHED", "unmatched slot 镜头需求过长", 400)
+    duration_f = _number(duration, "data-unmatched-duration", 0.0)
+    at_f = _number(at, "at", 0.0)
+    stable_id = clip_id or f"unmatched-{_safe_id(requirement, 'slot')}"
+    return {
+        "tag": "unmatched",
+        "id": stable_id,
+        "attrs": {
+            "at": _fmt(at_f),
+            "data-unmatched-duration": _fmt(duration_f),
+            "data-unmatched-requirement": requirement.strip(),
+            "data-unmatched-reason": str(reason or "UNSPECIFIED"),
+        },
+    }
+
+
+def unmatched_slots(doc: dict) -> list[dict]:
+    """Return every unmatched slot in the document, in track/clip order."""
+    return [
+        clip
+        for track in doc.get("tracks") or []
+        for clip in track.get("clips") or []
+        if clip.get("tag") == "unmatched"
+    ]
+
+
+def export_blocked_by_unmatched(doc: dict) -> list[dict]:
+    """Return the unmatched slots that block a default export.
+
+    An empty list means the export is not blocked by unmatched slots. The product
+    contract is to block a formal export by default until every unmatched slot is
+    resolved or the user explicitly authorises a placeholder export.
+    """
+    return unmatched_slots(doc)
+
+
+def unmatched_slot_issues(clip: dict) -> list[str]:
+    """Validate a single unmatched slot's contract; a real asset reference is forbidden."""
+    if clip.get("tag") != "unmatched":
+        return []
+    attrs = clip.get("attrs") or {}
+    issues: list[str] = []
+    if attrs.get("src"):
+        issues.append("unmatched slot 不能有 src（未匹配占位不引用真实素材）")
+    if attrs.get("data-asset-id"):
+        issues.append("unmatched slot 不能有 data-asset-id（不得虚构素材引用）")
+    if attrs.get("data-unmatched-duration") is None:
+        issues.append("unmatched slot 缺少 data-unmatched-duration")
+    if not str(attrs.get("data-unmatched-requirement") or "").strip():
+        issues.append("unmatched slot 缺少 data-unmatched-requirement")
+    return issues
 
 
 def _film_document_duration(doc: dict) -> float:
@@ -656,6 +730,7 @@ _FILM_TRACK_BASE_ATTRIBUTES = _FILM_GLOBAL_ATTRIBUTES | {
     "data-label", "data-kind", "data-render-z-index", "locked", "muted", "sync-lock",
 }
 _FILM_CLIP_ATTRIBUTES = _FILM_GLOBAL_ATTRIBUTES | {
+    "data-unmatched-duration", "data-unmatched-requirement", "data-unmatched-reason",
     "src", "at", "speed", "volume", "volume_envelope", "fade", "muted", "overrides",
     "alt", "size", "width", "height", "opacity", "src_in", "src_out", "poster",
     "controls", "autoplay", "loop", "preload", "playsinline", "crossorigin",
@@ -1153,19 +1228,31 @@ class _FilmParser(HTMLParser):
             if self.clip_stack:
                 self.problems.append(f"片段元素不得嵌套：{tag}")
             src = str(attr_map.get("src") or "").strip()
-            if not src:
-                self.problems.append(f"{tag} 缺少 src")
-            else:
+            if tag == "unmatched":
+                # An unmatched slot declares an explicit duration and requirement
+                # instead of a media source; it must never reference a real asset.
+                if src:
+                    self.problems.append("unmatched 不能有 src（未匹配占位不引用真实素材）")
                 try:
-                    _validate_src_syntax(src)
+                    _number(attr_map.get("data-unmatched-duration"), "data-unmatched-duration", 0.0)
                 except FilmError as exc:
                     self.problems.append(str(exc))
-            if src:
-                src_in, src_out = _source_range(src)
-                if src_out is None:
-                    self.problems.append(f"第 {line_number} 行：{tag} 必须使用 #t=in,out 指定明确的源区间")
-                elif tag in {"img", "iframe"} and abs(src_in) > 0.001:
-                    self.problems.append(f"第 {line_number} 行：{tag} 必须使用 #t=0,length 指定片段时长")
+                if not str(attr_map.get("data-unmatched-requirement") or "").strip():
+                    self.problems.append("unmatched 缺少 data-unmatched-requirement")
+            else:
+                if not src:
+                    self.problems.append(f"{tag} 缺少 src")
+                else:
+                    try:
+                        _validate_src_syntax(src)
+                    except FilmError as exc:
+                        self.problems.append(str(exc))
+                if src:
+                    src_in, src_out = _source_range(src)
+                    if src_out is None:
+                        self.problems.append(f"第 {line_number} 行：{tag} 必须使用 #t=in,out 指定明确的源区间")
+                    elif tag in {"img", "iframe"} and abs(src_in) > 0.001:
+                        self.problems.append(f"第 {line_number} 行：{tag} 必须使用 #t=0,length 指定片段时长")
             at = attr_map.get("at", "0")
             try:
                 _number(at, "at", 0)
@@ -3649,16 +3736,30 @@ def edit_project_film(
                 "影片文档序列化后与编辑结果不一致；拒绝提交不完整的 revision。",
                 500,
             )
+        new_revision = revision_of(updated)
+        unchanged_edit = new_revision == current["rev"]
+        if unchanged_edit:
+            # 值没变的编辑（把字段设成它已有值等）序列化后文本与原文完全相同。
+            # 不写事务、不进撤销历史、不改文件——但必须如实标 unchanged：
+            # 前端只按 ops.length 报「已保存 N 项编辑」，不标的话用户会看到成功
+            # 提示而 film.html 一个字节都没变（静默失败的经典形态）。
+            # 写一个 before_rev == after_rev 的 transaction journal 更糟：
+            # 崩溃恢复会拿到一个前后相同的待恢复事务。
+            return {"ok": True, "project_id": pid, "rev": new_revision, "base": base,
+                    "rebased": bool(base and base != current["rev"]),
+                    "unchanged": True,
+                    "document": doc, "ops": normalized, "source": source_label}
         history = _history_read(pid)
         history["past"].append({"before": current["text"], "after": updated,
-                                "before_rev": current["rev"], "after_rev": revision_of(updated),
+                                "before_rev": current["rev"], "after_rev": new_revision,
                                 "source": source_label, "ops": normalized})
         history["past"] = history["past"][-200:]
         history["future"] = []
         _commit_film_transaction(pid, current["text"], updated, history)
-        return {"ok": True, "project_id": pid, "rev": revision_of(updated), "base": base,
-                "rebased": bool(base and base != current["rev"]), "document": doc,
-                "ops": normalized, "source": source_label}
+        return {"ok": True, "project_id": pid, "rev": new_revision, "base": base,
+                "rebased": bool(base and base != current["rev"]),
+                "unchanged": False,
+                "document": doc, "ops": normalized, "source": source_label}
 
 
 def undo_redo_project_film(project_id: str, base: str | None, action: str) -> dict:
