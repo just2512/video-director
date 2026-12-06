@@ -443,8 +443,15 @@ def cleanup_orphaned_render_artifacts(storage_root: Path | None = None) -> dict:
 
 
 class FilmRenderError(Exception):
-    def __init__(self, code: str, message: str, status: int = 422):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status: int = 422,
+        details: dict | None = None,
+    ):
         self.code, self.status = code, status
+        self.details = dict(details or {})
         super().__init__(message)
 
 
@@ -1432,25 +1439,40 @@ def _publish_render_artifacts(
             report_backup.unlink(missing_ok=True)
 
 def render_project_film(project_id: str, expected_revision: str, fps: int | None = None) -> dict:
-    """Render a pinned film.html revision to MP4; inherit its saved FPS unless overridden."""
+    """Render only the exact, exportable FilmDocument revision requested by the caller."""
     pid = fd.validate_project_id(project_id)
-    state = fd.read_project_film(pid)
-    if not state.get("exists"):
-        raise FilmRenderError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html。", 409)
-    revision = state["rev"]
     if not isinstance(expected_revision, str) or not expected_revision.strip():
         raise FilmRenderError(
             "INVALID_REVISION",
-            "导出必须指定从 film.status 获取的非空 expected_revision。",
+            "\u5bfc\u51fa\u5fc5\u987b\u6307\u5b9a\u4ece film.status \u83b7\u53d6\u7684\u975e\u7a7a expected_revision\u3002",
             400,
         )
     expected_revision = expected_revision.strip()
-    if revision != expected_revision:
-        raise FilmRenderError(
-            "REVISION_CONFLICT",
-            f"影片文档已变化：提交版本 {expected_revision}，当前版本 {revision}；请重新载入后导出。",
-            409,
-        )
+
+    # This public entry is also used directly by CLI callers. Recheck under the
+    # same project lock as FilmDocument edits so no caller can bypass the gate.
+    with fd.project_lock(pid):
+        state = fd.read_project_film(pid)
+        if not state.get("exists"):
+            raise FilmRenderError("FILM_NOT_INITIALIZED", "\u5f53\u524d\u9879\u76ee\u5c1a\u672a\u521d\u59cb\u5316 film.html\u3002", 409)
+        revision = state["rev"]
+        if revision != expected_revision:
+            raise FilmRenderError(
+                "REVISION_CONFLICT",
+                f"\u5f71\u7247\u6587\u6863\u5df2\u53d8\u5316\uff1a\u63d0\u4ea4\u7248\u672c {expected_revision}\uff0c\u5f53\u524d\u7248\u672c {revision}\uff1b\u8bf7\u91cd\u65b0\u8f7d\u5165\u540e\u5bfc\u51fa\u3002",
+                409,
+            )
+
+        from video_director.film_unmatched_qc import build_unmatched_qc_issues
+
+        unmatched_issues = build_unmatched_qc_issues(state["doc"])
+        if unmatched_issues:
+            raise FilmRenderError(
+                "UNMATCHED_SLOTS_PRESENT",
+                "\u6b63\u5f0f\u5bfc\u51fa\u5df2\u963b\u65ad\uff1aFilmDocument \u4ecd\u5305\u542b\u672a\u5339\u914d\u955c\u5934\u3002",
+                409,
+                details={"unmatched_slots": unmatched_issues},
+            )
 
     doc = state["doc"]
     if fps is None:
