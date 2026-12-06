@@ -90,6 +90,7 @@ export type FilmStudioTimelineWaveformSources = Record<string, FilmStudioTimelin
 
 export type FilmStudioTimelineSurfaceClip = {
   id: string; trackId: string; tag: string; title: string;
+  unmatchedRequirement: string; unmatchedReason: string;
   left: number; width: number; duration: number | null; at: number; atLabel: string; durationLabel: string;
   selected: boolean; locked: boolean; thumbnail: string; waveform: boolean; waveformKey: string;
   sourceStart: number; sourceEnd: number | null; envelope: boolean;

@@ -1,5 +1,5 @@
 /** Typed read/write contract shared by the React editor and the FilmDocument API. */
-export type FilmClipTag = "iframe" | "video" | "img" | "audio";
+export type FilmClipTag = "iframe" | "video" | "img" | "audio" | "unmatched";
 export interface FilmClip {
   id: string;
   tag: FilmClipTag;

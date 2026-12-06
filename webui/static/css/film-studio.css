@@ -72,6 +72,12 @@
 .fs-clip[data-kind="img"]{background:#5b5685;border-color:#8178b7}
 .fs-clip[data-kind="audio"]{background:#316c4b;border-color:#4d966d}
 .fs-clip[data-kind="iframe"]{background:#765b32;border-color:#b28c51}
+.fs-clip[data-kind="unmatched"],.fs-clip.fs-clip-unmatched{background:repeating-linear-gradient(135deg,#49372a 0,#49372a 7px,#5b4431 7px,#5b4431 14px);border:1px dashed #e2b579;color:#fff3df}
+.fs-clip[data-kind="unmatched"] .fs-clip-title,.fs-clip.fs-clip-unmatched .fs-clip-title{font-weight:800;color:#ffe0b7}
+.fs-unmatched-inspector{border-left:3px dashed #d7a66e;padding-left:10px;background:rgba(215,166,110,.08)}
+.fs-unmatched-inspector strong{display:block;color:#8a552a;margin-bottom:8px}
+.fs-unmatched-requirement{font-weight:700;line-height:1.5;overflow-wrap:anywhere}
+.fs-unmatched-reason{font-size:12px;color:var(--functional-gray,#808087)}
  .fs-clip.fs-clip-selected{outline:2px solid #f1f1f1;outline-offset:-2px;z-index:4}
 .fs-clip.fs-clip-locked{border-style:dashed;filter:saturate(.55);cursor:not-allowed}
 .fs-clip-lock-mark{position:absolute;right:4px;top:2px;z-index:4;font-size:10px;pointer-events:none}
