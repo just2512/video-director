@@ -476,7 +476,7 @@ const buildTimelineSurfaceModel = (
         id:clipId,
         trackId:id,
         tag,
-        title:String(clipAttrs.title || (tag === "unmatched" ? "\u672a\u5339\u914d\u7d20\u6750" : clipId)),
+        title:String(clipAttrs.title || (tag === "unmatched" ? "\u672a\u5339\u914d\u7d20\u6750" : tag === "gap" ? "有意留白" : clipId)),
         unmatchedRequirement:String(clipAttrs["data-unmatched-requirement"] || ""),
         unmatchedReason:String(clipAttrs["data-unmatched-reason"] || "UNSPECIFIED"),
         at,
@@ -1000,7 +1000,7 @@ export const buildClipInspectorOperations = (
     ops.push({op:"set", clip:clip.id, field:"title", value:title || null});
   }
 
-  if (clip.duration != null) {
+  if (clip.duration != null && clip.tag !== "gap") {
     if (!form.fadeIn.trim() || !form.fadeOut.trim()) {
       return {ok:false, message:"淡入/淡出必须填写有效数字。"};
     }
@@ -1239,8 +1239,12 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; emptyMessage
   return (
     <div data-react-clip-inspector="true" data-clip-form-id={formClipId}>
       <div className="fs-inspector-description">
-        <strong>{clip.id}</strong><br />{clip.tag}<br />{clip.tag === "unmatched" ? "" : (attrs.src || "")}
+        <strong>{clip.id}</strong><br />{clip.tag}<br />{clip.tag === "unmatched" || clip.tag === "gap" ? "" : (attrs.src || "")}
       </div>
+      {clip.tag === "gap" ? <section className="fs-inspector-section fs-gap-inspector" data-gap-inspector={clip.id}>
+        <strong>{"有意留白 · 黑场区间"}</strong>
+        <p>{"该区间由上游或用户明确留空。预览和导出按不透明黑场处理；它不是缺失素材，不会触发 UNMATCHED 阻断。"}</p>
+      </section> : null}
       {clip.tag === "unmatched" ? <section className="fs-inspector-section fs-unmatched-inspector" data-unmatched-inspector={clip.id}>
         <strong>{"\u672a\u5339\u914d\u7d20\u6750 \u00b7 \u5f85\u8865\u955c\u5934"}</strong>
         <p className="fs-unmatched-requirement">{String(attrs["data-unmatched-requirement"] || "\u9700\u6c42\u6587\u672c\u7f3a\u5931")}</p>
@@ -1284,7 +1288,7 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; emptyMessage
             </label>
           </>
         )}
-        {clip.duration != null && clip.tag !== "unmatched" && (
+        {clip.duration != null && clip.tag !== "unmatched" && clip.tag !== "gap" && (
           <>
             <label className="fs-inspector-field">
               淡入（秒）
@@ -1304,7 +1308,7 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; emptyMessage
             onChange={(event) => update("title", event.currentTarget.value)} />
         </label>
       </div>
-      {clip.tag!=="audio" && clip.tag!=="unmatched" ? <section className="fs-inspector-section fs-keyframe-editor" data-film-keyframe-editor="true">
+      {clip.tag!=="audio" && clip.tag!=="unmatched" && clip.tag!=="gap" ? <section className="fs-inspector-section fs-keyframe-editor" data-film-keyframe-editor="true">
         <h4>视觉关键帧</h4>
         <p className="fs-inspector-description">关键帧使用片段相对时间。拖动曲线节点调整时间和值；缓动由右侧节点决定。修改后点击“应用片段属性”。</p>
         <input type="hidden" id="fs-field-keyframes" readOnly value={keyframeDirty?JSON.stringify(keyframeChannels):(clip.attrs["data-film-keyframes"]||"")} />
@@ -2280,6 +2284,7 @@ const TimelineSurface: React.FC<{model: FilmTimelineSurfaceModel}> = React.memo(
             <div
               className={"fs-clip" +
                 (clip.tag === "unmatched" ? " fs-clip-unmatched" : "") +
+                (clip.tag === "gap" ? " fs-clip-intentional-gap" : "") +
                 (selectedIds.includes(clip.id) ? " fs-clip-selected" : "") +
                 (clip.locked ? " fs-clip-locked" : "") +
                 (activeDragIds?.includes(clip.id) ? " fs-dragging" : "") +
@@ -2309,6 +2314,8 @@ const TimelineSurface: React.FC<{model: FilmTimelineSurfaceModel}> = React.memo(
                 opacity:previewForClip(clip.id)?.removed ? 0.32 : undefined,
                 outline:previewForClip(clip.id)?.removed ? "2px dashed #e5a23d" : undefined,
                 outlineOffset:previewForClip(clip.id)?.removed ? "-2px" : undefined,
+                 backgroundColor:clip.tag === "gap" ? "#111111" : undefined,
+                 border:clip.tag === "gap" ? "1px solid rgba(255,255,255,.24)" : undefined,
               }}
               title={clip.tag === "unmatched"
                 ? "\u672a\u5339\u914d\u7d20\u6750\uff1a" + clip.unmatchedRequirement + " \u00b7 \u539f\u56e0\uff1a" + clip.unmatchedReason
@@ -2502,8 +2509,9 @@ const TimelineSurface: React.FC<{model: FilmTimelineSurfaceModel}> = React.memo(
                 }}
               /> : null}
               {clip.tag === "unmatched" ? <>
-                <span className="fs-clip-title">{"\u672a\u5339\u914d\u7d20\u6750 \u00b7 " + (clip.unmatchedRequirement || "\u9700\u6c42\u6587\u672c\u7f3a\u5931")}</span>
-                <span className="fs-clip-subtitle">{clip.atLabel}{clip.durationLabel}{" \u00b7 "}{clip.unmatchedReason}</span>
+              </> : clip.tag === "gap" ? <>
+                <span className="fs-clip-title">有意留白 · 黑场</span>
+                <span className="fs-clip-subtitle">{clip.atLabel}{clip.durationLabel} · 不代表素材缺失</span>
               </> : <>
                 <span className="fs-clip-title">{clip.title}</span>
                 <span className="fs-clip-subtitle">{clip.atLabel}{clip.durationLabel}</span>

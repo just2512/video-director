@@ -21,7 +21,7 @@ from video_director.project_lock import project_lock, validate_project_id
 FILM_NAME = "film.html"
 HISTORY_NAME = ".film-history.json"
 MIGRATION_NAME = "film-migration.json"
-CLIP_TAGS = {"iframe", "video", "img", "audio", "unmatched"}
+CLIP_TAGS = {"iframe", "video", "img", "audio", "unmatched", "gap"}
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 SETTABLE_FIELDS = {"at", "src", "speed", "volume", "volume_envelope", "fade", "style", "class", "overrides", "muted", "title", "alt", "lang", "dir", "size", "data-film-keyframes"}
 AI_SETTABLE_FIELDS = {"at", "speed", "volume", "volume_envelope", "fade", "style", "class", "muted", "title", "data-film-keyframes"}
@@ -89,6 +89,9 @@ def _validate_src_syntax(src: Any) -> str:
 
 
 def clip_duration(clip: dict) -> float | None:
+    if clip.get("tag") == "gap":
+        raw = (clip.get("attrs") or {}).get("data-gap-duration")
+        return None if raw is None else _number(raw, "data-gap-duration", 0.001)
     if clip.get("tag") == "unmatched":
         # Keep a parsed zero-duration record measurable for read-only QC and
         # lossless fixture serialization; the QC builder classifies it invalid.
@@ -142,6 +145,34 @@ def create_unmatched_slot(
             "data-unmatched-reason": str(reason or "UNSPECIFIED"),
         },
     }
+
+
+def create_intentional_gap(
+    duration: float,
+    *,
+    at: float = 0.0,
+    clip_id: str | None = None,
+) -> dict:
+    """Build a source-less opaque-black interval distinct from an unresolved shot."""
+    duration_f = _number(duration, "data-gap-duration", 0.001)
+    at_f = _number(at, "at", 0.0)
+    stable_id = f"gap-{uuid.uuid4().hex}" if clip_id is None else clip_id
+    if not isinstance(stable_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", stable_id):
+        raise FilmError("INVALID_GAP", "gap ID 必须是 1–80 位字母、数字、下划线或连字符", 400)
+    return {
+        "tag": "gap",
+        "id": stable_id,
+        "attrs": {"at": _fmt(at_f), "data-gap-duration": _fmt(duration_f)},
+    }
+
+
+def intentional_gaps(doc: dict) -> list[dict]:
+    """Return intentional black intervals in document track/clip order."""
+    return [
+        clip for track in doc.get("tracks") or []
+        for clip in track.get("clips") or []
+        if clip.get("tag") == "gap"
+    ]
 
 
 def unmatched_slots(doc: dict) -> list[dict]:
@@ -755,6 +786,7 @@ _FILM_TRACK_BASE_ATTRIBUTES = _FILM_GLOBAL_ATTRIBUTES | {
 }
 _FILM_CLIP_ATTRIBUTES = _FILM_GLOBAL_ATTRIBUTES | {
     "data-unmatched-duration", "data-unmatched-requirement", "data-unmatched-reason",
+    "data-gap-duration",
     "src", "at", "speed", "volume", "volume_envelope", "fade", "muted", "overrides",
     "alt", "size", "width", "height", "opacity", "src_in", "src_out", "poster",
     "controls", "autoplay", "loop", "preload", "playsinline", "crossorigin",
@@ -774,6 +806,9 @@ _FILM_CLIP_ATTRIBUTES = _FILM_GLOBAL_ATTRIBUTES | {
     "data-source-track-hidden", "data-source-track-id", "data-source-track-name", "data-source-track-order",
     "data-source-variant-id", "data-source-variant-metadata", "data-source-variant-style",
     "data-source-variant-version", "data-source-watermark-contract", "data-source-watermark-id",
+}
+_FILM_GAP_ATTRIBUTES = {"id", "at", "data-gap-duration", "title", "data-clip-locked"} | {
+    key for key in _FILM_CLIP_ATTRIBUTES if key.startswith("data-source-")
 }
 _FILM_TRACK_ATTRIBUTES = _FILM_TRACK_BASE_ATTRIBUTES | {
     key for key in _FILM_CLIP_ATTRIBUTES if key.startswith("data-source-")
@@ -1252,7 +1287,21 @@ class _FilmParser(HTMLParser):
             if self.clip_stack:
                 self.problems.append(f"片段元素不得嵌套：{tag}")
             src = str(attr_map.get("src") or "").strip()
-            if tag == "unmatched":
+            if tag == "gap":
+                # An intentional gap is a source-less opaque-black interval,
+                # not a missing shot. Keep its schema deliberately narrow.
+                unknown_gap_attrs = [key for key in attr_map if key not in _FILM_GAP_ATTRIBUTES]
+                self.problems.extend(
+                    f"gap 不允许媒体或展示属性 {key!r}" for key in unknown_gap_attrs
+                )
+                raw_id = attr_map.get("id")
+                if not isinstance(raw_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", raw_id):
+                    self.problems.append("gap 必须显式提供 1–80 位稳定 ID")
+                try:
+                    _number(attr_map.get("data-gap-duration"), "data-gap-duration", 0.001)
+                except FilmError as exc:
+                    self.problems.append(str(exc))
+            elif tag == "unmatched":
                 # An unmatched slot is a source-less shot requirement. Its ID
                 # must be explicit and stable; it cannot borrow ordinary-media
                 # defaults or carry a fabricated asset reference.
@@ -1297,10 +1346,10 @@ class _FilmParser(HTMLParser):
             cid = attr_map.get("id")
             if not cid:
                 key = f"{self.current_track['id']}|{src}|{at}|{tag}"
-                if tag == "unmatched":
+                if tag in {"unmatched", "gap"}:
                     # Keep parsing far enough to aggregate structural diagnostics;
-                    # parse_film() still rejects this missing explicit ID.
-                    cid = "unmatched-invalid-" + hashlib.sha1(
+                    # parse_film() still rejects a missing explicit source-less ID.
+                    cid = f"{tag}-invalid-" + hashlib.sha1(
                         f"{line_number}:{key}".encode("utf-8")
                     ).hexdigest()[:12]
                 else:
@@ -1914,6 +1963,20 @@ def _validate_doc(doc: dict):
         )
         for clip in ordered_clips:
             attrs = clip["attrs"]
+            if clip.get("tag") == "gap":
+                clip_id = clip.get("id")
+                if not isinstance(clip_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", clip_id):
+                    raise FilmError("INVALID_GAP", "gap 必须具有稳定且合法的 ID", 422)
+                unknown_gap_attrs = [key for key in attrs if key not in _FILM_GAP_ATTRIBUTES]
+                if unknown_gap_attrs:
+                    raise FilmError(
+                        "INVALID_GAP",
+                        "gap 不允许媒体、素材或展示属性：" + "、".join(sorted(unknown_gap_attrs)),
+                        422,
+                    )
+                if attrs.get("id") is not None and attrs.get("id") != clip_id:
+                    raise FilmError("INVALID_GAP", "gap 节点 ID 与文档片段 ID 不一致", 422)
+                _number(attrs.get("data-gap-duration"), "data-gap-duration", 0.001)
             for metadata_issue in _film_runtime_metadata_issues(clip):
                 raise FilmError(
                     "INVALID_FILM_METADATA",
@@ -2029,6 +2092,33 @@ def _apply_ripple_delete(doc: dict, clip_id: str, requested_split_ids: Any = Non
                 clip["attrs"]["at"] = _fmt(max(0.0, at - duration))
                 shifted_ids.append(cid)
                 rewritten.append(clip)
+                continue
+
+            if clip.get("tag") == "gap":
+                left_duration = max(0.0, min(end, cut_start) - at)
+                right_duration = max(0.0, end - max(at, cut_end))
+                if left_duration > eps:
+                    left = copy.deepcopy(clip)
+                    left["attrs"]["data-gap-duration"] = _fmt(left_duration)
+                    rewritten.append(left)
+                if right_duration > eps:
+                    right = copy.deepcopy(clip)
+                    right["attrs"]["data-gap-duration"] = _fmt(right_duration)
+                    right["attrs"]["at"] = _fmt(cut_start)
+                    if left_duration > eps:
+                        new_id = requested_split_ids.get(cid, "")
+                        if not new_id:
+                            token = hashlib.sha1(
+                                f"{cid}|{cut_start:.9f}|{cut_end:.9f}|{time.time_ns()}".encode("utf-8")
+                            ).hexdigest()[:10]
+                            new_id = f"{cid}-ripple-{token}"
+                        if not re.fullmatch(r"[A-Za-z0-9_-]{1,72}", new_id) or new_id in used_ids:
+                            raise FilmError("DUPLICATE_CLIP_ID", f"波纹删除生成了无效或重复 ID：{new_id}", 409)
+                        used_ids.add(new_id)
+                        split_ids[cid] = new_id
+                        right["id"] = new_id
+                        right["attrs"]["id"] = new_id
+                    rewritten.append(right)
                 continue
 
             source_in, source_out = _source_range(str(attrs.get("src") or ""))
@@ -2651,6 +2741,8 @@ def apply_ops(
             track, clip = _find_clip(out, str(op.get("clip") or ""))
             _ensure_unlocked(track, clip)
             field = str(op.get("field") or "")
+            if clip.get("tag") == "gap" and field not in {"at", "title"}:
+                raise FilmError("FIELD_NOT_SUPPORTED", "gap 只允许修改时间位置或标题", 422)
             if field not in SETTABLE_FIELDS:
                 raise FilmError("FIELD_NOT_ALLOWED", f"Studio 不允许修改字段：{field}")
             value, attrs = op.get("value"), clip["attrs"]
@@ -2843,6 +2935,29 @@ def apply_ops(
         elif kind == "split":
             track, clip = _find_clip(out, str(op.get("clip") or ""))
             _ensure_unlocked(track, clip)
+            if clip.get("tag") == "gap":
+                attrs = clip["attrs"]
+                start = _number(attrs.get("at", 0), "at", 0)
+                duration = clip_duration(clip)
+                at = _number(op.get("at"), "split at", 0)
+                if duration is None or duration <= 0:
+                    raise FilmError("INVALID_GAP_DURATION", "gap requires a positive explicit duration", 422)
+                if at <= start + 0.001 or at >= start + duration - 0.001:
+                    raise FilmError("SPLIT_OUTSIDE_CLIP", f"切点 {at:.3f}s 不在 gap 内部")
+                right_id = _safe_id(
+                    str(op.get("new_id") or f"{clip['id']}-split-{revision_of(str(at))[:6]}"),
+                    "gap-right",
+                )
+                if any(right_id == item["id"] for lane in out["tracks"] for item in lane["clips"]):
+                    raise FilmError("DUPLICATE_CLIP_ID", f"切分后 ID 已存在：{right_id}")
+                right = copy.deepcopy(clip)
+                attrs["data-gap-duration"] = _fmt(at - start)
+                right["id"], right["attrs"]["id"] = right_id, right_id
+                right["attrs"]["at"] = _fmt(at)
+                right["attrs"]["data-gap-duration"] = _fmt(start + duration - at)
+                track["clips"].insert(track["clips"].index(clip) + 1, right)
+                normalized.append({"op": "split", "clip": clip["id"], "at": _fmt(at), "new_id": right_id})
+                continue
             if clip.get("tag") == "unmatched":
                 raise FilmError(
                     "UNMATCHED_SPLIT_UNSUPPORTED",
@@ -2892,6 +3007,25 @@ def apply_ops(
             track, clip = _find_clip(out, str(op.get("clip") or ""))
             _ensure_unlocked(track, clip)
             attrs = clip["attrs"]
+            if clip.get("tag") == "gap":
+                edge = str(op.get("edge") or "")
+                start = _number(attrs.get("at", 0), "at", 0)
+                duration = clip_duration(clip)
+                if duration is None or duration <= 0:
+                    raise FilmError("INVALID_GAP_DURATION", "gap requires a positive explicit duration", 422)
+                old_end = start + duration
+                if edge == "start":
+                    new_start = _number(op.get("at"), "trim start", start + 0.001, old_end - 0.001)
+                    attrs["at"] = _fmt(new_start)
+                    attrs["data-gap-duration"] = _fmt(old_end - new_start)
+                    normalized.append({"op": "trim", "clip": clip["id"], "edge": "start", "at": _fmt(new_start)})
+                elif edge == "end":
+                    new_end = _number(op.get("end"), "trim end", start + 0.001, old_end - 0.001)
+                    attrs["data-gap-duration"] = _fmt(new_end - start)
+                    normalized.append({"op": "trim", "clip": clip["id"], "edge": "end", "end": _fmt(new_end)})
+                else:
+                    raise FilmError("INVALID_TRIM_EDGE", "trim edge must be start or end", 422)
+                continue
             if clip.get("tag") == "unmatched":
                 edge = str(op.get("edge") or "")
                 start = _number(attrs.get("at", 0), "at", 0)
@@ -5962,18 +6096,43 @@ def build_film_from_composition(project_id: str, ir, selected_variant_id: str | 
                 source_layer_id = str(
                     layer.get("id") or layer.get("clip_id") or f"layer-{idx + 1}"
                 )
-                gap_end = gap_start + gap_duration
-                raise FilmError(
-                    "INTENTIONAL_GAP_MIGRATION_UNSUPPORTED",
-                    (
-                        f"CompositionIR scene {scene_id} layer {source_layer_id} "
-                        f"contains an intentional blank [{gap_start:.3f}s, {gap_end:.3f}s). "
-                        "FilmDocument has no lossless IntentionalGap representation yet; "
-                        "resolve the source gap explicitly before migration. "
-                        "It is not an UNMATCHED shot slot."
-                    ),
-                    422,
+                gap_id = _safe_id(f"gap-{scene_id}-{source_layer_id}-{idx + 1}", "gap")
+                gap_clip = create_intentional_gap(
+                    gap_duration, at=gap_start, clip_id=gap_id
                 )
+                gap_clip["attrs"].update({
+                    "data-source-id": source_layer_id,
+                    "data-source-scene-id": str(scene_id),
+                    "data-source-track-id": str(layer.get("track_id") or ""),
+                })
+                if layer.get("locked"):
+                    gap_clip["attrs"]["data-clip-locked"] = ""
+                gap_end = clip_end(gap_clip)
+                can_share_main_track = not clips or (
+                    idx == 0 and gap_end is not None and all(
+                        clip_end(existing) is not None
+                        and (
+                            clip_end(existing) <= gap_start + 0.001
+                            or _number(existing["attrs"].get("at", 0), "existing clip at", 0) >= gap_end - 0.001
+                        )
+                        for existing in clips
+                    )
+                )
+                if can_share_main_track:
+                    clips.append(gap_clip)
+                else:
+                    gap_track_id = _safe_id("track-layer-" + gap_id, "track")
+                    tracks.append({
+                        "id": gap_track_id,
+                        "attrs": {
+                            "id": gap_track_id,
+                            "data-label": f"有意留白 {scene_id}/{idx + 1}",
+                            "data-render-z-index": str(max(0, idx)),
+                            "style": f"z-index:{max(0, idx)}",
+                        },
+                        "clips": [gap_clip],
+                    })
+                continue
             if kind not in {"video", "image"}:
                 warnings.append(f"场景 {scene.get('id')} 图层 {idx + 1} 类型 {kind} 尚不能无损迁移")
                 continue
@@ -6789,9 +6948,11 @@ def film_payload(project_id: str, state: dict) -> dict:
             media_url = "/api/editor/film/media?project_id=" + quote(project_id, safe="") + "&src=" + quote(path, safe="")
             if "#" in src:
                 media_url += "#" + src.split("#", 1)[1]
+            source_less = clip.get("tag") in {"gap", "unmatched"}
+            src_in, src_out = (None, None) if source_less else _source_range(src)
             clips.append({"id": clip["id"], "tag": clip["tag"], "attrs": attrs, "at": float(attrs.get("at", 0) or 0),
-                          "duration": clip_duration(clip), "end": clip_end(clip), "src_in": _source_range(src)[0],
-                          "src_out": _source_range(src)[1], "media_url": media_url})
+                          "duration": clip_duration(clip), "end": clip_end(clip), "src_in": src_in,
+                          "src_out": src_out, "media_url": None if source_less else media_url})
         tracks.append({"id": track["id"], "attrs": track["attrs"], "clips": clips})
     metadata_path = _project_root(project_id) / MIGRATION_NAME
     migration = None

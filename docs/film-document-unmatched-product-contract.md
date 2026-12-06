@@ -51,7 +51,11 @@
 
 禁止将 CompositionIR 的 gap 自动转换成 `UNMATCHED`，也禁止将 `UNMATCHED` 伪装成 gap 以绕开 QC 或导出门禁。
 
-已知迁移事实：旧 CompositionIR 渲染器可把 `LayerType.gap` 渲染为黑帧；但 FilmDocument 迁移路径曾对 `kind == "gap"` 静默 `continue`。因此不能用旧 Renderer 的 gap 能力推断 FilmDocument 的迁移或渲染能力。迁移必须显式保留有意空白的语义；若当前迁移路径无法无损保留，必须给出结构化警告/阻断并要求显式处置，不得静默吞掉该区间。
+FilmDocument 的 gap 是独立的一等 source-less 黑场片段，不是缺失素材占位。规范字段包括 tag=gap、文档内唯一稳定 ID、非负绝对起点 at、显式正时长 data-gap-duration，以及可选的来源 scene/layer/track 标识与锁定状态。
+
+gap 不得包含 src、data-asset-id、媒体源区间或可隐藏黑场的样式。CompositionIR LayerType.gap 迁移时按 scene.start + layer.start 计算绝对起点并保留来源元数据。Runtime 在半开区间 [at, at + data-gap-duration) 内覆盖整个 stage 显示不透明黑场，结束边界立即隐藏，不发起媒体请求。移动、修剪、切分和波纹删除仅修改时间区间及稳定 ID，不读取媒体源区间。gap 不进入 UNMATCHED QC 或正式导出阻断统计。
+
+旧 CompositionIR Renderer 的黑帧能力仅是上游语义证据；FilmDocument schema、迁移、Runtime、事务和最终 MP4 导出仍须分别通过各自验收，不能相互外推为 PASS。
 
 ## 3. 时间线事务与 Studio 行为
 
@@ -141,9 +145,9 @@ QC payload 不得复制来源路径、URL、凭据或真实素材 ID。普通媒
 | Timeline / Inspector | 视觉区分、显示需求/原因、不显示虚构媒体字段 | 独立 Studio 批次实施中 |
 | Preview slate | 真实 Runtime 展示需求/原因、严格按时长显隐 | 独立 Preview 批次实施中 |
 | QC rules | valid/invalid 两类 blocker 规则和完整定位 | 纯规则模块独立实施中；生产 wiring 仍缺 |
-| Default export guard | 默认 409，render run / Renderer 前阻断，revision 安全 | MISSING |
-| Explicit placeholder export | slate 渲染、NON_FINAL 元数据和 QC 不误报 PASS | MISSING |
-| Migration | gap 与 unmatched 语义区分，历史时长/状态无损或显式告警 | MISSING |
+| Default export guard | 默认 409，render run / Renderer 前阻断，revision 安全 | MERGED（PR #228；主线已集成） |
+| Explicit placeholder export | slate 渲染、NON_FINAL 元数据和 QC 不误报 PASS | MERGED（PR #238；显式 NON_FINAL 模式） |
+| Migration | gap 与 unmatched 语义区分，历史时长/状态无损或显式告警 | MISSING（main；W3 gap 分支未合入，CI 待验） |
 
 验收结果只允许使用：
 
