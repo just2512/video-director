@@ -176,3 +176,32 @@ def test_validation_adapter_does_not_tolerate_unrelated_parser_errors(
     assert "UNMATCHED_SLOT_INVALID" not in message
     assert "DO_NOT_LEAK" not in message
     assert film_path.read_bytes() == original_bytes
+
+
+def test_mcp_validate_reports_missing_unmatched_id_as_sanitized_blocker(tmp_path, monkeypatch):
+    malformed_slot = (
+        '<unmatched at="6" data-unmatched-duration="1" '
+        'data-unmatched-requirement="A deliberate source-less shot" '
+        'data-unmatched-reason="NO_CANDIDATE"></unmatched>'
+    )
+    malformed_html = FILM.replace("</section>", malformed_slot + "</section>", 1)
+    project_id = "parser-rejected-missing-unmatched-id"
+    _project_root, film_path, original_bytes = _create_project(
+        tmp_path, monkeypatch, project_id, malformed_html
+    )
+
+    with pytest.raises(fd.FilmError):
+        fd.read_project_film(project_id)
+
+    result = mcp.call_tool("film.validate", {"project_id": project_id})
+    report = _payload(result)
+    assert result["isError"] is True
+    assert report["ok"] is False
+    invalid_slots = [
+        issue for issue in report["issues"]
+        if issue.get("code") == "UNMATCHED_SLOT_INVALID"
+    ]
+    assert len(invalid_slots) == 1
+    assert invalid_slots[0]["clip_id"].startswith("unmatched-invalid-")
+    assert "clip.id" in invalid_slots[0]["invalid_fields"]
+    assert film_path.read_bytes() == original_bytes
