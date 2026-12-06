@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import time
+import uuid
 from typing import Any
 from urllib.parse import quote, unquote
 
@@ -89,7 +90,8 @@ def _validate_src_syntax(src: Any) -> str:
 
 def clip_duration(clip: dict) -> float | None:
     if clip.get("tag") == "unmatched":
-        # An unmatched slot has no source asset; its duration is explicit.
+        # Keep a parsed zero-duration record measurable for read-only QC and
+        # lossless fixture serialization; the QC builder classifies it invalid.
         raw = (clip.get("attrs") or {}).get("data-unmatched-duration")
         return None if raw is None else _number(raw, "data-unmatched-duration", 0.0)
     attrs = clip.get("attrs") or {}
@@ -124,8 +126,12 @@ def create_unmatched_slot(
     if len(requirement) > 2000:
         raise FilmError("INVALID_UNMATCHED", "unmatched slot 镜头需求过长", 400)
     duration_f = _number(duration, "data-unmatched-duration", 0.0)
+    if duration_f <= 0:
+        raise FilmError("INVALID_UNMATCHED", "unmatched slot 时长必须大于 0", 400)
     at_f = _number(at, "at", 0.0)
-    stable_id = clip_id or f"unmatched-{_safe_id(requirement, 'slot')}"
+    stable_id = f"unmatched-{uuid.uuid4().hex}" if clip_id is None else clip_id
+    if not isinstance(stable_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", stable_id):
+        raise FilmError("INVALID_UNMATCHED", "unmatched slot ID 必须是 1–80 位字母、数字、下划线或连字符", 400)
     return {
         "tag": "unmatched",
         "id": stable_id,
@@ -159,19 +165,37 @@ def export_blocked_by_unmatched(doc: dict) -> list[dict]:
 
 
 def unmatched_slot_issues(clip: dict) -> list[str]:
-    """Validate a single unmatched slot's contract; a real asset reference is forbidden."""
+    """Validate a single unmatched slot's persisted data contract."""
     if clip.get("tag") != "unmatched":
         return []
-    attrs = clip.get("attrs") or {}
+    attrs = clip.get("attrs")
+    if not isinstance(attrs, dict):
+        return ["unmatched slot attrs 必须是对象"]
     issues: list[str] = []
-    if attrs.get("src"):
-        issues.append("unmatched slot 不能有 src（未匹配占位不引用真实素材）")
-    if attrs.get("data-asset-id"):
-        issues.append("unmatched slot 不能有 data-asset-id（不得虚构素材引用）")
-    if attrs.get("data-unmatched-duration") is None:
-        issues.append("unmatched slot 缺少 data-unmatched-duration")
-    if not str(attrs.get("data-unmatched-requirement") or "").strip():
+    clip_id = clip.get("id")
+    if not isinstance(clip_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", clip_id):
+        issues.append("unmatched slot 缺少有效的稳定 ID")
+    if "src" in attrs:
+        issues.append("unmatched slot 不能包含 src（未匹配占位不引用真实素材）")
+    if "data-asset-id" in attrs:
+        issues.append("unmatched slot 不能包含 data-asset-id（不得虚构素材引用）")
+    raw_at = attrs.get("at", 0)
+    try:
+        _number(raw_at, "at", 0.0)
+    except FilmError:
+        issues.append("unmatched slot at 必须是非负有限数字")
+    raw_duration = attrs.get("data-unmatched-duration")
+    try:
+        duration = _number(raw_duration, "data-unmatched-duration", 0.0)
+        if duration <= 0:
+            raise FilmError("INVALID_UNMATCHED", "data-unmatched-duration 必须大于 0", 422)
+    except FilmError:
+        issues.append("unmatched slot data-unmatched-duration 必须是大于 0 的有限数字")
+    requirement = attrs.get("data-unmatched-requirement")
+    if not isinstance(requirement, str) or not requirement.strip():
         issues.append("unmatched slot 缺少 data-unmatched-requirement")
+    elif len(requirement.strip()) > 2000:
+        issues.append("unmatched slot data-unmatched-requirement 超过 2000 字符")
     return issues
 
 
@@ -1229,16 +1253,28 @@ class _FilmParser(HTMLParser):
                 self.problems.append(f"片段元素不得嵌套：{tag}")
             src = str(attr_map.get("src") or "").strip()
             if tag == "unmatched":
-                # An unmatched slot declares an explicit duration and requirement
-                # instead of a media source; it must never reference a real asset.
-                if src:
-                    self.problems.append("unmatched 不能有 src（未匹配占位不引用真实素材）")
+                # An unmatched slot is a source-less shot requirement. Its ID
+                # must be explicit and stable; it cannot borrow ordinary-media
+                # defaults or carry a fabricated asset reference.
+                if "src" in attr_map:
+                    self.problems.append("unmatched 不能包含 src（未匹配占位不引用真实素材）")
+                if "data-asset-id" in attr_map:
+                    self.problems.append("unmatched 不能包含 data-asset-id（不得虚构素材引用）")
+                raw_id = attr_map.get("id")
+                if not isinstance(raw_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", raw_id):
+                    self.problems.append("unmatched 必须显式提供 1–80 位稳定 ID")
                 try:
+                    # Zero duration is a semantic QC blocker rather than a
+                    # parser failure: the validation/report path must be able
+                    # to inspect persisted malformed slots without rewriting them.
                     _number(attr_map.get("data-unmatched-duration"), "data-unmatched-duration", 0.0)
                 except FilmError as exc:
                     self.problems.append(str(exc))
-                if not str(attr_map.get("data-unmatched-requirement") or "").strip():
+                requirement = str(attr_map.get("data-unmatched-requirement") or "").strip()
+                if not requirement:
                     self.problems.append("unmatched 缺少 data-unmatched-requirement")
+                elif len(requirement) > 2000:
+                    self.problems.append("unmatched data-unmatched-requirement 超过 2000 字符")
             else:
                 if not src:
                     self.problems.append(f"{tag} 缺少 src")
@@ -1261,7 +1297,14 @@ class _FilmParser(HTMLParser):
             cid = attr_map.get("id")
             if not cid:
                 key = f"{self.current_track['id']}|{src}|{at}|{tag}"
-                cid = "clip-" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+                if tag == "unmatched":
+                    # Keep parsing far enough to aggregate structural diagnostics;
+                    # parse_film() still rejects this missing explicit ID.
+                    cid = "unmatched-invalid-" + hashlib.sha1(
+                        f"{line_number}:{key}".encode("utf-8")
+                    ).hexdigest()[:12]
+                else:
+                    cid = "clip-" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
                 attr_map["id"] = cid
             self.current_track["clips"].append({"id": cid, "tag": tag, "attrs": attr_map})
             if tag not in VOID_TAGS:
@@ -1461,7 +1504,9 @@ class _UnmatchedValidationSanitizer(HTMLParser):
 
         duration = sanitized.get("data-unmatched-duration")
         try:
-            _number(duration, "data-unmatched-duration", 0)
+            parsed_duration = _number(duration, "data-unmatched-duration", 0)
+            if parsed_duration <= 0:
+                raise FilmError("INVALID_UNMATCHED", "duration must be greater than zero", 422)
         except FilmError:
             invalid_fields.append("attrs.data-unmatched-duration")
             null_fields.append("duration")
@@ -1472,6 +1517,10 @@ class _UnmatchedValidationSanitizer(HTMLParser):
             invalid_fields.append("attrs.data-unmatched-requirement")
             null_fields.append("requirement")
             sanitized["data-unmatched-requirement"] = "MISSING_UNMATCHED_REQUIREMENT"
+        elif len(requirement.strip()) > 2000:
+            invalid_fields.append("attrs.data-unmatched-requirement:max_length")
+            null_fields.append("requirement")
+            sanitized["data-unmatched-requirement"] = "UNMATCHED_REQUIREMENT_TOO_LONG"
 
         invalid_fields = list(dict.fromkeys(invalid_fields))
         if not invalid_fields:
