@@ -1390,6 +1390,139 @@ class _FilmHeadSourceLocator(HTMLParser):
             del self.stack[index:]
 
 
+
+class _UnmatchedValidationSanitizer(HTMLParser):
+    """Build an in-memory validation copy that removes malformed UNMATCHED attributes."""
+
+    _SAFE_UNMATCHED_ATTRIBUTES = {
+        "id", "at", "data-unmatched-duration",
+        "data-unmatched-requirement", "data-unmatched-reason",
+    }
+
+    def __init__(self, source: str):
+        super().__init__(convert_charrefs=False)
+        self.source = source
+        self.line_offsets = [0]
+        for match in re.finditer("\n", source):
+            self.line_offsets.append(match.end())
+        self.replacements: list[tuple[int, int, str]] = []
+        self.diagnostics: list[dict[str, Any]] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "unmatched":
+            return
+        line, column = self.getpos()
+        start = self.line_offsets[line - 1] + column
+        raw_tag = self.get_starttag_text() or ""
+        end = start + len(raw_tag)
+        invalid_fields: list[str] = []
+        null_fields: list[str] = []
+        sanitized: dict[str, str] = {}
+        seen: set[str] = set()
+
+        for key, value in attrs:
+            if key in seen:
+                invalid_fields.append(f"attrs.{key}:duplicate")
+                continue
+            seen.add(key)
+            if key == "src":
+                invalid_fields.append("attrs.src:forbidden")
+                continue
+            if key == "data-asset-id":
+                invalid_fields.append("attrs.data-asset-id:forbidden")
+                continue
+            if key not in _FILM_CLIP_ATTRIBUTES:
+                invalid_fields.append(f"attrs.{key}:unknown")
+                continue
+            if key not in self._SAFE_UNMATCHED_ATTRIBUTES:
+                invalid_fields.append(f"attrs.{key}:unsupported")
+                continue
+            sanitized[key] = "" if value is None else str(value)
+            if value is None:
+                invalid_fields.append(f"attrs.{key}:missing_value")
+
+        raw_id = sanitized.get("id", "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", raw_id or ""):
+            invalid_fields.append("clip.id")
+            synthetic_id = "unmatched-invalid-" + hashlib.sha1(
+                f"{line}:{column}".encode("ascii")
+            ).hexdigest()[:12]
+            sanitized["id"] = synthetic_id
+
+        if "at" in sanitized:
+            try:
+                _number(sanitized["at"], "at", 0)
+            except FilmError:
+                invalid_fields.append("attrs.at")
+                null_fields.append("at")
+                # Place the temporary parser value after any ordinary media
+                # interval; the public diagnostic restores at=None.
+                sanitized["at"] = "5"
+
+        duration = sanitized.get("data-unmatched-duration")
+        try:
+            _number(duration, "data-unmatched-duration", 0)
+        except FilmError:
+            invalid_fields.append("attrs.data-unmatched-duration")
+            null_fields.append("duration")
+            sanitized["data-unmatched-duration"] = "1"
+
+        requirement = sanitized.get("data-unmatched-requirement", "")
+        if not requirement.strip():
+            invalid_fields.append("attrs.data-unmatched-requirement")
+            null_fields.append("requirement")
+            sanitized["data-unmatched-requirement"] = "MISSING_UNMATCHED_REQUIREMENT"
+
+        invalid_fields = list(dict.fromkeys(invalid_fields))
+        if not invalid_fields:
+            return
+
+        self.diagnostics.append({
+            "clip_id": sanitized["id"],
+            "invalid_fields": invalid_fields,
+            "null_fields": list(dict.fromkeys(null_fields)),
+        })
+        attrs_text = "".join(
+            f' {key}="{html.escape(value, quote=True)}"'
+            for key, value in sanitized.items()
+        )
+        self_closing = raw_tag.rstrip().endswith("/>")
+        replacement = "<unmatched" + attrs_text + ("/>" if self_closing else ">")
+        self.replacements.append((start, end, replacement))
+
+    def sanitized_source(self) -> str:
+        result = self.source
+        for start, end, replacement in sorted(self.replacements, reverse=True):
+            result = result[:start] + replacement + result[end:]
+        return result
+
+
+def parse_film_for_validation(text: str) -> tuple[dict, list[dict[str, Any]]]:
+    """Validation-only tolerant parse; normal read/edit/render APIs remain strict."""
+    strict_error = None
+    try:
+        return parse_film(text), []
+    except FilmError as exc:
+        # Some parser validation paths surface a specific INVALID_NUMBER or
+        # metadata code before the final INVALID_FILM aggregation. The narrow
+        # sanitizer is still safe to try: it changes only UNMATCHED start tags,
+        # and the entire sanitized document must then pass the strict parser.
+        strict_error = exc
+
+    sanitizer = _UnmatchedValidationSanitizer(text)
+    sanitizer.feed(text)
+    sanitizer.close()
+    if not sanitizer.diagnostics:
+        raise strict_error
+
+    try:
+        document = parse_film(sanitizer.sanitized_source())
+    except FilmError:
+        raise strict_error
+
+    return document, sanitizer.diagnostics
+
+
 def parse_film(text: str) -> dict:
     if not isinstance(text, str) or not text.strip():
         raise FilmError("INVALID_FILM", "film.html 为空", 422)
@@ -3017,6 +3150,30 @@ def read_project_film(project_id: str) -> dict:
     # revision 不一致（CRLF film.html 的 rev 漂移，破坏编辑锁/冲突检测）。
     text = path.read_bytes().decode("utf-8")
     return {"exists": True, "project_id": project_id, "text": text, "rev": revision_of(text), "doc": parse_film(text)}
+
+
+def read_project_film_for_validation(project_id: str) -> dict:
+    """Read-only validation path; normal project access remains strictly parsed."""
+    path = _film_path(project_id)
+    if not _film_path_is_regular(path):
+        return {
+            "exists": False,
+            "project_id": project_id,
+            "text": "",
+            "rev": revision_of(""),
+            "doc": None,
+            "unmatched_parser_issues": [],
+        }
+    text = path.read_bytes().decode("utf-8")
+    document, unmatched_parser_issues = parse_film_for_validation(text)
+    return {
+        "exists": True,
+        "project_id": project_id,
+        "text": text,
+        "rev": revision_of(text),
+        "doc": document,
+        "unmatched_parser_issues": unmatched_parser_issues,
+    }
 
 
 def _history_read(project_id: str) -> dict:
