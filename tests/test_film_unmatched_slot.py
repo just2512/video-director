@@ -2,6 +2,8 @@
 """Contracts for the first-class unmatched timeline slot (FilmDocument UNMATCHED)."""
 from __future__ import annotations
 
+import pytest
+
 from video_director import film_document as fd
 
 
@@ -13,6 +15,13 @@ UNMATCHED_SAMPLE = '''<!doctype html>
 <unmatched id="u1" at="4" data-unmatched-duration="3.5" data-unmatched-requirement="将军出征镜头" data-unmatched-reason="NO_CANDIDATE"></unmatched>
 </section>
 </body></html>'''
+
+
+VALID_UNMATCHED_TAG = (
+    '<unmatched id="u1" at="4" data-unmatched-duration="3.5" '
+    'data-unmatched-requirement="将军出征镜头" '
+    'data-unmatched-reason="NO_CANDIDATE"></unmatched>'
+)
 
 
 def test_create_unmatched_slot_structure():
@@ -28,9 +37,29 @@ def test_create_unmatched_slot_structure():
 
 
 def test_create_unmatched_slot_requires_requirement():
-    import pytest
     with pytest.raises(fd.FilmError):
         fd.create_unmatched_slot("   ", 1.0)
+
+
+def test_create_unmatched_slot_rejects_nonpositive_duration_and_invalid_id():
+    for duration in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(fd.FilmError):
+            fd.create_unmatched_slot("将军出征镜头", duration)
+
+    for clip_id in ("", "bad.id", "x" * 81):
+        with pytest.raises(fd.FilmError):
+            fd.create_unmatched_slot("将军出征镜头", 1.0, clip_id=clip_id)
+
+
+def test_create_unmatched_slot_generates_unique_stable_safe_ids():
+    first = fd.create_unmatched_slot("同一镜头需求", 1.0)
+    second = fd.create_unmatched_slot("同一镜头需求", 1.0)
+
+    assert first["id"].startswith("unmatched-")
+    assert second["id"].startswith("unmatched-")
+    assert first["id"] != second["id"]
+    assert len(first["id"]) <= 80
+    assert len(second["id"]) <= 80
 
 
 def test_unmatched_slot_duration_is_explicit():
@@ -73,6 +102,24 @@ def test_unmatched_slot_flags_missing_fields():
     issues = fd.unmatched_slot_issues(slot)
     assert any("data-unmatched-duration" in issue for issue in issues)
     assert any("data-unmatched-requirement" in issue for issue in issues)
+
+
+def test_unmatched_slot_issues_enforces_source_free_positive_duration_and_bounds():
+    slot = fd.create_unmatched_slot("将军出征镜头", 1.0)
+    slot["attrs"].update({
+        "at": "-1",
+        "data-unmatched-duration": "0",
+        "data-unmatched-requirement": "x" * 2001,
+        "src": "",
+        "data-asset-id": "",
+    })
+
+    issues = fd.unmatched_slot_issues(slot)
+    assert any("at" in issue for issue in issues)
+    assert any("data-unmatched-duration" in issue for issue in issues)
+    assert any("2000" in issue for issue in issues)
+    assert any("不能包含 src" in issue for issue in issues)
+    assert any("不能包含 data-asset-id" in issue for issue in issues)
 
 
 def test_unmatched_slot_only_counts_in_its_own_track():
@@ -157,8 +204,6 @@ def test_unmatched_trim_rejects_zero_or_negative_duration_without_mutating_input
 
 
 def test_unmatched_split_is_explicitly_rejected_before_any_mutation():
-    import pytest
-
     doc = fd.parse_film(UNMATCHED_SAMPLE)
     before = fd.serialize_film(doc)
 
@@ -168,3 +213,34 @@ def test_unmatched_split_is_explicitly_rejected_before_any_mutation():
     assert exc.value.code == "UNMATCHED_SPLIT_UNSUPPORTED"
     assert fd.serialize_film(doc) == before
     assert [slot["id"] for slot in fd.unmatched_slots(doc)] == ["u1"]
+
+
+def test_parser_rejects_unmatched_schema_violations_and_validation_reports_them():
+    long_requirement = "x" * 2001
+    malformed_tags = [
+        (
+            '<unmatched at="4" data-unmatched-duration="1" '
+            'data-unmatched-requirement="将军出征镜头"></unmatched>',
+            "clip.id",
+        ),
+        (
+            '<unmatched id="u1" at="4" data-unmatched-duration="1" '
+            'data-unmatched-requirement="将军出征镜头" data-asset-id=""></unmatched>',
+            "attrs.data-asset-id:forbidden",
+        ),
+        (
+            '<unmatched id="u1" at="4" data-unmatched-duration="1" '
+            'data-unmatched-requirement="' + long_requirement + '"></unmatched>',
+            "attrs.data-unmatched-requirement:max_length",
+        ),
+    ]
+
+    for malformed_tag, expected_field in malformed_tags:
+        malformed = UNMATCHED_SAMPLE.replace(VALID_UNMATCHED_TAG, malformed_tag)
+        with pytest.raises(fd.FilmError):
+            fd.parse_film(malformed)
+
+        validation_doc, diagnostics = fd.parse_film_for_validation(malformed)
+        assert len(fd.unmatched_slots(validation_doc)) == 1
+        assert len(diagnostics) == 1
+        assert expected_field in diagnostics[0]["invalid_fields"]

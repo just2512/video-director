@@ -101,6 +101,15 @@ def test_studio_to_timeline_browser_flow(tmp_path, monkeypatch):
     web_server = importlib.reload(web_server)
     web_server.COMPOSER_ROOT = Path(os.environ["VIDEO_DIRECTOR_STORAGE_ROOT"])
 
+    # The first Studio catalog build imports the runtime/compiler stack and
+    # performs real FFmpeg + Chromium probes. Warm that same production builder
+    # before launching the Playwright page so a second cold Chromium startup does
+    # not run concurrently with the browser under test on Windows. The E2E below
+    # still loads the catalog over HTTP and asserts the real selectable styles.
+    from video_director.studio_catalog import build_studio_catalog
+    warmed_catalog = build_studio_catalog()
+    assert any(item.get("selectable") for item in warmed_catalog.get("styles", []))
+
     pid = "web-e2e-studio-flow"
     still = tmp_path / "e2e-still.png"
     still.write_bytes(base64.b64decode(
@@ -127,7 +136,7 @@ def test_studio_to_timeline_browser_flow(tmp_path, monkeypatch):
                 page.on("pageerror", lambda error: page_errors.append(str(error)))
 
                 response = page.goto(
-                    f"http://127.0.0.1:{server.server_port}/", wait_until="networkidle"
+                    f"http://127.0.0.1:{server.server_port}/", wait_until="domcontentloaded"
                 )
                 assert response and response.status == 200
                 page.locator('button[onclick="openCreate()"]').click()
@@ -1112,7 +1121,7 @@ def test_cross_scene_drag_lifts_still_into_real_global_track(tmp_path, monkeypat
         try:
             context.tracing.start(screenshots=False, snapshots=True, sources=True)
             tracing = True
-            response = page.goto(f"http://127.0.0.1:{server.server_port}/", wait_until="networkidle")
+            response = page.goto(f"http://127.0.0.1:{server.server_port}/", wait_until="domcontentloaded")
             assert response and response.status == 200
             opened = page.evaluate("(projectId) => workspaceOpen(projectId, undefined, {legacyCompositionMode:true})", pid)
             assert opened.get("ok"), f"workspace did not open: {opened}"
@@ -1229,7 +1238,7 @@ def test_selected_main_clip_can_be_lifted_to_playhead_from_toolbar(tmp_path, mon
                 page.on("pageerror", lambda error: page_errors.append(str(error)))
                 response = page.goto(
                     f"http://127.0.0.1:{server.server_port}/",
-                    wait_until="networkidle",
+                    wait_until="domcontentloaded",
                 )
                 assert response and response.status == 200
                 opened = page.evaluate("(projectId) => workspaceOpen(projectId, undefined, {legacyCompositionMode:true})", pid)
@@ -1351,7 +1360,7 @@ def test_visual_overlay_can_be_selected_split_and_inspected_from_timeline_toolba
                 page.on("pageerror", lambda error: page_errors.append(str(error)))
                 response = page.goto(
                     f"http://127.0.0.1:{server.server_port}/",
-                    wait_until="networkidle",
+                    wait_until="domcontentloaded",
                 )
                 assert response and response.status == 200
                 opened = page.evaluate("(projectId) => workspaceOpen(projectId, undefined, {legacyCompositionMode:true})", pid)
@@ -1408,7 +1417,7 @@ def test_visual_overlay_can_be_selected_split_and_inspected_from_timeline_toolba
 
                 # Reload the project from its persisted CompositionIR before opening
                 # Inspector; the split must survive a full browser document reload.
-                page.reload(wait_until="networkidle")
+                page.reload(wait_until="domcontentloaded")
                 reopened = page.evaluate("(projectId) => workspaceOpen(projectId, undefined, {legacyCompositionMode:true})", pid)
                 assert reopened.get("ok"), reopened
                 page.evaluate("() => { ED.timelineView = 'time'; editorRenderTimeline(); }")
@@ -1494,7 +1503,7 @@ def test_expand_main_timeline_button_runs_one_atomic_command_in_chromium(tmp_pat
                 page.on("pageerror", lambda error: page_errors.append(str(error)))
                 response = page.goto(
                     f"http://127.0.0.1:{server.server_port}/",
-                    wait_until="networkidle",
+                    wait_until="domcontentloaded",
                 )
                 assert response and response.status == 200
                 opened = page.evaluate("(projectId) => workspaceOpen(projectId, undefined, {legacyCompositionMode:true})", project_id)
