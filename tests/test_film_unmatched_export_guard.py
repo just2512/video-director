@@ -203,13 +203,98 @@ def test_public_renderer_entry_blocks_unmatched_cli_and_direct_call(
     assert not (storage_root / project_id / "render").exists()
 
 
-def test_placeholder_mode_is_explicitly_rejected_not_downgraded_to_final(
+def test_placeholder_mode_requires_explicit_mode_and_registers_non_final_run(
     tmp_path, monkeypatch
 ):
     storage_root = tmp_path / "composer"
     storage_root.mkdir()
-    project_id = "placeholder-mode-not-implemented"
-    state = _write_film(storage_root, project_id, unmatched=False, monkeypatch=monkeypatch)
+    project_id = "placeholder-mode-explicit"
+    state = _write_film(storage_root, project_id, unmatched=True, monkeypatch=monkeypatch)
+
+    from video_director import workflow_run as wf
+
+    workflow_calls = []
+
+    def capture_workflow(*args, **kwargs):
+        workflow_calls.append((args, kwargs))
+        return "placeholder-run-id"
+
+    monkeypatch.setattr(wf, "run_film_render_async", capture_workflow)
+    server, thread = _serve(monkeypatch, storage_root)
+    try:
+        status, response = _post_json(
+            f"http://127.0.0.1:{server.server_port}/api/editor/film/render",
+            {
+                "project_id": project_id,
+                "expected_revision": state["rev"],
+                "unmatched_export_mode": "placeholder",
+            },
+        )
+        assert status == 202
+        assert response["ok"] is True
+        assert response["delivery_mode"] == "NON_FINAL"
+        assert response["run_id"] == "placeholder-run-id"
+        assert workflow_calls[0][0][:2] == (project_id, state["rev"])
+        assert workflow_calls[0][1]["unmatched_export_mode"] == "placeholder"
+        assert not (storage_root / project_id / "render" / f"film-final-{state['rev']}.mp4").exists()
+    finally:
+        _shutdown(server, thread)
+
+
+def test_workflow_placeholder_mode_registers_separate_run_kind(
+    tmp_path, monkeypatch
+):
+    storage_root = tmp_path / "composer"
+    storage_root.mkdir()
+    project_id = "placeholder-workflow-direct"
+    state = _write_film(storage_root, project_id, unmatched=True, monkeypatch=monkeypatch)
+
+    from video_director import workflow_run as wf
+
+    start_run_calls = []
+    thread_calls = []
+
+    def capture_start_run(*args, **kwargs):
+        start_run_calls.append((args, kwargs))
+        return "placeholder-direct-run"
+
+    class CapturedThread:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+            self.started = False
+            thread_calls.append(self)
+
+        def start(self):
+            self.started = True
+
+    monkeypatch.setattr(wf, "start_run", capture_start_run)
+    monkeypatch.setattr(wf.threading, "Thread", CapturedThread)
+    run_id = wf.run_film_render_async(
+        project_id,
+        state["rev"],
+        fps=30,
+        unmatched_export_mode="placeholder",
+    )
+
+    assert run_id == "placeholder-direct-run"
+    assert start_run_calls[0][0][0] == "film_render_placeholder"
+    assert thread_calls[0].kwargs["args"][-1] == "placeholder"
+    assert thread_calls[0].started is True
+
+
+def test_placeholder_mode_rejects_invalid_unmatched_before_run_allocation(
+    tmp_path, monkeypatch
+):
+    storage_root = tmp_path / "composer"
+    storage_root.mkdir()
+    project_id = "placeholder-mode-invalid"
+    state = _write_film(storage_root, project_id, unmatched=True, monkeypatch=monkeypatch)
+    document = state["doc"]
+    document["tracks"][0]["clips"][1]["attrs"]["data-unmatched-duration"] = "0"
+    film_path = storage_root / project_id / fd.FILM_NAME
+    film_path.write_bytes(fd.serialize_film(document).encode("utf-8"))
+    state = fd.read_project_film(project_id)
 
     from video_director import workflow_run as wf
 
@@ -226,16 +311,87 @@ def test_placeholder_mode_is_explicitly_rejected_not_downgraded_to_final(
             {
                 "project_id": project_id,
                 "expected_revision": state["rev"],
+            },
+        )
+        assert status == 409
+        assert response["code"] == "UNMATCHED_SLOTS_PRESENT"
+        assert start_run_calls == []
+        assert not (storage_root / project_id / "render").exists()
+        assert not (storage_root / project_id / "qc").exists()
+
+        status, response = _post_json(
+            f"http://127.0.0.1:{server.server_port}/api/editor/film/render",
+            {
+                "project_id": project_id,
+                "expected_revision": state["rev"],
                 "unmatched_export_mode": "placeholder",
             },
         )
         assert status == 422
-        assert response["ok"] is False
-        assert response["code"] == "UNMATCHED_EXPORT_MODE_UNSUPPORTED"
+        assert response["code"] == "UNMATCHED_SLOT_INVALID"
+        assert response["unmatched_slots"][0]["code"] == "UNMATCHED_SLOT_INVALID"
         assert start_run_calls == []
         assert not (storage_root / project_id / "render").exists()
+        assert not (storage_root / project_id / "qc").exists()
     finally:
         _shutdown(server, thread)
+
+
+def test_public_renderer_rejects_invalid_unmatched_in_placeholder_mode(
+    tmp_path, monkeypatch
+):
+    storage_root = tmp_path / "composer"
+    storage_root.mkdir()
+    project_id = "placeholder-renderer-invalid"
+    state = _write_film(storage_root, project_id, unmatched=True, monkeypatch=monkeypatch)
+    document = state["doc"]
+    document["tracks"][0]["clips"][1]["attrs"]["data-unmatched-duration"] = "0"
+    film_path = storage_root / project_id / fd.FILM_NAME
+    film_path.write_bytes(fd.serialize_film(document).encode("utf-8"))
+    state = fd.read_project_film(project_id)
+
+    from video_director.film_render import FilmRenderError, render_project_film
+
+    with pytest.raises(FilmRenderError) as rejected:
+        render_project_film(
+            project_id,
+            expected_revision=state["rev"],
+            unmatched_export_mode="placeholder",
+        )
+
+    assert rejected.value.code == "UNMATCHED_SLOT_INVALID"
+    assert rejected.value.status == 422
+    assert not (storage_root / project_id / "render").exists()
+
+
+def test_placeholder_mode_requires_at_least_one_unmatched_slot(
+    tmp_path, monkeypatch
+):
+    storage_root = tmp_path / "composer"
+    storage_root.mkdir()
+    project_id = "placeholder-without-unmatched"
+    state = _write_film(storage_root, project_id, unmatched=False, monkeypatch=monkeypatch)
+
+    from video_director import workflow_run as wf
+
+    start_run_calls = []
+    monkeypatch.setattr(
+        wf,
+        "start_run",
+        lambda *args, **kwargs: start_run_calls.append((args, kwargs)),
+    )
+    with pytest.raises(fd.FilmError) as rejected:
+        wf.run_film_render_async(
+            project_id,
+            state["rev"],
+            fps=30,
+            unmatched_export_mode="placeholder",
+        )
+
+    assert rejected.value.code == "PLACEHOLDER_REQUIRES_UNMATCHED"
+    assert rejected.value.status == 422
+    assert start_run_calls == []
+    assert not (storage_root / project_id / "render").exists()
 
 
 def test_workflow_preflight_rechecks_revision_under_project_lock(

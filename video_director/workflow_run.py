@@ -1016,8 +1016,13 @@ def _execute_compose(spec: dict, run_id: str, *, track_steps: bool = True) -> di
         vd_store.set_stage = orig_set_stage
 
 
-def run_film_render_async(project_id: str, expected_revision: str, fps: int | None = None) -> str:
-    """Preflight and pin an exportable FilmDocument before registering its run."""
+def run_film_render_async(
+    project_id: str,
+    expected_revision: str,
+    fps: int | None = None,
+    unmatched_export_mode: str = "final",
+) -> str:
+    """Preflight and pin a final or explicitly non-final FilmDocument render."""
     from video_director import film_document as fd
     from video_director.film_unmatched_qc import build_unmatched_qc_issues
 
@@ -1025,6 +1030,8 @@ def run_film_render_async(project_id: str, expected_revision: str, fps: int | No
     if not isinstance(expected_revision, str) or not expected_revision.strip():
         raise fd.FilmError("REVISION_REQUIRED", "\u5bfc\u51fa\u8bf7\u6c42\u7f3a\u5c11 film.html revision\u3002", 400)
     expected_revision = expected_revision.strip()
+    if not isinstance(unmatched_export_mode, str) or unmatched_export_mode not in {"final", "placeholder"}:
+        raise fd.FilmError("UNMATCHED_EXPORT_MODE_UNSUPPORTED", "unsupported unmatched export mode", 422)
 
     # Hold the edit lock from the authoritative read through WorkflowRun
     # registration. A concurrent edit cannot add an UNMATCHED slot after QC
@@ -1037,7 +1044,8 @@ def run_film_render_async(project_id: str, expected_revision: str, fps: int | No
             raise fd.FilmError("REVISION_CONFLICT", "film.html \u5df2\u53d1\u751f\u53d8\u5316\uff1b\u8bf7\u91cd\u65b0\u8f7d\u5165\u540e\u518d\u5bfc\u51fa\u3002", 409)
 
         unmatched_issues = build_unmatched_qc_issues(state["doc"])
-        if unmatched_issues:
+        invalid_unmatched = [item for item in unmatched_issues if item.get("code") != "UNMATCHED_SLOT_PRESENT"]
+        if unmatched_export_mode == "final" and unmatched_issues:
             error = fd.FilmError(
                 "UNMATCHED_SLOTS_PRESENT",
                 "\u6b63\u5f0f\u5bfc\u51fa\u5df2\u963b\u65ad\uff1aFilmDocument \u4ecd\u5305\u542b\u672a\u5339\u914d\u955c\u5934\u3002",
@@ -1045,16 +1053,31 @@ def run_film_render_async(project_id: str, expected_revision: str, fps: int | No
             )
             error.details = {"unmatched_slots": unmatched_issues}
             raise error
+        if unmatched_export_mode == "placeholder" and invalid_unmatched:
+            error = fd.FilmError(
+                "UNMATCHED_SLOT_INVALID",
+                "UNMATCHED slot contains invalid fields and cannot be rendered.",
+                422,
+            )
+            error.details = {"unmatched_slots": invalid_unmatched}
+            raise error
+        if unmatched_export_mode == "placeholder" and not unmatched_issues:
+            raise fd.FilmError(
+                "PLACEHOLDER_REQUIRES_UNMATCHED",
+                "NON_FINAL placeholder export requires at least one valid UNMATCHED slot.",
+                422,
+            )
 
         if fps is None:
             fps = int(state["doc"].get("fps", 30))
         if isinstance(fps, bool) or not isinstance(fps, int) or not 1 <= fps <= 60:
             raise fd.FilmError("INVALID_FPS", "\u5bfc\u51fa\u5e27\u7387\u5fc5\u987b\u662f 1\u201360 \u7684\u6574\u6570\u3002", 422)
 
-        run_id = start_run("film_render_final", project_id=pid, steps=["render", "verify"])
+        run_kind = "film_render_placeholder" if unmatched_export_mode == "placeholder" else "film_render_final"
+        run_id = start_run(run_kind, project_id=pid, steps=["render", "verify"])
         thread = threading.Thread(
             target=_film_render_worker,
-            args=(run_id, pid, expected_revision, fps),
+            args=(run_id, pid, expected_revision, fps, unmatched_export_mode),
             daemon=True,
             name=f"film-render-{pid}",
         )
@@ -1062,12 +1085,23 @@ def run_film_render_async(project_id: str, expected_revision: str, fps: int | No
         return run_id
 
 
-def _film_render_worker(run_id: str, project_id: str, expected_revision: str, fps: int) -> None:
+def _film_render_worker(
+    run_id: str,
+    project_id: str,
+    expected_revision: str,
+    fps: int,
+    unmatched_export_mode: str = "final",
+) -> None:
     active_step = "render"
     try:
         step_update(run_id, "render", "RUNNING")
         from video_director.film_render import render_project_film
-        result = render_project_film(project_id, expected_revision=expected_revision, fps=fps)
+        result = render_project_film(
+            project_id,
+            expected_revision=expected_revision,
+            fps=fps,
+            unmatched_export_mode=unmatched_export_mode,
+        )
         step_update(run_id, "render", "DONE")
         active_step = "verify"
         step_update(run_id, "verify", "RUNNING")
