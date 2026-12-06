@@ -25,7 +25,7 @@ def test_video_seek_registers_and_validates_a_presented_frame_before_screenshot(
     assert "function startInitialVideoFrameWait(entry)" in runtime
     assert "function cancelInitialVideoFrameWait(entry)" in runtime
     make_clip = runtime[runtime.index("function makeClip(track,clip)"):runtime.index("function pauseAll()", runtime.index("function makeClip(track,clip)"))]
-    src_assignment = "if(src&&clip.tag!=='unmatched')el.src=src"
+    src_assignment = "if(src&&clip.tag!=='unmatched'&&clip.tag!=='gap')el.src=src"
     assert src_assignment in make_clip
     assert make_clip.index("startInitialVideoFrameWait(entry)") < make_clip.index(src_assignment)
     assert "awaitInitialVideoFrame(entry,desired)" in prepare
@@ -164,4 +164,6 @@ def test_offline_frame_preparation_uses_half_open_clip_ranges_at_cut_boundaries(
 
     # Preview may retain its near-end tolerance while offline capture is strict.
     render_time = runtime[runtime.index("function renderTime"):runtime.index("function frame()", runtime.index("function renderTime"))]
-    assert "(!state.renderMode&&Math.abs(state.time-end)<0.0001)" in render_time
+    # Existing video near-end tolerance remains; IntentionalGap uses a strict half-open end.
+    assert "var isIntentionalGap=entry.clip.tag==='gap';" in render_time
+    assert "(!isIntentionalGap&&!state.renderMode&&Math.abs(state.time-end)<0.0001)" in render_time
