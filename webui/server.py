@@ -1266,6 +1266,13 @@ class Handler(BaseHTTPRequestHandler):
                 return True
 
             if route == "/api/editor/film/render":
+                requested_mode = payload.get("unmatched_export_mode")
+                if requested_mode not in (None, "final"):
+                    raise fd.FilmError(
+                        "UNMATCHED_EXPORT_MODE_UNSUPPORTED",
+                        "\u5f53\u524d\u4ec5\u652f\u6301\u6b63\u5f0f\u5bfc\u51fa\uff1b\u672a\u5339\u914d\u955c\u5934\u5360\u4f4d\u5bfc\u51fa\u5c1a\u672a\u5b9e\u73b0\u3002",
+                        422,
+                    )
                 state = fd.read_project_film(pid)
                 if not state.get("exists"):
                     raise fd.FilmError("FILM_NOT_INITIALIZED", "请先初始化 film.html。", 409)
@@ -1721,7 +1728,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(data)
                 return True
         except fd.FilmError as exc:
-            self._send_json({"ok": False, "code": exc.code, "error": str(exc)}, exc.status)
+            response = {"ok": False, "code": exc.code, "error": str(exc)}
+            details = getattr(exc, "details", None)
+            if isinstance(details, dict):
+                response.update(details)
+            self._send_json(response, exc.status)
             return True
         except ValueError as exc:
             # validate_project_id 等输入校验抛原生 ValueError：这是客户端错误，

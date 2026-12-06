@@ -25,7 +25,9 @@ def test_video_seek_registers_and_validates_a_presented_frame_before_screenshot(
     assert "function startInitialVideoFrameWait(entry)" in runtime
     assert "function cancelInitialVideoFrameWait(entry)" in runtime
     make_clip = runtime[runtime.index("function makeClip(track,clip)"):runtime.index("function pauseAll()", runtime.index("function makeClip(track,clip)"))]
-    assert make_clip.index("startInitialVideoFrameWait(entry)") < make_clip.index("if(src)el.src=src")
+    src_assignment = "if(src&&clip.tag!=='unmatched')el.src=src"
+    assert src_assignment in make_clip
+    assert make_clip.index("startInitialVideoFrameWait(entry)") < make_clip.index(src_assignment)
     assert "awaitInitialVideoFrame(entry,desired)" in prepare
     assert "if(tag==='video'&&!needsSeek&&!Number.isFinite(entry.lastPresentedMediaTime)){" in prepare
     assert "var confirmedMediaTime=Number(entry.lastPresentedMediaTime);" in prepare

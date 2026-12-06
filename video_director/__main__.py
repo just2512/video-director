@@ -254,7 +254,11 @@ def main(argv=None):
 
         try:
             pid = fd.validate_project_id(a.project_id)
-            state = fd.read_project_film(pid)
+            state = (
+                fd.read_project_film_for_validation(pid)
+                if a.film_cmd == "validate"
+                else fd.read_project_film(pid)
+            )
             if a.film_cmd == "status":
                 if not state.get("exists"):
                     emit({"ok": True, "exists": False, "project_id": pid,
@@ -308,15 +312,46 @@ def main(argv=None):
                 if not state.get("exists"):
                     emit({"ok": False, "code": "FILM_NOT_INITIALIZED",
                           "error": "当前项目尚未初始化 film.html。"}, 2)
-                # read_project_film has already run the strict document parser. This
-                # second parse keeps the command's contract explicit and fail-closed.
-                doc = fd.parse_film(state["text"])
-                issues = []
+                doc = state["doc"]
+                from video_director.film_unmatched_qc import build_unmatched_qc_issues
+
+                # Reuse the shared #223 rules. Parser-only diagnostics are merged
+                # by safe clip ID and contain attribute names, never source values.
+                issues = build_unmatched_qc_issues(doc)
+                parser_issue_map = {
+                    item["clip_id"]: item
+                    for item in state.get("unmatched_parser_issues", [])
+                }
+                matched_parser_issue_ids = set()
+                for issue in issues:
+                    parser_issue = parser_issue_map.get(issue.get("clip_id"))
+                    if parser_issue is None:
+                        continue
+                    matched_parser_issue_ids.add(issue["clip_id"])
+                    issue["code"] = "UNMATCHED_SLOT_INVALID"
+                    issue["severity"] = "ERROR"
+                    issue["invalid_fields"] = list(dict.fromkeys(
+                        list(issue.get("invalid_fields") or [])
+                        + parser_issue["invalid_fields"]
+                    ))
+                    for field in parser_issue.get("null_fields", []):
+                        issue[field] = None
+                if matched_parser_issue_ids != set(parser_issue_map):
+                    raise fd.FilmError(
+                        "INVALID_FILM",
+                        "???????? malformed UNMATCHED ????????????????? QC ???",
+                        422,
+                    )
                 source_snapshot_checked, snapshot_issues = _validate_migration_source_snapshot(pid)
                 issues.extend(snapshot_issues)
                 checked_assets = 0
                 for track in doc["tracks"]:
                     for clip in track["clips"]:
+                        # UNMATCHED is an explicit no-source timeline slot. It
+                        # must be reported by QC, not misclassified as a missing
+                        # media URL/path by the ordinary asset existence check.
+                        if clip.get("tag") == "unmatched":
+                            continue
                         src = str((clip.get("attrs") or {}).get("src") or "")
                         try:
                             asset_path = fd.media_path_for_src(pid, src)
