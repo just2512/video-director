@@ -200,6 +200,18 @@ def _score_component_status(asset: AssetRef) -> Dict[str, str]:
         "asr": "NOT_INTEGRATED",
     }
 
+def _constraint_values(value: Any) -> List[str]:
+    """Normalize a constraint field without splitting scalar text into characters."""
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if isinstance(value, (list, tuple)):
+        return [
+            item.strip() for item in value
+            if isinstance(item, str) and item.strip()
+        ]
+    return []
+
+
 def retrieve_candidates(
     scene_requirement: str | dict,
     assets: Dict[str, AssetRef],
@@ -251,8 +263,8 @@ def retrieve_candidates(
                     "description_overlap": ["asset_description"],
                 },
                 "constraints": {
-                    "must_show": list(scene_requirement.get("must_show") or []) if isinstance(scene_requirement, dict) else [],
-                    "must_not_show": list(scene_requirement.get("must_not_show") or []) if isinstance(scene_requirement, dict) else [],
+                    "must_show": _constraint_values(scene_requirement.get("must_show")) if isinstance(scene_requirement, dict) else [],
+                    "must_not_show": _constraint_values(scene_requirement.get("must_not_show")) if isinstance(scene_requirement, dict) else [],
                     "evaluation": "NOT_EVALUATED_BY_DETERMINISTIC_METADATA_RETRIEVER",
                 },
             },
