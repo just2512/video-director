@@ -28,6 +28,7 @@ from typing import Callable, List, Optional
 from loguru import logger
 
 from video_director import config
+from video_director.project_lock import project_lock
 
 _DB_LOCK = threading.Lock()
 
@@ -1016,27 +1017,49 @@ def _execute_compose(spec: dict, run_id: str, *, track_steps: bool = True) -> di
 
 
 def run_film_render_async(project_id: str, expected_revision: str, fps: int | None = None) -> str:
-    """Render a pinned film.html revision in the background; never invoke the legacy IR renderer."""
+    """Preflight and pin an exportable FilmDocument before registering its run."""
     from video_director import film_document as fd
+    from video_director.film_unmatched_qc import build_unmatched_qc_issues
+
     pid = fd.validate_project_id(project_id)
     if not isinstance(expected_revision, str) or not expected_revision.strip():
-        raise fd.FilmError("REVISION_REQUIRED", "导出请求缺少 film.html revision。", 400)
-    state = fd.read_project_film(pid)
-    if not state.get("exists"):
-        raise fd.FilmError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html。", 409)
-    if state["rev"] != expected_revision:
-        raise fd.FilmError("REVISION_CONFLICT", "film.html 已发生变化；请重新载入后再导出。", 409)
-    if fps is None:
-        fps = int(state["doc"].get("fps", 30))
-    if isinstance(fps, bool) or not isinstance(fps, int) or not 1 <= fps <= 60:
-        raise fd.FilmError("INVALID_FPS", "导出帧率必须是 1–60 的整数。", 422)
-    run_id = start_run("film_render_final", project_id=pid, steps=["render", "verify"])
-    thread = threading.Thread(
-        target=_film_render_worker, args=(run_id, pid, expected_revision, fps),
-        daemon=True, name=f"film-render-{pid}",
-    )
-    thread.start()
-    return run_id
+        raise fd.FilmError("REVISION_REQUIRED", "\u5bfc\u51fa\u8bf7\u6c42\u7f3a\u5c11 film.html revision\u3002", 400)
+    expected_revision = expected_revision.strip()
+
+    # Hold the edit lock from the authoritative read through WorkflowRun
+    # registration. A concurrent edit cannot add an UNMATCHED slot after QC
+    # preflight but before the run is created.
+    with project_lock(pid):
+        state = fd.read_project_film(pid)
+        if not state.get("exists"):
+            raise fd.FilmError("FILM_NOT_INITIALIZED", "\u5f53\u524d\u9879\u76ee\u5c1a\u672a\u521d\u59cb\u5316 film.html\u3002", 409)
+        if state["rev"] != expected_revision:
+            raise fd.FilmError("REVISION_CONFLICT", "film.html \u5df2\u53d1\u751f\u53d8\u5316\uff1b\u8bf7\u91cd\u65b0\u8f7d\u5165\u540e\u518d\u5bfc\u51fa\u3002", 409)
+
+        unmatched_issues = build_unmatched_qc_issues(state["doc"])
+        if unmatched_issues:
+            error = fd.FilmError(
+                "UNMATCHED_SLOTS_PRESENT",
+                "\u6b63\u5f0f\u5bfc\u51fa\u5df2\u963b\u65ad\uff1aFilmDocument \u4ecd\u5305\u542b\u672a\u5339\u914d\u955c\u5934\u3002",
+                409,
+            )
+            error.details = {"unmatched_slots": unmatched_issues}
+            raise error
+
+        if fps is None:
+            fps = int(state["doc"].get("fps", 30))
+        if isinstance(fps, bool) or not isinstance(fps, int) or not 1 <= fps <= 60:
+            raise fd.FilmError("INVALID_FPS", "\u5bfc\u51fa\u5e27\u7387\u5fc5\u987b\u662f 1\u201360 \u7684\u6574\u6570\u3002", 422)
+
+        run_id = start_run("film_render_final", project_id=pid, steps=["render", "verify"])
+        thread = threading.Thread(
+            target=_film_render_worker,
+            args=(run_id, pid, expected_revision, fps),
+            daemon=True,
+            name=f"film-render-{pid}",
+        )
+        thread.start()
+        return run_id
 
 
 def _film_render_worker(run_id: str, project_id: str, expected_revision: str, fps: int) -> None:
