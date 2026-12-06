@@ -1311,6 +1311,46 @@ class Handler(BaseHTTPRequestHandler):
                         "影片文档已变化；本次素材插入未写入，请重新载入后重试。",
                         409,
                     )
+                if placement_mode == "replace-unmatched":
+                    clip_id = str(payload.get("clip_id") or "").strip()
+                    if not clip_id:
+                        raise fd.FilmError(
+                            "CLIP_ID_REQUIRED",
+                            "replacement must name the selected UNMATCHED clip",
+                            400,
+                        )
+                    result = fd.edit_project_film(
+                        pid,
+                        payload.get("base"),
+                        [{
+                            "op": "replace_unmatched",
+                            "clip": clip_id,
+                            "asset_id": payload.get("asset_id"),
+                            "source_in": payload.get("source_in", 0),
+                        }],
+                        require_base=True,
+                        source="studio",
+                    )
+                    data = fd.film_payload(pid, fd.read_project_film(pid))
+                    data.update({
+                        "ops": result["ops"],
+                        "rebased": result["rebased"],
+                        "source": result["source"],
+                        "replaced_clip_id": clip_id,
+                        "placement_mode": placement_mode,
+                        "unchanged": bool(result.get("unchanged")),
+                    })
+                    if not result.get("unchanged"):
+                        sse_publish("film", {
+                            "phase": "revision_changed",
+                            "project_id": pid,
+                            "revision": data["rev"],
+                            "source": "unmatched_asset_replace",
+                            "operations": result["ops"],
+                        })
+                    self._send_json(data)
+                    return True
+
                 clip = fd.library_asset_clip(
                     pid, str(payload.get("asset_id") or ""),
                     payload.get("at", 0), payload.get("still_duration", 5))
