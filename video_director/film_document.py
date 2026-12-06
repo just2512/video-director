@@ -2755,6 +2755,57 @@ def apply_ops(
                 "op": "ripple_delete", "clip": clip_id, "scope": "all",
                 "split_ids": result["split_ids"],
             })
+        elif kind == "replace_unmatched":
+            if op.get("_validated_asset") is not True:
+                raise FilmError("UNMATCHED_REPLACEMENT_REQUIRES_USER_ACTION", "replacement must be resolved by the explicit Studio asset-selection path", 403)
+            target_id = str(op.get("clip") or "")
+            track, target = _find_clip(out, target_id)
+            _ensure_unlocked(track, target)
+            if target.get("tag") != "unmatched":
+                raise FilmError("UNMATCHED_REPLACEMENT_TARGET_INVALID", "replacement target must be an unmatched slot", 422)
+            target_issues = unmatched_slot_issues(target)
+            if target_issues:
+                raise FilmError("UNMATCHED_SLOT_INVALID", "; ".join(target_issues), 422)
+            replacement = op.get("replacement")
+            if not isinstance(replacement, dict) or replacement.get("tag") not in {"video", "img"} or not isinstance(replacement.get("attrs"), dict):
+                raise FilmError("UNMATCHED_REPLACEMENT_ASSET_INVALID", "replacement must be a validated video or image clip", 422)
+            asset_id = str(op.get("asset_id") or "").strip()
+            if not asset_id:
+                raise FilmError("ASSET_ID_REQUIRED", "replacement requires a real asset ID", 400)
+            attrs = copy.deepcopy(replacement["attrs"])
+            if str(attrs.get("data-asset-id") or "").strip() != asset_id:
+                raise FilmError("UNMATCHED_REPLACEMENT_ASSET_ID_MISMATCH", "replacement asset ID does not match its validated asset reference", 422)
+            if any(key in attrs for key in ("data-unmatched-duration", "data-unmatched-requirement", "data-unmatched-reason")):
+                raise FilmError("UNMATCHED_REPLACEMENT_ASSET_INVALID", "resolved media cannot retain unmatched-only attributes", 422)
+            attrs["src"] = _validate_src_syntax(attrs.get("src"))
+            source_start, source_end = _source_range(attrs["src"])
+            if source_end is None:
+                raise FilmError("UNMATCHED_REPLACEMENT_SOURCE_RANGE_INVALID", "replacement requires an explicit source range", 422)
+            source_in = _number(op.get("source_in", source_start), "source_in", 0)
+            if abs(source_start - source_in) > 0.001:
+                raise FilmError("UNMATCHED_REPLACEMENT_SOURCE_RANGE_INVALID", "replacement source range does not match the selected source-in point", 422)
+            target_at = _number((target.get("attrs") or {}).get("at", 0), "at", 0)
+            replacement_at = _number(attrs.get("at"), "replacement at", 0)
+            if abs(replacement_at - target_at) > 0.001:
+                raise FilmError("UNMATCHED_REPLACEMENT_POSITION_MISMATCH", "replacement must preserve the unmatched timeline position", 422)
+            target_duration = clip_duration(target)
+            replacement_clip = {"id": target_id, "tag": replacement["tag"], "attrs": attrs}
+            replacement_duration = clip_duration(replacement_clip)
+            if target_duration is None or target_duration <= 0 or replacement_duration is None or abs(replacement_duration - target_duration) > 0.001:
+                raise FilmError("UNMATCHED_REPLACEMENT_DURATION_MISMATCH", "replacement must exactly cover the unmatched timeline duration", 422)
+            if replacement["tag"] == "img" and abs(source_in) > 0.001:
+                raise FilmError("UNMATCHED_REPLACEMENT_SOURCE_RANGE_INVALID", "image replacement source range must start at zero", 422)
+            attrs["id"] = target_id
+            replacement_clip["attrs"] = attrs
+            target_index = track["clips"].index(target)
+            track["clips"][target_index] = replacement_clip
+            normalized.append({
+                "op": "replace_unmatched", "clip": target_id, "asset_id": asset_id,
+                "tag": replacement["tag"], "at": _fmt(target_at),
+                "duration": _fmt(target_duration), "source_in": _fmt(source_in),
+                "requirement": str((target.get("attrs") or {}).get("data-unmatched-requirement") or ""),
+                "reason": str((target.get("attrs") or {}).get("data-unmatched-reason") or "UNSPECIFIED"),
+            })
         elif kind == "remove":
             track, clip = _find_clip(out, str(op.get("clip") or ""))
             _ensure_unlocked(track, clip)
@@ -3812,11 +3863,14 @@ def _preserve_film_text(original_text: str, old_doc: dict, new_doc: dict) -> str
 
 
 def _validate_slip_source_bounds(project_id: str, doc: dict, normalized_ops: list[dict]) -> None:
-    """Reject slip edits that move a source range beyond the actual media duration."""
+    """Reject slip edits and video replacements beyond the actual media duration."""
     slip_ids = {
         str(op.get("clip") or "")
         for op in normalized_ops
-        if isinstance(op, dict) and op.get("op") == "slip"
+        if isinstance(op, dict) and (
+            op.get("op") == "slip"
+            or (op.get("op") == "replace_unmatched" and op.get("tag") == "video")
+        )
     }
     if not slip_ids:
         return
@@ -3921,6 +3975,76 @@ def _validate_trim_source_bounds(
             )
 
 
+def _prepare_unmatched_replacement_ops(
+    project_id: str, document: dict, ops: list[dict], source_label: str,
+) -> list[dict]:
+    """Resolve a user-selected library asset into one atomic unmatched replacement."""
+    if not isinstance(ops, list):
+        return ops
+    replacement_ops = [op for op in ops if isinstance(op, dict) and op.get("op") == "replace_unmatched"]
+    if not replacement_ops:
+        return ops
+    if source_label != "studio":
+        raise FilmError("UNMATCHED_REPLACEMENT_REQUIRES_USER_ACTION", "unmatched replacement is available only through an explicit Studio edit", 403)
+    if len(ops) != 1 or len(replacement_ops) != 1:
+        raise FilmError("UNMATCHED_REPLACEMENT_MUST_BE_ATOMIC", "replace_unmatched must be the only operation in its transaction", 422)
+    op = ops[0]
+    if "replacement" in op or "_validated_asset" in op:
+        raise FilmError("UNMATCHED_REPLACEMENT_ASSET_INVALID", "clients must select an asset ID, not submit an internal media descriptor", 422)
+    target_id = str(op.get("clip") or "")
+    track, target = _find_clip(document, target_id)
+    _ensure_unlocked(track, target)
+    if target.get("tag") != "unmatched":
+        raise FilmError("UNMATCHED_REPLACEMENT_TARGET_INVALID", "replacement target must be an unmatched slot", 422)
+    target_issues = unmatched_slot_issues(target)
+    if target_issues:
+        raise FilmError("UNMATCHED_SLOT_INVALID", "; ".join(target_issues), 422)
+    target_attrs = target["attrs"]
+    at = _number(target_attrs.get("at", 0), "at", 0)
+    duration = clip_duration(target)
+    if duration is None or duration <= 0:
+        raise FilmError("INVALID_UNMATCHED_DURATION", "replacement requires a positive explicit unmatched duration", 422)
+    asset_id = str(op.get("asset_id") or "").strip()
+    if not asset_id:
+        raise FilmError("ASSET_ID_REQUIRED", "replacement requires a real asset ID", 400)
+    source_in = _number(op.get("source_in", 0), "source_in", 0)
+    resolved = library_asset_clip(project_id, asset_id, at, still_duration=duration)
+    tag = resolved.get("tag")
+    if tag not in {"video", "img"}:
+        raise FilmError("UNMATCHED_REPLACEMENT_ASSET_TYPE_UNSUPPORTED", "only video and image assets can resolve a shot requirement", 422)
+    asset_duration = _number(resolved.get("duration"), "asset duration", 0.001)
+    if tag == "img":
+        if source_in > 0.001:
+            raise FilmError("UNMATCHED_REPLACEMENT_SOURCE_RANGE_INVALID", "image replacement source-in must be zero", 422)
+        source_in = 0.0
+        source_out = duration
+    else:
+        source_out = source_in + duration
+        if source_out > asset_duration + 0.001:
+            raise FilmError("UNMATCHED_REPLACEMENT_SOURCE_RANGE_UNAVAILABLE", "selected video does not contain the requested source interval", 422)
+        source_out = min(source_out, asset_duration)
+    resolved_attrs = resolved.get("attrs")
+    if not isinstance(resolved_attrs, dict):
+        raise FilmError("UNMATCHED_REPLACEMENT_ASSET_INVALID", "asset resolver returned invalid clip attributes", 422)
+    resolved_attrs = copy.deepcopy(resolved_attrs)
+    if str(resolved_attrs.get("data-asset-id") or "").strip() != asset_id:
+        raise FilmError("UNMATCHED_REPLACEMENT_ASSET_ID_MISMATCH", "asset resolver returned a different asset ID", 422)
+    src = _validate_src_syntax(resolved_attrs.get("src"))
+    source_start, source_end = _source_range(src)
+    if source_end is None or source_in < source_start - 0.001 or source_out > source_end + 0.001:
+        raise FilmError("UNMATCHED_REPLACEMENT_SOURCE_RANGE_UNAVAILABLE", "selected source interval is outside the resolved asset range", 422)
+    resolved_attrs["src"] = _with_source_range(src, source_in, source_out)
+    resolved_attrs["at"] = _fmt(at)
+    resolved_attrs["id"] = target_id
+    replacement = {"id": target_id, "tag": tag, "attrs": resolved_attrs}
+    prepared = dict(op)
+    prepared["asset_id"] = asset_id
+    prepared["source_in"] = _fmt(source_in)
+    prepared["replacement"] = replacement
+    prepared["_validated_asset"] = True
+    return [prepared]
+
+
 def edit_project_film(
     project_id: str, base: str | None, ops: list[dict], *,
     require_base: bool = False, source: str = "api",
@@ -3935,7 +4059,8 @@ def edit_project_film(
         if require_base and base != current["rev"]:
             raise FilmError("REVISION_CONFLICT", "影片文档已变化；该 AI 提案已过期，请重新生成提案。", 409)
         original_doc = current["doc"]
-        doc, normalized = apply_ops(original_doc, ops, allow_source_extension=True)
+        prepared_ops = _prepare_unmatched_replacement_ops(pid, original_doc, ops, source_label)
+        doc, normalized = apply_ops(original_doc, prepared_ops, allow_source_extension=True)
         _validate_slip_source_bounds(pid, doc, normalized)
         _validate_trim_source_bounds(pid, original_doc, doc, normalized)
         updated = _preserve_film_text(current["text"], original_doc, doc)

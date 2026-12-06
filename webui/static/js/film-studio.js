@@ -967,16 +967,25 @@
     if(!S.data||!S.data.exists||S.busy){showStatus('请先初始化影片文档，且等待当前编辑完成。','error');return;}
     if(hasUncommittedInspectorEdits()){showStatus('请先应用 Inspector 属性草稿，或重新载入并确认丢弃，再添加素材。','error');return;}
     var selected=findClip(S.selectedId),request={project_id:S.projectId,base:S.rev,asset_id:assetId,at:S.playhead,still_duration:5};
-    if(S.insertMode||S.overwriteMode){
-      if(!selected){showStatus((S.overwriteMode?'覆盖':'插入')+'编辑模式下，请先选择目标轨道上的片段。','error');return;}
+    if(selected&&selected.tag==='unmatched'){
+      var requirement=String((selected.attrs||{})['data-unmatched-requirement']||'\u672a\u586b\u5199\u955c\u5934\u9700\u6c42');
+      if(!window.confirm('\u5c06 UNMATCHED \u955c\u5934\u9700\u6c42\u300c' + requirement + '\u300d\u66ff\u6362\u4e3a\u5f53\u524d\u9009\u62e9\u7684\u771f\u5b9e\u7d20\u6750\uff1f' + '\n' +
+        '\u66ff\u6362\u4f1a\u4fdd\u7559\u69fd\u4f4d ID\u3001\u65f6\u95f4\u4f4d\u7f6e\u548c\u65f6\u957f\uff1b\u7cfb\u7edf\u4f1a\u6821\u9a8c\u89c6\u9891\u7d20\u6750\u7684\u6e90\u533a\u95f4\u3002' + '\n' +
+        '\u6b64\u64cd\u4f5c\u4f1a\u5199\u5165\u4e00\u6b21\u53ef\u64a4\u9500\u7684 FilmDocument \u4e8b\u52a1\u3002'))return;
+      request.placement_mode='replace-unmatched';
+      request.clip_id=selected.id;
+      request.source_in=0;
+    }else if(S.insertMode||S.overwriteMode){
+      if(!selected){showStatus((S.overwriteMode?'Overwrite':'Insert')+' mode requires a selected target-track clip.','error');return;}
       request.placement_mode=S.overwriteMode?'overwrite':'ripple';request.track_id=selected.track_id;
     }
     var placementMode=request.placement_mode||'new-track';
-    var transactionKind=placementMode==='overwrite'?'asset-overwrite':placementMode==='ripple'?'asset-ripple-insert':'asset-insert';
+    var transactionKind=placementMode==='replace-unmatched'?'asset-unmatched-replace':placementMode==='overwrite'?'asset-overwrite':placementMode==='ripple'?'asset-ripple-insert':'asset-insert';
+    var transactionOperation=placementMode==='replace-unmatched'
+      ?{op:'replace_unmatched',clip:request.clip_id,asset_id:String(assetId),source_in:request.source_in}
+      :{op:'insert-asset',asset_id:String(assetId),placement_mode:placementMode,at:S.playhead,track_id:request.track_id||null};
     try{
-      await dispatchStudioTransaction(transactionKind,S.rev,[{
-        op:'insert-asset',asset_id:String(assetId),placement_mode:placementMode,at:S.playhead,track_id:request.track_id||null
-      }],async function(){
+      await dispatchStudioTransaction(transactionKind,S.rev,[transactionOperation],async function(){
         var response=await apiPost('/api/editor/film/insert-asset',request);
         if(!response||!response.ok){
           if(response&&response.code==='REVISION_CONFLICT'){
@@ -988,13 +997,15 @@
           }
           return false;
         }
-        S.data=response;S.rev=response.rev;S.selectedId=response.inserted_clip_id||'';
+        S.data=response;S.rev=response.rev;S.selectedId=response.replaced_clip_id||response.inserted_clip_id||'';
         S.assetMode='clips';window.filmStudioShowAssetMode('clips');render();
-        showStatus(response.placement_mode==='overwrite'
-          ?'覆盖编辑已完成：仅替换目标轨道的重叠区间，其他轨道和非重叠片段未被推移。'
-          :response.placement_mode==='ripple'
-            ?'插入编辑已完成：目标轨道及同步锁定轨道已按素材时长推移。'
-            :'已在播放头位置新建轨道并添加素材。', 'success');
+        showStatus(response.placement_mode==='replace-unmatched'
+          ?'\u672a\u5339\u914d\u955c\u5934\u5df2\u7531\u6240\u9009\u771f\u5b9e\u7d20\u6750\u66ff\u6362\uff1b\u69fd\u4f4d ID\u3001\u65f6\u95f4\u4f4d\u7f6e\u548c\u65f6\u957f\u4fdd\u6301\u4e0d\u53d8\uff0c\u53ef\u64a4\u9500\u3002'
+          :response.placement_mode==='overwrite'
+            ?'\u8986\u76d6\u7f16\u8f91\u5b8c\u6210\uff1a\u66ff\u6362\u76ee\u6807\u533a\u95f4\u5e76\u538b\u7f29\u540e\u7eed\u955c\u5934\u3002'
+            :response.placement_mode==='ripple'
+              ?'\u63d2\u5165\u7f16\u8f91\u5b8c\u6210\uff1a\u76ee\u6807\u8f68\u9053\u548c\u540c\u6b65\u9501\u5b9a\u8f68\u9053\u5df2\u4e3a\u65b0\u7d20\u6750\u8ba9\u51fa\u65f6\u95f4\u3002'
+              :'\u5df2\u5728\u64ad\u653e\u5934\u4f4d\u7f6e\u65b0\u5efa\u8f68\u9053\u5e76\u63d2\u5165\u7d20\u6750\u3002', 'success');
         return true;
       });
     }catch(error){
