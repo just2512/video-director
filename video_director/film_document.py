@@ -5618,7 +5618,31 @@ def build_film_from_composition(project_id: str, ir, selected_variant_id: str | 
             layer = layer_entry["layer"]
             kind = str(layer.get("type") or "") if isinstance(layer, dict) else ""
             if kind == "gap":
-                continue
+                gap_start = scene_start + _number(
+                    layer.get("start", 0),
+                    f"scene {scene_id} intentional gap start",
+                    0,
+                )
+                gap_duration = _number(
+                    layer.get("duration"),
+                    f"scene {scene_id} intentional gap duration",
+                    0.001,
+                )
+                source_layer_id = str(
+                    layer.get("id") or layer.get("clip_id") or f"layer-{idx + 1}"
+                )
+                gap_end = gap_start + gap_duration
+                raise FilmError(
+                    "INTENTIONAL_GAP_MIGRATION_UNSUPPORTED",
+                    (
+                        f"CompositionIR scene {scene_id} layer {source_layer_id} "
+                        f"contains an intentional blank [{gap_start:.3f}s, {gap_end:.3f}s). "
+                        "FilmDocument has no lossless IntentionalGap representation yet; "
+                        "resolve the source gap explicitly before migration. "
+                        "It is not an UNMATCHED shot slot."
+                    ),
+                    422,
+                )
             if kind not in {"video", "image"}:
                 warnings.append(f"场景 {scene.get('id')} 图层 {idx + 1} 类型 {kind} 尚不能无损迁移")
                 continue
