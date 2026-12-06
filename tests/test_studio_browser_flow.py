@@ -101,6 +101,15 @@ def test_studio_to_timeline_browser_flow(tmp_path, monkeypatch):
     web_server = importlib.reload(web_server)
     web_server.COMPOSER_ROOT = Path(os.environ["VIDEO_DIRECTOR_STORAGE_ROOT"])
 
+    # The first Studio catalog build imports the runtime/compiler stack and
+    # performs real FFmpeg + Chromium probes. Warm that same production builder
+    # before launching the Playwright page so a second cold Chromium startup does
+    # not run concurrently with the browser under test on Windows. The E2E below
+    # still loads the catalog over HTTP and asserts the real selectable styles.
+    from video_director.studio_catalog import build_studio_catalog
+    warmed_catalog = build_studio_catalog()
+    assert any(item.get("selectable") for item in warmed_catalog.get("styles", []))
+
     pid = "web-e2e-studio-flow"
     still = tmp_path / "e2e-still.png"
     still.write_bytes(base64.b64decode(
