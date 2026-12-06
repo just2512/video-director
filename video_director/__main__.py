@@ -311,12 +311,22 @@ def main(argv=None):
                 # read_project_film has already run the strict document parser. This
                 # second parse keeps the command's contract explicit and fail-closed.
                 doc = fd.parse_film(state["text"])
-                issues = []
+                from video_director.film_unmatched_qc import build_unmatched_qc_issues
+
+                # The pure rules builder is also used by the export gate. Reuse
+                # it here so the public film.validate report and formal export
+                # share exactly the same valid/invalid blocker contract.
+                issues = build_unmatched_qc_issues(doc)
                 source_snapshot_checked, snapshot_issues = _validate_migration_source_snapshot(pid)
                 issues.extend(snapshot_issues)
                 checked_assets = 0
                 for track in doc["tracks"]:
                     for clip in track["clips"]:
+                        # UNMATCHED is an explicit no-source timeline slot. It
+                        # must be reported by QC, not misclassified as a missing
+                        # media URL/path by the ordinary asset existence check.
+                        if clip.get("tag") == "unmatched":
+                            continue
                         src = str((clip.get("attrs") or {}).get("src") or "")
                         try:
                             asset_path = fd.media_path_for_src(pid, src)
