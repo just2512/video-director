@@ -229,9 +229,12 @@ def _metadata_constraint_conflicts(scene_requirement: str | dict, asset: AssetRe
     for value in (getattr(asset, "keywords", None) or []):
         if isinstance(value, str) and value.strip():
             sources["asset_keywords"].add(re.sub(r"\s+", "", value).casefold())
-    for value in _filename_keywords(asset):
-        if isinstance(value, str) and value.strip():
-            sources["filename_stem"].add(re.sub(r"\s+", "", value).casefold())
+    filename_stem = Path(asset.file).stem
+    if filename_stem.strip():
+        # Treat the complete stem as one explicit label. Chinese bigram
+        # tokenization is useful for recall but unsafe as a hard negative:
+        # e.g. "无酒瓶场景" contains the bigram "酒瓶".
+        sources["filename_stem"].add(re.sub(r"\s+", "", filename_stem).casefold())
 
     conflicts = []
     for constraint in prohibited:
