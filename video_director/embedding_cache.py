@@ -295,13 +295,28 @@ class EmbeddingCache:
         except (OSError, ValueError):
             return False
 
-    def read(self, key: str) -> Optional[SegmentEmbedding]:
+    def read(
+        self, key: str, *, expected_asset_id: Optional[str] = None
+    ) -> Optional[SegmentEmbedding]:
+        """Read an entry, optionally binding it to the requesting asset identity.
+
+        Content-addressed keys can legitimately collide when two library assets
+        contain identical bytes. Callers that resolve a cache entry for a
+        specific asset must pass its ID so metadata from the first writer is
+        never attributed to the second asset.
+        """
+        if expected_asset_id is not None and (
+            not isinstance(expected_asset_id, str) or not expected_asset_id.strip()
+        ):
+            raise ValueError("expected_asset_id must be a non-empty string when provided")
         try:
             path = self._path(key)
             if not _ensure_cache_file(path):
                 return None
             payload = json.loads(path.read_text(encoding="utf-8"))
             segment, asset_sha256 = _from_dict(payload)
+            if expected_asset_id is not None and segment.asset_id != expected_asset_id:
+                return None
             if payload["cache_key"] != key:
                 return None
             recomputed = cache_key(
