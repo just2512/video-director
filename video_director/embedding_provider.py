@@ -69,10 +69,44 @@ def encode_frame_aggregate(
     segment_start_ms: int,
     segment_end_ms: int,
 ) -> SegmentEmbedding:
-    """Run the still-frame path and reject providers that mislabel its result."""
+    """Run the still-frame path and preserve the requested frame timestamps."""
+    try:
+        requested_paths = tuple(image_paths)
+        requested_timestamps = tuple(timestamps_ms)
+    except TypeError as exc:
+        raise ValueError("image paths and timestamps must be finite sequences") from exc
+
+    if not requested_paths or len(requested_paths) != len(requested_timestamps):
+        raise ValueError(
+            "image paths and timestamps must have the same non-empty length"
+        )
+    if (
+        type(segment_start_ms) is not int
+        or type(segment_end_ms) is not int
+        or segment_start_ms < 0
+        or segment_end_ms <= segment_start_ms
+    ):
+        raise ValueError(
+            "segment bounds must be non-negative integer milliseconds with end > start"
+        )
+
+    previous_timestamp = segment_start_ms - 1
+    for timestamp_ms in requested_timestamps:
+        if (
+            type(timestamp_ms) is not int
+            or timestamp_ms < segment_start_ms
+            or timestamp_ms > segment_end_ms
+        ):
+            raise ValueError(
+                "requested frame timestamps must fall within the segment bounds"
+            )
+        if timestamp_ms <= previous_timestamp:
+            raise ValueError("requested frame timestamps must be strictly increasing")
+        previous_timestamp = timestamp_ms
+
     segment = provider.encode_frames(
-        image_paths,
-        timestamps_ms,
+        requested_paths,
+        requested_timestamps,
         asset_id=asset_id,
         segment_start_ms=segment_start_ms,
         segment_end_ms=segment_end_ms,
@@ -89,6 +123,11 @@ def encode_frame_aggregate(
         segment_start_ms=segment_start_ms,
         segment_end_ms=segment_end_ms,
     )
+    if segment.frame_timestamps_ms() != requested_timestamps:
+        raise ValueError(
+            "embedding result frame timestamps do not match the requested "
+            "frame timestamps"
+        )
     return segment
 
 
