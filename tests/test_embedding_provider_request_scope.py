@@ -125,3 +125,78 @@ def test_native_video_rejects_result_outside_requested_asset_or_time_scope(
             segment_start_ms=1000,
             segment_end_ms=3000,
         )
+
+
+
+class _FrameTimestampMismatchProvider:
+    def __init__(self):
+        self.meta = _meta()
+
+    def fingerprint(self):
+        return self.meta
+
+    def encode_frames(
+        self,
+        image_paths,
+        timestamps_ms,
+        *,
+        asset_id,
+        segment_start_ms,
+        segment_end_ms,
+    ):
+        return SegmentEmbedding(
+            asset_id=asset_id,
+            segment_start_ms=segment_start_ms,
+            segment_end_ms=segment_end_ms,
+            kind="frame_aggregate",
+            frames=(FrameEmbedding(1600, (1.0, 0.0)),),
+            meta=self.meta,
+        )
+
+
+class _NeverCalledFrameProvider:
+    def fingerprint(self):
+        return _meta()
+
+    def encode_frames(self, *args, **kwargs):
+        raise AssertionError("provider must not run for an invalid frame request")
+
+
+def test_frame_aggregate_rejects_provider_timestamps_that_do_not_match_requested_frames(
+    tmp_path,
+):
+    with pytest.raises(ValueError, match="do not match the requested frame timestamps"):
+        encode_frame_aggregate(
+            _FrameTimestampMismatchProvider(),
+            [tmp_path / "frame.jpg"],
+            [1500],
+            asset_id="asset-1",
+            segment_start_ms=1000,
+            segment_end_ms=3000,
+        )
+
+
+@pytest.mark.parametrize(
+    ("image_count", "timestamps", "message"),
+    [
+        (0, (), "same non-empty length"),
+        (2, (1500,), "same non-empty length"),
+        (2, (1500, 1500), "strictly increasing"),
+        (1, (999,), "within the segment bounds"),
+        (1, (True,), "within the segment bounds"),
+    ],
+)
+def test_frame_aggregate_rejects_invalid_frame_request_before_provider_call(
+    tmp_path, image_count, timestamps, message
+):
+    image_paths = [tmp_path / f"frame-{index}.jpg" for index in range(image_count)]
+
+    with pytest.raises(ValueError, match=message):
+        encode_frame_aggregate(
+            _NeverCalledFrameProvider(),
+            image_paths,
+            timestamps,
+            asset_id="asset-1",
+            segment_start_ms=1000,
+            segment_end_ms=3000,
+        )
