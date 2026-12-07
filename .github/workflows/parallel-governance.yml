@@ -1,7 +1,7 @@
 name: Parallel execution governance
 
 on:
-  pull_request:
+  pull_request_target:
     branches: [main]
     types: [opened, edited, synchronize, reopened, ready_for_review, review_requested]
 
@@ -19,6 +19,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - name: Validate task card, branch, and acceptance evidence
         id: validate
         env:
