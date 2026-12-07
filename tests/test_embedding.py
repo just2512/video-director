@@ -280,6 +280,25 @@ def test_cache_roundtrip_json_keeps_vectors(tmp_path):
     assert restored.meta == meta
 
 
+def test_cache_read_can_bind_content_addressed_entry_to_asset_identity(tmp_path):
+    meta = _meta(dimension=2)
+    cache = EmbeddingCache(tmp_path)
+    segment = _segment(meta)
+    key = cache_key(
+        asset_sha256="b" * 64,
+        segment_start_ms=segment.segment_start_ms,
+        segment_end_ms=segment.segment_end_ms,
+        kind=segment.kind,
+        meta=meta,
+    )
+    cache.write(asset_sha256="b" * 64, key=key, segment=segment)
+
+    assert cache.read(key, expected_asset_id="asset_1") == segment
+    # A second library asset can have identical bytes and therefore the same
+    # content-addressed key; never attribute the first asset's record to it.
+    assert cache.read(key, expected_asset_id="asset_2") is None
+
+
 def test_cache_key_changes_with_fingerprint_field():
     meta = _meta()
     args = dict(
