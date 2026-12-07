@@ -31,3 +31,18 @@ def test_parallel_governance_status_publication_is_not_success_by_default():
 
     assert 'outcome = os.environ.get("VALIDATION_OUTCOME", "")' in workflow
     assert 'state = "success" if outcome == "success" else "failure"' in workflow
+
+def test_governance_task_card_requires_execution_evidence_not_role_metadata():
+    workflow = (
+        ROOT / ".github" / "workflows" / "parallel-governance.yml"
+    ).read_text(encoding="utf-8")
+    required = workflow.split("required = [", 1)[1].split("]", 1)[0]
+
+    for field in ("BASE_SHA", "TASK_BRANCH", "OWNED_FILES", "NO_TOUCH",
+                  "FOCUSED_TESTS", "LOCAL_ACCEPTANCE", "FINAL_CANDIDATE_SHA",
+                  "UNRESOLVED_ITEMS", "NEXT_ACTION"):
+        assert f'"{field}"' in required
+
+    for field in ("ISSUE", "OWNER", "OWNER_IDENTITY", "INTEGRATION_COORDINATOR"):
+        assert f'"{field}"' not in required
+    assert "OWNER_IDENTITY must identify" not in workflow
