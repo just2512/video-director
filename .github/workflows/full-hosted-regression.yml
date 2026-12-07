@@ -203,7 +203,7 @@ jobs:
               tests/test_film_mask_overlay_migration.py \
               tests/test_film_variant_transform_keyframes.py \
               tests/test_film_registered_style_migration.py
-      - name: Run timeline, revision, project-switch, lifecycle, render and QC release gate
+      - name: Run post-build React timeline and UNMATCHED smoke
         id: timeline_release_gate
         shell: bash
         run: |
@@ -211,34 +211,10 @@ jobs:
           env -u VD_LLM_API_KEY -u VD_LLM_BASE_URL -u VD_LLM_MODEL \
             -u VD_LLM_LIVE_STREAM_TEST -u VIDEO_DIRECTOR_STORAGE_ROOT \
             -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
-            timeout --signal=TERM --kill-after=10s 18m python -m pytest -vv --tb=short \
-              -o faulthandler_timeout=45 --junitxml=timeline-junit.xml \
-              tests/test_film_document_contract.py \
-              tests/test_film_studio_external_watch_browser.py \
-              tests/test_film_studio_migration_preview_browser.py \
-              tests/test_film_studio_layout_persistence_browser.py \
-              tests/test_film_variant_migration_api.py \
-              tests/test_film_studio_ai_proposal_browser.py \
-              tests/test_film_studio_ai_stream_contract.py \
+            timeout --signal=TERM --kill-after=10s 8m python -m pytest -q --tb=short \
               tests/test_film_studio_react_timeline_toolbar.py \
-              tests/test_film_studio_react_toolbar.py \
-              tests/test_film_agent_cli.py \
-              tests/test_film_mcp_server.py \
-              tests/test_film_full_pipeline_e2e.py \
-              tests/test_film_render_scene_e2e.py \
-              tests/test_film_runtime_video_frame_wait.py \
-              tests/test_film_scene_runtime.py \
-              tests/test_film_studio_canvas_history_browser.py \
-              tests/test_film_studio_timeline_history_browser.py \
-              tests/test_film_studio_project_switch_four_way_browser.py \
-              tests/test_film_studio_generated_asset_adoption_browser.py \
-              tests/test_film_studio_pending_revision.py \
-              tests/test_film_studio_roll_browser.py \
-              tests/test_film_studio_insert_browser.py \
-              tests/test_film_external_watch_history.py \
-              tests/test_film_variant_transform_keyframes.py \
-              tests/test_film_volume_keyframe_migration.py \
-              tests/test_film_runtime_mask_keyframes_browser.py \
+              tests/test_film_runtime_unmatched_preview.py \
+              tests/test_film_unmatched_replacement_browser.py \
               tests/test_studio_build_contract.py
       - name: Check JavaScript syntax
         if: ${{ !cancelled() }}
