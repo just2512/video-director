@@ -345,16 +345,24 @@ def enforce_assignments(
         ).normalized()
 
         preferred_id = str(assignments.get(sid) or "")
-        candidate_ids = []
-        if preferred_id:
-            candidate_ids.append(preferred_id)
         reserved = set(str(a) for a in reserved_asset_ids_by_scene.get(sid, []) if a)
+        candidate_ids = []
         if candidate_ids_by_scene is not None:
-            candidate_ids.extend(
+            # A preferred assignment is still required to belong to the
+            # retrieved candidate set. Otherwise this policy stage would
+            # silently reintroduce an asset that retrieval explicitly excluded.
+            allowed_ids = [
                 str(a) for a in (candidate_ids_by_scene.get(sid) or [])
                 if a and str(a) not in reserved
-            )
+            ]
+            if preferred_id not in allowed_ids:
+                preferred_id = ""
+            if preferred_id:
+                candidate_ids.append(preferred_id)
+            candidate_ids.extend(allowed_ids)
         else:
+            if preferred_id and preferred_id not in reserved:
+                candidate_ids.append(preferred_id)
             candidate_ids.extend(str(a) for a in asset_order if a and str(a) not in reserved)
         seen = set()
         candidates = []
