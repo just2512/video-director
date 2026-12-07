@@ -228,16 +228,16 @@ def _metadata_constraint_conflicts(scene_requirement: str | dict, asset: AssetRe
     sources: Dict[str, set[str]] = {"asset_keywords": set(), "filename_stem": set()}
     for value in (getattr(asset, "keywords", None) or []):
         if isinstance(value, str) and value.strip():
-            sources["asset_keywords"].add(re.sub(r"\\s+", "", value).casefold())
+            sources["asset_keywords"].add(re.sub(r"\s+", "", value).casefold())
     filename_stem = Path(asset.file).stem
     if filename_stem.strip():
         # Use the complete stem, not recall bigrams: "无酒瓶场景" must not be
         # rejected merely because its Chinese bigrams contain "酒瓶".
-        sources["filename_stem"].add(re.sub(r"\\s+", "", filename_stem).casefold())
+        sources["filename_stem"].add(re.sub(r"\s+", "", filename_stem).casefold())
 
     conflicts = []
     for constraint in prohibited:
-        normalized = re.sub(r"\\s+", "", constraint).casefold()
+        normalized = re.sub(r"\s+", "", constraint).casefold()
         if not normalized:
             continue
         for source, terms in sources.items():
@@ -555,7 +555,8 @@ def match_assets(
                 # contradiction already rejected by the deterministic gate.
                 if any(item.get("asset_id") == aid for item in rejections_by_scene.get(sid, [])):
                     continue
-                existing = next((item for item in current if item.asset_id == aid), None)                highest = max((item.score for item in current), default=0.0)
+                existing = next((item for item in current if item.asset_id == aid), None)
+                highest = max((item.score for item in current), default=0.0)
                 components = dict(existing.score_components) if existing else {}
                 components["llm_rank_preference"] = highest + 1.0
                 component_status = dict(existing.score_component_status) if existing else {
