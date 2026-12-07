@@ -119,3 +119,22 @@ def test_text_segment_similarity_rejects_incompatible_pipeline_fingerprint(field
 
     with pytest.raises(ValueError, match="different model pairs"):
         text_segment_similarity((1.0, 0.0), text_meta, segment)
+
+
+def test_mean_pool_preserves_small_residual_under_large_cancellation():
+    meta = _meta()
+    segment = SegmentEmbedding(
+        asset_id="asset_1",
+        segment_start_ms=0,
+        segment_end_ms=2000,
+        kind="frame_aggregate",
+        frames=(
+            FrameEmbedding(500, (1e16, 0.0)),
+            FrameEmbedding(1000, (1.0, 0.0)),
+            FrameEmbedding(1500, (-1e16, 0.0)),
+        ),
+        meta=meta,
+    )
+
+    # Ordinary left-to-right sum loses the residual 1.0; fsum preserves it.
+    assert segment.mean_pool() == pytest.approx((1.0, 0.0))

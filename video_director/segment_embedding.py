@@ -223,7 +223,7 @@ class SegmentEmbedding:
         if scale == 0.0:
             raise ValueError("mean-pooled embedding norm is zero")
         mean = [
-            sum(frame.vector[i] / scale for frame in self.frames) / len(self.frames)
+            math.fsum(frame.vector[i] / scale for frame in self.frames) / len(self.frames)
             for i in range(dim)
         ]
         norm = math.sqrt(sum(value * value for value in mean))
