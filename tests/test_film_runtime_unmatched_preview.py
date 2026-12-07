@@ -120,3 +120,19 @@ def test_studio_timeline_and_inspector_expose_unmatched_requirement_without_asse
     assert "fs-unmatched-inspector" in source
     assert "unmatchedRequirement: string; unmatchedReason: string;" in store
     assert "clip.tag === \"unmatched\"" in source
+
+def test_react_timeline_clip_body_renders_unmatched_requirement_reason_and_time():
+    source = (
+        ROOT / "remotion_runtime" / "src" / "StudioCanvasInspector.tsx"
+    ).read_text(encoding="utf-8")
+    timeline = source.split('track.clips.map((clip) => (', 1)[1]
+    unmatched_branch = timeline.split('clip.tag === "unmatched" ? <>', 1)[1].split(
+        '</> : clip.tag === "gap" ? <>', 1
+    )[0]
+
+    assert 'className="fs-clip-title"' in unmatched_branch
+    assert 'clip.unmatchedRequirement ||' in unmatched_branch
+    assert 'className="fs-clip-subtitle"' in unmatched_branch
+    assert "clip.atLabel" in unmatched_branch
+    assert "clip.durationLabel" in unmatched_branch
+    assert "clip.unmatchedReason" in unmatched_branch

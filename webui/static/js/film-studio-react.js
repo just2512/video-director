@@ -25669,7 +25669,7 @@
           id: clipId,
           trackId: id,
           tag,
-          title: String(clipAttrs.title || (tag === "unmatched" ? "\u672A\u5339\u914D\u7D20\u6750" : clipId)),
+          title: String(clipAttrs.title || (tag === "unmatched" ? "\u672A\u5339\u914D\u7D20\u6750" : tag === "gap" ? "\u6709\u610F\u7559\u767D" : clipId)),
           unmatchedRequirement: String(clipAttrs["data-unmatched-requirement"] || ""),
           unmatchedReason: String(clipAttrs["data-unmatched-reason"] || "UNSPECIFIED"),
           at,
@@ -26004,7 +26004,7 @@
     if (String(attrs.title || "") !== title) {
       ops.push({ op: "set", clip: clip.id, field: "title", value: title || null });
     }
-    if (clip.duration != null) {
+    if (clip.duration != null && clip.tag !== "gap") {
       if (!form.fadeIn.trim() || !form.fadeOut.trim()) {
         return { ok: false, message: "\u6DE1\u5165/\u6DE1\u51FA\u5FC5\u987B\u586B\u5199\u6709\u6548\u6570\u5B57\u3002" };
       }
@@ -26244,8 +26244,12 @@
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("br", {}),
         clip.tag,
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("br", {}),
-        clip.tag === "unmatched" ? "" : attrs.src || ""
+        clip.tag === "unmatched" || clip.tag === "gap" ? "" : attrs.src || ""
       ] }),
+      clip.tag === "gap" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "fs-inspector-section fs-gap-inspector", "data-gap-inspector": clip.id, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "\u6709\u610F\u7559\u767D \xB7 \u9ED1\u573A\u533A\u95F4" }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: "\u8BE5\u533A\u95F4\u7531\u4E0A\u6E38\u6216\u7528\u6237\u660E\u786E\u7559\u7A7A\u3002\u9884\u89C8\u548C\u5BFC\u51FA\u6309\u4E0D\u900F\u660E\u9ED1\u573A\u5904\u7406\uFF1B\u5B83\u4E0D\u662F\u7F3A\u5931\u7D20\u6750\uFF0C\u4E0D\u4F1A\u89E6\u53D1 UNMATCHED \u963B\u65AD\u3002" })
+      ] }) : null,
       clip.tag === "unmatched" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "fs-inspector-section fs-unmatched-inspector", "data-unmatched-inspector": clip.id, children: [
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "\u672A\u5339\u914D\u7D20\u6750 \xB7 \u5F85\u8865\u955C\u5934" }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "fs-unmatched-requirement", children: String(attrs["data-unmatched-requirement"] || "\u9700\u6C42\u6587\u672C\u7F3A\u5931") }),
@@ -26340,7 +26344,7 @@
             )
           ] })
         ] }),
-        clip.duration != null && clip.tag !== "unmatched" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+        clip.duration != null && clip.tag !== "unmatched" && clip.tag !== "gap" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
             "\u6DE1\u5165\uFF08\u79D2\uFF09",
             /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
@@ -26389,7 +26393,7 @@
           )
         ] })
       ] }),
-      clip.tag !== "audio" && clip.tag !== "unmatched" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "fs-inspector-section fs-keyframe-editor", "data-film-keyframe-editor": "true", children: [
+      clip.tag !== "audio" && clip.tag !== "unmatched" && clip.tag !== "gap" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "fs-inspector-section fs-keyframe-editor", "data-film-keyframe-editor": "true", children: [
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", { children: "\u89C6\u89C9\u5173\u952E\u5E27" }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "fs-inspector-description", children: "\u5173\u952E\u5E27\u4F7F\u7528\u7247\u6BB5\u76F8\u5BF9\u65F6\u95F4\u3002\u62D6\u52A8\u66F2\u7EBF\u8282\u70B9\u8C03\u6574\u65F6\u95F4\u548C\u503C\uFF1B\u7F13\u52A8\u7531\u53F3\u4FA7\u8282\u70B9\u51B3\u5B9A\u3002\u4FEE\u6539\u540E\u70B9\u51FB\u201C\u5E94\u7528\u7247\u6BB5\u5C5E\u6027\u201D\u3002" }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { type: "hidden", id: "fs-field-keyframes", readOnly: true, value: keyframeDirty ? JSON.stringify(keyframeChannels) : clip.attrs["data-film-keyframes"] || "" }),
@@ -27664,7 +27668,7 @@
                     track.clips.map((clip) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
                       "div",
                       {
-                        className: "fs-clip" + (clip.tag === "unmatched" ? " fs-clip-unmatched" : "") + (selectedIds.includes(clip.id) ? " fs-clip-selected" : "") + (clip.locked ? " fs-clip-locked" : "") + (activeDragIds?.includes(clip.id) ? " fs-dragging" : "") + (previewForClip(clip.id)?.mode === "roll" ? " fs-rolling" : "") + (previewForClip(clip.id)?.mode === "slide" ? " fs-sliding" : "") + (previewForClip(clip.id)?.mode === "slip" ? " fs-slipping" : "") + (previewForClip(clip.id)?.removed ? " fs-clip-proposal-removed" : ""),
+                        className: "fs-clip" + (clip.tag === "unmatched" ? " fs-clip-unmatched" : "") + (clip.tag === "gap" ? " fs-clip-intentional-gap" : "") + (selectedIds.includes(clip.id) ? " fs-clip-selected" : "") + (clip.locked ? " fs-clip-locked" : "") + (activeDragIds?.includes(clip.id) ? " fs-dragging" : "") + (previewForClip(clip.id)?.mode === "roll" ? " fs-rolling" : "") + (previewForClip(clip.id)?.mode === "slide" ? " fs-sliding" : "") + (previewForClip(clip.id)?.mode === "slip" ? " fs-slipping" : "") + (previewForClip(clip.id)?.removed ? " fs-clip-proposal-removed" : ""),
                         "data-clip": clip.id,
                         "data-clip-locked": clip.locked ? "true" : "false",
                         "data-track": clip.trackId,
@@ -27682,7 +27686,9 @@
                           width: previewForClip(clip.id)?.duration !== void 0 ? filmTimelineMath.clipWidth(previewForClip(clip.id)?.duration ?? null, model.pixelsPerSecond, 24, 2, 0, false) : previewForClip(clip.id)?.width ?? filmTimelineMath.clipWidth(clip.duration, model.pixelsPerSecond, 24, 2),
                           opacity: previewForClip(clip.id)?.removed ? 0.32 : void 0,
                           outline: previewForClip(clip.id)?.removed ? "2px dashed #e5a23d" : void 0,
-                          outlineOffset: previewForClip(clip.id)?.removed ? "-2px" : void 0
+                          outlineOffset: previewForClip(clip.id)?.removed ? "-2px" : void 0,
+                          backgroundColor: clip.tag === "gap" ? "#111111" : void 0,
+                          border: clip.tag === "gap" ? "1px solid rgba(255,255,255,.24)" : void 0
                         },
                         title: clip.tag === "unmatched" ? "\u672A\u5339\u914D\u7D20\u6750\uFF1A" + clip.unmatchedRequirement + " \xB7 \u539F\u56E0\uFF1A" + clip.unmatchedReason : clip.title,
                         onClick: (event) => window.filmStudioClickClip?.(clip.id, event.nativeEvent),
@@ -27921,6 +27927,13 @@
                               clip.durationLabel,
                               " \xB7 ",
                               clip.unmatchedReason
+                            ] })
+                          ] }) : clip.tag === "gap" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+                            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-clip-title", children: "\u6709\u610F\u7559\u767D \xB7 \u9ED1\u573A" }),
+                            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-clip-subtitle", children: [
+                              clip.atLabel,
+                              clip.durationLabel,
+                              " \xB7 \u4E0D\u4EE3\u8868\u7D20\u6750\u7F3A\u5931"
                             ] })
                           ] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
                             /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-clip-title", children: clip.title }),
