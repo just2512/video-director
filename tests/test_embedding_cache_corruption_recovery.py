@@ -1,0 +1,64 @@
+"""Corrupted embedding cache entries must be rejected and recomputed."""
+import json
+
+import pytest
+
+from video_director.embedding_cache import EmbeddingCache, cache_key
+from video_director.segment_embedding import EmbeddingMeta, FrameEmbedding, SegmentEmbedding
+
+
+def _fixture(tmp_path):
+    meta = EmbeddingMeta(
+        provider="local",
+        model_id="example/paired-encoder",
+        model_version="revision-1",
+        weights_sha256="a" * 64,
+        dimension=2,
+        normalized=True,
+        dtype="float32",
+        preprocess_version="image-preprocess-v1",
+        sampling_policy="uniform-4",
+        shot_split_version="shot-index-v1",
+    )
+    segment = SegmentEmbedding(
+        asset_id="asset-1",
+        segment_start_ms=1000,
+        segment_end_ms=3000,
+        kind="frame_aggregate",
+        frames=(FrameEmbedding(1500, (1.0, 0.0)),),
+        meta=meta,
+    )
+    asset_sha = "c" * 64
+    key = cache_key(
+        asset_sha256=asset_sha,
+        segment_start_ms=segment.segment_start_ms,
+        segment_end_ms=segment.segment_end_ms,
+        kind=segment.kind,
+        meta=meta,
+    )
+    cache = EmbeddingCache(tmp_path)
+    cache.write(asset_sha256=asset_sha, key=key, segment=segment)
+    path = tmp_path / "embedding_cache" / f"{key}.json"
+    return cache, key, path
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    ["malformed_json", "wrong_stored_key", "out_of_segment_timestamp", "wrong_vector_dimension"],
+)
+def test_read_rejects_corrupted_cache_entry_without_raising(tmp_path, corruption):
+    cache, key, path = _fixture(tmp_path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+
+    if corruption == "malformed_json":
+        path.write_text('{"schema_version":', encoding="utf-8")
+    else:
+        if corruption == "wrong_stored_key":
+            payload["cache_key"] = "d" * 64
+        elif corruption == "out_of_segment_timestamp":
+            payload["frames"][0]["timestamp_ms"] = 900
+        elif corruption == "wrong_vector_dimension":
+            payload["frames"][0]["vector"] = [1.0]
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert cache.read(key) is None
