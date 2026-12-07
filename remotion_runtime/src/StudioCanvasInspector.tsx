@@ -2509,6 +2509,12 @@ const TimelineSurface: React.FC<{model: FilmTimelineSurfaceModel}> = React.memo(
                 }}
               /> : null}
               {clip.tag === "unmatched" ? <>
+                <span className="fs-clip-title">
+                  {"\u672a\u5339\u914d\u7d20\u6750 \u00b7 " + (clip.unmatchedRequirement || "\u9700\u6c42\u6587\u672c\u7f3a\u5931")}
+                </span>
+                <span className="fs-clip-subtitle">
+                  {clip.atLabel}{clip.durationLabel}{" \u00b7 "}{clip.unmatchedReason}
+                </span>
               </> : clip.tag === "gap" ? <>
                 <span className="fs-clip-title">有意留白 · 黑场</span>
                 <span className="fs-clip-subtitle">{clip.atLabel}{clip.durationLabel} · 不代表素材缺失</span>
