@@ -1,6 +1,9 @@
 name: Parallel execution governance
 
 on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened, ready_for_review, review_requested]
   pull_request_target:
     branches: [main]
     types: [opened, edited, synchronize, reopened, ready_for_review, review_requested]
