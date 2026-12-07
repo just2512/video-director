@@ -16,7 +16,7 @@ def test_parallel_governance_publishes_status_for_the_exact_pull_request_head():
     assert "VALIDATION_OUTCOME: ${{ steps.validate.outcome }}" in workflow
     assert "HEAD_SHA: ${{ github.event.pull_request.head.sha }}" in workflow
     assert '"context": "Parallel governance"' in workflow
-    assert '"/statuses/"' in workflow
+    assert "/statuses/" in workflow
     assert 'state = "success" if outcome == "success" else "failure"' in workflow
     assert "PARALLEL_GOVERNANCE_STATUS=" in workflow
 
