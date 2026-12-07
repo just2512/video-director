@@ -650,11 +650,13 @@ def match_assets(
         candidate_results_out.clear()
         for scene in scenes:
             sid = str(scene["id"])
-            candidate_results_out.append({
+            row = {
                 "scene_id": sid,
                 "candidates": [item.to_dict() for item in candidates_by_scene.get(sid, [])],
-                "rejected_candidates": list(rejections_by_scene.get(sid, [])),
-            })
+            }
+            if rejections_by_scene.get(sid):
+                row["rejected_candidates"] = list(rejections_by_scene[sid])
+            candidate_results_out.append(row)
 
     if match_results_out is not None:
         match_results_out.clear()
