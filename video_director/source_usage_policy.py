@@ -349,15 +349,20 @@ def enforce_assignments(
         candidate_ids = []
         if candidate_ids_by_scene is not None:
             # Keep policy enforcement inside the retriever's explicit candidate scope.
-            allowed_ids = [
+            retrieved_ids = [
                 str(a) for a in (candidate_ids_by_scene.get(sid) or [])
-                if a and str(a) not in reserved
+                if a
             ]
-            if preferred_id not in allowed_ids:
+            # Retrieved candidates remain in scope even when already reserved:
+            # choose() may reuse one only when policy permits and no unique
+            # alternative survives. Never promote a reserved preference ahead
+            # of an unreserved retrieved candidate.
+            if preferred_id not in retrieved_ids or preferred_id in reserved:
                 preferred_id = ""
             if preferred_id:
                 candidate_ids.append(preferred_id)
-            candidate_ids.extend(allowed_ids)
+            candidate_ids.extend(a for a in retrieved_ids if a not in reserved)
+            candidate_ids.extend(a for a in retrieved_ids if a in reserved)
         else:
             if preferred_id and preferred_id not in reserved:
                 candidate_ids.append(preferred_id)
