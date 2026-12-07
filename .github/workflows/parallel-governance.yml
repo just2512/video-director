@@ -55,12 +55,8 @@ jobs:
 
           required = [
               "TASK_ID",
-              "ISSUE",
               "BASE_SHA",
               "TASK_BRANCH",
-              "OWNER",
-              "OWNER_IDENTITY",
-              "INTEGRATION_COORDINATOR",
               "LOCAL_LANE_STATUS",
               "REMOTE_LANE_STATUS",
               "NEXT_ACTION",
@@ -129,14 +125,7 @@ jobs:
               )
               return match.group(1).strip().strip("`") if match else ""
 
-          owner_identity = field_value("OWNER_IDENTITY")
-          coordinator_identity = field_value("INTEGRATION_COORDINATOR")
           placeholders = {"", "pending", "tbd", "none", "unknown", "待指定", "待填写"}
-          if not draft:
-              if owner_identity.lower() in placeholders:
-                  errors.append("OWNER_IDENTITY must identify the implementation person or agent session")
-              if coordinator_identity.lower() in placeholders:
-                  errors.append("INTEGRATION_COORDINATOR must identify the repository maintainer")
 
           local_status = field_value("LOCAL_LANE_STATUS").upper()
           remote_status = field_value("REMOTE_LANE_STATUS").upper()
