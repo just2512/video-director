@@ -413,6 +413,39 @@ def _write_cache(index_path: Path, payload: dict) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def load_shot_index(
+    cache_dir: str | Path,
+    *,
+    asset_sha256: str,
+    cache_key: str,
+) -> Optional[ShotIndex]:
+    """Read a previously built shot index back from the deterministic cache.
+
+    This is the read counterpart to :func:`build_shot_index`. A caller that only
+    holds the compact identity recorded beside an asset (``asset_sha256`` +
+    ``cache_key``) can recover shot boundaries and keyframe paths without the
+    source file being present and without re-hashing or re-probing it. Returns
+    ``None`` when the index is absent, corrupt, or no longer matches the identity.
+    """
+    if re.fullmatch(r"[0-9a-f]{64}", str(cache_key)) is None:
+        raise ShotIndexError(
+            "INVALID_CACHE_KEY",
+            "cache_key 必须是 build_shot_index 生成的 64 位十六进制指纹",
+        )
+    cache_root = Path(cache_dir)
+    _ensure_cache_directory(cache_root, parents=True)
+    shot_index_root = cache_root / "shot-index"
+    _ensure_cache_directory(shot_index_root)
+    root = shot_index_root / str(cache_key)
+    _ensure_cache_directory(root)
+    index_path = root / "index.json"
+    _ensure_cache_file(index_path)
+    frame_dir = root / "frames"
+    _ensure_cache_directory(frame_dir)
+    _ensure_cache_frames_are_local(frame_dir)
+    return _read_cache(index_path, frame_dir, str(asset_sha256), str(cache_key))
+
+
 def build_shot_index(
     video_path: str | Path,
     cache_dir: str | Path,
