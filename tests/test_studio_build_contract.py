@@ -105,20 +105,27 @@ def test_studio_release_gate_and_live_acceptance_are_separate_hosted_jobs():
     assert "runs-on: ubuntu-24.04" in full_workflow
 
     gate = full_workflow.split("  studio_release_gate:", 1)[1].split("  nvidia_live_stream:", 1)[0]
-    for required_real_gate in (
-        "tests/test_film_document_contract.py",
-        "tests/test_film_studio_external_watch_browser.py",
-        "tests/test_film_studio_migration_preview_browser.py",
-        "tests/test_film_studio_layout_persistence_browser.py",
-        "tests/test_film_studio_ai_proposal_browser.py",
-        "tests/test_film_studio_project_switch_four_way_browser.py",
-        "tests/test_film_studio_generated_asset_adoption_browser.py",
-        "tests/test_film_agent_cli.py",
-        "tests/test_film_mcp_server.py",
-        "tests/test_film_full_pipeline_e2e.py",
-        "tests/test_film_render_scene_e2e.py",
+    post_build_smoke = gate.split(
+        "Run post-build React timeline and UNMATCHED smoke", 1
+    )[1].split("Check JavaScript syntax", 1)[0]
+    for required_smoke in (
+        "tests/test_film_studio_react_timeline_toolbar.py",
+        "tests/test_film_runtime_unmatched_preview.py",
+        "tests/test_film_unmatched_replacement_browser.py",
+        "tests/test_studio_build_contract.py",
     ):
-        assert required_real_gate in gate, f"release gate lost {required_real_gate}"
+        assert required_smoke in post_build_smoke, f"post-build smoke lost {required_smoke}"
+
+    full_job = full_workflow.split("  full_regression:", 1)[1].split(
+        "  studio_release_gate:", 1
+    )[0]
+    assert "Run complete pytest suite without provider credentials" in full_job
+    assert "python -m pytest" in full_job
+    assert "timeout --signal=TERM" in full_job
+    # Lifecycle, migration, document, render and QC regression belongs to
+    # the complete pytest job; the post-build job verifies the compiled bundle.
+    assert "tests/test_film_document_contract.py" not in post_build_smoke
+    assert "tests/test_film_full_pipeline_e2e.py" not in post_build_smoke
 
     live_job = full_workflow.split("  nvidia_live_stream:", 1)[1]
     assert "needs: [full_regression, studio_release_gate]" in live_job
