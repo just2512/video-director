@@ -149,27 +149,50 @@ def _read_inline_video(path: str, max_bytes: int) -> str:
     return base64.b64encode(p.read_bytes()).decode("ascii")
 
 
+def _validated_embedding(values: Any, *, source: str) -> List[float]:
+    """Validate a provider/cache vector before it can enter similarity math."""
+    if not isinstance(values, (list, tuple)) or not values:
+        raise VisualAnalysisError("EMBEDDING_INVALID", f"{source} embedding 长度为空或格式无效")
+    vector: List[float] = []
+    for index, value in enumerate(values):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise VisualAnalysisError(
+                "EMBEDDING_INVALID",
+                f"{source} embedding 第 {index} 维不是数值",
+            )
+        number = float(value)
+        if not math.isfinite(number):
+            raise VisualAnalysisError(
+                "EMBEDDING_INVALID",
+                f"{source} embedding 第 {index} 维不是有限数值",
+            )
+        vector.append(number)
+    return vector
+
+
 def _extract_embedding(data: dict) -> List[float]:
     rows = data.get("data")
-    if not isinstance(rows, list) or not rows:
-        raise VisualAnalysisError("PROVIDER_EMPTY", "Marengo 未返回 embedding")
-    emb = rows[0].get("embedding")
-    if not isinstance(emb, list) or not emb:
-        raise VisualAnalysisError("PROVIDER_EMPTY", "Marengo embedding 为空")
-    return [float(x) for x in emb]
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        raise VisualAnalysisError("PROVIDER_EMPTY", "Marengo 未返回有效 embedding")
+    return _validated_embedding(rows[0].get("embedding"), source="Marengo")
 
 
 def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
-    n = min(len(a), len(b))
-    if n <= 0:
-        raise VisualAnalysisError("EMBEDDING_INVALID", "embedding 长度为空")
-    aa = a[:n]
-    bb = b[:n]
-    na = math.sqrt(sum(x * x for x in aa))
-    nb = math.sqrt(sum(x * x for x in bb))
+    aa = _validated_embedding(a, source="文本")
+    bb = _validated_embedding(b, source="视频")
+    if len(aa) != len(bb):
+        raise VisualAnalysisError(
+            "EMBEDDING_DIMENSION_MISMATCH",
+            f"文本 embedding 维度 {len(aa)} 与视频 embedding 维度 {len(bb)} 不一致",
+        )
+    na = math.hypot(*aa)
+    nb = math.hypot(*bb)
     if na == 0 or nb == 0:
         raise VisualAnalysisError("EMBEDDING_INVALID", "embedding 范数为 0")
-    return sum(x * y for x, y in zip(aa, bb)) / (na * nb)
+    similarity = math.fsum(x * y for x, y in zip(aa, bb)) / (na * nb)
+    if not math.isfinite(similarity):
+        raise VisualAnalysisError("EMBEDDING_INVALID", "embedding 相似度不是有限数值")
+    return similarity
 
 
 def _cache_path() -> Path:
@@ -252,7 +275,7 @@ def marengo_embed_video(path: str, *, asset_cache_key: str = "") -> List[float]:
     cache_key = f"marengo3.5:video:{key}"
     cached = cache.get(cache_key)
     if isinstance(cached, list) and cached:
-        return [float(x) for x in cached]
+        return _validated_embedding(cached, source="Marengo 缓存")
 
     b64 = _read_inline_video(path, 32 * 1024 * 1024)
     result = _post_json(

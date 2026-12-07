@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from video_director import provider_matrix, visual_qa
 
 
@@ -174,3 +176,32 @@ def test_visual_qa_provider_failure_is_unknown(monkeypatch, tmp_path):
         assert exc.code == "PROVIDER_MISSING"
     else:
         raise AssertionError("无 provider 必须明确失败，不得伪造 UNKNOWN 成功")
+
+def test_cosine_rejects_embedding_dimension_mismatch():
+    with pytest.raises(visual_qa.VisualAnalysisError) as exc:
+        visual_qa._cosine([1.0, 0.0, 0.5], [1.0, 0.0])
+
+    assert exc.value.code == "EMBEDDING_DIMENSION_MISMATCH"
+
+
+@pytest.mark.parametrize("invalid_value", [True, float("nan"), float("inf"), "0.5"])
+def test_extract_embedding_rejects_boolean_non_finite_and_non_numeric_values(invalid_value):
+    with pytest.raises(visual_qa.VisualAnalysisError) as exc:
+        visual_qa._extract_embedding({"data": [{"embedding": [1.0, invalid_value]}]})
+
+    assert exc.value.code == "EMBEDDING_INVALID"
+
+
+def test_semantic_rerank_keeps_dimension_mismatch_unresolved(monkeypatch, tmp_path):
+    monkeypatch.setattr(visual_qa, "marengo_embed_text", lambda _text: [1.0, 0.0])
+    monkeypatch.setattr(
+        visual_qa, "marengo_embed_video", lambda *_args, **_kwargs: [1.0],
+    )
+    candidates = [{"asset_id": "short-vector", "file": str(tmp_path / "clip.mp4")}]
+
+    ranked, meta = visual_qa.semantic_rerank("团队开会", candidates, limit=1)
+
+    assert meta["status"] == visual_qa.RERANK_UNKNOWN
+    assert ranked[0]["asset_id"] == "short-vector"
+    assert ranked[0]["semantic_status"] == "UNKNOWN"
+    assert "EMBEDDING_DIMENSION_MISMATCH" in ranked[0]["semantic_reason"]
