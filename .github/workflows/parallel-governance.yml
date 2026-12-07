@@ -8,6 +8,7 @@ on:
 permissions:
   contents: read
   pull-requests: read
+  statuses: write
 
 jobs:
   governance:
@@ -19,6 +20,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
       - name: Validate task card, branch, and acceptance evidence
+        id: validate
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
@@ -158,4 +160,51 @@ jobs:
               print("Draft PR: implementation and acceptance evidence are still in progress.")
           else:
               print("Maintainer self-review is expected before merge; no external reviewer is required.")
+          PY
+
+      - name: Publish required branch-protection status
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VALIDATION_OUTCOME: ${{ steps.validate.outcome }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          repository = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["HEAD_SHA"]
+          outcome = os.environ.get("VALIDATION_OUTCOME", "")
+          state = "success" if outcome == "success" else "failure"
+          payload = {
+              "state": state,
+              "context": "Parallel governance",
+              "description": (
+                  "Task card and exact-head acceptance metadata validated"
+                  if state == "success"
+                  else "Task card or acceptance metadata validation failed"
+              ),
+              "target_url": (
+                  f"https://github.com/{repository}/actions/runs/"
+                  f"{os.environ['GITHUB_RUN_ID']}"
+              ),
+          }
+          request = urllib.request.Request(
+              f"https://api.github.com/repos/{repository}/statuses/{sha}",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(request, timeout=20) as response:
+              if response.status not in (200, 201):
+                  raise RuntimeError(
+                      f"GitHub rejected commit status publication: HTTP {response.status}"
+                  )
+          print(f"PARALLEL_GOVERNANCE_STATUS={state} SHA={sha}")
           PY
