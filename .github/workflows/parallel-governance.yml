@@ -1,9 +1,8 @@
 name: Parallel execution governance
 
 on:
-  pull_request:
-    branches: [main]
-    types: [opened, edited, synchronize, reopened, ready_for_review, review_requested]
+  # Use the trusted base workflow once; publishing the same required status
+  # from both pull_request and pull_request_target creates duplicate runs.
   pull_request_target:
     branches: [main]
     types: [opened, edited, synchronize, reopened, ready_for_review, review_requested]
