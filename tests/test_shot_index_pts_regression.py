@@ -13,13 +13,13 @@ def test_detect_cut_times_ignores_invalid_out_of_range_and_duplicate_pts(monkeyp
             returncode=0,
             stdout="",
             stderr=(
-                "pts_time:-1.000000\\n"
-                "pts_time:1.500000\\n"
-                "pts_time:1.500000\\n"
-                "pts_time:10.000000\\n"
-                "pts_time:nan\\n"
-                "pts_time:inf\\n"
-                "pts_time:2.500000\\n"
+                "pts_time:-1.000000\n"
+                "pts_time:1.500000\n"
+                "pts_time:1.500000\n"
+                "pts_time:10.000000\n"
+                "pts_time:nan\n"
+                "pts_time:inf\n"
+                "pts_time:2.500000\n"
             ),
         ),
     )
