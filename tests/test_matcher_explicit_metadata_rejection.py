@@ -63,3 +63,17 @@ def test_missing_must_show_metadata_is_not_treated_as_visual_rejection():
     )
     assert [item.asset_id for item in candidates] == ["candidate"]
     assert candidates[0].provenance["constraints"]["evaluation"] == "NOT_EVALUATED_BY_DETERMINISTIC_METADATA_RETRIEVER"
+
+
+def test_filename_negative_requires_exact_full_stem_not_chinese_bigram():
+    assets = {
+        "negated": _asset("negated", "无酒瓶场景.mp4", ["咖啡特写"]),
+        "explicit": _asset("explicit", "酒瓶.mp4", ["咖啡特写"]),
+    }
+    rejected = []
+    candidates = retrieve_candidates(
+        {"id": "S1", "text": "咖啡特写", "must_not_show": ["酒瓶"]},
+        assets, rejections_out=rejected,
+    )
+    assert [item.asset_id for item in candidates] == ["negated"]
+    assert [item["asset_id"] for item in rejected] == ["explicit"]
