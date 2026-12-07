@@ -509,12 +509,25 @@ def test_full_hosted_regression_gate_is_main_sha_pinned_and_uses_no_self_hosted_
     assert "timeline-junit.xml" in workflow
     assert "-p pytest_exit_diagnostics" in workflow
     assert "env -u VD_LLM_API_KEY" in workflow
-    assert "tests/test_film_studio_timeline_history_browser.py" in workflow
-    assert "tests/test_film_studio_ai_proposal_browser.py" in workflow
-    assert "tests/test_film_studio_project_switch_four_way_browser.py" in workflow
-    assert "tests/test_film_studio_generated_asset_adoption_browser.py" in workflow
-    assert "tests/test_film_full_pipeline_e2e.py" in workflow
-    assert "tests/test_film_render_scene_e2e.py" in workflow
+    post_build_smoke = (
+        workflow.split("Run post-build React timeline and UNMATCHED smoke", 1)[1]
+        .split("Check JavaScript syntax", 1)[0]
+    )
+    for test_file in (
+        "tests/test_film_studio_react_timeline_toolbar.py",
+        "tests/test_film_runtime_unmatched_preview.py",
+        "tests/test_film_unmatched_replacement_browser.py",
+        "tests/test_studio_build_contract.py",
+    ):
+        assert test_file in post_build_smoke
+    full_suite = (
+        workflow.split("Run complete pytest suite without provider credentials", 1)[1]
+        .split("Summarize full pytest JUnit results", 1)[0]
+    )
+    assert "python -m pytest" in full_suite
+    assert "tests/test_film_document_contract.py" not in post_build_smoke
+    assert "tests/test_film_studio_timeline_history_browser.py" not in post_build_smoke
+    assert "tests/test_film_full_pipeline_e2e.py" not in post_build_smoke
     assert "needs: [full_regression, studio_release_gate]" in workflow
     assert "secrets.NVIDIA_API_KEY" in workflow
     assert "https://integrate.api.nvidia.com/v1" in workflow
