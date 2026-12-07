@@ -25,7 +25,7 @@ CACHE_SCHEMA_VERSION = 2
 DEFAULT_SCENE_THRESHOLD = 0.35
 DEFAULT_MIN_SHOT_DURATION = 0.5
 DEFAULT_KEYFRAME_WIDTH = 640
-_SCENE_TIME_RE = re.compile(r"pts_time:\s*(-?\d+(?:\.\d+)?)")
+_SCENE_TIME_RE = re.compile(r"pts_time:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)")
 
 
 class ShotIndexError(RuntimeError):
