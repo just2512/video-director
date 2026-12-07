@@ -35,3 +35,18 @@ def test_reserved_preference_is_not_reintroduced_ahead_of_retrieved_alternative(
         reserved_asset_ids_by_scene={"S1": ["reserved"]},
     )
     assert result == {"S1": "eligible"}
+
+def test_retrieved_reserved_candidate_can_be_reused_only_after_unique_options_are_exhausted():
+    assets = {"coffee": _asset("coffee")}
+    result, decisions = enforce_assignments(
+        [{"id": "S1"}, {"id": "S2"}],
+        assets,
+        {"S1": "coffee"},
+        ["coffee"],
+        candidate_ids_by_scene={"S1": ["coffee"], "S2": ["coffee"]},
+        reserved_asset_ids_by_scene={"S2": ["coffee"]},
+    )
+
+    assert result == {"S1": "coffee", "S2": "coffee"}
+    assert decisions[1]["status"] == "ACCEPT"
+    assert "允许" in decisions[1]["reason"]
