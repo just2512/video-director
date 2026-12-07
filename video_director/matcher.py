@@ -212,11 +212,52 @@ def _constraint_values(value: Any) -> List[str]:
     return []
 
 
+def _metadata_constraint_conflicts(scene_requirement: str | dict, asset: AssetRef) -> List[dict]:
+    """Reject only explicit positive metadata contradicting a must-not-show rule.
+
+    This is deliberately conservative: descriptions and absent must-show evidence
+    are not treated as visual facts. Exact keyword/full-filename matches are
+    auditable metadata conflicts, not claims about unseen pixels.
+    """
+    if not isinstance(scene_requirement, dict):
+        return []
+    prohibited = _constraint_values(scene_requirement.get("must_not_show"))
+    if not prohibited:
+        return []
+
+    sources: Dict[str, set[str]] = {"asset_keywords": set(), "filename_stem": set()}
+    for value in (getattr(asset, "keywords", None) or []):
+        if isinstance(value, str) and value.strip():
+            sources["asset_keywords"].add(re.sub(r"\s+", "", value).casefold())
+    filename_stem = Path(asset.file).stem
+    if filename_stem.strip():
+        # Use the complete stem, not recall bigrams: "无酒瓶场景" must not be
+        # rejected merely because its Chinese bigrams contain "酒瓶".
+        sources["filename_stem"].add(re.sub(r"\s+", "", filename_stem).casefold())
+
+    conflicts = []
+    for constraint in prohibited:
+        normalized = re.sub(r"\s+", "", constraint).casefold()
+        if not normalized:
+            continue
+        for source, terms in sources.items():
+            if normalized in terms:
+                conflicts.append({
+                    "constraint": constraint,
+                    "source": source,
+                    "evidence": constraint,
+                    "reason": "EXACT_METADATA_MATCH_FOR_MUST_NOT_SHOW",
+                })
+                break
+    return conflicts
+
+
 def retrieve_candidates(
     scene_requirement: str | dict,
     assets: Dict[str, AssetRef],
     *,
     used_asset_ids: Sequence[str] = (),
+    rejections_out: Optional[List[dict]] = None,
 ) -> List[Candidate]:
     """Return every positive-evidence video candidate, ordered by deterministic score.
 
@@ -230,8 +271,20 @@ def retrieve_candidates(
     used = set(used_asset_ids)
     candidates: List[Candidate] = []
 
+    if rejections_out is not None:
+        rejections_out.clear()
     for aid, asset in assets.items():
         if asset.type != "video":
+            continue
+        conflicts = _metadata_constraint_conflicts(scene_requirement, asset)
+        if conflicts:
+            if rejections_out is not None:
+                rejections_out.append({
+                    "asset_id": aid,
+                    "status": "REJECTED",
+                    "reason": "MUST_NOT_SHOW_METADATA_CONFLICT",
+                    "evidence": conflicts,
+                })
             continue
         has_signal = bool(asset.keywords or asset.description or _filename_keywords(asset))
         if not has_signal:
@@ -288,9 +341,16 @@ class CandidateRetriever:
 
     def __init__(self, assets: Dict[str, AssetRef]):
         self._assets = assets
+        self.rejections_by_scene: Dict[str, List[dict]] = {}
 
     def retrieve(self, shot_requirement: str | dict) -> List[Candidate]:
-        return retrieve_candidates(shot_requirement, self._assets)
+        rejected: List[dict] = []
+        candidates = retrieve_candidates(
+            shot_requirement, self._assets, rejections_out=rejected,
+        )
+        scene_id = str(shot_requirement.get("id") or "") if isinstance(shot_requirement, dict) else ""
+        self.rejections_by_scene[scene_id] = rejected
+        return candidates
 
 
 def deterministic_match(
@@ -481,6 +541,7 @@ def match_assets(
     candidates_by_scene: Dict[str, List[Candidate]] = {
         sid: retriever.retrieve(scene) for sid, scene in zip(scene_ids, scenes)
     }
+    rejections_by_scene = dict(retriever.rejections_by_scene)
 
     # LLM selection is retained as an explicit candidate, not treated as a
     # complete assignment. Its preference is a rank boost, not a calibrated
@@ -490,6 +551,10 @@ def match_assets(
             llm_assignments = llm_match(scenes, assets, llm_call)
             for sid, aid in llm_assignments.items():
                 current = candidates_by_scene.get(sid, [])
+                # An LLM rank preference cannot override an explicit metadata
+                # contradiction already rejected by the deterministic gate.
+                if any(item.get("asset_id") == aid for item in rejections_by_scene.get(sid, [])):
+                    continue
                 existing = next((item for item in current if item.asset_id == aid), None)
                 highest = max((item.score for item in current), default=0.0)
                 components = dict(existing.score_components) if existing else {}
@@ -587,10 +652,13 @@ def match_assets(
         candidate_results_out.clear()
         for scene in scenes:
             sid = str(scene["id"])
-            candidate_results_out.append({
+            row = {
                 "scene_id": sid,
                 "candidates": [item.to_dict() for item in candidates_by_scene.get(sid, [])],
-            })
+            }
+            if rejections_by_scene.get(sid):
+                row["rejected_candidates"] = list(rejections_by_scene[sid])
+            candidate_results_out.append(row)
 
     if match_results_out is not None:
         match_results_out.clear()
@@ -604,7 +672,11 @@ def match_assets(
                 "reason": (
                     "EVIDENCE_BACKED_CANDIDATE_ASSIGNED"
                     if aid else (
-                        "NO_POSITIVE_RETRIEVAL_CANDIDATE"
+                        (
+                            "NO_CANDIDATE_SURVIVED_EXPLICIT_METADATA_CONSTRAINT"
+                            if rejections_by_scene.get(sid)
+                            else "NO_POSITIVE_RETRIEVAL_CANDIDATE"
+                        )
                         if not candidates_by_scene.get(sid)
                         else "REUSE_POLICY_NEVER_REUSE_OR_ALLOCATION_REJECTED"
                     )
