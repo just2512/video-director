@@ -432,3 +432,47 @@ def test_non_integer_or_too_small_keyframe_width_is_rejected_before_subprocess(
         )
 
     assert exc.value.code == "INVALID_KEYFRAME_WIDTH"
+
+
+def test_load_shot_index_reads_cache_without_source_file(tmp_path, fake_ffmpeg):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    built = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    # The source is gone after import; the compact identity persisted beside the
+    # asset must still recover the shot boundaries without touching ffmpeg.
+    video.unlink()
+    loaded = shot_index.load_shot_index(
+        tmp_path / "cache",
+        asset_sha256=built.asset_sha256,
+        cache_key=built.cache_key,
+    )
+
+    assert loaded is not None
+    assert loaded.cache_hit is True
+    assert loaded.asset_sha256 == built.asset_sha256
+    assert loaded.cache_key == built.cache_key
+    assert [(s.start, s.end) for s in loaded.shots] == [
+        (0.0, 2.0), (2.0, 6.0), (6.0, 10.0),
+    ]
+    assert all(Path(s.keyframe_path).is_file() for s in loaded.shots)
+    assert fake_ffmpeg["detect"] == 1
+    assert fake_ffmpeg["extract"] == 3
+
+
+def test_load_shot_index_returns_none_when_cache_absent(tmp_path):
+    assert shot_index.load_shot_index(
+        tmp_path / "cache",
+        asset_sha256="a" * 64,
+        cache_key="b" * 64,
+    ) is None
+
+
+def test_load_shot_index_rejects_malformed_cache_key(tmp_path):
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index.load_shot_index(
+            tmp_path / "cache",
+            asset_sha256="a" * 64,
+            cache_key="../../outside",
+        )
+    assert exc.value.code == "INVALID_CACHE_KEY"
