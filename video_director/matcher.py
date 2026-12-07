@@ -228,14 +228,14 @@ def _metadata_constraint_conflicts(scene_requirement: str | dict, asset: AssetRe
     sources: Dict[str, set[str]] = {"asset_keywords": set(), "filename_stem": set()}
     for value in (getattr(asset, "keywords", None) or []):
         if isinstance(value, str) and value.strip():
-            sources["asset_keywords"].add(re.sub(r"\\s+", "", value).casefold())
+            sources["asset_keywords"].add(re.sub(r"\s+", "", value).casefold())
     for value in _filename_keywords(asset):
         if isinstance(value, str) and value.strip():
-            sources["filename_stem"].add(re.sub(r"\\s+", "", value).casefold())
+            sources["filename_stem"].add(re.sub(r"\s+", "", value).casefold())
 
     conflicts = []
     for constraint in prohibited:
-        normalized = re.sub(r"\\s+", "", constraint).casefold()
+        normalized = re.sub(r"\s+", "", constraint).casefold()
         if not normalized:
             continue
         for source, terms in sources.items():
