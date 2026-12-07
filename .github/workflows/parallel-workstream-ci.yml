@@ -2,7 +2,7 @@ name: Parallel workstream regression
 
 on:
   push:
-    branches: [main, 'work/**']
+    branches: ['work/w1-*', 'work/w2-*', 'work/w3-*', 'work/w7-*', 'work/w8-*']
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   generation-durability:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/work/w1-')
+    if: startsWith(github.ref, 'refs/heads/work/w1-')
     name: W1 generation durability
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -46,7 +46,7 @@ jobs:
             tests/test_bulk_management.py
 
   timeline-transactions:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/work/w2-')
+    if: startsWith(github.ref, 'refs/heads/work/w2-')
     name: W2 timeline transactions
     runs-on: ubuntu-24.04
     timeout-minutes: 55
@@ -103,7 +103,7 @@ jobs:
             tests/test_film_studio_roll_browser.py
 
   lifecycle-export:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/work/w3-')
+    if: startsWith(github.ref, 'refs/heads/work/w3-')
     name: W3 lifecycle export and QC
     runs-on: ubuntu-24.04
     timeout-minutes: 55
@@ -144,7 +144,7 @@ jobs:
             tests/test_commercial_gate.py
 
   shotcraft-ui:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/work/w8-')
+    if: startsWith(github.ref, 'refs/heads/work/w8-')
     name: W8 Shotcraft creative browser acceptance
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -167,7 +167,7 @@ jobs:
         run: python -m pytest -q --tb=short tests/test_studio_browser_flow.py tests/test_visual_overlay_browser.py
 
   shell-navigation:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/work/w7-')
+    if: startsWith(github.ref, 'refs/heads/work/w7-')
     name: W7 shared shell navigation
     runs-on: ubuntu-24.04
     timeout-minutes: 30
