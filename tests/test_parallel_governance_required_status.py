@@ -11,8 +11,8 @@ def test_parallel_governance_publishes_status_for_the_exact_pull_request_head():
     ).read_text(encoding="utf-8")
 
     assert "statuses: write" in workflow
-    assert "pull_request:" in workflow
     assert "pull_request_target:" in workflow
+    assert "pull_request:" not in workflow
     assert "persist-credentials: false" in workflow
     assert "id: validate" in workflow
     assert "if: always()" in workflow
