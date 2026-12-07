@@ -15,6 +15,10 @@ permissions:
 
 jobs:
   governance:
+    # A closed PR can still emit an edited event when its body is changed.
+    # Do not publish a failure status to a SHA that may be shared by its
+    # active replacement PR.
+    if: github.event.pull_request.state != 'closed'
     name: Parallel governance
     runs-on: ubuntu-24.04
     steps:
