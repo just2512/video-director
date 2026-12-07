@@ -13,14 +13,14 @@ def test_detect_cut_times_accepts_integer_decimal_and_exponent_timestamps(monkey
             returncode=0,
             stdout="",
             stderr=(
-                "pts_time:1\\n"
-                "pts_time:.5\\n"
-                "pts_time:2.\\n"
-                "pts_time:3e0\\n"
-                "pts_time:+4.25E-1\\n"
-                "pts_time:-1e0\\n"
-                "pts_time:nan\\n"
-                "pts_time:inf\\n"
+                "pts_time:1\n"
+                "pts_time:.5\n"
+                "pts_time:2.\n"
+                "pts_time:3e0\n"
+                "pts_time:+4.25E-1\n"
+                "pts_time:-1e0\n"
+                "pts_time:nan\n"
+                "pts_time:inf\n"
             ),
         ),
     )
