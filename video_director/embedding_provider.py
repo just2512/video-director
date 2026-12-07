@@ -82,6 +82,13 @@ def encode_frame_aggregate(
             "encode_frames must return kind='frame_aggregate'; native_video "
             "requires a direct encode_video capability"
         )
+    _validate_provider_result(
+        provider,
+        segment,
+        asset_id=asset_id,
+        segment_start_ms=segment_start_ms,
+        segment_end_ms=segment_end_ms,
+    )
     return segment
 
 
@@ -107,7 +114,34 @@ def encode_native_video(
         raise ValueError(
             "encode_video must return kind='native_video' from direct video input"
         )
+    _validate_provider_result(
+        provider,
+        segment,
+        asset_id=asset_id,
+        segment_start_ms=segment_start_ms,
+        segment_end_ms=segment_end_ms,
+    )
     return segment
+
+
+def _validate_provider_result(
+    provider: EmbeddingProvider,
+    segment: SegmentEmbedding,
+    *,
+    asset_id: str,
+    segment_start_ms: int,
+    segment_end_ms: int,
+) -> None:
+    """Reject stale or misrouted provider output before it enters the cache."""
+    expected_meta = provider.fingerprint()
+    if not isinstance(expected_meta, EmbeddingMeta) or segment.meta != expected_meta:
+        raise ValueError("embedding result fingerprint does not match the active provider")
+    if (
+        segment.asset_id != asset_id
+        or segment.segment_start_ms != segment_start_ms
+        or segment.segment_end_ms != segment_end_ms
+    ):
+        raise ValueError("embedding result asset or segment bounds do not match the request")
 
 
 _REGISTRY: dict[str, EmbeddingProvider] = {}

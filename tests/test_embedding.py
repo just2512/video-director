@@ -437,3 +437,49 @@ def test_local_embedder_state():
     assert local_embedder_state("fake-model") == LOCAL_EMBEDDER_READY
     assert get_provider("fake-model") is not None
     assert get_provider("missing") is None
+
+def test_frame_encoder_result_must_match_active_provider_fingerprint(tmp_path):
+    class StaleFingerprintEmbedder(FakeEmbedder):
+        def encode_frames(self, image_paths, timestamps_ms, **kwargs):
+            result = super().encode_frames(image_paths, timestamps_ms, **kwargs)
+            stale_meta = _meta(model_id="different/model")
+            return SegmentEmbedding(
+                asset_id=result.asset_id,
+                segment_start_ms=result.segment_start_ms,
+                segment_end_ms=result.segment_end_ms,
+                kind=result.kind,
+                frames=result.frames,
+                meta=stale_meta,
+            )
+
+    with pytest.raises(ValueError, match="fingerprint"):
+        encode_frame_aggregate(
+            StaleFingerprintEmbedder(_meta()),
+            [tmp_path / "frame.jpg"],
+            [1500],
+            asset_id="asset_1",
+            segment_start_ms=1000,
+            segment_end_ms=3000,
+        )
+
+
+def test_native_video_result_must_match_requested_asset_and_bounds(tmp_path):
+    class MisroutedNativeVideoEmbedder(FakeEmbedder):
+        def encode_video(self, video_path, **kwargs):
+            return SegmentEmbedding(
+                asset_id="wrong-asset",
+                segment_start_ms=kwargs["segment_start_ms"],
+                segment_end_ms=kwargs["segment_end_ms"],
+                kind="native_video",
+                frames=(FrameEmbedding(2000, (1.0, 0.0)),),
+                meta=self._meta,
+            )
+
+    with pytest.raises(ValueError, match="asset or segment bounds"):
+        encode_native_video(
+            MisroutedNativeVideoEmbedder(_meta()),
+            tmp_path / "source.mp4",
+            asset_id="asset_1",
+            segment_start_ms=1000,
+            segment_end_ms=3000,
+        )
