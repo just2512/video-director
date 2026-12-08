@@ -289,6 +289,8 @@ class Layer(BaseModel):
     motion: Optional[str] = None  # slow_zoom_in / slow_zoom_out / pan_left / pan_right
     # text 层预留字段（第一阶段不渲染）
     text: Optional[str] = None
+    # Structured reason carried by an unresolved shot through CompositionIR migration.
+    unmatched_reason: Optional[str] = None
     animation: Optional[str] = None
     # ---- Shotcraft Motion lineage（CMP-002，Optional 向后兼容）----
     # motion_recipe_id：Motion Gallery 应用动效后写入（如 motion.scale-punch）

@@ -51,9 +51,14 @@ class ContentMatchPlanner:
     变速/补时/MISSING 逻辑复用 RulePlanner（同一套确定性算法）。
     """
 
-    def __init__(self, assignments: Dict[str, str]):
-        """assignments: {scene_id: asset_id}，来自 matcher.match_assets。"""
+    def __init__(
+        self,
+        assignments: Dict[str, str],
+        unmatched_reason_by_scene: Optional[Dict[str, str]] = None,
+    ):
+        """assignments are evidence-backed scene→asset choices from matcher.match_assets."""
         self._assignments = assignments
+        self._unmatched_reason_by_scene = dict(unmatched_reason_by_scene or {})
 
     def plan(
         self,
@@ -70,31 +75,35 @@ class ContentMatchPlanner:
         concat_mode: str = "sequential",
     ) -> CompositionIR:
         rule = RulePlanner()
-        # 按匹配结果重排 asset_order：每个场景的主素材 = 匹配的素材。
-        # 防御：assignment 值必须真实存在于 assets（None/幽灵 id 一律回退
-        # 原 asset_order 顺序，不进 matched_order，否则 RulePlanner KeyError）。
+        # 只使用 Matcher 已分配的素材。缺失/幽灵 assignment 不能用素材顺序补位；
+        # 它们进入独立 UNMATCHED Layer，后续由 FilmDocument migration 创建占位槽。
         matched_order: List[str] = []
-        used = set()
-        fallback_pool = list(asset_order)
-        for s in scenes:
-            aid = self._assignments.get(s["id"])
+        unmatched_scene_ids: List[str] = []
+        for scene in scenes:
+            sid = str(scene["id"])
+            aid = self._assignments.get(sid)
             if aid and aid in assets:
                 matched_order.append(aid)
-                used.add(aid)
-            elif fallback_pool:
-                matched_order.append(fallback_pool.pop(0))
-            # else: 无素材可分（极端情况），交给后续 rest 补位
-        # 未被任何场景匹配的素材排在末尾（补时候选池）
-        rest = [aid for aid in asset_order if aid not in set(matched_order)]
+            else:
+                unmatched_scene_ids.append(sid)
+        # 全部场景已匹配时保留既有“素材全利用”行为；有任何未匹配场景时，
+        # 不把未分配素材塞进这些场景，避免顺序素材冒充语义候选。
+        planning_order = (
+            matched_order
+            if unmatched_scene_ids
+            else matched_order + [aid for aid in asset_order if aid not in set(matched_order)]
+        )
         return rule.plan(
             scenes=scenes,
             assets=assets,
-            asset_order=matched_order + rest,
+            asset_order=planning_order,
             width=width, height=height, fps=fps,
             image_motion=image_motion, fit_mode=fit_mode,
             clip_duration=clip_duration, clip_speed=clip_speed,
             concat_mode=concat_mode,
             preferred_asset_ids=self._assignments,
+            unmatched_scene_ids=unmatched_scene_ids,
+            unmatched_reason_by_scene=self._unmatched_reason_by_scene,
         )
 
 
@@ -115,8 +124,12 @@ class RulePlanner:
         clip_speed: Optional[float] = None,
         concat_mode: str = "sequential",
         preferred_asset_ids: Optional[Dict[str, str]] = None,
+        unmatched_scene_ids: Optional[List[str]] = None,
+        unmatched_reason_by_scene: Optional[Dict[str, str]] = None,
     ) -> CompositionIR:
         preferred_asset_ids = preferred_asset_ids or {}
+        unmatched_scene_ids = set(unmatched_scene_ids or [])
+        unmatched_reason_by_scene = unmatched_reason_by_scene or {}
         pool = {aid: 0.0 for aid in asset_order}  # 视频已消费源时长
         if fit_mode not in ("cover", "contain"):
             fit_mode = "cover"
@@ -149,6 +162,33 @@ class RulePlanner:
 
         for si, scene in enumerate(scenes):
             target = round(float(scene["duration"]), 3)
+            scene_id = str(scene["id"])
+            if scene_id in unmatched_scene_ids:
+                requirement = str(scene.get("text") or "").strip()
+                if not requirement:
+                    raise ValueError(f"unmatched scene {scene_id} 缺少镜头需求文本")
+                unmatched_id = f"unmatched-{scene_id}"
+                layers = [Layer(
+                    type=LayerType.unmatched,
+                    id=unmatched_id,
+                    clip_id=unmatched_id,
+                    track_id="main-track",
+                    start=0.0,
+                    duration=target,
+                    text=requirement,
+                    unmatched_reason=str(
+                        unmatched_reason_by_scene.get(scene_id)
+                        or "NO_USABLE_SOURCE_AFTER_FALLBACK"
+                    ),
+                )]
+                scene_irs.append(SceneIR(
+                    id=scene["id"],
+                    start=float(scene["start"]),
+                    duration=target,
+                    text=scene["text"],
+                    layers=layers,
+                ))
+                continue
             if _use_cover_all:
                 # 每场景镜头数：均匀分配多出的素材（前几个场景各多 1 个）
                 per = len(video_ids) // len(scenes)

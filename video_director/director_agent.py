@@ -507,7 +507,9 @@ def _tool_material(spec: dict, state: dict) -> dict:
     # 逐场景记录分配实际由哪种机制产生（llm/deterministic/sequential/policy）。
     # 必须如实报给用户：顺序兜底是「按素材顺序硬排」，不能写成「语义匹配」。
     match_provenance: Dict[str, str] = {}
+    match_results: List[dict] = []
     match_enabled = bool(spec.get("match_materials_to_script", True))
+    material_match_enabled = bool(match_enabled and visual_source != "online")
 
     # 镜头锁定（Scene.human_locked）：锁定场景沿用 IR 中已确认的素材绑定，
     # 本轮自动重算（LLM/确定性/顺序匹配 + stock 补足 + 生成补位）不再触碰。
@@ -629,6 +631,7 @@ def _tool_material(spec: dict, state: dict) -> dict:
                 policy_decisions_out=policy_decisions,
                 provenance_out=match_provenance,
                 semantic_verdicts_out=semantic_verdicts,
+                match_results_out=match_results,
             ) or {}
             state["semantic_verdicts"] = semantic_verdicts
         except Exception as exc:
@@ -689,6 +692,7 @@ def _tool_material(spec: dict, state: dict) -> dict:
                     policy_by_scene=source_policy_by_scene,
                     policy_decisions_out=policy_decisions,
                     provenance_out=match_provenance,
+                    match_results_out=match_results,
                 )
                 if match_enabled and visual_source != "online" else {}
             )
@@ -926,15 +930,10 @@ def _tool_material(spec: dict, state: dict) -> dict:
             "verify": {"ok": False, "checks": [{"id": "asset_pool", "ok": False}]},
         }
 
-    if match_enabled and local_only and any(
+    if material_match_enabled and local_only and any(
         s["id"] not in assignments for s in state["narration_scenes"]
     ):
-        return {
-            "ok": False, "tool": "material.match", "status": "MISSING_REQUIREMENT",
-            "error": "仅本地素材模式下存在未匹配场景",
-            "result": {"assignments": assignments, "warnings": warnings},
-            "verify": {"ok": False},
-        }
+        warnings.append("本地素材/生成补位结束后仍有未匹配镜头；保留为 UNMATCHED，不按素材顺序补位")
 
     # 当前自动匹配结果只绑定到直叙候选，其余候选保持 INTENT_ONLY，避免把“有方案”误报成“已生成素材”。
     for row in scene_plan_items:
@@ -982,6 +981,37 @@ def _tool_material(spec: dict, state: dict) -> dict:
         if aid in all_assets:
             assignments[sid] = aid
             match_provenance[sid] = "locked"
+
+    # 保留 Matcher 的结构化拒绝原因；素材搜补/生成结束后，仍无 assignment 的
+    # 场景才生成 UNMATCHED。明确关闭语义匹配或 online 顺序模式不进入此路径。
+    match_row_by_scene = {
+        str(row.get("scene_id") or ""): row
+        for row in match_results if isinstance(row, dict)
+    }
+    plan_row_by_scene = {
+        str(row.get("id") or ""): row
+        for row in scene_plan_items if isinstance(row, dict)
+    }
+    unmatched_reason_by_scene: Dict[str, str] = {}
+    if material_match_enabled:
+        for scene in state.get("narration_scenes") or []:
+            sid = str(scene.get("id") or "")
+            if not sid or sid in assignments or sid in locked_scenes:
+                continue
+            match_row = match_row_by_scene.get(sid) or {}
+            reason = str(match_row.get("reason") or "")
+            selected_id = selected_candidate_by_scene.get(sid, "")
+            selected_candidate = next(
+                (row for row in (plan_row_by_scene.get(sid) or {}).get("candidates", [])
+                 if isinstance(row, dict) and str(row.get("id") or "") == selected_id),
+                None,
+            )
+            if selected_candidate and selected_candidate.get("status") == "NEEDS_HUMAN":
+                reason = "GENERATION_FALLBACK_EXHAUSTED"
+            elif match_row.get("status") != "UNMATCHED" or not reason:
+                reason = "NO_USABLE_SOURCE_AFTER_FALLBACK"
+            unmatched_reason_by_scene[sid] = reason
+
     # 匹配来源必须诚实：顺序兜底不是语义匹配。把 match_assets 逐场景记录的
     # 实际机制翻译成用户可读、且不会误导的说明；再叠加政策调整的说明。
     _REASON_BY_SOURCE = {
@@ -1035,6 +1065,8 @@ def _tool_material(spec: dict, state: dict) -> dict:
         "asset_order": order,
         "assignments": assignments,
         "material_intents": intent_data,
+        "material_match_enabled": material_match_enabled,
+        "unmatched_reason_by_scene": unmatched_reason_by_scene,
     })
     # Step ⑤ 台账：来源策略与本轮实际匹配结果分开记录，后续 compose 可继续派生实际使用情况。
     policy_path = _json_file(base / "plans" / "source_usage_policy.json", {
@@ -1050,10 +1082,11 @@ def _tool_material(spec: dict, state: dict) -> dict:
         "source_usage_policy": str(policy_path),
     })
     coverage_ok = (
-        all(s["id"] in assignments for s in state["narration_scenes"])
-        if match_enabled and visual_source != "online"
-        and any(a.type == "video" for a in all_assets.values())
-        else True
+        all(
+            str(s["id"]) in assignments or str(s["id"]) in unmatched_reason_by_scene
+            for s in state["narration_scenes"]
+        )
+        if material_match_enabled else True
     )
     checks = [
         {"id": "asset_pool", "ok": bool(all_assets)},
@@ -1064,7 +1097,15 @@ def _tool_material(spec: dict, state: dict) -> dict:
         "ok": all(x["ok"] for x in checks),
         "tool": "material.match",
         "status": "APPLIED",
-        "result": {"asset_count": len(all_assets), "assignments": assignments, "warnings": warnings},
+        "result": {
+            "asset_count": len(all_assets),
+            "assignments": assignments,
+            "unmatched_scenes": [
+                {"scene_id": sid, "reason": reason}
+                for sid, reason in unmatched_reason_by_scene.items()
+            ],
+            "warnings": warnings,
+        },
         "verify": {"ok": all(x["ok"] for x in checks), "checks": checks},
     }
 
@@ -1340,12 +1381,20 @@ def _tool_composition(spec: dict, state: dict) -> dict:
     order = state["asset_order"]
     if not scenes:
         raise RuntimeError("composition 节点没有 narration_scenes")
-    if not all_assets:
-        raise RuntimeError("composition 节点没有素材池")
+    if not all_assets and not (
+        state.get("material_match_enabled") and state.get("unmatched_reason_by_scene")
+    ):
+        raise RuntimeError("composition 节点没有素材池或显式 UNMATCHED 场景")
 
     active = (
-        planner_mod.ContentMatchPlanner(state["assignments"])
-        if state.get("assignments") else planner_mod.RulePlanner()
+        planner_mod.ContentMatchPlanner(
+            state.get("assignments") or {},
+            state.get("unmatched_reason_by_scene") or {},
+        )
+        if state.get("material_match_enabled") else (
+            planner_mod.ContentMatchPlanner(state["assignments"])
+            if state.get("assignments") else planner_mod.RulePlanner()
+        )
     )
     ir = active.plan(
         scenes=scenes, assets=all_assets, asset_order=order,

@@ -1,6 +1,6 @@
 """Regression tests for semantic material matching + all-uploaded-video utilization."""
 
-from video_director.models import AssetRef
+from video_director.models import AssetRef, LayerType
 from video_director.planner import ContentMatchPlanner
 
 
@@ -46,13 +46,8 @@ def test_content_match_preferred_asset_stays_first_when_all_videos_are_used():
     assert used == set(assets)
 
 
-def test_ghost_assignment_falls_back_without_duplicate_layers():
-    """preferred 引用不存在的素材（幽灵 id）时：防御回退不得造成同场景画面重复。
-
-    上游 ContentMatchPlanner 对幽灵 assignment 的处理是 fallback 按序补位，但
-    若同一素材被 matched_order + fallback 池重复计入 video_ids，_use_cover_all
-    的镜头数被抬高，兜底会把同一素材铺进同场景两次（2026-10-09 探针实录）。
-    """
+def test_ghost_assignment_becomes_unmatched_instead_of_order_fallback():
+    """无效 assignment 不得用下一个 asset_order 素材伪装成语义匹配。"""
     assets = _assets()
     scenes = _scenes()
     # S00 引用幽灵 v99；其余场景正确匹配
@@ -69,15 +64,14 @@ def test_ghost_assignment_falls_back_without_duplicate_layers():
     )
 
     assert len(ir.scenes) == 5
-    for sc in ir.scenes:
-        # 每个场景内部不得出现重复素材（画面重复=ContentMatchPlanner 立牌要消灭的）
-        ids = [l.asset_id for l in sc.layers]
-        assert len(ids) == len(set(ids)), f"{sc.id} 重复素材: {ids}"
-        assert all(a in assets for a in ids), f"{sc.id} 出现幽灵素材: {ids}"
-    # 其余 4 个场景的语义主素材仍须在首位
-    for sc in ir.scenes:
-        if sc.id != "S00":
-            assert sc.layers[0].asset_id == preferred[sc.id]
-    # 全部真实素材最终都进时间线
-    used = {layer.asset_id for sc in ir.scenes for layer in sc.layers}
-    assert used == set(assets)
+    missing = ir.scenes[0].layers[0]
+    assert missing.type == LayerType.unmatched
+    assert missing.asset_id is None
+    assert missing.text == "场景0"
+    assert missing.unmatched_reason == "NO_USABLE_SOURCE_AFTER_FALLBACK"
+
+    # 剩余场景继续使用各自明确分配的素材；未分配素材不被顺序塞入缺失场景。
+    for sc in ir.scenes[1:]:
+        assert sc.layers[0].asset_id == preferred[sc.id]
+    used = {layer.asset_id for sc in ir.scenes for layer in sc.layers if layer.asset_id}
+    assert used == {preferred[f"S{i:02d}"] for i in range(1, 5)}

@@ -22,6 +22,8 @@ def test_unmatched_layer_migrates_to_blocking_unmatched_slot():
                         track_id="main-track",
                         start=0.0,
                         duration=5.0,
+                        text="一座空荡的古墓内部",
+                        unmatched_reason="NO_POSITIVE_RETRIEVAL_CANDIDATE",
                     ),
                 ],
             )
@@ -38,7 +40,7 @@ def test_unmatched_layer_migrates_to_blocking_unmatched_slot():
     attrs = slot["attrs"]
     assert attrs["data-unmatched-duration"] == "5"
     assert attrs["data-unmatched-requirement"] == "一座空荡的古墓内部"
-    assert attrs["data-unmatched-reason"] == "UNMATCHED_IN_SOURCE_COMPOSITION"
+    assert attrs["data-unmatched-reason"] == "NO_POSITIVE_RETRIEVAL_CANDIDATE"
     assert attrs["data-source-scene-id"] == "scene-unmatched"
     assert attrs["data-source-track-id"] == "main-track"
     assert "src" not in attrs
@@ -51,4 +53,4 @@ def test_unmatched_layer_migrates_to_blocking_unmatched_slot():
     reopened_slots = fd.unmatched_slots(reopened)
     assert len(reopened_slots) == 1
     assert reopened_slots[0]["attrs"]["data-unmatched-requirement"] == "一座空荡的古墓内部"
-    assert reopened_slots[0]["attrs"]["data-unmatched-reason"] == "UNMATCHED_IN_SOURCE_COMPOSITION"
+    assert reopened_slots[0]["attrs"]["data-unmatched-reason"] == "NO_POSITIVE_RETRIEVAL_CANDIDATE"
