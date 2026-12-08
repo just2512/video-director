@@ -4,11 +4,11 @@
 >
 > T2 模型无关基础设施已获维护者明确授权并合入 main；这不等同于 T1 整体通过，也不代表真实模型适配器、权重或生产推理能力已通过准入。
 >
-> **最新实施状态（2026-12-08；主线最新合并基线 `858160e626394d8c8d5640524a1a83d81ec3cba3`）：**
+> **最新实施状态（2026-12-08；主线最新合并基线 `3dbb2acd8d13770f9ff2ca411cc30f9f9c5ffaa4`）：**
 > - **P0**：镜头切分、逐段关键帧与持久化缓存已有实现；PR #285/#289 已补齐 Asset Catalog 按已保存资产身份读取 READY 镜头索引。此能力仍是镜头索引，不是语义向量检索。
 > - **P0' / UNMATCHED**：PR #289 将 Director 无有效分配结果传到 CompositionIR `LayerType.unmatched`，保留需求、时长与原因，不再按素材顺序兜底；PR #284/#289 将该状态接入 FilmDocument。Timeline / Inspector / Preview（#226）、生产 QC（#234/#237）、默认正式导出阻断（#228）和显式 NON_FINAL 占位导出（#238）均已合并。
 > - **T2**：PR #289 增加内容寻址缓存读取的 `expected_asset_id` 保护；该保护不等于真实模型 Provider 或生产调用链已接入。
-> - **T1**：长旁白事实保真与 token 上限门禁已由贝加尔湖 5 集真实旁白、73 个 retrieval unit、42/42 required facts 人工复核及现有 evaluator 实跑取得 **PASS（仅限该评估范围）**，证据 PR #297 已合入。RN50 生产 Provider 仍 **BLOCKED**；拒绝阈值校准与四类 query 覆盖仍 **MISSING**；跨项目泛化及完整历史迁移审计仍 **UNKNOWN**。不得将长旁白 PASS 外推为检索、拒绝、泛化或 Provider 准入。
+> - **T1**：长旁白事实保真与 token 上限门禁已由贝加尔湖 5 集真实旁白、73 个 retrieval unit、42/42 required facts 人工复核及现有 evaluator 实跑取得 **PASS（仅限该评估范围）**，证据 PR #297 已合入。贝加尔湖源映射与人工剪辑核对 PR #299 已合入（`3dbb2acd`）：73 个单元中 72 个确认单一源 clip，E4-u05 为 src3→src4 转场；该证据只建立源身份/剪辑选用关系，不自动产生 relevance grade 或 hard-negative。RN50 生产 Provider 仍 **BLOCKED**；拒绝阈值校准与四类 query 覆盖仍 **MISSING**；跨项目泛化及完整历史迁移审计仍 **UNKNOWN**。不得将长旁白 PASS 或源映射核对外推为检索、拒绝、泛化或 Provider 准入。
 > - PR #289 候选 SHA `e6ac2e98e124191440931775a14cfb9074e02a9f` 的 Full hosted regression、Studio gate、Parallel governance 均通过；候选之后的主线 Push Full 回归以对应 main SHA 的最新 Actions 结果为准。
 
 ## 1. 产品硬约束
@@ -323,6 +323,17 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 - manifest SHA-256：`d59b6de3e44f9ec393e8f21d98532176014a2d9afda4927a7d468122427565fe`。
 - 脱敏报告：`docs/t1-long-narration-eval-20261208.md` 与 `docs/t1-long-narration-eval-20261208.sanitized.json`；原始旁白、媒体路径、人工标注文本及本地 manifest 不进入 Git。
 - 证据范围仅为长旁白事实保真与 token 上限，不证明 embedding 检索质量、hard-negative 拒绝可靠性、跨项目泛化或 RN50 Provider 准入。#231 已按六项验收关闭；#232 保持独立开放。
+
+**贝加尔湖人工剪辑源映射核对（PR #299 已合入，2026-12-08）：**
+
+- 脱敏证据：`docs/t1-baikal-source-verification-20261208.md`；合并提交 `3dbb2acd8d13770f9ff2ca411cc30f9f9c5ffaa4`。
+- 对照人工剪辑金标准，73 个 retrieval unit 的源 clip 身份有 72/73 得到单一源确认；E4-u05 是 src3→src4 的暗场转场，不作为素材缺失。
+- 每集实际采用源 clip：ep1、ep2、ep4 均采用 1–8；ep3 未采用 5；ep5 未采用 1。
+- 可从既有人工剪辑版与本地映射恢复的“单元—旁白意图—实际采用源 clip”关系，作为候选正例证据；同一 source group 内未采用的 clip 仅作为候选负例池。
+- **不得自动把候选负例池升级为 hard negatives；不得把 pHash/源身份确认或剪辑采用关系直接等同于 0–3 relevance grade、模型检索命中或拒绝质量。** 原有 42/30/1 语义关系仍独立保留，不得转换为 grade。
+- 这使贝加尔湖成为可继续核验的第三项目候选，但项目独立性及按 source-video 分组的 calibration/held-out 划分仍须由本地素材身份清单证明；不能仅凭“五集”计为独立跨项目泛化。
+- 本地后续批次直接复用上述已完成的源身份核对，不再重复核对已确认的 clip 身份；只处理 unit 级 query 映射、转场边界和现有材料无法证明的例外。
+- 原始媒体、旁白、绝对路径及逐单元私有标注仍只保留本地；Git 中只保存脱敏摘要及文件 SHA。
 
 **T1 本地证据收敛（2026-12-08）：**
 
