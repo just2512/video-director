@@ -450,3 +450,26 @@ P0' 先使用素材级 Retriever；后续 P0 只替换 Retriever 实现，不重
 ### FilmDocument UNMATCHED downstream implementation contract
 
 ???????? [`film-document-unmatched-product-contract.md`](film-document-unmatched-product-contract.md)????? canonical `tag="unmatched"` ?????? intentional gap ??????????????????????????????????????? NON_FINAL ?????????????????????????????????
+
+
+### T1 执行方向修订：复用既有人工剪辑金标准，不重复标注（2026-12-08）
+
+本节优先级高于本文件此前快照中关于“先补齐四类 query_type / 全量人工分级后才可运行任何评估”的执行描述。旧快照保留为历史证据，不再作为重复人工工作的指令。
+
+**空间关系类别：当前三项目数据无样本，不作为现有语料评估的阻断门槛。** PR #311 的跨项目核验确认 action=14 / other=52 / surface_texture=1 / object_state=18 / spatial_relation=0；Baikal 31 条原空类型单元均为叙事连接句、观点或设问，建议归入 other。不得为满足类别覆盖而创造查询或伪造标签。该结论只描述当前语料，不宣称模型已具备空间关系能力。
+
+**已有金标准必须直接用于检索评估：**
+- Pyramid / Changyuchun 既有维护者确认的直接命中正例继续按 Grade 3 使用。
+- Baikal 73/73 retrieval unit 的 `GOLD_EDIT_DERIVED` 关系是人工剪辑实际选用 source clip 的金标准证据，必须用于评估候选排序与剪辑目标命中；E4-u05 的 src3→src4 多源转场保持多源语义。
+- `GOLD_EDIT_DERIVED` 不自动等同于 query-asset Grade 3，也不自动产生 hard-negative。评估报告应保留该证据原始语义，不得为了凑齐 0–3 标签而转换。
+
+**下一阶段先做可完成的真实检索评估，不等待拒绝校准门禁：**
+1. 本地 Claude Code 复用已有本地标注、人工剪辑成片、73-unit 映射、12-query 数据、逐帧证据、模型文件/缓存及历史报告；不得要求维护者重复标注、重新核对已确认素材、重抓媒体、重下模型或重复已完成的 benchmark。
+2. 使用既有 `tools/benchmark_local_embedding.py`、`tools/evaluate_long_narration.py`、PR #214 evaluator 和 PR #216 cross-project aggregator；只按工具真实支持的数据契约运行，不重写或另造评估工具。
+3. 先输出现有金标准可支持的 HitRate@K、MRR、适用时的 nDCG、完整候选排名/分数、失败样本，并按项目、source-video group 和 `frame_aggregate` / `native_video` 分开报告。
+4. 对可由真实配置、模型文件、缓存及历史报告恢复的指纹字段自动恢复；缺失的版本化字段如实标记，不编造 `preprocess_version` 或 `sampling_policy`。
+5. 拒绝阈值校准与 held-out 拒绝可靠性是独立结论：只有已有数据真实满足 hard-negative、grade、分组隔离和指纹契约时才运行。若不满足，拒绝可靠性仍为 MISSING，但不得因此阻断现有金标准上的检索排序评估。
+
+**禁止重复工作：** 不再启动全量 query_type 人工复标、全量 0–3 人工分级或人工剪辑金标准重做；不将 12 条视觉混淆候选或机械补集擅自升级为正式 curated hard negatives；不重建 evaluator/calibrator/aggregator；不修改 Matcher、Planner、Provider、tokenizer 或生产路由。
+
+本修订仅调整数据评估顺序与现有语料门禁解释，不降低已有拒绝校准的统计验收标准，也不宣称真实 Provider 或生产向量路由已准入。
