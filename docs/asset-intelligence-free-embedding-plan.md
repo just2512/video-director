@@ -4,7 +4,7 @@
 >
 > T2 模型无关基础设施已获维护者明确授权并合入 main；这不等同于 T1 整体通过，也不代表真实模型适配器、权重或生产推理能力已通过准入。
 >
-> **最新实施状态（2026-12-08；主线最新合并基线 `8c268624c219f5e6d65587bbd3a5045a1bff78ae`）：**
+> **最新实施状态（2026-12-08；主线最新合并基线 `31b2ebd607bc1a6d321a3ec31ff6600c22bf3f2b`）：**
 > - **P0**：镜头切分、逐段关键帧与持久化缓存已有实现；PR #285/#289 已补齐 Asset Catalog 按已保存资产身份读取 READY 镜头索引。此能力仍是镜头索引，不是语义向量检索。
 > - **P0' / UNMATCHED**：PR #289 将 Director 无有效分配结果传到 CompositionIR `LayerType.unmatched`，保留需求、时长与原因，不再按素材顺序兜底；PR #284/#289 将该状态接入 FilmDocument。Timeline / Inspector / Preview（#226）、生产 QC（#234/#237）、默认正式导出阻断（#228）和显式 NON_FINAL 占位导出（#238）均已合并。
 > - **T2**：PR #289 增加内容寻址缓存读取的 `expected_asset_id` 保护；该保护不等于真实模型 Provider 或生产调用链已接入。
@@ -346,6 +346,7 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 - `query_type`：原有 12/12 query_type 未完成确认；贝加尔湖新增 73-unit 表中有 42 条类型建议（object_state=15 / action=10 / other=17），31 条为空，全部仍是 MODEL_OR_AGENT_SUGGESTION，非 owner 确认。四类必测覆盖仍为 MISSING。
 - hard negatives：当前只有闭集机械补集，状态为 `NEEDS_HUMAN_CURATION`，不得当作真实 hard-negative 标签。V3（白天坟冢）与 V8（月夜坟冢）是目前唯一识别出的真实混淆候选，尚未人工确认。
 - 0–3 relevance grade：除已确认的直接命中正例外，其他分级缺失；不得自动补齐。
+- **等级语义冲突待裁定**：本文件评估数据契约定义 0=不相关、1=弱相关、2=相关、3=直接匹配；既有 12 条正例的维护者确认记录却将“direct hit”标为 grade 2。两者存在语义不一致。PR #301 的 `GOLD_EDIT_DERIVED` 只证明人工剪辑选用了该 source clip，不足以单独决定其对 query 是 grade 2 还是 grade 3。解决该统一口径前，不得批量写入新的正式 0–3 grades，也不得擅自重标既有 12 条记录。
 - 长文本候选：COZE 文档和敦煌 storyboard 虽超过 token 上限，但没有真实源视频绑定且不是合格的生成后原始旁白，仍不得作为长旁白保真样本。贝加尔湖既有 5 集真实旁白现已满足独立 source-video 绑定与人工事实复核要求，详见下方已合入的 #231 证据。
 - 数据完整性：维护者本地报告确认数据集 SHA-256 与既有验证报告一致。具体完整哈希及本地路径只保留在脱敏本机证据文件，不写入仓库。
 
