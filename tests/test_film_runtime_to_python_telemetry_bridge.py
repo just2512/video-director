@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import subprocess
 
 import playwright.sync_api as playwright_sync_api
@@ -270,16 +271,20 @@ def test_full_render_captures_telemetry_from_decoded_video(tmp_path, monkeypatch
 
     error = raised.value
     assert error.code == "FRAME_RENDER_FAILED"
-    assert "第 0 帧失败" in str(error)
+    assert re.search(r"第 [0-2] 帧失败", str(error)), str(error)
     assert "telemetry-clip-initial" in str(error)
 
     records = getattr(error, "frame_capture_telemetry", None)
     assert isinstance(records, list) and len(records) == 1, records
     record = records[0]
     assert record["clipId"] == "telemetry-clip-initial"
-    assert record["frame"] == 0
-    assert record["time"] == pytest.approx(0.0, abs=0.002)
-    assert record["currentTime"] == pytest.approx(0.0, abs=0.04)
+    # Chromium may deliver the first decoded frame callback at frame 0 or
+    # shortly after startup. Verify the captured frame is still in the initial
+    # 120 ms window instead of assuming a scheduler-specific exact frame.
+    assert 0 <= record["frame"] <= 2
+    expected_media_time = record["frame"] / 25
+    assert record["time"] == pytest.approx(expected_media_time, abs=0.002)
+    assert record["currentTime"] == pytest.approx(expected_media_time, abs=0.04)
     assert record["readyState"] >= 2
     assert record["videoWidth"] == 0
     assert record["videoHeight"] == 90
