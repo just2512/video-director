@@ -207,24 +207,36 @@ def test_semantic_rerank_keeps_dimension_mismatch_unresolved(monkeypatch, tmp_pa
     assert "EMBEDDING_DIMENSION_MISMATCH" in ranked[0]["semantic_reason"]
 
 
-def test_semantic_rerank_keeps_missing_asset_unresolved_and_continues(
+
+def test_semantic_rerank_converts_fingerprint_io_error_to_unknown_and_continues(
     monkeypatch, tmp_path,
 ):
-    """A stale candidate path must not abort ranking of the remaining assets."""
+    """A disappearing/unreadable candidate is isolated; other candidates still rank."""
+    monkeypatch.setattr(visual_qa, "_api", lambda _role: (
+        "https://api.twelvelabs.io", "test-key", "marengo3.5",
+    ))
     monkeypatch.setattr(visual_qa, "marengo_embed_text", lambda _text: [1.0, 0.0])
 
+    class Probe:
+        duration = 5.0
+
+    monkeypatch.setattr("video_director.prober.probe_media", lambda _path: Probe())
+
     def fingerprint(path):
-        if str(path).endswith("missing.mp4"):
+        if str(path).endswith("stale.mp4"):
             raise FileNotFoundError(str(path))
-        return "asset-fingerprint"
+        return "a" * 64
 
     monkeypatch.setattr(visual_qa, "_asset_fingerprint", fingerprint)
+    monkeypatch.setattr(visual_qa, "_load_cache", lambda: {})
+    monkeypatch.setattr(visual_qa, "_read_inline_video", lambda *_args: "encoded")
+    monkeypatch.setattr(visual_qa, "_save_cache", lambda _cache: None)
     monkeypatch.setattr(
-        visual_qa, "marengo_embed_video",
-        lambda path, asset_cache_key="": [1.0, 0.0],
+        visual_qa, "_post_json",
+        lambda *_args, **_kwargs: {"data": [{"embedding": [1.0, 0.0]}]},
     )
     candidates = [
-        {"asset_id": "stale", "file": str(tmp_path / "missing.mp4")},
+        {"asset_id": "stale", "file": str(tmp_path / "stale.mp4")},
         {"asset_id": "valid", "file": str(tmp_path / "valid.mp4")},
     ]
 
