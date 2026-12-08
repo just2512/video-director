@@ -231,6 +231,7 @@ def test_layer_fields_have_explicit_runtime_or_source_archive_dispositions():
         "Layer.start": "MAPPED",
         "Layer.text": "ARCHIVED_ONLY",
         "Layer.track_id": "ARCHIVED_ONLY",
+        "Layer.unmatched_reason": "MAPPED",
         "Layer.transform": "MAPPED",
         "Layer.type": "MAPPED",
     }
@@ -240,6 +241,7 @@ def test_layer_fields_have_explicit_runtime_or_source_archive_dispositions():
         assert rows[field][2], field
     assert "unsupported" in rows["Layer.animation"][2]
     assert "gap" in rows["Layer.type"][2]
+    assert "data-unmatched-reason" in rows["Layer.unmatched_reason"][2]
     assert "image" in rows["Layer.speed"][2]
     assert "data-source-id" in rows["Layer.id"][2]
     assert "data-source-track-id" in rows["Layer.track_id"][2]

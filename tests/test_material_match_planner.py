@@ -1,6 +1,6 @@
 """Regression tests for semantic material matching + all-uploaded-video utilization."""
 
-from video_director.models import AssetRef
+from video_director.models import AssetRef, LayerType
 from video_director.planner import ContentMatchPlanner
 
 
@@ -46,16 +46,10 @@ def test_content_match_preferred_asset_stays_first_when_all_videos_are_used():
     assert used == set(assets)
 
 
-def test_ghost_assignment_falls_back_without_duplicate_layers():
-    """preferred 引用不存在的素材（幽灵 id）时：防御回退不得造成同场景画面重复。
-
-    上游 ContentMatchPlanner 对幽灵 assignment 的处理是 fallback 按序补位，但
-    若同一素材被 matched_order + fallback 池重复计入 video_ids，_use_cover_all
-    的镜头数被抬高，兜底会把同一素材铺进同场景两次（2026-10-09 探针实录）。
-    """
+def test_ghost_assignment_becomes_unmatched_instead_of_sequence_fallback():
+    """A stale assignment must not select the first unrelated asset by file order."""
     assets = _assets()
     scenes = _scenes()
-    # S00 引用幽灵 v99；其余场景正确匹配
     preferred = {f"S{i:02d}": f"v{i}" for i in range(0, 5)}
     preferred["S00"] = "v99"
 
@@ -69,15 +63,37 @@ def test_ghost_assignment_falls_back_without_duplicate_layers():
     )
 
     assert len(ir.scenes) == 5
-    for sc in ir.scenes:
-        # 每个场景内部不得出现重复素材（画面重复=ContentMatchPlanner 立牌要消灭的）
-        ids = [l.asset_id for l in sc.layers]
-        assert len(ids) == len(set(ids)), f"{sc.id} 重复素材: {ids}"
-        assert all(a in assets for a in ids), f"{sc.id} 出现幽灵素材: {ids}"
-    # 其余 4 个场景的语义主素材仍须在首位
-    for sc in ir.scenes:
-        if sc.id != "S00":
-            assert sc.layers[0].asset_id == preferred[sc.id]
-    # 全部真实素材最终都进时间线
-    used = {layer.asset_id for sc in ir.scenes for layer in sc.layers}
-    assert used == set(assets)
+    unmatched = ir.scenes[0].layers
+    assert len(unmatched) == 1
+    assert unmatched[0].type == LayerType.unmatched
+    assert unmatched[0].asset_id is None
+    assert unmatched[0].text == scenes[0]["text"]
+    assert unmatched[0].unmatched_reason == "NO_CANDIDATE"
+
+    for sc in ir.scenes[1:]:
+        assert sc.layers[0].asset_id == preferred[sc.id]
+        assert all(layer.asset_id in assets for layer in sc.layers)
+
+
+
+def test_empty_assignments_materialize_every_scene_as_unmatched():
+    assets = _assets()
+    scenes = _scenes()
+
+    ir = ContentMatchPlanner({}).plan(
+        scenes=scenes,
+        assets=assets,
+        asset_order=list(assets.keys()),
+        width=1080,
+        height=1920,
+        fps=30,
+    )
+
+    assert len(ir.scenes) == len(scenes)
+    for source, scene in zip(scenes, ir.scenes):
+        assert len(scene.layers) == 1
+        layer = scene.layers[0]
+        assert layer.type == LayerType.unmatched
+        assert layer.asset_id is None
+        assert layer.text == source["text"]
+        assert layer.duration == source["duration"]
