@@ -327,11 +327,11 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 **贝加尔湖人工剪辑源映射核对（PR #299 已合入，2026-12-08）：**
 
 - 脱敏证据：`docs/t1-baikal-source-verification-20261208.md`；合并提交 `3dbb2acd8d13770f9ff2ca411cc30f9f9c5ffaa4`。
-- 对照人工剪辑金标准，73 个 retrieval unit 的源 clip 身份有 72/73 得到单一源确认；E4-u05 是 src3→src4 的暗场转场，不作为素材缺失。
+- PR #299 的初步源身份核对为 72/73 单源确认；后续 PR #301 结合逐单元人工剪辑映射，将 73/73 单元的剪辑选用源素材关系均标记为 `GOLD_EDIT_DERIVED`，E4-u05 保留 src3→src4 多源转场。后续以 PR #301 的逐单元关系表为准。
 - 每集实际采用源 clip：ep1、ep2、ep4 均采用 1–8；ep3 未采用 5；ep5 未采用 1。
 - 可从既有人工剪辑版与本地映射恢复的“单元—旁白意图—实际采用源 clip”关系，作为候选正例证据；同一 source group 内未采用的 clip 仅作为候选负例池。
 - **不得自动把候选负例池升级为 hard negatives；不得把 pHash/源身份确认或剪辑采用关系直接等同于 0–3 relevance grade、模型检索命中或拒绝质量。** 原有 42/30/1 语义关系仍独立保留，不得转换为 grade。
-- 这使贝加尔湖成为可继续核验的第三项目候选，但项目独立性及按 source-video 分组的 calibration/held-out 划分仍须由本地素材身份清单证明；不能仅凭“五集”计为独立跨项目泛化。
+- PR #301 的本地泄漏检查报告确认三个项目的源媒体身份不相交，贝加尔湖可按 episode/source_group 形成无源视频交叉的分组结构；这只证明 split 结构可行，不代表已有足够的 0–3 grade、curated hard negatives 或独立 held-out 评估，跨项目泛化仍 UNKNOWN。
 - 本地后续批次直接复用上述已完成的源身份核对，不再重复核对已确认的 clip 身份；只处理 unit 级 query 映射、转场边界和现有材料无法证明的例外。
 - PR #301 脱敏证据：`docs/t1-baikal-73-unit-relation-20261208.md`，合并提交 `8c268624c219f5e6d65587bbd3a5045a1bff78ae`。本地完整版 `baikal-73-unit-relation-table.json` SHA-256：`edc932153c786e1d5d92cb215aad3556cdb57625ec6ced511f6ba84fc12825ce`；泄漏检查 `baikal-calibration-heldout-leak-check.json` SHA-256：`22a6c2547041211be059f6e142f834e4bf5889e57ba7cd2ba79189727745ef6f`。完整数据及原始标注不进入 Git。
 - 73/73 `source_asset` 均为 `GOLD_EDIT_DERIVED`，其中 E4-u05 是 src3→src4 多源转场；这是剪辑选用源素材的身份/映射证据，不是 query relevance grade，也不是模型检索命中。
@@ -355,7 +355,7 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 | RN50 真实模型 Provider 准入 | **BLOCKED** | 缺 preprocess / sampling / input_mode 指纹字段 |
 | 拒绝阈值校准 / rejection reliability | **MISSING（NOT_EVALUATED）** | 没有独立人工 hard-negative 校准集及 held-out 结果 |
 | 跨项目泛化 | **UNKNOWN** | 三项目源媒体身份不相交，但尚无合格的分级标签、curated hard negatives 和独立 held-out 评估 |
-| query_type 覆盖 | **MISSING** | 12/12 尚未人工确认 |
+| query_type 覆盖 | **MISSING** | 既有 12 条 query 未确认；贝加尔湖 42 条类型建议、31 条为空，均非 owner 确认 |
 | 长旁白事实保真与 token 上限 | **PASS（限定贝加尔湖 5 集 / 73 units）** | PR #297 脱敏报告；42/42 required facts preserved；manifest SHA 已记录 |
 | UNMATCHED 已实现产品链路 | PASS（限定已合入路径） | #226、#228、#234/#237、#238、#284/#289 |
 | 历史项目迁移全覆盖 | **UNKNOWN** | 尚无完整历史项目迁移审计 |
