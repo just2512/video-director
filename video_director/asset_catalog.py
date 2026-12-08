@@ -581,6 +581,58 @@ def _save_asset_shot_index_state(
             ) from exc
 
 
+
+def load_asset_shot_index(asset_id: str):
+    """Load a Library video's persisted shot index without opening the source file.
+
+    This read-only path uses the asset's stored SHA-256/cache-key pair. It is
+    intentionally separate from build_asset_shot_index(), which re-hashes the
+    current source before building or reusing an index.
+    """
+    from video_director import shot_index
+
+    aid = str(asset_id or "").strip()
+    if not aid:
+        raise AssetLibraryError("ASSET_NOT_FOUND", "素材 ID 不能为空")
+
+    with _catalog_lock():
+        entry = _load_catalog().get(aid)
+        if entry is None:
+            raise AssetLibraryError("ASSET_NOT_FOUND", f"素材不存在：{aid}")
+        if entry.get("type") != "video":
+            raise AssetLibraryError("ASSET_NOT_VIDEO", "镜头索引只适用于视频素材")
+
+        state = entry.get("shot_index")
+        if not isinstance(state, dict) or state.get("status") != "READY":
+            return None
+
+        content_hash = str(entry.get("content_hash") or "")
+        asset_sha256 = str(state.get("asset_sha256") or "")
+        cache_key = str(state.get("cache_key") or "")
+        if (
+            len(content_hash) != 24
+            or re.fullmatch(r"[0-9a-f]{64}", asset_sha256) is None
+            or asset_sha256[:24] != content_hash
+            or re.fullmatch(r"[0-9a-f]{64}", cache_key) is None
+            or state.get("schema_version") != shot_index.CACHE_SCHEMA_VERSION
+            or state.get("algorithm_version") != shot_index.ALGORITHM_VERSION
+        ):
+            return None
+
+        cache_root = library_root()
+        _ensure_library_subdir(cache_root, "shot-index")
+
+    try:
+        return shot_index.load_shot_index(
+            cache_root,
+            asset_sha256=asset_sha256,
+            cache_key=cache_key,
+        )
+    except shot_index.ShotIndexError as exc:
+        if exc.code == "CACHE_PATH_UNSAFE":
+            raise AssetLibraryError(exc.code, str(exc)) from exc
+        raise AssetLibraryError("SHOT_INDEX_LOAD_FAILED", str(exc)) from exc
+
 def build_asset_shot_index(
     asset_id: str,
     *,
