@@ -4,11 +4,11 @@
 >
 > T2 模型无关基础设施已获维护者明确授权并合入 main；这不等同于 T1 整体通过，也不代表真实模型适配器、权重或生产推理能力已通过准入。
 >
-> **最新实施状态（2026-12-08；主线最新合并基线 `3dbb2acd8d13770f9ff2ca411cc30f9f9c5ffaa4`）：**
+> **最新实施状态（2026-12-08；主线最新合并基线 `8c268624c219f5e6d65587bbd3a5045a1bff78ae`）：**
 > - **P0**：镜头切分、逐段关键帧与持久化缓存已有实现；PR #285/#289 已补齐 Asset Catalog 按已保存资产身份读取 READY 镜头索引。此能力仍是镜头索引，不是语义向量检索。
 > - **P0' / UNMATCHED**：PR #289 将 Director 无有效分配结果传到 CompositionIR `LayerType.unmatched`，保留需求、时长与原因，不再按素材顺序兜底；PR #284/#289 将该状态接入 FilmDocument。Timeline / Inspector / Preview（#226）、生产 QC（#234/#237）、默认正式导出阻断（#228）和显式 NON_FINAL 占位导出（#238）均已合并。
 > - **T2**：PR #289 增加内容寻址缓存读取的 `expected_asset_id` 保护；该保护不等于真实模型 Provider 或生产调用链已接入。
-> - **T1**：长旁白事实保真与 token 上限门禁已由贝加尔湖 5 集真实旁白、73 个 retrieval unit、42/42 required facts 人工复核及现有 evaluator 实跑取得 **PASS（仅限该评估范围）**，证据 PR #297 已合入。贝加尔湖源映射与人工剪辑核对 PR #299 已合入（`3dbb2acd`）：73 个单元中 72 个确认单一源 clip，E4-u05 为 src3→src4 转场；该证据只建立源身份/剪辑选用关系，不自动产生 relevance grade 或 hard-negative。RN50 生产 Provider 仍 **BLOCKED**；拒绝阈值校准与四类 query 覆盖仍 **MISSING**；跨项目泛化及完整历史迁移审计仍 **UNKNOWN**。不得将长旁白 PASS 或源映射核对外推为检索、拒绝、泛化或 Provider 准入。
+> - **T1**：长旁白事实保真与 token 上限门禁已由贝加尔湖 5 集真实旁白、73 个 retrieval unit、42/42 required facts 人工复核及现有 evaluator 实跑取得 **PASS（仅限该评估范围）**，证据 PR #297 已合入。贝加尔湖源映射与人工剪辑核对 PR #299 已合入（`3dbb2acd`）；73-unit 关系证据 PR #301 已合入（`8c268624`）：73/73 个单元均有 `GOLD_EDIT_DERIVED` 剪辑选用源素材关系，E4-u05 保留 src3→src4 多源转场。该证据不自动产生 relevance grade 或 hard-negative；42/30/1 visual_relation 与 object_state/action/other query_type 仍为模型/代理建议，31 个 query_type 为空，未获 owner 确认；0–3 grade 和 curated hard-negative 均未完成。RN50 生产 Provider 仍 **BLOCKED**；拒绝阈值校准与四类 query 覆盖仍 **MISSING**；跨项目泛化及完整历史迁移审计仍 **UNKNOWN**。不得将长旁白 PASS 或源映射核对外推为检索、拒绝、泛化或 Provider 准入。
 > - PR #289 候选 SHA `e6ac2e98e124191440931775a14cfb9074e02a9f` 的 Full hosted regression、Studio gate、Parallel governance 均通过；候选之后的主线 Push Full 回归以对应 main SHA 的最新 Actions 结果为准。
 
 ## 1. 产品硬约束
@@ -333,12 +333,17 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 - **不得自动把候选负例池升级为 hard negatives；不得把 pHash/源身份确认或剪辑采用关系直接等同于 0–3 relevance grade、模型检索命中或拒绝质量。** 原有 42/30/1 语义关系仍独立保留，不得转换为 grade。
 - 这使贝加尔湖成为可继续核验的第三项目候选，但项目独立性及按 source-video 分组的 calibration/held-out 划分仍须由本地素材身份清单证明；不能仅凭“五集”计为独立跨项目泛化。
 - 本地后续批次直接复用上述已完成的源身份核对，不再重复核对已确认的 clip 身份；只处理 unit 级 query 映射、转场边界和现有材料无法证明的例外。
+- PR #301 脱敏证据：`docs/t1-baikal-73-unit-relation-20261208.md`，合并提交 `8c268624c219f5e6d65587bbd3a5045a1bff78ae`。本地完整版 `baikal-73-unit-relation-table.json` SHA-256：`edc932153c786e1d5d92cb215aad3556cdb57625ec6ced511f6ba84fc12825ce`；泄漏检查 `baikal-calibration-heldout-leak-check.json` SHA-256：`22a6c2547041211be059f6e142f834e4bf5889e57ba7cd2ba79189727745ef6f`。完整数据及原始标注不进入 Git。
+- 73/73 `source_asset` 均为 `GOLD_EDIT_DERIVED`，其中 E4-u05 是 src3→src4 多源转场；这是剪辑选用源素材的身份/映射证据，不是 query relevance grade，也不是模型检索命中。
+- `visual_relation` 42 SUPPORTS / 30 CONTEXT / 1 NARRATION 全部属于 `MODEL_OR_AGENT_SUGGESTION`，非 owner 确认；`query_type` 建议 object_state=15 / action=10 / other=17 / 空=31，同样不是正式人工标签。
+- 0–3 relevance grade 全部未定；hard-negative 尚未挑选，组内未采用素材只保留为 candidate pool。唯一例外 E4-u05 已按多源表示，无需重新确认。
+- 三项目源媒体身份不相交（pyramid / changyuchun V1–V8 / baikal 1–5）；贝加尔湖内部按 episode/source_group 分组在结构上可避免 source-video 泄漏。该报告只证明分组结构可行，不代表已有合格的 calibration/held-out 标签分配，也不使 cross-project generalization 从 UNKNOWN 升级。
 - 原始媒体、旁白、绝对路径及逐单元私有标注仍只保留本地；Git 中只保存脱敏摘要及文件 SHA。
 
 **T1 本地证据收敛（2026-12-08）：**
 
 - 人工正例：12/12 条可复用。维护者确认这些是直接命中（grade 2）；金字塔项目 S01–S05 和常遇春墓项目 Q1–Q7 的正例映射已在本地数据集中记录。该结论只确认现有正例，不代表查询分类、分级相关性全量标注或拒绝校准完成。
-- `query_type`：12/12 均未完成确认。现有类型只是建议值，全部需要人工复核；四类必测覆盖仍为 MISSING。
+- `query_type`：原有 12/12 query_type 未完成确认；贝加尔湖新增 73-unit 表中有 42 条类型建议（object_state=15 / action=10 / other=17），31 条为空，全部仍是 MODEL_OR_AGENT_SUGGESTION，非 owner 确认。四类必测覆盖仍为 MISSING。
 - hard negatives：当前只有闭集机械补集，状态为 `NEEDS_HUMAN_CURATION`，不得当作真实 hard-negative 标签。V3（白天坟冢）与 V8（月夜坟冢）是目前唯一识别出的真实混淆候选，尚未人工确认。
 - 0–3 relevance grade：除已确认的直接命中正例外，其他分级缺失；不得自动补齐。
 - 长文本候选：COZE 文档和敦煌 storyboard 虽超过 token 上限，但没有真实源视频绑定且不是合格的生成后原始旁白，仍不得作为长旁白保真样本。贝加尔湖既有 5 集真实旁白现已满足独立 source-video 绑定与人工事实复核要求，详见下方已合入的 #231 证据。
@@ -349,7 +354,7 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 | RN50 本地比较基线 | PASS（仅限既有两项目探索性测量） | 不能外推为生产准入 |
 | RN50 真实模型 Provider 准入 | **BLOCKED** | 缺 preprocess / sampling / input_mode 指纹字段 |
 | 拒绝阈值校准 / rejection reliability | **MISSING（NOT_EVALUATED）** | 没有独立人工 hard-negative 校准集及 held-out 结果 |
-| 跨项目泛化 | **UNKNOWN** | 仍只有两个项目、12 条查询，分类/难度未分层 |
+| 跨项目泛化 | **UNKNOWN** | 三项目源媒体身份不相交，但尚无合格的分级标签、curated hard negatives 和独立 held-out 评估 |
 | query_type 覆盖 | **MISSING** | 12/12 尚未人工确认 |
 | 长旁白事实保真与 token 上限 | **PASS（限定贝加尔湖 5 集 / 73 units）** | PR #297 脱敏报告；42/42 required facts preserved；manifest SHA 已记录 |
 | UNMATCHED 已实现产品链路 | PASS（限定已合入路径） | #226、#228、#234/#237、#238、#284/#289 |
