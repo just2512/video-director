@@ -1002,7 +1002,7 @@ def _tool_material(spec: dict, state: dict) -> dict:
             reason = str(match_row.get("reason") or "")
             selected_id = selected_candidate_by_scene.get(sid, "")
             selected_candidate = next(
-                (row for row in (plan_row_by_scene.get(sid) or {}).get("candidates", [])
+                (row for row in ((plan_row_by_scene.get(sid) or {}).get("candidates") or [])
                  if isinstance(row, dict) and str(row.get("id") or "") == selected_id),
                 None,
             )
