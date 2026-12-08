@@ -205,3 +205,33 @@ def test_semantic_rerank_keeps_dimension_mismatch_unresolved(monkeypatch, tmp_pa
     assert ranked[0]["asset_id"] == "short-vector"
     assert ranked[0]["semantic_status"] == "UNKNOWN"
     assert "EMBEDDING_DIMENSION_MISMATCH" in ranked[0]["semantic_reason"]
+
+
+def test_semantic_rerank_keeps_missing_asset_unresolved_and_continues(
+    monkeypatch, tmp_path,
+):
+    """A stale candidate path must not abort ranking of the remaining assets."""
+    monkeypatch.setattr(visual_qa, "marengo_embed_text", lambda _text: [1.0, 0.0])
+
+    def fingerprint(path):
+        if str(path).endswith("missing.mp4"):
+            raise FileNotFoundError(str(path))
+        return "asset-fingerprint"
+
+    monkeypatch.setattr(visual_qa, "_asset_fingerprint", fingerprint)
+    monkeypatch.setattr(
+        visual_qa, "marengo_embed_video",
+        lambda path, asset_cache_key="": [1.0, 0.0],
+    )
+    candidates = [
+        {"asset_id": "stale", "file": str(tmp_path / "missing.mp4")},
+        {"asset_id": "valid", "file": str(tmp_path / "valid.mp4")},
+    ]
+
+    ranked, meta = visual_qa.semantic_rerank("团队开会", candidates, limit=2)
+
+    assert meta["status"] == visual_qa.RERANK_READY
+    assert [item["asset_id"] for item in ranked] == ["valid", "stale"]
+    stale = ranked[1]
+    assert stale["semantic_status"] == "UNKNOWN"
+    assert "ASSET_FILE_MISSING" in stale["semantic_reason"]
