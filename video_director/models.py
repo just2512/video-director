@@ -51,6 +51,11 @@ class LayerType(str, Enum):
     # Timeline gap: an explicit black segment left when a source clip is lifted
     # into an independently editable visual track. It intentionally has no asset.
     gap = "gap"
+    # Unresolved shot: a scene narration with no usable asset. This is a migration
+    # marker, not a renderable media layer; it materializes as a FilmDocument
+    # `unmatched` slot and blocks a formal export until resolved (like gap, it
+    # intentionally carries no asset).
+    unmatched = "unmatched"
     # ---- 以下为预留（media 第一阶段不渲染）----
     text = "text"
     title = "title"
