@@ -6133,6 +6133,71 @@ def build_film_from_composition(project_id: str, ir, selected_variant_id: str | 
                         "clips": [gap_clip],
                     })
                 continue
+            if kind == "unmatched":
+                unmatched_start = scene_start + _number(
+                    layer.get("start", 0),
+                    f"scene {scene_id} unmatched start",
+                    0,
+                )
+                unmatched_duration = _number(
+                    layer.get("duration"),
+                    f"scene {scene_id} unmatched duration",
+                    0.001,
+                )
+                requirement = str(
+                    layer.get("text") or scene.get("text") or ""
+                ).strip()
+                if not requirement:
+                    warnings.append(
+                        f"场景 {scene_id} unmatched 图层缺少镜头需求，已跳过"
+                    )
+                    continue
+                source_layer_id = str(
+                    layer.get("id") or layer.get("clip_id") or f"layer-{idx + 1}"
+                )
+                slot_id = _safe_id(
+                    f"unmatched-{scene_id}-{source_layer_id}-{idx + 1}", "unmatched"
+                )
+                slot = create_unmatched_slot(
+                    requirement,
+                    unmatched_duration,
+                    at=unmatched_start,
+                    reason="UNMATCHED_IN_SOURCE_COMPOSITION",
+                    clip_id=slot_id,
+                )
+                slot["attrs"].update({
+                    "data-source-id": source_layer_id,
+                    "data-source-scene-id": str(scene_id),
+                    "data-source-track-id": str(layer.get("track_id") or ""),
+                })
+                if layer.get("locked"):
+                    slot["attrs"]["data-clip-locked"] = ""
+                slot_end = clip_end(slot)
+                can_share_main_track = not clips or (
+                    idx == 0 and slot_end is not None and all(
+                        clip_end(existing) is not None
+                        and (
+                            clip_end(existing) <= unmatched_start + 0.001
+                            or _number(existing["attrs"].get("at", 0), "existing clip at", 0) >= slot_end - 0.001
+                        )
+                        for existing in clips
+                    )
+                )
+                if can_share_main_track:
+                    clips.append(slot)
+                else:
+                    slot_track_id = _safe_id("track-layer-" + slot_id, "track")
+                    tracks.append({
+                        "id": slot_track_id,
+                        "attrs": {
+                            "id": slot_track_id,
+                            "data-label": f"未匹配镜头 {scene_id}/{idx + 1}",
+                            "data-render-z-index": str(max(0, idx)),
+                            "style": f"z-index:{max(0, idx)}",
+                        },
+                        "clips": [slot],
+                    })
+                continue
             if kind not in {"video", "image"}:
                 warnings.append(f"场景 {scene.get('id')} 图层 {idx + 1} 类型 {kind} 尚不能无损迁移")
                 continue

@@ -112,9 +112,9 @@ def validate_composition(
     # 4. 逐场景资产/速度/源区间
     for scene in ir.scenes:
         for layer in scene.layers:
-            # Explicit editor gaps have no source asset by design; the renderer
-            # materializes them as black segments at the exact persisted duration.
-            if layer.type == LayerType.gap:
+            # Explicit editor gaps and unresolved shots have no source asset by
+            # design; the migration materializes them as gap/unmatched slots.
+            if layer.type in (LayerType.gap, LayerType.unmatched):
                 continue
             asset = assets.get(layer.asset_id or "")
             if asset is None:
