@@ -208,3 +208,16 @@ def test_invalid_attributes_do_not_leak_source_paths_into_qc_issue():
 def test_non_mapping_document_is_rejected_explicitly():
     with pytest.raises(TypeError, match="document must be a mapping"):
         build_unmatched_qc_issues([])
+
+@pytest.mark.parametrize(
+    ("tracks", "message"),
+    [
+        (None, "document.tracks must be a list"),
+        ([None], r"document.tracks\[0\] must be a mapping"),
+        ([{"id": "video-main", "clips": None}], r"document.tracks\[0\].clips must be a list"),
+        ([{"id": "video-main", "clips": [None]}], r"document.tracks\[0\].clips\[0\] must be a mapping"),
+    ],
+)
+def test_malformed_document_containers_fail_closed(tracks, message):
+    with pytest.raises(TypeError, match=message):
+        build_unmatched_qc_issues({"tracks": tracks})

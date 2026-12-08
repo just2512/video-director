@@ -49,19 +49,21 @@ def build_unmatched_qc_issues(document: Mapping[str, Any]) -> list[dict[str, Any
 
     tracks = document.get("tracks")
     if not isinstance(tracks, list):
-        return []
+        raise TypeError("document.tracks must be a list")
 
     slots: list[tuple[Mapping[str, Any], Mapping[str, Any], int, int]] = []
     id_counts: Counter[str] = Counter()
     for track_index, track in enumerate(tracks):
         if not isinstance(track, Mapping):
-            continue
+            raise TypeError(f"document.tracks[{track_index}] must be a mapping")
         clips = track.get("clips")
         if not isinstance(clips, list):
-            continue
+            raise TypeError(f"document.tracks[{track_index}].clips must be a list")
         for clip_index, clip in enumerate(clips):
             if not isinstance(clip, Mapping):
-                continue
+                raise TypeError(
+                    f"document.tracks[{track_index}].clips[{clip_index}] must be a mapping"
+                )
             # IDs are document-wide, not unique only among unmatched slots.
             # A slot colliding with an ordinary media clip is still invalid.
             clip_id = _non_empty_string(clip.get("id"))
