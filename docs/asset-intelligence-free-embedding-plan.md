@@ -343,9 +343,18 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 
 **T1 本地证据收敛（2026-12-08）：**
 
+**T1 三通道构建批次更新（PR #308，2026-12-08）：**
+
+- 脱敏证据已合入：`docs/t1-three-lane-build-20261208.md`，merge SHA `cfc9723d2ee1720851f9b5b690e90b9998b465c2`。本批仅更新数据证据，无生产代码、评估器或测试变更；PR head 的 Parallel governance PASS，不代表合并 SHA 的生产回归 PASS。
+- Lane A：12 条 query / 17 个维护者确认 Grade 3 正例；12 条真实帧视觉混淆候选尚未 owner 确认。V3/V8 排除。
+- Lane B：73 units 中 72 个 GOLD_EDIT_DERIVED 单源候选正例；E4-u05 为 src3→src4 多源转场。不得自动赋 Grade 3；31 条 query_type 未决，42/30/1 关系建议不是人工标签。
+- Lane C：CN-CLIP 1.6.0、model revision、weights SHA、frame_aggregate、dim=1024、res=224、context=52 和预处理配方已由本地包核验。版本化 `preprocess_version` / `sampling_policy` 仍缺，另缺 `prompt_instruction` / vector dtype；原始配方不等同于版本 ID。分组结构可避免源视频泄漏，但尚未形成正式人工标签集及实际 calibration/held-out 结果。
+- 正式 calibration 继续 BLOCKED；rejection reliability MISSING；cross-project generalization UNKNOWN；RN50 Provider BLOCKED。未运行正式 calibrator。
+
+
 - 人工正例：12/12 条可复用。维护者已在 PR #304 明确决策「直接命中 = Grade 3」；金字塔项目 S01–S05 和常遇春墓项目 Q1–Q7 的正例统一记为 grade 3，历史 grade 2 记录作废。该结论只确认现有直接命中正例，不代表查询分类、其余分级相关性或拒绝校准完成。
-- `query_type`：原有 12/12 query_type 未完成确认；贝加尔湖新增 73-unit 表中有 42 条类型建议（object_state=15 / action=10 / other=17），31 条为空，全部仍是 MODEL_OR_AGENT_SUGGESTION，非 owner 确认。四类必测覆盖仍为 MISSING。
-- hard negatives：当前只有闭集机械补集，状态为 `NEEDS_HUMAN_CURATION`，不得当作真实 hard-negative 标签。维护者已明确排除 V3（白天坟冢）与 V8（月夜坟冢）作为 plausible hard-negative 候选；后续不得再次将该组合列为待确认候选。其他 hard negatives 仍须从真实视觉内容中重新发现并记录混淆证据。
+- `query_type`：Pyramid + Changyuchun 的 12/12 query_type 已由 Jerry 确认，action=4 / other=4 / surface_texture=1 / object_state=3；spatial_relation=0（维护者确认当前现有语料无此类）。Baikal 73-unit 中 object_state=15 / action=10 / other=17 仍为 MODEL_OR_AGENT_SUGGESTION，31 条 UNRESOLVED。Issue #232 要求 spatial_relation 覆盖，因此整体 query_type acceptance 仍 MISSING；不得为覆盖率创造 query 或伪造标签。
+- hard negatives：Pyramid + Changyuchun 已基于真实帧 SHA、时间戳和视觉混淆理由形成 12 条候选；状态为 `AGENT_VISUAL_CANDIDATE_NOT_OWNER_CONFIRMED`，正式 curated hard-negative 仍为 0，需 owner 审核。闭集机械补集和 Baikal 同组未采用素材仍只是候选池，不得自动升级。V3/V8 永久排除；其他正式 hard negatives 必须有真实视觉混淆证据和人工确认。
 - 0–3 relevance grade：统一定义为 0=无关、1=弱相关、2=相关但非直接命中、3=直接匹配。现有 12 条确认正例为 grade 3；其余 query-asset 关系仍未完成分级，不得仅凭剪辑采用关系自动补齐。
 - **Grade 口径已统一（PR #304，2026-12-08）**：维护者决定「直接命中」= grade 3；0=无关、1=弱相关、2=相关但非直接命中、3=直接匹配。既有 12 条维护者确认正例从历史 grade 2 统一按 grade 3 解释；历史 grade 2 记录作废。贝加尔湖 `GOLD_EDIT_DERIVED` 只证明人工剪辑选用了该 source clip，不足以单独决定 query 对它是 grade 2 还是 grade 3；需根据 query 与真实视觉内容关系及已有证据分级。
 - 长文本候选：COZE 文档和敦煌 storyboard 虽超过 token 上限，但没有真实源视频绑定且不是合格的生成后原始旁白，仍不得作为长旁白保真样本。贝加尔湖既有 5 集真实旁白现已满足独立 source-video 绑定与人工事实复核要求，详见下方已合入的 #231 证据。
@@ -354,10 +363,10 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 | 门禁 | 当前状态 | 依据 |
 |---|---|---|
 | RN50 本地比较基线 | PASS（仅限既有两项目探索性测量） | 不能外推为生产准入 |
-| RN50 真实模型 Provider 准入 | **BLOCKED** | 缺 preprocess / sampling / input_mode 指纹字段 |
+| RN50 真实模型 Provider 准入 | **BLOCKED** | model/revision、weights SHA、input_mode、dim/res/context 与原始预处理配方已核验；`preprocess_version`、`sampling_policy` 版本化 ID、`prompt_instruction`、vector dtype 仍 MISSING |
 | 拒绝阈值校准 / rejection reliability | **MISSING（NOT_EVALUATED）** | 没有独立人工 hard-negative 校准集及 held-out 结果 |
 | 跨项目泛化 | **UNKNOWN** | 三项目源媒体身份不相交，但尚无合格的分级标签、curated hard negatives 和独立 held-out 评估 |
-| query_type 覆盖 | **MISSING** | 既有 12 条 query 未确认；贝加尔湖 42 条类型建议、31 条为空，均非 owner 确认 |
+| query_type 覆盖 | **MISSING** | 12 条 query_type 已确认，但 spatial_relation=0；Baikal 31 条 UNRESOLVED，其他类型建议非 owner 标签；Issue #232 要求的 spatial_relation 覆盖未满足 |
 | 长旁白事实保真与 token 上限 | **PASS（限定贝加尔湖 5 集 / 73 units）** | PR #297 脱敏报告；42/42 required facts preserved；manifest SHA 已记录 |
 | UNMATCHED 已实现产品链路 | PASS（限定已合入路径） | #226、#228、#234/#237、#238、#284/#289 |
 | 历史项目迁移全覆盖 | **UNKNOWN** | 尚无完整历史项目迁移审计 |
