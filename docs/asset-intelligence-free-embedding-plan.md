@@ -345,7 +345,7 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 
 - 人工正例：12/12 条可复用。维护者已在 PR #304 明确决策「直接命中 = Grade 3」；金字塔项目 S01–S05 和常遇春墓项目 Q1–Q7 的正例统一记为 grade 3，历史 grade 2 记录作废。该结论只确认现有直接命中正例，不代表查询分类、其余分级相关性或拒绝校准完成。
 - `query_type`：原有 12/12 query_type 未完成确认；贝加尔湖新增 73-unit 表中有 42 条类型建议（object_state=15 / action=10 / other=17），31 条为空，全部仍是 MODEL_OR_AGENT_SUGGESTION，非 owner 确认。四类必测覆盖仍为 MISSING。
-- hard negatives：当前只有闭集机械补集，状态为 `NEEDS_HUMAN_CURATION`，不得当作真实 hard-negative 标签。V3（白天坟冢）与 V8（月夜坟冢）是目前唯一识别出的真实混淆候选，尚未人工确认。
+- hard negatives：当前只有闭集机械补集，状态为 `NEEDS_HUMAN_CURATION`，不得当作真实 hard-negative 标签。维护者已明确排除 V3（白天坟冢）与 V8（月夜坟冢）作为 plausible hard-negative 候选；后续不得再次将该组合列为待确认候选。其他 hard negatives 仍须从真实视觉内容中重新发现并记录混淆证据。
 - 0–3 relevance grade：统一定义为 0=无关、1=弱相关、2=相关但非直接命中、3=直接匹配。现有 12 条确认正例为 grade 3；其余 query-asset 关系仍未完成分级，不得仅凭剪辑采用关系自动补齐。
 - **Grade 口径已统一（PR #304，2026-12-08）**：维护者决定「直接命中」= grade 3；0=无关、1=弱相关、2=相关但非直接命中、3=直接匹配。既有 12 条维护者确认正例从历史 grade 2 统一按 grade 3 解释；历史 grade 2 记录作废。贝加尔湖 `GOLD_EDIT_DERIVED` 只证明人工剪辑选用了该 source clip，不足以单独决定 query 对它是 grade 2 还是 grade 3；需根据 query 与真实视觉内容关系及已有证据分级。
 - 长文本候选：COZE 文档和敦煌 storyboard 虽超过 token 上限，但没有真实源视频绑定且不是合格的生成后原始旁白，仍不得作为长旁白保真样本。贝加尔湖既有 5 集真实旁白现已满足独立 source-video 绑定与人工事实复核要求，详见下方已合入的 #231 证据。
