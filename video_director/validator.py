@@ -91,6 +91,10 @@ def validate_composition(
 
     # 2. 可渲染层检查（诚实降级：schema 允许 text/logo 等，但第一阶段渲染不了）
     for layer in ir.unrenderable_layers():
+        # UNMATCHED is a valid editable requirement, not a renderable media
+        # layer. It passes composition validation but remains blocked at export.
+        if layer.type == LayerType.unmatched:
+            continue
         add("-", "LAYER_NOT_RENDERABLE",
             f"层类型 {layer.type.value} 超出第一阶段渲染能力，需 HyperFrames Renderer")
 

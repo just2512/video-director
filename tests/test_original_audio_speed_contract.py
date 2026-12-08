@@ -60,7 +60,9 @@ def _composition_state(tmp_path: Path, monkeypatch, scene_duration: float):
         #（有 transition_budget/bgm_volume），不是 visual_semantics 的同名 pydantic 模型
         "style_contract": style_mod.get_style("knowledge-explainer")
         or style_mod.StyleContract(style_id="editorial"),
-        "assignments": {},
+        # This contract tests audio speed after an evidence-backed match.
+        # An empty assignment now correctly produces an UNMATCHED slot.
+        "assignments": {"S01": "clip-with-audio"},
     }, media
 
 
