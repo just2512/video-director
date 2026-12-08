@@ -6162,7 +6162,7 @@ def build_film_from_composition(project_id: str, ir, selected_variant_id: str | 
                     requirement,
                     unmatched_duration,
                     at=unmatched_start,
-                    reason="UNMATCHED_IN_SOURCE_COMPOSITION",
+                    reason=str(layer.get("unmatched_reason") or "UNMATCHED_IN_SOURCE_COMPOSITION"),
                     clip_id=slot_id,
                 )
                 slot["attrs"].update({

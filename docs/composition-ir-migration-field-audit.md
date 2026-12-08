@@ -178,6 +178,7 @@
 | `Layer.track_id` | ARCHIVED_ONLY | 写入 data-source-track-id 供来源轨道追溯；Film 轨道由迁移器按实际时间冲突重新分配。 |
 | `Layer.transform` | MAPPED | 经 _film_transform_metadata() 归一化并写入 Film transform/style；与关键帧、CameraTrack 和蒙版坐标空间规则共同生效。 |
 | `Layer.type` | MAPPED | video/image 分别迁移为 video/img clip；gap 有意跳过；其他类型不生成 Film clip 并产生不可无损迁移诊断。 |
+| `Layer.unmatched_reason` | MAPPED | 仅在 LayerType.unmatched 时迁移到 FilmDocument `data-unmatched-reason`，保留检索/分配阶段的结构化拒绝或无候选原因；测试覆盖 CompositionIR → FilmDocument 的原因往返。 |
 | `Mask.animated` | ARCHIVED_ONLY | 仅作为来源标记保留在 source snapshot；Runtime 是否应用蒙版关键帧由可迁移的 mask_path 数据决定，不以该布尔值创建动画。 |
 | `Mask.feather` | ARCHIVED_ONLY | CSS clip-path 不支持该羽化语义；feather 大于 0 时产生 warning，完整值保留在 source snapshot。 |
 | `Mask.geometry` | MAPPED | polygon/path 的归一顶点转换为 CSS polygon；rectangle/ellipse 使用 x/y/width/height，path 的 Bezier/开放路径语义不在当前 schema。 |
