@@ -213,6 +213,7 @@ def test_semantic_rerank_keeps_dimension_mismatch_unresolved(monkeypatch, tmp_pa
     [
         (FileNotFoundError, "ASSET_FILE_MISSING"),
         (PermissionError, "ASSET_FILE_UNREADABLE"),
+        (IsADirectoryError, "ASSET_FILE_UNREADABLE"),
     ],
 )
 def test_semantic_rerank_converts_fingerprint_io_error_to_unknown_and_continues(
