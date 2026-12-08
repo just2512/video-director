@@ -884,7 +884,7 @@ def test_image_import_does_not_create_video_shot_index(_iso, fixtures, monkeypat
     assert entry["type"] == "image"
     assert "shot_index" not in entry
 
-def test_video_import_runs_real_ffmpeg_shot_index_and_reuses_cache(_iso, fixtures):
+def test_video_import_runs_real_ffmpeg_shot_index_and_reuses_cache(_iso, fixtures, monkeypatch):
     """Exercise the actual import -> FFmpeg -> midpoint keyframe -> cache-hit path."""
     from video_director import asset_catalog as ac
 
@@ -918,6 +918,25 @@ def test_video_import_runs_real_ffmpeg_shot_index_and_reuses_cache(_iso, fixture
     assert cached.cache_hit is True
     assert cached.cache_key == state["cache_key"]
     assert len(cached.shots) == state["shot_count"]
+
+    # A caller that already has the persisted catalog identity can read the
+    # sidecar index without reopening or re-hashing the source video.
+    source_path = Path(entry["file"])
+    source_path.unlink()
+    from video_director import shot_index
+    monkeypatch.setattr(
+        shot_index,
+        "build_shot_index",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("read-back must not rebuild or open the source")
+        ),
+    )
+    loaded = ac.load_asset_shot_index(entry["asset_id"])
+    assert loaded is not None
+    assert loaded.asset_sha256 == state["asset_sha256"]
+    assert loaded.cache_key == state["cache_key"]
+    assert len(loaded.shots) == state["shot_count"]
+    assert all(Path(shot.keyframe_path).is_file() for shot in loaded.shots)
 
 
 def test_shot_index_catalog_state_write_failure_is_reported_as_missing(
