@@ -306,7 +306,7 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 
 ### 最新 T1 / UNMATCHED 状态复核（2026-12-08）
 
-本节取代 2026-12-05 的历史状态快照。代码交付状态以主线合并记录为准；T1 数据证据以维护者本机 `D:\\asset-eval\\t1-evidence-consolidation-20261208.json` 和对应脱敏 Markdown 为准。原始媒体、文案、人工标注和数据集仍保留在本机，不进入 Git。
+本节取代 2026-12-05 的历史状态快照。代码交付状态以主线合并记录为准；T1 数据证据以维护者本机 `D:\asset-eval\t1-evidence-consolidation-20261208.json` 和对应脱敏 Markdown 为准。原始媒体、文案、人工标注和数据集仍保留在本机，不进入 Git。
 
 **UNMATCHED 产品链路：已合入；历史迁移全覆盖仍 UNKNOWN。**
 
