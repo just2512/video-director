@@ -205,3 +205,53 @@ def test_semantic_rerank_keeps_dimension_mismatch_unresolved(monkeypatch, tmp_pa
     assert ranked[0]["asset_id"] == "short-vector"
     assert ranked[0]["semantic_status"] == "UNKNOWN"
     assert "EMBEDDING_DIMENSION_MISMATCH" in ranked[0]["semantic_reason"]
+
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_code"),
+    [
+        (FileNotFoundError, "ASSET_FILE_MISSING"),
+        (PermissionError, "ASSET_FILE_UNREADABLE"),
+        (IsADirectoryError, "ASSET_FILE_UNREADABLE"),
+    ],
+)
+def test_semantic_rerank_converts_fingerprint_io_error_to_unknown_and_continues(
+    monkeypatch, tmp_path, failure, expected_code,
+):
+    """A disappearing/unreadable candidate is isolated; other candidates still rank."""
+    monkeypatch.setattr(visual_qa, "_api", lambda _role: (
+        "https://api.twelvelabs.io", "test-key", "marengo3.5",
+    ))
+    monkeypatch.setattr(visual_qa, "marengo_embed_text", lambda _text: [1.0, 0.0])
+
+    class Probe:
+        duration = 5.0
+
+    monkeypatch.setattr("video_director.prober.probe_media", lambda _path: Probe())
+
+    def fingerprint(path):
+        if str(path).endswith("stale.mp4"):
+            raise failure(str(path))
+        return "a" * 64
+
+    monkeypatch.setattr(visual_qa, "_asset_fingerprint", fingerprint)
+    monkeypatch.setattr(visual_qa, "_load_cache", lambda: {})
+    monkeypatch.setattr(visual_qa, "_read_inline_video", lambda *_args: "encoded")
+    monkeypatch.setattr(visual_qa, "_save_cache", lambda _cache: None)
+    monkeypatch.setattr(
+        visual_qa, "_post_json",
+        lambda *_args, **_kwargs: {"data": [{"embedding": [1.0, 0.0]}]},
+    )
+    candidates = [
+        {"asset_id": "stale", "file": str(tmp_path / "stale.mp4")},
+        {"asset_id": "valid", "file": str(tmp_path / "valid.mp4")},
+    ]
+
+    ranked, meta = visual_qa.semantic_rerank("团队开会", candidates, limit=2)
+
+    assert meta["status"] == visual_qa.RERANK_READY
+    assert [item["asset_id"] for item in ranked] == ["valid", "stale"]
+    stale = ranked[1]
+    assert stale["semantic_status"] == "UNKNOWN"
+    assert expected_code in stale["semantic_reason"]

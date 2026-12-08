@@ -270,7 +270,17 @@ def marengo_embed_video(path: str, *, asset_cache_key: str = "") -> List[float]:
             "当前不自动截断，以免丢失场景语义",
         )
 
-    key = asset_cache_key or _asset_fingerprint(path)
+    try:
+        key = asset_cache_key or _asset_fingerprint(path)
+    except FileNotFoundError as exc:
+        raise VisualAnalysisError(
+            "ASSET_FILE_MISSING", f"素材文件不存在：{path}"
+        ) from exc
+    except OSError as exc:
+        raise VisualAnalysisError(
+            "ASSET_FILE_UNREADABLE", f"无法读取素材文件：{path}: {exc}"
+        ) from exc
+
     cache = _load_cache()
     cache_key = f"marengo3.5:video:{key}"
     cached = cache.get(cache_key)
