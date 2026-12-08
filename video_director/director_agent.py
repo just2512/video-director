@@ -908,12 +908,8 @@ def _tool_material(spec: dict, state: dict) -> dict:
             except Exception as exc:
                 warnings.append("生成补位链路失败：" + str(exc))
 
-    if not all_assets:
-        # 2026-10-18 诚实降级：不再笼统报「没有可用视觉素材」，而是把三条失败
-        # 路径哪条真的失败了浓缩进 error——用户能看到「本地无素材 + 网络素材
-        # 失败 + 生成未触发」的根因，而不是猜。
-        # 锁定场景语义：其绑定持久化在 IR（human_locked 场景的 layer.asset_id
-        # 不动），素材池空不破坏它——无需在此回填 assignments（幽灵引用防护）。
+    if not all_assets and not material_match_enabled:
+        # 顺序模式/用户明确关闭语义匹配时，保持原有「无素材池」失败行为。
         reasons = []
         if not videos and not images:
             reasons.append("未提供本地素材")
@@ -929,6 +925,8 @@ def _tool_material(spec: dict, state: dict) -> dict:
             "error": error, "result": {"warnings": warnings},
             "verify": {"ok": False, "checks": [{"id": "asset_pool", "ok": False}]},
         }
+    if not all_assets:
+        warnings.append("本地素材、网络素材及生成补位均未提供可用画面；所有未解决镜头将保留为 UNMATCHED")
 
     if material_match_enabled and local_only and any(
         s["id"] not in assignments for s in state["narration_scenes"]
@@ -1088,8 +1086,15 @@ def _tool_material(spec: dict, state: dict) -> dict:
         )
         if material_match_enabled else True
     )
+    asset_pool_ok = bool(all_assets) or (
+        material_match_enabled
+        and all(
+            str(scene["id"]) in unmatched_reason_by_scene
+            for scene in state["narration_scenes"]
+        )
+    )
     checks = [
-        {"id": "asset_pool", "ok": bool(all_assets)},
+        {"id": "asset_pool_or_explicit_unmatched", "ok": asset_pool_ok},
         {"id": "assignment_file", "ok": Path(path).is_file()},
         {"id": "scene_coverage", "ok": coverage_ok},
     ]
