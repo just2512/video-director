@@ -1,0 +1,575 @@
+{
+  "schema_version": 1,
+  "evaluation_scope": "LONG_NARRATION_HUMAN_FACT_PRESERVATION_AND_TOKEN_LIMIT_ONLY",
+  "status": "PASS",
+  "manifest_sha256": "d59b6de3e44f9ec393e8f21d98532176014a2d9afda4927a7d468122427565fe",
+  "model_fingerprint": {
+    "provider": "local",
+    "model_id": "OFA-Sys/chinese-clip-rn50",
+    "revision": "b6105b749b09abbca05625f362e2c91920e9e816",
+    "weights_sha256": "b196ee3ee528b70be1158ab1aafb1d2f1c801ad2d9ffb3bae31b0d305f82fc88",
+    "tokenizer_id": "cn_clip.FullTokenizer",
+    "tokenizer_revision": null,
+    "tokenizer_sha256": "727557eb855a71de086e8f95fb7df378613fd22afd3237ddf5aeb38c082a9400",
+    "preprocessing_version": "cn_clip_1.6.0_FullTokenizer_vocab_v1",
+    "max_text_tokens": 50
+  },
+  "summary": {
+    "query_count": 5,
+    "project_group_count": 1,
+    "source_video_group_count": 5,
+    "long_narration_query_count": 5,
+    "retrieval_unit_count": 73,
+    "required_fact_count": 42,
+    "preserved_required_fact_count": 42,
+    "missing_required_fact_count": 0,
+    "fact_preservation_rate": 1.0,
+    "critical_missing_fact_count": 0,
+    "over_limit_unit_count": 0,
+    "tokenizer_truncation_count": 0,
+    "human_review_incomplete_query_count": 0,
+    "missing_fingerprint_fields": [],
+    "status_reasons": []
+  },
+  "queries": [
+    {
+      "query_id": "baikal-ep-01",
+      "status": "PASS",
+      "strategy": "split",
+      "original_token_count": 169,
+      "unit_count": 16,
+      "required_fact_count": 9,
+      "preserved_required_fact_count": 9,
+      "missing_required_fact_count": 0,
+      "missing_required_fact_ids": [],
+      "critical_missing_fact_count": 0,
+      "critical_missing_fact_ids": [],
+      "over_limit_unit_ids": [],
+      "tokenizer_truncated_unit_ids": [],
+      "unit_token_counts": [
+        {
+          "unit_id": "u01",
+          "token_count": 10,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u02",
+          "token_count": 8,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u03",
+          "token_count": 13,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u04",
+          "token_count": 3,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u05",
+          "token_count": 19,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u06",
+          "token_count": 17,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u07",
+          "token_count": 9,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u08",
+          "token_count": 8,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u09",
+          "token_count": 17,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u10",
+          "token_count": 8,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u11",
+          "token_count": 8,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u12",
+          "token_count": 7,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u13",
+          "token_count": 13,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u14",
+          "token_count": 10,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u15",
+          "token_count": 7,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u16",
+          "token_count": 12,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        }
+      ],
+      "review_complete": true,
+      "reasons": []
+    },
+    {
+      "query_id": "baikal-ep-02",
+      "status": "PASS",
+      "strategy": "split",
+      "original_token_count": 179,
+      "unit_count": 16,
+      "required_fact_count": 8,
+      "preserved_required_fact_count": 8,
+      "missing_required_fact_count": 0,
+      "missing_required_fact_ids": [],
+      "critical_missing_fact_count": 0,
+      "critical_missing_fact_ids": [],
+      "over_limit_unit_ids": [],
+      "tokenizer_truncated_unit_ids": [],
+      "unit_token_counts": [
+        {
+          "unit_id": "u01",
+          "token_count": 9,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u02",
+          "token_count": 19,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u03",
+          "token_count": 16,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u04",
+          "token_count": 9,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u05",
+          "token_count": 10,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u06",
+          "token_count": 9,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u07",
+          "token_count": 14,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u08",
+          "token_count": 6,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u09",
+          "token_count": 15,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u10",
+          "token_count": 7,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u11",
+          "token_count": 17,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u12",
+          "token_count": 7,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u13",
+          "token_count": 12,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u14",
+          "token_count": 8,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u15",
+          "token_count": 12,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u16",
+          "token_count": 9,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        }
+      ],
+      "review_complete": true,
+      "reasons": []
+    },
+    {
+      "query_id": "baikal-ep-03",
+      "status": "PASS",
+      "strategy": "split",
+      "original_token_count": 159,
+      "unit_count": 13,
+      "required_fact_count": 8,
+      "preserved_required_fact_count": 8,
+      "missing_required_fact_count": 0,
+      "missing_required_fact_ids": [],
+      "critical_missing_fact_count": 0,
+      "critical_missing_fact_ids": [],
+      "over_limit_unit_ids": [],
+      "tokenizer_truncated_unit_ids": [],
+      "unit_token_counts": [
+        {
+          "unit_id": "u01",
+          "token_count": 3,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u02",
+          "token_count": 20,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u03",
+          "token_count": 8,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u04",
+          "token_count": 7,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u05",
+          "token_count": 28,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u06",
+          "token_count": 12,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u07",
+          "token_count": 12,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u08",
+          "token_count": 8,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u09",
+          "token_count": 17,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u10",
+          "token_count": 5,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u11",
+          "token_count": 17,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u12",
+          "token_count": 10,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u13",
+          "token_count": 12,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        }
+      ],
+      "review_complete": true,
+      "reasons": []
+    },
+    {
+      "query_id": "baikal-ep-04",
+      "status": "PASS",
+      "strategy": "split",
+      "original_token_count": 178,
+      "unit_count": 15,
+      "required_fact_count": 8,
+      "preserved_required_fact_count": 8,
+      "missing_required_fact_count": 0,
+      "missing_required_fact_ids": [],
+      "critical_missing_fact_count": 0,
+      "critical_missing_fact_ids": [],
+      "over_limit_unit_ids": [],
+      "tokenizer_truncated_unit_ids": [],
+      "unit_token_counts": [
+        {
+          "unit_id": "u01",
+          "token_count": 14,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u02",
+          "token_count": 19,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u03",
+          "token_count": 8,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u04",
+          "token_count": 14,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u05",
+          "token_count": 9,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u06",
+          "token_count": 15,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u07",
+          "token_count": 5,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u08",
+          "token_count": 10,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u09",
+          "token_count": 13,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u10",
+          "token_count": 5,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u11",
+          "token_count": 15,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u12",
+          "token_count": 18,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u13",
+          "token_count": 6,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u14",
+          "token_count": 6,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u15",
+          "token_count": 21,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        }
+      ],
+      "review_complete": true,
+      "reasons": []
+    },
+    {
+      "query_id": "baikal-ep-05",
+      "status": "PASS",
+      "strategy": "split",
+      "original_token_count": 166,
+      "unit_count": 13,
+      "required_fact_count": 9,
+      "preserved_required_fact_count": 9,
+      "missing_required_fact_count": 0,
+      "missing_required_fact_ids": [],
+      "critical_missing_fact_count": 0,
+      "critical_missing_fact_ids": [],
+      "over_limit_unit_ids": [],
+      "tokenizer_truncated_unit_ids": [],
+      "unit_token_counts": [
+        {
+          "unit_id": "u01",
+          "token_count": 8,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u02",
+          "token_count": 11,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u03",
+          "token_count": 12,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u04",
+          "token_count": 12,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u05",
+          "token_count": 7,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u06",
+          "token_count": 15,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u07",
+          "token_count": 17,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u08",
+          "token_count": 6,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u09",
+          "token_count": 17,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u10",
+          "token_count": 16,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u11",
+          "token_count": 8,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        },
+        {
+          "unit_id": "u12",
+          "token_count": 25,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 1
+        },
+        {
+          "unit_id": "u13",
+          "token_count": 12,
+          "tokenizer_truncated": false,
+          "preserved_fact_count": 0
+        }
+      ],
+      "review_complete": true,
+      "reasons": []
+    }
+  ],
+  "non_claims": [
+    "embedding retrieval quality",
+    "hard-negative rejection reliability",
+    "cross-project model generalization",
+    "production Provider admission"
+  ]
+}
