@@ -507,7 +507,9 @@ def _tool_material(spec: dict, state: dict) -> dict:
     # 逐场景记录分配实际由哪种机制产生（llm/deterministic/sequential/policy）。
     # 必须如实报给用户：顺序兜底是「按素材顺序硬排」，不能写成「语义匹配」。
     match_provenance: Dict[str, str] = {}
+    match_results: List[dict] = []
     match_enabled = bool(spec.get("match_materials_to_script", True))
+    can_materialize_unmatched = match_enabled and visual_source != "online"
 
     # 镜头锁定（Scene.human_locked）：锁定场景沿用 IR 中已确认的素材绑定，
     # 本轮自动重算（LLM/确定性/顺序匹配 + stock 补足 + 生成补位）不再触碰。
@@ -629,6 +631,7 @@ def _tool_material(spec: dict, state: dict) -> dict:
                 policy_decisions_out=policy_decisions,
                 provenance_out=match_provenance,
                 semantic_verdicts_out=semantic_verdicts,
+                match_results_out=match_results,
             ) or {}
             state["semantic_verdicts"] = semantic_verdicts
         except Exception as exc:
@@ -689,6 +692,7 @@ def _tool_material(spec: dict, state: dict) -> dict:
                     policy_by_scene=source_policy_by_scene,
                     policy_decisions_out=policy_decisions,
                     provenance_out=match_provenance,
+                    match_results_out=match_results,
                 )
                 if match_enabled and visual_source != "online" else {}
             )
@@ -904,7 +908,7 @@ def _tool_material(spec: dict, state: dict) -> dict:
             except Exception as exc:
                 warnings.append("生成补位链路失败：" + str(exc))
 
-    if not all_assets:
+    if not all_assets and not can_materialize_unmatched:
         # 2026-10-18 诚实降级：不再笼统报「没有可用视觉素材」，而是把三条失败
         # 路径哪条真的失败了浓缩进 error——用户能看到「本地无素材 + 网络素材
         # 失败 + 生成未触发」的根因，而不是猜。
@@ -926,15 +930,17 @@ def _tool_material(spec: dict, state: dict) -> dict:
             "verify": {"ok": False, "checks": [{"id": "asset_pool", "ok": False}]},
         }
 
-    if match_enabled and local_only and any(
-        s["id"] not in assignments for s in state["narration_scenes"]
-    ):
-        return {
-            "ok": False, "tool": "material.match", "status": "MISSING_REQUIREMENT",
-            "error": "仅本地素材模式下存在未匹配场景",
-            "result": {"assignments": assignments, "warnings": warnings},
-            "verify": {"ok": False},
-        }
+    if can_materialize_unmatched and local_only:
+        unresolved_local = [
+            str(scene["id"]) for scene in state["narration_scenes"]
+            if str(scene["id"]) not in assignments
+            and str(scene["id"]) not in locked_scenes
+        ]
+        if unresolved_local:
+            warnings.append(
+                "仅本地素材模式仍有未匹配镜头，将在时间线上保留 UNMATCHED 槽："
+                + ", ".join(unresolved_local)
+            )
 
     # 当前自动匹配结果只绑定到直叙候选，其余候选保持 INTENT_ONLY，避免把“有方案”误报成“已生成素材”。
     for row in scene_plan_items:
@@ -1029,11 +1035,24 @@ def _tool_material(spec: dict, state: dict) -> dict:
     _json_file(base / "plans" / "creative_candidates.json", candidate_snapshot)
     state["creative_candidates"] = candidate_snapshot
 
+    scene_ids = [str(scene.get("id") or "") for scene in state["narration_scenes"]]
+    unmatched_reasons = {}
+    if can_materialize_unmatched:
+        for row in match_results:
+            if not isinstance(row, dict):
+                continue
+            scene_id = str(row.get("scene_id") or "")
+            if scene_id and scene_id not in assignments:
+                unmatched_reasons[scene_id] = str(row.get("reason") or "NO_CANDIDATE")
+        for scene_id in scene_ids:
+            if scene_id and scene_id not in assignments and scene_id not in locked_scenes:
+                unmatched_reasons.setdefault(scene_id, "NO_CANDIDATE")
     state.update({
         "video_files": videos,
         "assets": all_assets,
         "asset_order": order,
         "assignments": assignments,
+        "unmatched_reasons": unmatched_reasons,
         "material_intents": intent_data,
     })
     # Step ⑤ 台账：来源策略与本轮实际匹配结果分开记录，后续 compose 可继续派生实际使用情况。
@@ -1049,14 +1068,17 @@ def _tool_material(spec: dict, state: dict) -> dict:
         "selection_reasons": selection_reasons,
         "source_usage_policy": str(policy_path),
     })
+    scene_ids = [str(scene.get("id") or "") for scene in state["narration_scenes"]]
     coverage_ok = (
-        all(s["id"] in assignments for s in state["narration_scenes"])
-        if match_enabled and visual_source != "online"
-        and any(a.type == "video" for a in all_assets.values())
-        else True
+        bool(scene_ids)
+        and all(scene_ids)
+        and len(scene_ids) == len(set(scene_ids))
+        and set(assignments).issubset(set(scene_ids))
+        and all(asset_id in all_assets for asset_id in assignments.values())
+        if can_materialize_unmatched else True
     )
     checks = [
-        {"id": "asset_pool", "ok": bool(all_assets)},
+        {"id": "asset_pool", "ok": bool(all_assets) or can_materialize_unmatched},
         {"id": "assignment_file", "ok": Path(path).is_file()},
         {"id": "scene_coverage", "ok": coverage_ok},
     ]
@@ -1340,12 +1362,21 @@ def _tool_composition(spec: dict, state: dict) -> dict:
     order = state["asset_order"]
     if not scenes:
         raise RuntimeError("composition 节点没有 narration_scenes")
-    if not all_assets:
+    match_enabled = bool(spec.get("match_materials_to_script", True))
+    visual_source = state.get("constraints", {}).get("visual_source") or "auto"
+    can_materialize_unmatched = match_enabled and visual_source != "online"
+    if not all_assets and not can_materialize_unmatched:
         raise RuntimeError("composition 节点没有素材池")
 
+    # Empty/partial assignments in an enabled local matching run are not a
+    # signal to fall back to sequence order: they become FilmDocument UNMATCHED
+    # slots through the already-integrated CompositionIR migration sink.
     active = (
-        planner_mod.ContentMatchPlanner(state["assignments"])
-        if state.get("assignments") else planner_mod.RulePlanner()
+        planner_mod.ContentMatchPlanner(
+            state.get("assignments") or {},
+            state.get("unmatched_reasons") or {},
+        )
+        if can_materialize_unmatched else planner_mod.RulePlanner()
     )
     ir = active.plan(
         scenes=scenes, assets=all_assets, asset_order=order,
@@ -1609,6 +1640,37 @@ def _tool_watermark(spec: dict, state: dict) -> dict:
 
 def _tool_preview(spec: dict, state: dict) -> dict:
     from video_director import confirm
+    from video_director.models import LayerType
+    unmatched_slots = [
+        {
+            "scene_id": scene.id,
+            "at": round(scene.start + layer.start, 3),
+            "duration": round(layer.duration, 3),
+            "requirement": str(layer.text or scene.text or ""),
+            "reason": str(layer.unmatched_reason or "UNSPECIFIED"),
+        }
+        for scene in state["ir"].scenes
+        for layer in scene.layers
+        if layer.type == LayerType.unmatched
+    ]
+    if unmatched_slots:
+        # The legacy FFmpeg draft renderer cannot render a source-less UNMATCHED
+        # layer. Keep the editable composition and let FilmDocument Preview own
+        # its slate instead of fabricating media or reporting a broken draft.
+        return {
+            "ok": True,
+            "tool": "render.draft",
+            "status": "SKIPPED",
+            "result": {
+                "reason": "UNMATCHED slots remain; legacy FFmpeg draft was not rendered",
+                "draft_rendered": False,
+                "unmatched_slots": unmatched_slots,
+            },
+            "verify": {
+                "ok": True,
+                "checks": [{"id": "unmatched_slots_retained", "ok": True}],
+            },
+        }
     try:
         storyboard = confirm.build_storyboard(
             ir=state["ir"],
@@ -1688,6 +1750,35 @@ def _tool_render(spec: dict, state: dict) -> dict:
         return {
             "ok": True, "tool": "render.final", "status": "SKIPPED",
             "result": {"reason": "等待用户确认"}, "verify": {"ok": True},
+        }
+    from video_director.models import LayerType
+    unmatched_slots = [
+        {
+            "scene_id": scene.id,
+            "at": round(scene.start + layer.start, 3),
+            "duration": round(layer.duration, 3),
+            "requirement": str(layer.text or scene.text or ""),
+            "reason": str(layer.unmatched_reason or "UNSPECIFIED"),
+        }
+        for scene in state["ir"].scenes
+        for layer in scene.layers
+        if layer.type == LayerType.unmatched
+    ]
+    if unmatched_slots:
+        return {
+            "ok": False,
+            "tool": "render.final",
+            "status": "MISSING_REQUIREMENT",
+            "error": "UNMATCHED_SLOTS_PRESENT",
+            "result": {"unmatched_slots": unmatched_slots},
+            "verify": {
+                "ok": False,
+                "checks": [{
+                    "id": "unmatched_export_guard",
+                    "ok": False,
+                    "detail": f"{len(unmatched_slots)} 个未匹配镜头阻止正式导出",
+                }],
+            },
         }
     pid = state["project_id"]
     work = config.project_dir(pid) / "render" / "final_agent"

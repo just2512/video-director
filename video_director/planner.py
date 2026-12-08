@@ -51,9 +51,14 @@ class ContentMatchPlanner:
     变速/补时/MISSING 逻辑复用 RulePlanner（同一套确定性算法）。
     """
 
-    def __init__(self, assignments: Dict[str, str]):
-        """assignments: {scene_id: asset_id}，来自 matcher.match_assets。"""
+    def __init__(
+        self,
+        assignments: Dict[str, str],
+        unmatched_reasons: Optional[Dict[str, str]] = None,
+    ):
+        """assignments: only evidence-backed scene_id -> asset_id pairs."""
         self._assignments = assignments
+        self._unmatched_reasons = unmatched_reasons or {}
 
     def plan(
         self,
@@ -70,21 +75,22 @@ class ContentMatchPlanner:
         concat_mode: str = "sequential",
     ) -> CompositionIR:
         rule = RulePlanner()
-        # 按匹配结果重排 asset_order：每个场景的主素材 = 匹配的素材。
-        # 防御：assignment 值必须真实存在于 assets（None/幽灵 id 一律回退
-        # 原 asset_order 顺序，不进 matched_order，否则 RulePlanner KeyError）。
+        # Only evidence-backed assignments may become media layers. Missing or
+        # stale assignments become explicit UNMATCHED requirements; they never
+        # consume an arbitrary entry from asset_order.
+        valid_assignments: Dict[str, str] = {}
+        unmatched_scene_ids = set()
         matched_order: List[str] = []
-        used = set()
-        fallback_pool = list(asset_order)
-        for s in scenes:
-            aid = self._assignments.get(s["id"])
-            if aid and aid in assets:
-                matched_order.append(aid)
-                used.add(aid)
-            elif fallback_pool:
-                matched_order.append(fallback_pool.pop(0))
-            # else: 无素材可分（极端情况），交给后续 rest 补位
-        # 未被任何场景匹配的素材排在末尾（补时候选池）
+        for scene in scenes:
+            scene_id = str(scene["id"])
+            asset_id = self._assignments.get(scene_id)
+            if asset_id and asset_id in assets:
+                valid_assignments[scene_id] = asset_id
+                matched_order.append(asset_id)
+            else:
+                unmatched_scene_ids.add(scene_id)
+
+        # Preserve the existing all-assets behavior only for fully matched plans.
         rest = [aid for aid in asset_order if aid not in set(matched_order)]
         return rule.plan(
             scenes=scenes,
@@ -94,7 +100,9 @@ class ContentMatchPlanner:
             image_motion=image_motion, fit_mode=fit_mode,
             clip_duration=clip_duration, clip_speed=clip_speed,
             concat_mode=concat_mode,
-            preferred_asset_ids=self._assignments,
+            preferred_asset_ids=valid_assignments,
+            unmatched_scene_ids=unmatched_scene_ids,
+            unmatched_reasons_by_scene=self._unmatched_reasons,
         )
 
 
@@ -115,8 +123,12 @@ class RulePlanner:
         clip_speed: Optional[float] = None,
         concat_mode: str = "sequential",
         preferred_asset_ids: Optional[Dict[str, str]] = None,
+        unmatched_scene_ids: Optional[set[str]] = None,
+        unmatched_reasons_by_scene: Optional[Dict[str, str]] = None,
     ) -> CompositionIR:
         preferred_asset_ids = preferred_asset_ids or {}
+        unmatched_scene_ids = {str(scene_id) for scene_id in (unmatched_scene_ids or set())}
+        unmatched_reasons_by_scene = unmatched_reasons_by_scene or {}
         pool = {aid: 0.0 for aid in asset_order}  # 视频已消费源时长
         if fit_mode not in ("cover", "contain"):
             fit_mode = "cover"
@@ -130,15 +142,15 @@ class RulePlanner:
 
         # 素材全利用（用户诉求：上传 N 个素材全部进时间线）：
         # 视频素材数 > 场景数时，场景内用多镜头均分，让每个素材至少出场一次。
-        # 去重保序（ContentMatchPlanner 上游幽灵 assignment 防御会让 matched_order
-        # 与 fallback 池重复吐同一素材：不去重则 len(video_ids) 虚高、cnt 分配
-        # 抬升，兜底 video_ids[si % len] 会把同一素材重复铺进同场景——2026-10-09
-        # 探针实录：preferred 引用不存在的 v0 时 S03=['v3','v3']）。
+        # 去重保序：重复分配只让同一素材进入一次可用视频池。
         video_ids = [aid for aid in asset_order
                      if aid in assets and assets[aid].type == "video"]
         _seen: set = set()
         video_ids = [a for a in video_ids if not (a in _seen or _seen.add(a))]
-        _use_cover_all = len(video_ids) > len(scenes) and len(scenes) > 0 and not clip_duration
+        _use_cover_all = (
+            len(video_ids) > len(scenes) and len(scenes) > 0
+            and not clip_duration and not unmatched_scene_ids
+        )
         _used_videos: set = set()
         # 已有语义匹配的主素材全部保留，补镜头不得提前消费别的场景主素材。
         reserved_preferred = {
@@ -149,7 +161,18 @@ class RulePlanner:
 
         for si, scene in enumerate(scenes):
             target = round(float(scene["duration"]), 3)
-            if _use_cover_all:
+            scene_id = str(scene["id"])
+            if scene_id in unmatched_scene_ids:
+                layers = [Layer(
+                    type=LayerType.unmatched,
+                    start=0.0,
+                    duration=target,
+                    text=str(scene.get("text") or "").strip(),
+                    unmatched_reason=str(
+                        unmatched_reasons_by_scene.get(scene_id) or "NO_CANDIDATE"
+                    ),
+                )]
+            elif _use_cover_all:
                 # 每场景镜头数：均匀分配多出的素材（前几个场景各多 1 个）
                 per = len(video_ids) // len(scenes)
                 extra = len(video_ids) % len(scenes)
@@ -181,18 +204,27 @@ class RulePlanner:
                     image_motion=image_motion,
                 )
             else:
-                # 前瞻：本场景候选池中是否存在可用图片（决定慢放侧策略）
-                candidates_preview = self._candidates(scene_index=si, asset_order=asset_order)
+                # A matched scene starts with its assigned candidate. Remaining
+                # candidates are only duration-fill options for that matched scene.
+                preferred = preferred_asset_ids.get(scene_id)
+                scene_asset_order = (
+                    [preferred] + [aid for aid in asset_order if aid != preferred]
+                    if preferred in assets else asset_order
+                )
+                scene_index = 0 if preferred in assets else si
+                candidates_preview = self._candidates(
+                    scene_index=scene_index, asset_order=scene_asset_order
+                )
                 has_image = any(
                     assets[c].type == "image" for c in candidates_preview if c in assets
                 )
                 layers = self._plan_scene(
-                    scene_id=scene["id"],
+                    scene_id=scene_id,
                     target_duration=target,
                     assets=assets,
                     pool=pool,
-                    asset_order=asset_order,
-                    scene_index=si,
+                    asset_order=scene_asset_order,
+                    scene_index=scene_index,
                     image_motion=image_motion,
                     has_image_fallback=has_image,
                     fit_mode=fit_mode,
