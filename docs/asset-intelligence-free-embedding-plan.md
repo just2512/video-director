@@ -304,44 +304,38 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 - 没有可用的独立、足量人工 hard-negative 校准集；
 - 当前拒绝可靠性继续记 **MISSING**，不得把探索性 CA/FR 结果提升为 PASS。
 
-### FilmDocument UNMATCHED：首批数据表示已合入，端到端仍未完成（2026-12-05）
+### 最新 T1 / UNMATCHED 状态复核（2026-12-08）
 
-PR #215 已合入 main（合并提交 `fe12bdabd236efbee84e0408e8cea7173f987fc4`），在 FilmDocument 中加入独立 unmatched timeline slot 数据表示及相应序列化/解析测试。它不等于完整产品链路：
-- 不得把 `UNMATCHED` 等同于有意留白的 `IntentionalGap`，也不得为占位对象伪造真实 `asset_id`。
-- 预览的占位画面与定位、Studio 补素材/手动替换 UI、QC 对未匹配数量和位置的检查、Renderer 的占位策略、正式导出默认阻断及显式占位导出规则，仍需分别实现和验收。
-- 迁移往返与历史 CompositionIR gap 的语义边界仍需单独覆盖。旧 CompositionIR gap 的黑帧渲染能力不能替代 FilmDocument 行为。
-- 因此状态只能描述为“FilmDocument 数据层首批交付已合入”；FilmDocument UNMATCHED 全链路继续 **BLOCKED / MISSING**，不能宣称已闭环。
+本节取代 2026-12-05 的历史状态快照。代码交付状态以主线合并记录为准；T1 数据证据以维护者本机 `D:\\asset-eval\\t1-evidence-consolidation-20261208.json` 和对应脱敏 Markdown 为准。原始媒体、文案、人工标注和数据集仍保留在本机，不进入 Git。
 
-### 当前 T1 / 拒绝 / 泛化最终裁定（2026-12-05）
+**UNMATCHED 产品链路：已合入；历史迁移全覆盖仍 UNKNOWN。**
+
+- Director 无有效分配 → CompositionIR `LayerType.unmatched` → FilmDocument 的生产传递由 PR #284/#289 合入。
+- Timeline / Inspector / Preview（#226）、生产 QC（#234/#237）、默认正式导出阻断（#228）、显式 NON_FINAL 占位导出（#238）已合入。
+- 不得把 `UNMATCHED` 等同于 `IntentionalGap`，不得为占位对象伪造 `asset_id`。
+- 当前状态：上述已实现产品链路 PASS（限定已合入路径）；历史项目迁移全覆盖审计 UNKNOWN。CI 通过不改变历史迁移状态。
+
+**T1 本地证据收敛（2026-12-08）：**
+
+- 人工正例：12/12 条可复用。维护者确认这些是直接命中（grade 2）；金字塔项目 S01–S05 和常遇春墓项目 Q1–Q7 的正例映射已在本地数据集中记录。该结论只确认现有正例，不代表查询分类、分级相关性全量标注或拒绝校准完成。
+- `query_type`：12/12 均未完成确认。现有类型只是建议值，全部需要人工复核；四类必测覆盖仍为 MISSING。
+- hard negatives：当前只有闭集机械补集，状态为 `NEEDS_HUMAN_CURATION`，不得当作真实 hard-negative 标签。V3（白天坟冢）与 V8（月夜坟冢）是目前唯一识别出的真实混淆候选，尚未人工确认。
+- 0–3 relevance grade：除已确认的直接命中正例外，其他分级缺失；不得自动补齐。
+- 长文本：COZE 文档（33,651 tokens）和敦煌 storyboard（27,428 tokens）均远超 CN-CLIP 52-token 上限，但没有绑定真实源视频，且内容分别属于 workflow/分镜脚本、storyboard/制作方向，不是合格的生成后原始旁白。两者均不构成长旁白保真评估样本；不得拼接或改名伪装成合格样本。
+- 数据完整性：维护者本地报告确认数据集 SHA-256 与既有验证报告一致。具体完整哈希及本地路径只保留在脱敏本机证据文件，不写入仓库。
 
 | 门禁 | 当前状态 | 依据 |
 |---|---|---|
-| RN50 CPU 对照基线 | PASS（限定两批本机测量） | 两项目报告可复核 |
-| RN50 生产模型准入 | **BLOCKED** | 两项目样本量不足、四类 query 缺失、指纹字段不足 |
-| 拒绝阈值可靠性 | **MISSING** | 原始报告 NOT_EVALUATED；没有独立 hard-negative 校准与 held-out 验证 |
-| 跨项目泛化 | **UNKNOWN** | 仅两个项目、12 条查询，不能作生产泛化结论 |
-| FilmDocument UNMATCHED 数据层 | PASS（限定首批表示） | PR #215 已合入 |
-| FilmDocument UNMATCHED 全链路 | **BLOCKED / MISSING** | Preview、QC、Renderer、Export、Studio UI 和迁移仍未闭环 |
+| RN50 本地比较基线 | PASS（仅限既有两项目探索性测量） | 不能外推为生产准入 |
+| RN50 真实模型 Provider 准入 | **BLOCKED** | 缺 preprocess / sampling / input_mode 指纹字段 |
+| 拒绝阈值校准 / rejection reliability | **MISSING（NOT_EVALUATED）** | 没有独立人工 hard-negative 校准集及 held-out 结果 |
+| 跨项目泛化 | **UNKNOWN** | 仍只有两个项目、12 条查询，分类/难度未分层 |
+| query_type 覆盖 | **MISSING** | 12/12 尚未人工确认 |
+| 长旁白信息保真 | **MISSING** | 现有两份长文本均不具备真实源视频绑定和合格旁白身份 |
+| UNMATCHED 已实现产品链路 | PASS（限定已合入路径） | #226、#228、#234/#237、#238、#284/#289 |
+| 历史项目迁移全覆盖 | **UNKNOWN** | 尚无完整历史项目迁移审计 |
 
-以上状态不得因聚合器、评估器、文档或 CI 通过而升级。生产 Provider、权重及生产路由仍未获准接入。
-
-### 长旁白信息保真评估器：工具已合入，真实评估仍未完成（2026-12-05）
-
-PR #217 已合入 main（合并提交 `3f23de6dc64e2a65be619c56d1e1ed7312778c38`；代码候选 HEAD `4ac4dc870b48bc1ed13e5a46389939e62dd95c33`），新增：
-
-- `tools/evaluate_long_narration.py`：标准库 CLI，读取仓库外的人工标注 manifest，输出脱敏 JSON 评估报告。
-- `tests/test_long_narration_evaluation.py`：覆盖事实遗漏、关键事实遗漏、拆分/原文策略、token 超限、tokenizer 截断、模型/Tokenizer 指纹缺失、人工复核未完成及脱敏输出。
-- manifest 绑定模型 revision 或权重 SHA-256、Tokenizer revision 或 SHA-256、预处理版本、有效 token 上限、项目/源视频/query ID、原文 token 数、压缩/拆分策略、人工必需事实及各检索单元保留的事实 ID。
-- 评估器拒绝未保留的必需事实、token 超限和 tokenizer 截断；对指纹不完整、人工复核未完成、或没有实际超过模型 token 上限的长旁白样本保持 MISSING。
-- CLI 不将原始旁白、检索单元文本或媒体路径写入报告/标准输出，也禁止输出路径覆盖源 manifest。原文、媒体、标注、manifest 和报告均保留在维护者本机，不进入 Git。
-
-**状态与边界：**
-
-- 工具代码和自动化测试已合入；PR 精确 HEAD 的 Full hosted regression 与 Parallel governance 均通过。该结果只证明工具交付及测试，不证明真实长旁白信息已被保留。
-- 当前没有真实、完成独立人工复核的长旁白 manifest；没有可据以评估实际压缩/拆分信息损失的样本。因此 `LONG_TEXT_EVAL` 继续为 **MISSING**，不得因工具存在或 CI 通过改为 PASS。
-- 人工事实标注和保留映射是评估输入，不是模型自动推断结果。报告无法自行证明标注语义正确，也不衡量 embedding 召回质量、hard-negative 拒绝可靠性、跨项目泛化或生产 Provider 准入。
-- T1 生产模型准入继续 **BLOCKED**；拒绝可靠性继续 **MISSING**；跨项目泛化继续 **UNKNOWN**。PR #217 不修改模型权重、生产 Provider、Matcher、Planner 或路由。
-
+长旁白评估器本身（PR #217）及拒绝校准评估器（PR #214）已合入；当前缺少的是合格的独立人工数据，不是 CLI、评估器或更多 Mock 测试。以上本地数据收敛不产生生产代码交付，不授权修改 Matcher、Planner、Provider、tokenizer 路由或评估器。后续只有在独立人工数据证据满足准入条件且维护者明确授权后，才可启动真实 Provider / 生产向量路由工作。所有 MISSING、BLOCKED、UNKNOWN 均不得因文档更新、自动化测试或 CI 通过升级为 PASS。
 ### T2 — Embedding Provider 与新缓存（模型无关基础设施已落地；真实模型接入仍受 T1 准入约束）
 
 **已落地范围（维护者 2026-12-05 明确授权）：**
