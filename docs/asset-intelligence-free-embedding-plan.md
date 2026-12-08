@@ -1,14 +1,14 @@
 # Asset Intelligence：零付费 API 的素材语义检索实施规约
 
-> 状态：执行基线（状态同步至 2026-12-05）
+> 状态：执行基线（状态同步至 2026-12-08）
 >
 > T2 模型无关基础设施已获维护者明确授权并合入 main；这不等同于 T1 整体通过，也不代表真实模型适配器、权重或生产推理能力已通过准入。
 >
-> **最新实施状态（2026-12-08；合并基线 `f5e2b72b5d301bb4e008107d3fa06783e3c4b83f`）：**
+> **最新实施状态（2026-12-08；主线最新合并基线 `858160e626394d8c8d5640524a1a83d81ec3cba3`）：**
 > - **P0**：镜头切分、逐段关键帧与持久化缓存已有实现；PR #285/#289 已补齐 Asset Catalog 按已保存资产身份读取 READY 镜头索引。此能力仍是镜头索引，不是语义向量检索。
 > - **P0' / UNMATCHED**：PR #289 将 Director 无有效分配结果传到 CompositionIR `LayerType.unmatched`，保留需求、时长与原因，不再按素材顺序兜底；PR #284/#289 将该状态接入 FilmDocument。Timeline / Inspector / Preview（#226）、生产 QC（#234/#237）、默认正式导出阻断（#228）和显式 NON_FINAL 占位导出（#238）均已合并。
 > - **T2**：PR #289 增加内容寻址缓存读取的 `expected_asset_id` 保护；该保护不等于真实模型 Provider 或生产调用链已接入。
-> - **T1**：生产本地 Embedding Provider 仍为 **MISSING / BLOCKED**；拒绝阈值校准与四类 query 覆盖仍为 **MISSING**；跨项目泛化及完整历史迁移审计仍为 **UNKNOWN**。这些状态不得因 #289 或 CI 通过而升级。
+> - **T1**：长旁白事实保真与 token 上限门禁已由贝加尔湖 5 集真实旁白、73 个 retrieval unit、42/42 required facts 人工复核及现有 evaluator 实跑取得 **PASS（仅限该评估范围）**，证据 PR #297 已合入。RN50 生产 Provider 仍 **BLOCKED**；拒绝阈值校准与四类 query 覆盖仍 **MISSING**；跨项目泛化及完整历史迁移审计仍 **UNKNOWN**。不得将长旁白 PASS 外推为检索、拒绝、泛化或 Provider 准入。
 > - PR #289 候选 SHA `e6ac2e98e124191440931775a14cfb9074e02a9f` 的 Full hosted regression、Studio gate、Parallel governance 均通过；候选之后的主线 Push Full 回归以对应 main SHA 的最新 Actions 结果为准。
 
 ## 1. 产品硬约束
@@ -315,13 +315,22 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 - 不得把 `UNMATCHED` 等同于 `IntentionalGap`，不得为占位对象伪造 `asset_id`。
 - 当前状态：上述已实现产品链路 PASS（限定已合入路径）；历史项目迁移全覆盖审计 UNKNOWN。CI 通过不改变历史迁移状态。
 
+**长旁白事实保真与 token 上限门禁更新（2026-12-08；PR #297 已合入）：**
+
+- 本地使用已合入的 `tools/evaluate_long_narration.py` 对贝加尔湖 5 集真实旁白执行评估；5/5 条均真实超过模型原始文本上限（max_text_tokens=50），采用 split 策略。
+- 共 73 个 retrieval unit；42/42 条人工确认 required facts 均被保留，fact preservation rate=1.0。
+- 0 个 unit 超限、0 个 tokenizer truncation、0 条人工复核未完成；缺失模型/Tokenizer/preprocessing 指纹字段为 0。
+- manifest SHA-256：`d59b6de3e44f9ec393e8f21d98532176014a2d9afda4927a7d468122427565fe`。
+- 脱敏报告：`docs/t1-long-narration-eval-20261208.md` 与 `docs/t1-long-narration-eval-20261208.sanitized.json`；原始旁白、媒体路径、人工标注文本及本地 manifest 不进入 Git。
+- 证据范围仅为长旁白事实保真与 token 上限，不证明 embedding 检索质量、hard-negative 拒绝可靠性、跨项目泛化或 RN50 Provider 准入。#231 已按六项验收关闭；#232 保持独立开放。
+
 **T1 本地证据收敛（2026-12-08）：**
 
 - 人工正例：12/12 条可复用。维护者确认这些是直接命中（grade 2）；金字塔项目 S01–S05 和常遇春墓项目 Q1–Q7 的正例映射已在本地数据集中记录。该结论只确认现有正例，不代表查询分类、分级相关性全量标注或拒绝校准完成。
 - `query_type`：12/12 均未完成确认。现有类型只是建议值，全部需要人工复核；四类必测覆盖仍为 MISSING。
 - hard negatives：当前只有闭集机械补集，状态为 `NEEDS_HUMAN_CURATION`，不得当作真实 hard-negative 标签。V3（白天坟冢）与 V8（月夜坟冢）是目前唯一识别出的真实混淆候选，尚未人工确认。
 - 0–3 relevance grade：除已确认的直接命中正例外，其他分级缺失；不得自动补齐。
-- 长文本：COZE 文档（33,651 tokens）和敦煌 storyboard（27,428 tokens）均远超 CN-CLIP 52-token 上限，但没有绑定真实源视频，且内容分别属于 workflow/分镜脚本、storyboard/制作方向，不是合格的生成后原始旁白。两者均不构成长旁白保真评估样本；不得拼接或改名伪装成合格样本。
+- 长文本候选：COZE 文档和敦煌 storyboard 虽超过 token 上限，但没有真实源视频绑定且不是合格的生成后原始旁白，仍不得作为长旁白保真样本。贝加尔湖既有 5 集真实旁白现已满足独立 source-video 绑定与人工事实复核要求，详见下方已合入的 #231 证据。
 - 数据完整性：维护者本地报告确认数据集 SHA-256 与既有验证报告一致。具体完整哈希及本地路径只保留在脱敏本机证据文件，不写入仓库。
 
 | 门禁 | 当前状态 | 依据 |
@@ -331,7 +340,7 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 | 拒绝阈值校准 / rejection reliability | **MISSING（NOT_EVALUATED）** | 没有独立人工 hard-negative 校准集及 held-out 结果 |
 | 跨项目泛化 | **UNKNOWN** | 仍只有两个项目、12 条查询，分类/难度未分层 |
 | query_type 覆盖 | **MISSING** | 12/12 尚未人工确认 |
-| 长旁白信息保真 | **MISSING** | 现有两份长文本均不具备真实源视频绑定和合格旁白身份 |
+| 长旁白事实保真与 token 上限 | **PASS（限定贝加尔湖 5 集 / 73 units）** | PR #297 脱敏报告；42/42 required facts preserved；manifest SHA 已记录 |
 | UNMATCHED 已实现产品链路 | PASS（限定已合入路径） | #226、#228、#234/#237、#238、#284/#289 |
 | 历史项目迁移全覆盖 | **UNKNOWN** | 尚无完整历史项目迁移审计 |
 
@@ -351,7 +360,7 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 
 - 当前没有默认注册的真实模型 Provider；没有已注册实现时，状态仍为 `LOCAL_EMBEDDER_UNCONFIGURED`。注入函数不证明默认检索链路已经启用向量召回。
 - RN50、SigLIP、Qwen 尚未成为已准入生产 Provider；具体权重、维度、token 上限和性能参数未写死。
-- T1 整体模型准入、拒绝阈值校准、四类 query 覆盖、长旁白信息损失和跨项目泛化仍为 MISSING/UNKNOWN。T2 合入不改变这些状态。
+- T1 整体模型准入仍 BLOCKED；拒绝阈值校准与四类 query 覆盖仍 MISSING；跨项目泛化仍 UNKNOWN。长旁白事实保真与 token 上限门禁已在贝加尔湖限定数据范围内 PASS，不代表 embedding 检索质量或模型准入。T2 合入不改变其他门禁状态。
 - 真实模型适配、注册和生产调用须满足 T1 证据并另行获得维护者授权；模型文件与本机数据不得进入 Git。
 
 CI 继续只用 Fake Embedder 验证数据契约，不下载真实模型。
