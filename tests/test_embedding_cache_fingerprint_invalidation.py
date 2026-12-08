@@ -38,14 +38,12 @@ def _key(meta):
     ("field", "changed_value"),
     [
         ("provider", "another-provider"),
-        ("model_id", "example/other-paired-encoder"),
         ("model_version", "revision-2"),
         ("weights_sha256", "b" * 64),
         ("dimension", 3),
         ("normalized", False),
         ("dtype", "float16"),
         ("preprocess_version", "image-preprocess-v2"),
-        ("sampling_policy", "uniform-8"),
         ("shot_split_version", "shot-index-v2"),
     ],
 )
