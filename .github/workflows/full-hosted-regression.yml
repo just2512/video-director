@@ -9,6 +9,7 @@ on:
       - 'README*'
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'video_director/**'
       - 'webui/**'
@@ -33,6 +34,7 @@ concurrency:
 
 jobs:
   full_regression:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     name: Full Python and browser regression
     runs-on: ubuntu-24.04
     timeout-minutes: 55
@@ -133,6 +135,7 @@ jobs:
           retention-days: 7
 
   studio_release_gate:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     name: Studio build, timeline, lifecycle, export and QC release gate
     runs-on: ubuntu-24.04
     timeout-minutes: 55

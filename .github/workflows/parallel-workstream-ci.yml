@@ -2,7 +2,7 @@ name: Parallel workstream regression
 
 on:
   push:
-    branches: ['work/w1-*', 'work/w2-*', 'work/w3-*', 'work/w7-*', 'work/w8-*']
+    branches: ['work/w1-*', 'work/w2-*', 'work/w3-*', 'work/w5-*', 'work/w7-*', 'work/w8-*']
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
@@ -189,3 +189,25 @@ jobs:
       - name: Verify top-level route and shared-shell behavior
         run: |
           python -m pytest -q --tb=short tests/test_product_shell_navigation_browser.py
+
+
+  embedding-cache:
+    if: startsWith(github.ref, 'refs/heads/work/w5-')
+    name: W5 embedding cache focused tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest
+      - name: Run focused embedding cache tests
+        run: python -m pytest -q --tb=short tests/test_embedding.py
