@@ -221,8 +221,20 @@ class RulePlanner:
                     image_motion=image_motion,
                 )
             else:
+                # 匹配路径必须让本场景已分配素材居首；不再依赖压缩后的 asset_order
+                # 下标推断场景归属（部分 UNMATCHED 场景会使两个下标空间不同）。
+                preferred = preferred_asset_ids.get(scene_id)
+                scene_asset_order = asset_order
+                scene_asset_index = si
+                if preferred in assets:
+                    scene_asset_order = [preferred] + [
+                        aid for aid in asset_order if aid != preferred
+                    ]
+                    scene_asset_index = 0
                 # 前瞻：本场景候选池中是否存在可用图片（决定慢放侧策略）
-                candidates_preview = self._candidates(scene_index=si, asset_order=asset_order)
+                candidates_preview = self._candidates(
+                    scene_index=scene_asset_index, asset_order=scene_asset_order
+                )
                 has_image = any(
                     assets[c].type == "image" for c in candidates_preview if c in assets
                 )
@@ -231,8 +243,8 @@ class RulePlanner:
                     target_duration=target,
                     assets=assets,
                     pool=pool,
-                    asset_order=asset_order,
-                    scene_index=si,
+                    asset_order=scene_asset_order,
+                    scene_index=scene_asset_index,
                     image_motion=image_motion,
                     has_image_fallback=has_image,
                     fit_mode=fit_mode,
