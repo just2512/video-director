@@ -3,6 +3,13 @@
 > 状态：执行基线（状态同步至 2026-12-05）
 >
 > T2 模型无关基础设施已获维护者明确授权并合入 main；这不等同于 T1 整体通过，也不代表真实模型适配器、权重或生产推理能力已通过准入。
+>
+> **最新实施状态（2026-12-08；合并基线 `f5e2b72b5d301bb4e008107d3fa06783e3c4b83f`）：**
+> - **P0**：镜头切分、逐段关键帧与持久化缓存已有实现；PR #285/#289 已补齐 Asset Catalog 按已保存资产身份读取 READY 镜头索引。此能力仍是镜头索引，不是语义向量检索。
+> - **P0' / UNMATCHED**：PR #289 将 Director 无有效分配结果传到 CompositionIR `LayerType.unmatched`，保留需求、时长与原因，不再按素材顺序兜底；PR #284/#289 将该状态接入 FilmDocument。Timeline / Inspector / Preview（#226）、生产 QC（#234/#237）、默认正式导出阻断（#228）和显式 NON_FINAL 占位导出（#238）均已合并。
+> - **T2**：PR #289 增加内容寻址缓存读取的 `expected_asset_id` 保护；该保护不等于真实模型 Provider 或生产调用链已接入。
+> - **T1**：生产本地 Embedding Provider 仍为 **MISSING / BLOCKED**；拒绝阈值校准与四类 query 覆盖仍为 **MISSING**；跨项目泛化及完整历史迁移审计仍为 **UNKNOWN**。这些状态不得因 #289 或 CI 通过而升级。
+> - PR #289 候选 SHA `e6ac2e98e124191440931775a14cfb9074e02a9f` 的 Full hosted regression、Studio gate、Parallel governance 均通过；候选之后的主线 Push Full 回归以对应 main SHA 的最新 Actions 结果为准。
 
 ## 1. 产品硬约束
 
@@ -121,9 +128,12 @@ CI 使用 Fake Retriever / Fake Embedder 验证数据流、排序、分配和拒
 
 阈值必须与模型及权重指纹、预处理/采样策略和标定集版本绑定。未完成标定时不得宣称具有可靠的自动拒绝能力；先保留确定性规则链路并将不确定状态显式暴露。
 
-### 5.3 UNMATCHED 是待确认的产品行为契约
+### 5.3 UNMATCHED 产品行为契约与实施状态
 
-取消顺序兜底属于行为变更。不得静默用第一个素材凑数，也不得在没有核查下游行为前直接断言占位槽可兼容。
+
+**实施状态更新（2026-12-08）：** 产品行为现已按独立 `unmatched` 状态落地，不再是待定表示。PR #289 将 Director 的缺失/无效分配转为 `LayerType.unmatched`，携带需求、显式时长和结构化原因，并在正式渲染前阻断；PR #284 将该层迁移为 FilmDocument 一等 unmatched slot。下游 Timeline / Inspector / Preview、生产 QC、默认正式导出阻断和显式 NON_FINAL 占位导出分别由 PR #226、#234/#237、#228、#238 实现并合入。CompositionIR `gap` / FilmDocument intentional gap 仍与 `UNMATCHED` 不同。**这不代表所有既有项目的历史迁移数据已完成全量审计；该项仍为 UNKNOWN。**
+
+取消顺序兜底属于行为变更。不得静默用第一个素材凑数。
 
 **已确认的迁移分叉（本地 Windows T0 证据，2026-12-01）：**
 
@@ -400,11 +410,11 @@ P0' 先使用素材级 Retriever；后续 P0 只替换 Retriever 实现，不重
 
 - Marengo 3.5：保留为显式可选 Legacy Provider；默认禁用，不能成为基础链路依赖。
 - FrameVision：云端可选增强；无 Key/断网时基础检索与匹配仍须完整工作。
-- T2 模型无关基础设施：**PASS（限定范围）**。PR #204 已合入 main；数据模型、Provider Protocol/注册表、schema-v2 独立缓存、`visual_qa.local_semantic_score` 注入点、Fake Embedder 测试及对应 main SHA 的 CI 均已通过。该状态不代表真实模型 Provider 已注册或生产向量检索已启用。
+- T2 模型无关基础设施：**PASS（限定范围）**。PR #204 已合入 main；数据模型、Provider Protocol/注册表、schema-v2 独立缓存、`visual_qa.local_semantic_score` 注入点、Fake Embedder 测试及对应 main SHA 的 CI 均已通过。PR #289 另增加 `expected_asset_id` 缓存读取约束。该状态不代表真实模型 Provider 已注册或生产向量检索已启用。
 - 真实本地 Embedding 模型接入：**BLOCKED / MISSING / UNKNOWN**。RN50 仍只是个人 CPU 比较基线候选；T1 整体准入、拒绝校准和跨项目泛化未通过。PR #204 合入不代表真实模型 Provider、权重或生产路由已经完成。
 - `frame_aggregate` 与 `native_video`：必须区分，缓存不得混用。
-- T0/T1/T2/P0/P0'：T2 模型无关基础设施已在维护者明确授权后落地；真实模型 Provider、权重和生产路由仍遵守 T1 准入及重新授权要求。P0 与 P0' 可在文件所有权确认后并行。
-- UNMATCHED：旧 CompositionIR gap 渲染与 FilmDocument 迁移行为存在已证实分叉；FilmDocument 表达及端到端行为仍为 BLOCKED，不能以旧链路测试替代新链路验收。
+- T0/T1/T2/P0/P0'：T2 模型无关基础设施与 P0 镜头索引/Asset Catalog 回读已合入；P0' 的 Director → CompositionIR → FilmDocument UNMATCHED 路径及其 Timeline/Preview/QC/导出下游已分别合入。真实模型 Provider、权重、生产向量检索和拒绝校准仍受 T1 MISSING/BLOCKED 门禁约束。
+- UNMATCHED：Director 缺失/无效分配经 CompositionIR `LayerType.unmatched` 进入 FilmDocument 的生产路径已合入（PR #284/#289）；Timeline/Inspector/Preview、生产 QC、正式导出阻断及显式 NON_FINAL 占位导出已分别合入（#226、#234/#237、#228、#238）。历史项目迁移全覆盖审计仍为 **UNKNOWN**，不得因单次迁移测试或 CI 通过改为 PASS。
 - 本文件提交不代表任何代码任务已完成，也不代表本地工作区状态已核实。
 
 ### FilmDocument UNMATCHED downstream implementation contract

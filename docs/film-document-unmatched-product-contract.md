@@ -1,6 +1,6 @@
 # FilmDocument `UNMATCHED` 产品行为契约
 
-- 状态：v1 产品契约；本文件定义行为，不宣称所有下游能力已经实现。
+- 状态：v1 产品契约；截至 2026-12-08，主要产品链路已合入 main。全量历史项目迁移审计仍为 UNKNOWN；本文件不以代码存在替代精确 SHA / CI 验收。
 - 权威事实源：已迁移项目以 FilmDocument（`film.html`）为编辑、预览和导出的事实源。
 - 基线：`main` 上 FilmDocument 首批数据表示（PR #215）及整合基线 PR #219。
 - 相关实施规约：[`asset-intelligence-free-embedding-plan.md`](asset-intelligence-free-embedding-plan.md)。
@@ -134,17 +134,17 @@ QC payload 不得复制来源路径、URL、凭据或真实素材 ID。普通媒
 - 保留阻断/未解决诊断，不得把含未匹配项的结果标记为正式 `PASS` 或 Final；
 - 与默认阻断路径分开测试，不能通过更改默认值、静默回退或用户未察觉的自动降级进入该模式。
 
-当前代码中存在 `export_blocked_by_unmatched()` 这样的数据层查询辅助方法，不等于 HTTP 409 门禁、占位 Renderer、NON_FINAL QC 和导出流程已经落地。
+**实现状态更新（2026-12-08）：** 上述早期限制已由后续合并覆盖：PR #228 已在 WorkflowRun 注册、Chromium / Renderer 启动前执行默认正式导出阻断，并对有效/无效槽返回结构化 HTTP 409 诊断；PR #238 已增加用户显式确认的 NON_FINAL 占位导出，保留 `delivery_status=NON_FINAL`、`unmatched_slot_ids` 和阻断诊断。默认正式导出仍为 final-only，不能自动降级为 placeholder。
 
 ## 7. 验收范围与状态纪律
 
 | 子系统 | 完成条件 | 当前基线判断 |
 |---|---|---|
-| Document schema / serialization | canonical tag/attrs、校验、保存/重开无损 | 首批数据表示已合入；后续事务需单独验收 |
-| Save / history | move/trim/delete revision 正确，undo/redo 保持身份 | 事务 PR 独立验收中 |
-| Timeline / Inspector | 视觉区分、显示需求/原因、不显示虚构媒体字段 | 独立 Studio 批次实施中 |
-| Preview slate | 真实 Runtime 展示需求/原因、严格按时长显隐 | 独立 Preview 批次实施中 |
-| QC rules | valid/invalid 两类 blocker 规则和完整定位 | 纯规则模块独立实施中；生产 wiring 仍缺 |
+| Document schema / serialization | canonical tag/attrs、校验、保存/重开无损 | 初始数据表示（#215）及 CompositionIR unmatched → FilmDocument 迁移连接（#284/#289）已合入；全历史项目迁移审计仍 UNKNOWN |
+| Save / history | move/trim/delete revision 正确，undo/redo 保持身份 | MERGED（#224：Move/Trim 保留身份与需求字段，非法时长和 v1 Split fail-closed；真实素材替换不在该 PR 范围） |
+| Timeline / Inspector | 视觉区分、显示需求/原因、不显示虚构媒体字段 | MERGED（#226） |
+| Preview slate | 真实 Runtime 展示需求/原因、严格按时长显隐 | MERGED（#226） |
+| QC rules | valid/invalid 两类 blocker 规则和完整定位 | MERGED（#223 规则、#234 生产 CLI/MCP wiring、#237 parser-rejected malformed slot diagnostics） |
 | Default export guard | 默认 409，render run / Renderer 前阻断，revision 安全 | MERGED（PR #228；主线已集成） |
 | Explicit placeholder export | slate 渲染、NON_FINAL 元数据和 QC 不误报 PASS | MERGED（PR #238；显式 NON_FINAL 模式） |
 | Migration | gap 与 unmatched 语义区分，历史时长/状态无损或显式告警 | UNKNOWN（PR #242 已合并；merge SHA Full CI PASS；历史迁移全覆盖仍未审计） |
@@ -180,13 +180,15 @@ QC payload 不得复制来源路径、URL、凭据或真实素材 ID。普通媒
 
 每个代码批次必须绑定：BASE_SHA、TASK_BRANCH、OWNED_FILES、NO_TOUCH、FOCUSED_TESTS、LOCAL_ACCEPTANCE、FINAL_CANDIDATE_SHA、CI runs 和 UNRESOLVED_ITEMS。对新 SHA 必须重新验收；旧 SHA 的测试结果不得继承。不得引入第三方审查角色作为执行前置条件。
 
-## 9. 当前已知实现边界（2026-12-06）
+## 9. 当前已知实现边界（状态同步至 2026-12-08）
 
-- PR #215 的首批 FilmDocument `unmatched` 数据表示已合入；这不代表下游完整。
-- PR #221 定义本产品行为契约；本文件是可读契约版本。
-- PR #223 的独立 QC 规则模块不等于生产 QC 已接入。
-- PR #224 的 move/trim/split-reject 事务批次不等于 Studio、Renderer、导出和迁移已完成。
-- 本地 Preview worktree 的实现和测试必须在提交、PR 与精确 HEAD CI 完成后，才能登记为代码交付。
-- 默认导出阻断的生产入口、明确选择的非最终占位导出以及迁移 gap 保真仍须各自完成；不得因其它批次合入而自动关闭。
+- PR #215 的 FilmDocument `unmatched` 初始数据表示已合入；PR #284/#289 已把 CompositionIR 未匹配镜头接入 FilmDocument 一等 unmatched slot。
+- PR #221 定义产品行为契约；PR #225 对应可读契约文档。
+- PR #223 的共享 QC 规则、PR #234 的生产 CLI/MCP QC wiring、PR #237 的 parser-rejected malformed slot 诊断均已合入。
+- PR #224 的 source-less Move/Trim/Split-reject 事务、PR #226 的 Timeline / Inspector / Preview slate 均已合入。
+- PR #228 的默认正式导出阻断（HTTP 409，WorkflowRun / Renderer 前执行）与 PR #238 的显式 NON_FINAL placeholder export 均已合入；placeholder 不得标为正式 PASS/Final。
+- PR #242 的 IntentionalGap 支持与 UNMATCHED 是不同语义；PR #284/#289 的 unmatched 迁移连接不能将 gap 转成 unmatched。
+- **仍为 UNKNOWN：** 对所有既有项目的历史 CompositionIR / FilmDocument 数据进行全量迁移保真审计。PR #242/#284/#289 的代码与测试不构成历史项目总体审计；不得将该状态改为 PASS。
+- **仍为 MISSING：** 任何未在上述 PR 范围内被独立实现和验收的产品能力，不因相邻模块或 Studio gate 通过而推定完成。
 
 本契约仅定义产品行为和验收要求。功能状态以实际代码、测试结果、commit SHA 和 GitHub Actions 为准。
