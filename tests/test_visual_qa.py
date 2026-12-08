@@ -208,8 +208,15 @@ def test_semantic_rerank_keeps_dimension_mismatch_unresolved(monkeypatch, tmp_pa
 
 
 
+@pytest.mark.parametrize(
+    ("failure", "expected_code"),
+    [
+        (FileNotFoundError, "ASSET_FILE_MISSING"),
+        (PermissionError, "ASSET_FILE_UNREADABLE"),
+    ],
+)
 def test_semantic_rerank_converts_fingerprint_io_error_to_unknown_and_continues(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, failure, expected_code,
 ):
     """A disappearing/unreadable candidate is isolated; other candidates still rank."""
     monkeypatch.setattr(visual_qa, "_api", lambda _role: (
@@ -224,7 +231,7 @@ def test_semantic_rerank_converts_fingerprint_io_error_to_unknown_and_continues(
 
     def fingerprint(path):
         if str(path).endswith("stale.mp4"):
-            raise FileNotFoundError(str(path))
+            raise failure(str(path))
         return "a" * 64
 
     monkeypatch.setattr(visual_qa, "_asset_fingerprint", fingerprint)
@@ -246,4 +253,4 @@ def test_semantic_rerank_converts_fingerprint_io_error_to_unknown_and_continues(
     assert [item["asset_id"] for item in ranked] == ["valid", "stale"]
     stale = ranked[1]
     assert stale["semantic_status"] == "UNKNOWN"
-    assert "ASSET_FILE_MISSING" in stale["semantic_reason"]
+    assert expected_code in stale["semantic_reason"]
