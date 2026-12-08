@@ -4,11 +4,11 @@
 >
 > T2 模型无关基础设施已获维护者明确授权并合入 main；这不等同于 T1 整体通过，也不代表真实模型适配器、权重或生产推理能力已通过准入。
 >
-> **最新实施状态（2026-12-08；主线最新合并基线 `31b2ebd607bc1a6d321a3ec31ff6600c22bf3f2b`）：**
+> **最新实施状态（2026-12-08；主线最新合并基线 `17f3960f02372505bcbfcef0d842ed0ca3d85fb3`）：**
 > - **P0**：镜头切分、逐段关键帧与持久化缓存已有实现；PR #285/#289 已补齐 Asset Catalog 按已保存资产身份读取 READY 镜头索引。此能力仍是镜头索引，不是语义向量检索。
 > - **P0' / UNMATCHED**：PR #289 将 Director 无有效分配结果传到 CompositionIR `LayerType.unmatched`，保留需求、时长与原因，不再按素材顺序兜底；PR #284/#289 将该状态接入 FilmDocument。Timeline / Inspector / Preview（#226）、生产 QC（#234/#237）、默认正式导出阻断（#228）和显式 NON_FINAL 占位导出（#238）均已合并。
 > - **T2**：PR #289 增加内容寻址缓存读取的 `expected_asset_id` 保护；该保护不等于真实模型 Provider 或生产调用链已接入。
-> - **T1**：长旁白事实保真与 token 上限门禁已由贝加尔湖 5 集真实旁白、73 个 retrieval unit、42/42 required facts 人工复核及现有 evaluator 实跑取得 **PASS（仅限该评估范围）**，证据 PR #297 已合入。贝加尔湖源映射与人工剪辑核对 PR #299 已合入（`3dbb2acd`）；73-unit 关系证据 PR #301 已合入（`8c268624`）：73/73 个单元均有 `GOLD_EDIT_DERIVED` 剪辑选用源素材关系，E4-u05 保留 src3→src4 多源转场。该证据不自动产生 relevance grade 或 hard-negative；42/30/1 visual_relation 与 object_state/action/other query_type 仍为模型/代理建议，31 个 query_type 为空，未获 owner 确认；0–3 grade 和 curated hard-negative 均未完成。RN50 生产 Provider 仍 **BLOCKED**；拒绝阈值校准与四类 query 覆盖仍 **MISSING**；跨项目泛化及完整历史迁移审计仍 **UNKNOWN**。不得将长旁白 PASS 或源映射核对外推为检索、拒绝、泛化或 Provider 准入。
+> - **T1**：长旁白事实保真与 token 上限门禁已由贝加尔湖 5 集真实旁白、73 个 retrieval unit、42/42 required facts 人工复核及现有 evaluator 实跑取得 **PASS（仅限该评估范围）**，证据 PR #297 已合入。贝加尔湖源映射与人工剪辑核对 PR #299 已合入（`3dbb2acd`）；73-unit 关系证据 PR #301 已合入（`8c268624`）：73/73 个单元均有 `GOLD_EDIT_DERIVED` 剪辑选用源素材关系，E4-u05 保留 src3→src4 多源转场。该证据不自动产生 relevance grade 或 hard-negative；42/30/1 visual_relation 与 object_state/action/other query_type 仍为模型/代理建议，31 个 query_type 为空，未获 owner 确认。Grade 口径决策 PR #304 已合入（`17f3960f`）：0=无关、1=弱相关、2=相关但非直接命中、3=直接匹配；既有 12 条维护者确认的直接命中统一为 grade 3。贝加尔湖 73 个 source_asset 仍只是候选正例，须结合 query 的 visual_relation 与证据判定，不因被剪入成片自动赋 grade 3。query_type 覆盖、其余 0–3 分级及 curated hard-negative 仍 **MISSING**；RN50 生产 Provider 仍 **BLOCKED**；拒绝阈值校准仍 **MISSING**；跨项目泛化及完整历史迁移审计仍 **UNKNOWN**。不得将长旁白 PASS 或源映射核对外推为检索、拒绝、泛化或 Provider 准入。
 > - PR #289 候选 SHA `e6ac2e98e124191440931775a14cfb9074e02a9f` 的 Full hosted regression、Studio gate、Parallel governance 均通过；候选之后的主线 Push Full 回归以对应 main SHA 的最新 Actions 结果为准。
 
 ## 1. 产品硬约束
@@ -333,6 +333,7 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 - **不得自动把候选负例池升级为 hard negatives；不得把 pHash/源身份确认或剪辑采用关系直接等同于 0–3 relevance grade、模型检索命中或拒绝质量。** 原有 42/30/1 语义关系仍独立保留，不得转换为 grade。
 - PR #301 的本地泄漏检查报告确认三个项目的源媒体身份不相交，贝加尔湖可按 episode/source_group 形成无源视频交叉的分组结构；这只证明 split 结构可行，不代表已有足够的 0–3 grade、curated hard negatives 或独立 held-out 评估，跨项目泛化仍 UNKNOWN。
 - 本地后续批次直接复用上述已完成的源身份核对，不再重复核对已确认的 clip 身份；只处理 unit 级 query 映射、转场边界和现有材料无法证明的例外。
+- PR #304 Grade 决策证据：`docs/t1-grade-semantics-decision-20261208.md`，合并提交 `17f3960f02372505bcbfcef0d842ed0ca3d85fb3`。
 - PR #301 脱敏证据：`docs/t1-baikal-73-unit-relation-20261208.md`，合并提交 `8c268624c219f5e6d65587bbd3a5045a1bff78ae`。本地完整版 `baikal-73-unit-relation-table.json` SHA-256：`edc932153c786e1d5d92cb215aad3556cdb57625ec6ced511f6ba84fc12825ce`；泄漏检查 `baikal-calibration-heldout-leak-check.json` SHA-256：`22a6c2547041211be059f6e142f834e4bf5889e57ba7cd2ba79189727745ef6f`。完整数据及原始标注不进入 Git。
 - 73/73 `source_asset` 均为 `GOLD_EDIT_DERIVED`，其中 E4-u05 是 src3→src4 多源转场；这是剪辑选用源素材的身份/映射证据，不是 query relevance grade，也不是模型检索命中。
 - `visual_relation` 42 SUPPORTS / 30 CONTEXT / 1 NARRATION 全部属于 `MODEL_OR_AGENT_SUGGESTION`，非 owner 确认；`query_type` 建议 object_state=15 / action=10 / other=17 / 空=31，同样不是正式人工标签。
@@ -342,11 +343,11 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 
 **T1 本地证据收敛（2026-12-08）：**
 
-- 人工正例：12/12 条可复用。维护者确认这些是直接命中（grade 2）；金字塔项目 S01–S05 和常遇春墓项目 Q1–Q7 的正例映射已在本地数据集中记录。该结论只确认现有正例，不代表查询分类、分级相关性全量标注或拒绝校准完成。
+- 人工正例：12/12 条可复用。维护者已在 PR #304 明确决策「直接命中 = Grade 3」；金字塔项目 S01–S05 和常遇春墓项目 Q1–Q7 的正例统一记为 grade 3，历史 grade 2 记录作废。该结论只确认现有直接命中正例，不代表查询分类、其余分级相关性或拒绝校准完成。
 - `query_type`：原有 12/12 query_type 未完成确认；贝加尔湖新增 73-unit 表中有 42 条类型建议（object_state=15 / action=10 / other=17），31 条为空，全部仍是 MODEL_OR_AGENT_SUGGESTION，非 owner 确认。四类必测覆盖仍为 MISSING。
-- hard negatives：当前只有闭集机械补集，状态为 `NEEDS_HUMAN_CURATION`，不得当作真实 hard-negative 标签。V3（白天坟冢）与 V8（月夜坟冢）是目前唯一识别出的真实混淆候选，尚未人工确认。
-- 0–3 relevance grade：除已确认的直接命中正例外，其他分级缺失；不得自动补齐。
-- **等级语义冲突待裁定**：本文件评估数据契约定义 0=不相关、1=弱相关、2=相关、3=直接匹配；既有 12 条正例的维护者确认记录却将“direct hit”标为 grade 2。两者存在语义不一致。PR #301 的 `GOLD_EDIT_DERIVED` 只证明人工剪辑选用了该 source clip，不足以单独决定其对 query 是 grade 2 还是 grade 3。解决该统一口径前，不得批量写入新的正式 0–3 grades，也不得擅自重标既有 12 条记录。
+- hard negatives：当前只有闭集机械补集，状态为 `NEEDS_HUMAN_CURATION`，不得当作真实 hard-negative 标签。维护者已明确排除 V3（白天坟冢）与 V8（月夜坟冢）作为 plausible hard-negative 候选；后续不得再次将该组合列为待确认候选。其他 hard negatives 仍须从真实视觉内容中重新发现并记录混淆证据。
+- 0–3 relevance grade：统一定义为 0=无关、1=弱相关、2=相关但非直接命中、3=直接匹配。现有 12 条确认正例为 grade 3；其余 query-asset 关系仍未完成分级，不得仅凭剪辑采用关系自动补齐。
+- **Grade 口径已统一（PR #304，2026-12-08）**：维护者决定「直接命中」= grade 3；0=无关、1=弱相关、2=相关但非直接命中、3=直接匹配。既有 12 条维护者确认正例从历史 grade 2 统一按 grade 3 解释；历史 grade 2 记录作废。贝加尔湖 `GOLD_EDIT_DERIVED` 只证明人工剪辑选用了该 source clip，不足以单独决定 query 对它是 grade 2 还是 grade 3；需根据 query 与真实视觉内容关系及已有证据分级。
 - 长文本候选：COZE 文档和敦煌 storyboard 虽超过 token 上限，但没有真实源视频绑定且不是合格的生成后原始旁白，仍不得作为长旁白保真样本。贝加尔湖既有 5 集真实旁白现已满足独立 source-video 绑定与人工事实复核要求，详见下方已合入的 #231 证据。
 - 数据完整性：维护者本地报告确认数据集 SHA-256 与既有验证报告一致。具体完整哈希及本地路径只保留在脱敏本机证据文件，不写入仓库。
 
