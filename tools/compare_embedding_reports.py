@@ -46,7 +46,7 @@ def _required_text(value: Any, field: str) -> str:
     return value.strip()
 
 
-def _model_identity(report: dict[str, Any], model_label: str) -> dict[str, Any]:
+def _model_identity(report: dict[str, Any], model_label: str, project_id: str) -> dict[str, Any]:
     model = report.get("model") or {}
     model_id = model.get("id") or model.get("model_id")
     weights_sha256 = (
@@ -110,6 +110,10 @@ def _model_identity(report: dict[str, Any], model_label: str) -> dict[str, Any]:
         "model_id": model_id,
         "weights_sha256": weights_sha256,
         "input_mode": input_mode,
+        # Unknown inference mode cannot safely be pooled across projects.
+        # Keep the report exploratory and isolate its metrics by project until
+        # report-level or dataset evidence identifies the actual mode.
+        "input_mode_scope_project_id": project_id if input_mode is None else None,
         "revision": revision,
         "preprocess_version": model.get("preprocess_version") or report.get("preprocess_version"),
         "sampling_policy": model.get("sampling_policy") or report.get("sampling_policy"),
@@ -243,7 +247,7 @@ def _parse_report(report: dict[str, Any], project_id: str, model_label: str) -> 
         "query_count": query_count,
         "asset_count": summary.get("asset_count", dataset.get("asset_count", len(assets) or None)),
         "frame_count": frame_count,
-        "model": _model_identity(report, model_label),
+        "model": _model_identity(report, model_label, project_id),
         "metrics": {
             "mrr": mrr,
             "hit_rate_at_k": hit_rate,
@@ -321,6 +325,8 @@ def _aggregate_model(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "model_label": rows[0]["model_label"],
         "model_id": rows[0]["model"]["model_id"],
+        "input_mode": rows[0]["model"]["input_mode"],
+        "input_mode_scope_project_id": rows[0]["model"]["input_mode_scope_project_id"],
         "weights_sha256": rows[0]["model"]["weights_sha256"],
         "revision": rows[0]["model"]["revision"],
         "preprocess_version": rows[0]["model"]["preprocess_version"],
@@ -331,8 +337,9 @@ def _aggregate_model(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "EXACT_FINGERPRINT_MATCH" if not fingerprint_missing else "EXPLORATORY_ONLY"
         ),
         "aggregation_basis": (
-            "model label + model ID + weight SHA-256 + input mode + revision + "
-            "preprocess version + sampling policy; missing fields are listed above"
+            "model label + model ID + weight SHA-256 + actual input mode + revision + "
+            "preprocess version + sampling policy; unknown input modes are project-isolated; "
+            "other missing fields are listed above"
         ),
         "missing_fingerprint_fields": fingerprint_missing,
         "project_count": len(rows),
@@ -405,6 +412,7 @@ def aggregate_report_entries(entries: list[dict[str, Any]]) -> dict[str, Any]:
                 {
                     "model_label": row["model_label"],
                     "model_id": row["model"]["model_id"],
+                    "input_mode": row["model"]["input_mode"],
                     "weights_sha256": row["model"]["weights_sha256"],
                     "revision": row["model"]["revision"],
                     "fingerprint_status": row["model"]["fingerprint_status"],
