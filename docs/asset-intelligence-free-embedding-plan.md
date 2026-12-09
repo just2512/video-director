@@ -473,3 +473,20 @@ P0' 先使用素材级 Retriever；后续 P0 只替换 Retriever 实现，不重
 **禁止重复工作：** 不再启动全量 query_type 人工复标、全量 0–3 人工分级或人工剪辑金标准重做；不将 12 条视觉混淆候选或机械补集擅自升级为正式 curated hard negatives；不重建 evaluator/calibrator/aggregator；不修改 Matcher、Planner、Provider、tokenizer 或生产路由。
 
 本修订仅调整数据评估顺序与现有语料门禁解释，不降低已有拒绝校准的统计验收标准，也不宣称真实 Provider 或生产向量路由已准入。
+
+### T1 Baikal RN50 首次闭集检索排序结果（2026-12-09）
+
+本节记录 PR #324 合入的脱敏证据：`docs/t1-rn50-baikal-first-retrieval-20261209.md`。该结果完成了此前“先运行已有金标准支持的真实检索排序评估”这一执行步骤；它只更新 Baikal 排序探索状态，不改变其他 T1 门禁。
+
+- 72 个单源 `GOLD_EDIT_DERIVED` unit 计分；E4-u05 src3→src4 多源转场保留但不计分。
+- 每集8个源片段组成闭集；5集、170帧；RN50 CPU逐帧编码、mean-pool，再做文本余弦排序。
+- 5集宏平均 MRR **0.5093**；Hit@1 **22/72（0.3056）**；Hit@5 **53/72（0.7361）**；best_rank>5 失败 unit **19**。
+- 逐集 MRR：ep1 **0.4528** / ep2 **0.5621** / ep3 **0.5284** / ep4 **0.4065** / ep5 **0.6053**。
+- checkpoint SHA-256：`b196ee3ee528b70be1158ab1aafb1d2f1c801ad2d9ffb3bae31b0d305f82fc88`；revision：`b6105b749b09abbca05625f362e2c91920e9e816`。
+- `GOLD_EDIT_DERIVED` 仅用于 binary source-clip hit，不升级 Grade 3；query_type 为 unclassified；正式 curated hard-negative 仍为0。
+
+**本次完成项：** Baikal RN50 闭集排序探索 **PASS（限定72个单源 unit）**。
+
+**保持不变：** RN50 真实 Provider / 生产向量路由 **BLOCKED**；拒绝可靠性 **MISSING**；跨项目泛化 **UNKNOWN**；query_type 覆盖及完整 Grade 0–3 分级 **MISSING**。本报告不含逐 unit 查询、候选排名/分数或私有数据，不能从 Git 脱敏摘要独立重算；不授权修改 Matcher、Planner、Provider、tokenizer、生产路由、evaluator、calibrator 或 aggregator。
+
+**执行顺序修正：** Baikal 首次排序评估已完成，不再要求重复抽帧、重跑 RN50 或重做已完成的 benchmark。后续仅在新增的、满足本规约的独立人工数据可用时推进拒绝校准或准入工作；不得为制造代码交付而放宽门禁。
