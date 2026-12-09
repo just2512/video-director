@@ -55,27 +55,24 @@ def _model_identity(report: dict[str, Any], model_label: str) -> dict[str, Any]:
         or model.get("weights_sha256")
     )
     revision = model.get("revision") or model.get("model_revision")
-    # Model input_modes lists supported capabilities; embedding_kind records
-    # the mode used to produce this report. The actual mode must drive grouping.
+    # Model input_modes lists supported capabilities, not the mode used by
+    # this report. Only report-level or observed dataset evidence can identify
+    # the actual inference mode used for these metrics.
     if report.get("embedding_kind"):
         input_mode = str(report["embedding_kind"])
     else:
-        input_modes = model.get("input_modes")
-        if isinstance(input_modes, list) and input_modes:
-            input_mode = ",".join(sorted(str(item) for item in input_modes))
+        assets = (report.get("dataset") or {}).get("assets") or (report.get("dataset") or {}).get("segments") or []
+        kinds = {
+            str(asset.get("kind"))
+            for asset in assets
+            if isinstance(asset, dict) and asset.get("kind")
+        }
+        if kinds:
+            input_mode = ",".join(sorted(kinds))
+        elif any(isinstance(asset, dict) and asset.get("frames") for asset in assets):
+            input_mode = "frame_aggregate"
         else:
-            assets = (report.get("dataset") or {}).get("assets") or (report.get("dataset") or {}).get("segments") or []
-            kinds = {
-                str(asset.get("kind"))
-                for asset in assets
-                if isinstance(asset, dict) and asset.get("kind")
-            }
-            if kinds:
-                input_mode = ",".join(sorted(kinds))
-            elif any(isinstance(asset, dict) and asset.get("frames") for asset in assets):
-                input_mode = "frame_aggregate"
-            else:
-                input_mode = None
+            input_mode = None
 
     missing = []
     for name, value in (
