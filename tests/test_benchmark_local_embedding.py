@@ -24,6 +24,7 @@ class FakeAdapter:
         "architecture": "fake-dual-encoder",
         "runtime": "test-double",
         "max_text_tokens": 32,
+        "dtype": "float32",
         "input_modes": ["frame_aggregate", "native_video"],
     }
 
@@ -408,7 +409,26 @@ def test_run_benchmark_records_verified_preprocess_and_sampling_ids(tmp_path):
     assert fingerprint["preprocess_version"] == "clip-preprocess-v3"
     assert fingerprint["sampling_policy"] == "uniform-3frames-v2"
     assert fingerprint["input_mode"] == "frame_aggregate"
+    assert fingerprint["dtype"] == "float32"
     assert fingerprint["weights_or_directory_sha256"] == report["model"]["local_model_directory_sha256"]
+
+
+
+
+def test_run_benchmark_requires_actual_loaded_model_dtype_for_complete_fingerprint(tmp_path):
+    dataset_path = _dataset(tmp_path)
+    args = _args(tmp_path, dataset_path)
+    args.preprocess_version = "clip-preprocess-v3"
+    args.sampling_policy = "uniform-3frames-v2"
+
+    class AdapterWithoutDtype(FakeAdapter):
+        model_info = {key: value for key, value in FakeAdapter.model_info.items() if key != "dtype"}
+
+    report = run_benchmark(args, adapter_factory=lambda _args: AdapterWithoutDtype())
+    fingerprint = report["model_fingerprint"]
+    assert fingerprint["dtype"] is None
+    assert fingerprint["status"] == "INCOMPLETE"
+    assert fingerprint["missing_required_fields"] == ["dtype"]
 
 
 def test_cli_exposes_explicit_preprocess_and_sampling_fingerprint_fields():
