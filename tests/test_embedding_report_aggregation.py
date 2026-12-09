@@ -30,6 +30,7 @@ def _report(dataset_sha: str, ranks: list[int], hard: list[bool], model_id: str 
     hard_count = sum(hard)
     return {
         "schema_version": 1,
+        "embedding_kind": "frame_aggregate",
         "model": {
             "id": model_id,
             "revision": "rev-1",
@@ -93,8 +94,11 @@ def test_aggregates_projects_with_macro_and_query_weighted_metrics(tmp_path):
     assert aggregate["cross_project_generalization_status"] == "UNKNOWN"
     assert aggregate["rejection_reliability_status"] == "MISSING"
     assert aggregate["query_type_coverage_status"] == "MISSING"
-    assert aggregate["aggregation_status"] == "EXPLORATORY_ONLY"
-    assert aggregate["fingerprint_status"] == "MISSING"
+    # The fixture now supplies every inference-identity field, including
+    # the actual input mode. Its aggregate is exact even though model admission,
+    # rejection reliability and cross-project generalization remain unqualified.
+    assert aggregate["aggregation_status"] == "EXACT_FINGERPRINT_MATCH"
+    assert aggregate["fingerprint_status"] == "PASS"
 
 
 def test_refuses_model_comparison_when_project_dataset_hashes_differ(tmp_path):
@@ -268,3 +272,36 @@ def test_rejects_boolean_query_count_and_hard_negative_count(tmp_path):
             "model_label": "RN50",
             "path": _write_report(tmp_path, "bad-hard-negative-count.json", bad_hard_count),
         }])
+
+
+def test_does_not_pool_cross_project_metrics_when_actual_input_mode_is_missing(tmp_path):
+    first = _report("1" * 64, [1, 2], [False, True])
+    # Keep dataset and all known model identity fields identical: only project
+    # scope may prevent pooling when the actual input mode is unknown.
+    second = _report("1" * 64, [1, 2], [False, True])
+    first.pop("embedding_kind")
+    second.pop("embedding_kind")
+
+    result = aggregate_report_entries([
+        {
+            "project_id": "project-a",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "unknown-a.json", first),
+        },
+        {
+            "project_id": "project-b",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "unknown-b.json", second),
+        },
+    ])
+
+    # A missing mode is not evidence that two reports used the same encoder
+    # path. Preserve each project's metrics, but never pool them together.
+    assert len(result["model_aggregates"]) == 2
+    assert {
+        aggregate["input_mode_scope_project_id"]
+        for aggregate in result["model_aggregates"]
+    } == {"project-a", "project-b"}
+    assert all(aggregate["input_mode"] is None for aggregate in result["model_aggregates"])
+    assert all(aggregate["fingerprint_status"] == "MISSING" for aggregate in result["model_aggregates"])
+    assert all(aggregate["project_count"] == 1 for aggregate in result["model_aggregates"])
