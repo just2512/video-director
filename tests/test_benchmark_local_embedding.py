@@ -386,6 +386,43 @@ def test_run_benchmark_frame_aggregate_uses_common_retrieval_report_and_hides_qu
     serialized = (tmp_path / "report.json").read_text(encoding="utf-8")
     assert "find asset A" not in serialized
     assert report["model"]["weights_downloaded_by_tool"] is False
+    assert report["model_fingerprint"]["status"] == "INCOMPLETE"
+    assert report["model_fingerprint"]["missing_required_fields"] == [
+        "preprocess_version", "sampling_policy"
+    ]
+    assert report["model_fingerprint"]["instruction_sha256"]
+    assert "find asset A" not in serialized
+
+
+def test_run_benchmark_records_verified_preprocess_and_sampling_ids(tmp_path):
+    dataset_path = _dataset(tmp_path)
+    args = _args(tmp_path, dataset_path)
+    args.preprocess_version = "clip-preprocess-v3"
+    args.sampling_policy = "uniform-3frames-v2"
+    report = run_benchmark(args, adapter_factory=lambda _args: FakeAdapter())
+
+    fingerprint = report["model_fingerprint"]
+    assert fingerprint["status"] == "COMPLETE"
+    assert fingerprint["missing_required_fields"] == []
+    assert fingerprint["model_revision"] == "local-fixture-revision"
+    assert fingerprint["preprocess_version"] == "clip-preprocess-v3"
+    assert fingerprint["sampling_policy"] == "uniform-3frames-v2"
+    assert fingerprint["input_mode"] == "frame_aggregate"
+    assert fingerprint["weights_or_directory_sha256"] == report["model"]["local_model_directory_sha256"]
+
+
+def test_cli_exposes_explicit_preprocess_and_sampling_fingerprint_fields():
+    from tools.benchmark_local_embedding import build_parser
+
+    args = build_parser().parse_args([
+        "--model", "siglip2",
+        "--model-path", ".",
+        "--dataset", "dataset.json",
+        "--preprocess-version", "preprocess-v1",
+        "--sampling-policy", "sampling-v1",
+    ])
+    assert args.preprocess_version == "preprocess-v1"
+    assert args.sampling_policy == "sampling-v1"
 
 
 def test_run_benchmark_native_video_keeps_native_video_kind_and_sampling_manifest(tmp_path):
