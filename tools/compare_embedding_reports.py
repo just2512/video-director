@@ -55,12 +55,15 @@ def _model_identity(report: dict[str, Any], model_label: str) -> dict[str, Any]:
         or model.get("weights_sha256")
     )
     revision = model.get("revision") or model.get("model_revision")
-    input_modes = model.get("input_modes")
-    if isinstance(input_modes, list) and input_modes:
-        input_mode = ",".join(sorted(str(item) for item in input_modes))
-    elif report.get("embedding_kind"):
+    # Model input_modes lists supported capabilities; embedding_kind records
+    # the mode used to produce this report. The actual mode must drive grouping.
+    if report.get("embedding_kind"):
         input_mode = str(report["embedding_kind"])
     else:
+        input_modes = model.get("input_modes")
+        if isinstance(input_modes, list) and input_modes:
+            input_mode = ",".join(sorted(str(item) for item in input_modes))
+        else:
         assets = (report.get("dataset") or {}).get("assets") or (report.get("dataset") or {}).get("segments") or []
         kinds = {
             str(asset.get("kind"))
