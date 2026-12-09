@@ -194,7 +194,6 @@ def test_does_not_merge_reports_with_different_inference_fingerprints(
     } == {first["model"][field], second["model"][field]}
 
 
-
 def test_does_not_merge_different_input_modes_under_one_model_identity(tmp_path):
     frame_report = _report("1" * 64, [1, 2], [False, True])
     native_report = _report("2" * 64, [1, 2], [False, True])
@@ -220,6 +219,7 @@ def test_does_not_merge_different_input_modes_under_one_model_identity(tmp_path)
         for aggregate in result["model_aggregates"]
     } == {("frame-project",), ("native-project",)}
     assert all(aggregate["project_count"] == 1 for aggregate in result["model_aggregates"])
+
 
 def test_metric_coverage_exposes_when_ndcg_exists_for_only_one_project(tmp_path):
     complete = _report("1" * 64, [1, 2], [False, True])
