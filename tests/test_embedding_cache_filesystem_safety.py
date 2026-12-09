@@ -197,7 +197,7 @@ def test_atomic_replace_retries_transient_windows_permission_error(monkeypatch, 
     monkeypatch.setattr(
         embedding_cache,
         "os",
-        SimpleNamespace(name="nt", path=os.path, replace=transient_replace),
+        SimpleNamespace(name="nt", path=os.path, fspath=os.fspath, replace=transient_replace),
     )
     monkeypatch.setattr(embedding_cache.time, "sleep", sleeps.append)
 
@@ -230,7 +230,7 @@ def test_atomic_replace_does_not_retry_when_destination_disappears(
     monkeypatch.setattr(
         embedding_cache,
         "os",
-        SimpleNamespace(name="nt", path=os.path, replace=remove_destination_then_fail),
+        SimpleNamespace(name="nt", path=os.path, fspath=os.fspath, replace=remove_destination_then_fail),
     )
     monkeypatch.setattr(embedding_cache.time, "sleep", sleeps.append)
 
@@ -262,7 +262,7 @@ def test_atomic_replace_caps_windows_permission_retries_at_eight(
     monkeypatch.setattr(
         embedding_cache,
         "os",
-        SimpleNamespace(name="nt", path=os.path, replace=always_busy),
+        SimpleNamespace(name="nt", path=os.path, fspath=os.fspath, replace=always_busy),
     )
     monkeypatch.setattr(embedding_cache.time, "sleep", sleeps.append)
 
