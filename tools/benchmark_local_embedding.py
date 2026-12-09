@@ -811,6 +811,31 @@ def run_benchmark(
             "weights_downloaded_by_tool": False,
             "model_directory": "omitted",
         },
+        "model_fingerprint": {
+            "model_revision": args.model_revision or None,
+            "weights_or_directory_sha256": model_sha256,
+            "input_mode": args.input_mode,
+            "dtype": getattr(args, "dtype", None),
+            "preprocess_version": getattr(args, "preprocess_version", "") or None,
+            "sampling_policy": getattr(args, "sampling_policy", "") or None,
+            "instruction_sha256": hashlib.sha256(
+                str(args.instruction).encode("utf-8")
+            ).hexdigest(),
+            "missing_required_fields": [
+                field for field, value in (
+                    ("model_revision", args.model_revision or None),
+                    ("preprocess_version", getattr(args, "preprocess_version", "") or None),
+                    ("sampling_policy", getattr(args, "sampling_policy", "") or None),
+                ) if not value
+            ],
+            "status": (
+                "COMPLETE" if all((
+                    args.model_revision,
+                    getattr(args, "preprocess_version", ""),
+                    getattr(args, "sampling_policy", ""),
+                )) else "INCOMPLETE"
+            ),
+        },
         "runtime": {
             "python": platform.python_version(),
             "torch": getattr(getattr(adapter, "torch", None), "__version__", None),
@@ -871,6 +896,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--model-path", required=True, help="existing local model directory")
     parser.add_argument("--model-revision", default="", help="local model revision identifier")
+    parser.add_argument(
+        "--preprocess-version", default="",
+        help="verified, versioned preprocessing recipe identifier; blank remains MISSING",
+    )
+    parser.add_argument(
+        "--sampling-policy", default="",
+        help="verified, versioned frame/video sampling policy identifier; blank remains MISSING",
+    )
     parser.add_argument("--dataset", required=True, help="local JSON dataset")
     parser.add_argument("--output", default="local-embedding-report.json")
     parser.add_argument("--qwen-code-root", default="", help="local Qwen3-VL-Embedding source checkout")
