@@ -94,8 +94,11 @@ def test_aggregates_projects_with_macro_and_query_weighted_metrics(tmp_path):
     assert aggregate["cross_project_generalization_status"] == "UNKNOWN"
     assert aggregate["rejection_reliability_status"] == "MISSING"
     assert aggregate["query_type_coverage_status"] == "MISSING"
-    assert aggregate["aggregation_status"] == "EXPLORATORY_ONLY"
-    assert aggregate["fingerprint_status"] == "MISSING"
+    # The fixture now supplies every inference-identity field, including
+    # the actual input mode. Its aggregate is exact even though model admission,
+    # rejection reliability and cross-project generalization remain unqualified.
+    assert aggregate["aggregation_status"] == "EXACT_FINGERPRINT_MATCH"
+    assert aggregate["fingerprint_status"] == "PASS"
 
 
 def test_refuses_model_comparison_when_project_dataset_hashes_differ(tmp_path):
