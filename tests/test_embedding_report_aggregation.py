@@ -30,6 +30,7 @@ def _report(dataset_sha: str, ranks: list[int], hard: list[bool], model_id: str 
     hard_count = sum(hard)
     return {
         "schema_version": 1,
+        "embedding_kind": "frame_aggregate",
         "model": {
             "id": model_id,
             "revision": "rev-1",
@@ -268,3 +269,34 @@ def test_rejects_boolean_query_count_and_hard_negative_count(tmp_path):
             "model_label": "RN50",
             "path": _write_report(tmp_path, "bad-hard-negative-count.json", bad_hard_count),
         }])
+
+
+def test_does_not_pool_cross_project_metrics_when_actual_input_mode_is_missing(tmp_path):
+    first = _report("1" * 64, [1, 2], [False, True])
+    second = _report("2" * 64, [1, 2], [False, True])
+    first.pop("embedding_kind")
+    second.pop("embedding_kind")
+
+    result = aggregate_report_entries([
+        {
+            "project_id": "project-a",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "unknown-a.json", first),
+        },
+        {
+            "project_id": "project-b",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "unknown-b.json", second),
+        },
+    ])
+
+    # A missing mode is not evidence that two reports used the same encoder
+    # path. Preserve each project's metrics, but never pool them together.
+    assert len(result["model_aggregates"]) == 2
+    assert {
+        aggregate["input_mode_scope_project_id"]
+        for aggregate in result["model_aggregates"]
+    } == {"project-a", "project-b"}
+    assert all(aggregate["input_mode"] is None for aggregate in result["model_aggregates"])
+    assert all(aggregate["fingerprint_status"] == "MISSING" for aggregate in result["model_aggregates"])
+    assert all(aggregate["project_count"] == 1 for aggregate in result["model_aggregates"])
