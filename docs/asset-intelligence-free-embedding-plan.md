@@ -480,7 +480,7 @@ P0' 先使用素材级 Retriever；后续 P0 只替换 Retriever 实现，不重
 
 - 72 个单源 `GOLD_EDIT_DERIVED` unit 计分；E4-u05 src3→src4 多源转场保留但不计分。
 - 每集8个源片段组成闭集；5集、170帧；RN50 CPU逐帧编码、mean-pool，再做文本余弦排序。
-- 5集宏平均 MRR **0.5093**；Hit@1 **22/72（0.3056）**；Hit@5 **53/72（0.7361）**；best_rank>5 失败 unit **19**。
+- 72-unit micro MRR **0.5093**（精确值 0.509276，72个unit等权）；5-episode macro MRR **0.5110**（精确值 0.511026，5集等权）；Hit@1 **22/72（0.3056）**；Hit@5 **53/72（0.7361）**；best_rank>5 失败 unit **19**。
 - 逐集 MRR：ep1 **0.4528** / ep2 **0.5621** / ep3 **0.5284** / ep4 **0.4065** / ep5 **0.6053**。
 - checkpoint SHA-256：`b196ee3ee528b70be1158ab1aafb1d2f1c801ad2d9ffb3bae31b0d305f82fc88`；revision：`b6105b749b09abbca05625f362e2c91920e9e816`。
 - `GOLD_EDIT_DERIVED` 仅用于 binary source-clip hit，不升级 Grade 3；query_type 为 unclassified；正式 curated hard-negative 仍为0。
