@@ -276,7 +276,9 @@ def test_rejects_boolean_query_count_and_hard_negative_count(tmp_path):
 
 def test_does_not_pool_cross_project_metrics_when_actual_input_mode_is_missing(tmp_path):
     first = _report("1" * 64, [1, 2], [False, True])
-    second = _report("2" * 64, [1, 2], [False, True])
+    # Keep dataset and all known model identity fields identical: only project
+    # scope may prevent pooling when the actual input mode is unknown.
+    second = _report("1" * 64, [1, 2], [False, True])
     first.pop("embedding_kind")
     second.pop("embedding_kind")
 
