@@ -510,3 +510,72 @@ def test_native_video_result_must_match_requested_asset_and_bounds(tmp_path):
             segment_start_ms=1000,
             segment_end_ms=3000,
         )
+
+
+# --- complete fingerprint contract (asset intelligence plan §3.3) ---
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("provider", "other-provider"),
+        ("model_id", "other/model"),
+        ("model_version", "v2"),
+        ("weights_sha256", "b" * 64),
+        ("dimension", 3),
+        ("normalized", False),
+        ("dtype", "float16"),
+        ("preprocess_version", "pre2"),
+        ("sampling_policy", "even-v2"),
+        ("shot_split_version", "shot2"),
+    ],
+)
+def test_cache_key_changes_with_every_embedding_fingerprint_field(field, value):
+    overrides = {"dimension": 2}
+    overrides[field] = value
+    changed_meta = _meta(**overrides)
+    args = dict(
+        asset_sha256="c" * 64,
+        segment_start_ms=0,
+        segment_end_ms=5000,
+        kind="frame_aggregate",
+        meta=_meta(dimension=2),
+    )
+
+    assert cache_key(**{**args, "meta": changed_meta}) != cache_key(**args)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("provider", "other-provider"),
+        ("model_id", "other/model"),
+        ("model_version", "v2"),
+        ("weights_sha256", "b" * 64),
+        ("dimension", 3),
+        ("normalized", False),
+        ("dtype", "float16"),
+        ("preprocess_version", "pre2"),
+        ("sampling_policy", "even-v2"),
+        ("shot_split_version", "shot2"),
+    ],
+)
+def test_model_pair_compatibility_checks_every_fingerprint_field(field, value):
+    overrides = {"dimension": 2}
+    overrides[field] = value
+
+    assert model_pair_compatible(_meta(dimension=2), _meta(**overrides)) is False
+
+
+def test_cache_key_changes_with_each_segment_boundary():
+    args = dict(
+        asset_sha256="c" * 64,
+        segment_start_ms=1000,
+        segment_end_ms=5000,
+        kind="frame_aggregate",
+        meta=_meta(dimension=2),
+    )
+    baseline = cache_key(**args)
+
+    assert cache_key(**{**args, "segment_start_ms": 1500}) != baseline
+    assert cache_key(**{**args, "segment_end_ms": 5500}) != baseline
