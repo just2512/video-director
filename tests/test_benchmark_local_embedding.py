@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from argparse import Namespace
 from pathlib import Path
 
@@ -538,3 +539,34 @@ def test_run_benchmark_rejects_output_that_would_overwrite_inputs(tmp_path, outp
     assert dataset_path.is_file()
     assert (tmp_path / "asset-a-1.jpg").read_bytes() == b"frame-a-1"
     assert (tmp_path / "models" / "config.json").read_text(encoding="utf-8") == "{}"
+
+@pytest.mark.parametrize("protected_target", ["dataset", "source_media", "model_file"])
+def test_run_benchmark_rejects_hardlinked_output_before_model_load(tmp_path, protected_target):
+    dataset_path = _dataset(tmp_path)
+    args = _args(tmp_path, dataset_path)
+    if protected_target == "dataset":
+        protected_path = dataset_path
+    elif protected_target == "source_media":
+        protected_path = tmp_path / "asset-a-1.jpg"
+    else:
+        protected_path = tmp_path / "models" / "config.json"
+
+    output_path = tmp_path / "report-hardlink.json"
+    original_bytes = protected_path.read_bytes()
+    try:
+        os.link(protected_path, output_path)
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"filesystem does not support creating hard links: {exc}")
+
+    args.output = str(output_path)
+    with pytest.raises(ValueError, match="multiple hard links"):
+        run_benchmark(
+            args,
+            adapter_factory=lambda _args: (_ for _ in ()).throw(
+                AssertionError("must reject hard-link collision before model loading")
+            ),
+        )
+
+    assert protected_path.read_bytes() == original_bytes
+    assert output_path.read_bytes() == original_bytes
+
