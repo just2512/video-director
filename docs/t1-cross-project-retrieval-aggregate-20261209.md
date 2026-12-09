@@ -27,9 +27,10 @@
 | RN50 | 0.6605 | 0.6980 | 5/12 | `b196ee3e…` |
 | EmbeddingGemma2 | 0.5849 | 0.6104 | 7/12 | `7376244e…` |
 
-## query_type 覆盖
-- 两个项目**全部 unclassified**（pyramid 5、changyuchun 7）。
-- 缺失四类：surface_texture / action / spatial_relation / object_state 全部 MISSING（源报告未带 query_type，非本次聚合造成）。
+## query_type 分层能力与原始标注（分开记录）
+- 这 4 份 benchmark 报告均未携带 `query_type` 字段，因此本次聚合**无法按 query_type 分层计算指标**；该项报告能力为 MISSING。
+- 这不表示原始查询标注不存在。维护者已确认的 12 条查询标签为 action=4 / other=4 / surface_texture=1 / object_state=3 / spatial_relation=0。原始标签证据与报告文件字段是不同数据源，不得互相覆盖。
+- 本次聚合未重新评估 query_type 覆盖门禁，也未新增 spatial_relation 样本；按执行计划，当前语料 spatial_relation=0 是已知边界，不得伪造补齐。
 
 ## 模型指纹缺失（保持 MISSING，不伪造）
 - RN50：`preprocess_version`、`sampling_policy`、`input_mode`。
