@@ -64,18 +64,18 @@ def _model_identity(report: dict[str, Any], model_label: str) -> dict[str, Any]:
         if isinstance(input_modes, list) and input_modes:
             input_mode = ",".join(sorted(str(item) for item in input_modes))
         else:
-        assets = (report.get("dataset") or {}).get("assets") or (report.get("dataset") or {}).get("segments") or []
-        kinds = {
-            str(asset.get("kind"))
-            for asset in assets
-            if isinstance(asset, dict) and asset.get("kind")
-        }
-        if kinds:
-            input_mode = ",".join(sorted(kinds))
-        elif any(isinstance(asset, dict) and asset.get("frames") for asset in assets):
-            input_mode = "frame_aggregate"
-        else:
-            input_mode = None
+            assets = (report.get("dataset") or {}).get("assets") or (report.get("dataset") or {}).get("segments") or []
+            kinds = {
+                str(asset.get("kind"))
+                for asset in assets
+                if isinstance(asset, dict) and asset.get("kind")
+            }
+            if kinds:
+                input_mode = ",".join(sorted(kinds))
+            elif any(isinstance(asset, dict) and asset.get("frames") for asset in assets):
+                input_mode = "frame_aggregate"
+            else:
+                input_mode = None
 
     missing = []
     for name, value in (
