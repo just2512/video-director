@@ -157,6 +157,43 @@ def test_does_not_merge_different_weight_fingerprints_under_one_model_label(tmp_
 
 
 
+@pytest.mark.parametrize(
+    ("field", "different_value"),
+    [
+        ("revision", "rev-2"),
+        ("preprocess_version", "p2"),
+        ("sampling_policy", "five-frame-max"),
+    ],
+)
+def test_does_not_merge_reports_with_different_inference_fingerprints(
+    tmp_path, field, different_value
+):
+    first = _report("1" * 64, [1, 2], [False, True])
+    second = _report("2" * 64, [1, 2], [False, True])
+    second["model"][field] = different_value
+
+    result = aggregate_report_entries([
+        {
+            "project_id": "project-a",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "first.json", first),
+        },
+        {
+            "project_id": "project-b",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "second.json", second),
+        },
+    ])
+
+    # Known revision/preprocess/sampling changes are different inference
+    # configurations and must never contribute to one aggregate metric.
+    assert len(result["model_aggregates"]) == 2
+    assert {
+        aggregate[field]
+        for aggregate in result["model_aggregates"]
+    } == {first["model"][field], second["model"][field]}
+
+
 def test_metric_coverage_exposes_when_ndcg_exists_for_only_one_project(tmp_path):
     complete = _report("1" * 64, [1, 2], [False, True])
     partial = _report("2" * 64, [1, 2], [False, True])
