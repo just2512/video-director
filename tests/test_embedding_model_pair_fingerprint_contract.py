@@ -63,3 +63,11 @@ def test_text_similarity_rejects_each_model_pair_identity_mismatch(
 
     with pytest.raises(ValueError, match="different model pairs"):
         text_segment_similarity((1.0, 0.0), text_meta, _segment(image_meta))
+
+
+def test_text_similarity_accepts_matching_model_pair_fingerprint():
+    meta = _meta()
+
+    score = text_segment_similarity((2.0, 0.0), meta, _segment(meta))
+
+    assert score == pytest.approx(1.0)
