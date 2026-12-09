@@ -540,8 +540,13 @@ def test_run_benchmark_rejects_output_that_would_overwrite_inputs(tmp_path, outp
     assert (tmp_path / "asset-a-1.jpg").read_bytes() == b"frame-a-1"
     assert (tmp_path / "models" / "config.json").read_text(encoding="utf-8") == "{}"
 
-@pytest.mark.parametrize("protected_target", ["dataset", "source_media", "model_file"])
-def test_run_benchmark_rejects_hardlinked_output_before_model_load(tmp_path, protected_target):
+
+@pytest.mark.parametrize(
+    "protected_target", ["dataset", "source_media", "model_file"]
+)
+def test_run_benchmark_rejects_hardlinked_output_before_model_load(
+    tmp_path, protected_target
+):
     dataset_path = _dataset(tmp_path)
     args = _args(tmp_path, dataset_path)
     if protected_target == "dataset":
