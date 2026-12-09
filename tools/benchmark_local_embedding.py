@@ -668,6 +668,22 @@ def run_benchmark(
             )
     if output_path in protected_inputs:
         raise ValueError("output must not overwrite the dataset or any source media asset")
+    # Path resolution catches symlinks, but not hard links: two distinct paths
+    # can still name the same file content. Since the benchmark writes its
+    # report in place, refuse an existing multiply-linked target rather than
+    # risk truncating a dataset, source asset, or model file through an alias.
+    try:
+        output_stat = output_path.stat()
+    except FileNotFoundError:
+        output_stat = None
+    except OSError as exc:
+        raise ValueError(f"cannot safely inspect existing output path: {exc}") from exc
+    if (
+        output_stat is not None
+        and output_path.is_file()
+        and getattr(output_stat, "st_nlink", 1) > 1
+    ):
+        raise ValueError("output must not overwrite an existing file with multiple hard links")
     try:
         output_path.relative_to(model_path)
     except ValueError:
