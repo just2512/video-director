@@ -216,9 +216,9 @@ def test_does_not_merge_different_input_modes_under_one_model_identity(tmp_path)
 
     assert len(result["model_aggregates"]) == 2
     assert {
-        aggregate["input_mode"]
+        tuple(aggregate["project_ids"])
         for aggregate in result["model_aggregates"]
-    } == {"frame_aggregate", "native_video"}
+    } == {("frame-project",), ("native-project",)}
     assert all(aggregate["project_count"] == 1 for aggregate in result["model_aggregates"])
 
 def test_metric_coverage_exposes_when_ndcg_exists_for_only_one_project(tmp_path):
