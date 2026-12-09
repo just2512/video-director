@@ -44,10 +44,15 @@ def _segment(meta):
     ("field", "different_value"),
     [
         ("provider", "another-provider"),
+        ("model_id", "example/other-paired-encoder"),
         ("model_version", "revision-2"),
         ("weights_sha256", "b" * 64),
+        ("dimension", 3),
         ("dtype", "float16"),
         ("normalized", False),
+        ("preprocess_version", "image-preprocess-v2"),
+        ("sampling_policy", "uniform-8"),
+        ("shot_split_version", "shot-index-v2"),
     ],
 )
 def test_text_similarity_rejects_each_model_pair_identity_mismatch(
