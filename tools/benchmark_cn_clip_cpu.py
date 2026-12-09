@@ -138,6 +138,32 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def build_model_fingerprint(
+    *,
+    checkpoint_sha256: str,
+    preprocess_version: str,
+    sampling_policy: str,
+    dtype: str | None,
+) -> dict[str, Any]:
+    """Describe only verified RN50 execution identity; never infer version IDs."""
+    values = {
+        "model_revision": MODEL_REVISION,
+        "weights_sha256": checkpoint_sha256,
+        "input_mode": "frame_aggregate",
+        "dtype": dtype,
+        "preprocess_version": preprocess_version.strip() or None,
+        "sampling_policy": sampling_policy.strip() or None,
+    }
+    required = ("model_revision", "weights_sha256", "input_mode", "dtype",
+                "preprocess_version", "sampling_policy")
+    missing = [field for field in required if not values[field]]
+    return {
+        **values,
+        "missing_required_fields": missing,
+        "status": "COMPLETE" if not missing else "INCOMPLETE",
+    }
+
+
 def normalize_vector(vector: Sequence[float]) -> list[float]:
     values = [float(value) for value in vector]
     if not values or not all(math.isfinite(value) for value in values):
@@ -673,6 +699,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             MODEL_NAME, device="cpu", download_root=str(checkpoint.parent)
         )
         model.eval()
+        model_dtype = str(next(model.parameters()).dtype).replace("torch.", "")
     load_seconds = time.perf_counter() - import_started
     memory["after_model_load"] = process_memory_mb()
 
@@ -747,6 +774,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     )
     report = {
         "schema_version": 1,
+        "model_fingerprint": build_model_fingerprint(
+            checkpoint_sha256=actual_sha256,
+            preprocess_version=getattr(args, "preprocess_version", ""),
+            sampling_policy=getattr(args, "sampling_policy", ""),
+            dtype=model_dtype,
+        ),
         "model": {
             "id": MODEL_ID,
             "revision": MODEL_REVISION,
@@ -815,6 +848,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dataset", required=True, help="local JSON dataset path")
     parser.add_argument("--output", default="cn-clip-rn50-cpu-report.json")
     parser.add_argument("--expected-sha256", default=EXPECTED_RN50_SHA256)
+    parser.add_argument(
+        "--preprocess-version", default="",
+        help="verified, versioned preprocessing recipe identifier; blank remains MISSING",
+    )
+    parser.add_argument(
+        "--sampling-policy", default="",
+        help="verified, versioned frame sampling policy identifier; blank remains MISSING",
+    )
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--threads", type=int, default=max(1, min(os.cpu_count() or 1, 8)))

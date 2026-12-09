@@ -497,3 +497,55 @@ def test_rn50_dataset_loader_rejects_unknown_query_type_before_model_load(tmp_pa
 
     with pytest.raises(ValueError, match="query_type must be one of"):
         load_dataset(dataset_path)
+
+
+def test_rn50_model_fingerprint_keeps_missing_recipe_ids_explicit():
+    from tools.benchmark_cn_clip_cpu import (
+        EXPECTED_RN50_SHA256,
+        build_model_fingerprint,
+    )
+
+    report = build_model_fingerprint(
+        checkpoint_sha256=EXPECTED_RN50_SHA256,
+        preprocess_version="",
+        sampling_policy="",
+        dtype="float32",
+    )
+    assert report["status"] == "INCOMPLETE"
+    assert report["input_mode"] == "frame_aggregate"
+    assert report["dtype"] == "float32"
+    assert report["missing_required_fields"] == [
+        "preprocess_version", "sampling_policy"
+    ]
+
+
+def test_rn50_model_fingerprint_accepts_only_explicit_versioned_recipe_ids():
+    from tools.benchmark_cn_clip_cpu import (
+        EXPECTED_RN50_SHA256,
+        MODEL_REVISION,
+        build_model_fingerprint,
+    )
+
+    report = build_model_fingerprint(
+        checkpoint_sha256=EXPECTED_RN50_SHA256,
+        preprocess_version="cnclip-rgb224-normalize-v1",
+        sampling_policy="uniform-3frames-per-segment-v2",
+        dtype="float32",
+    )
+    assert report["status"] == "COMPLETE"
+    assert report["missing_required_fields"] == []
+    assert report["model_revision"] == MODEL_REVISION
+    assert report["weights_sha256"] == EXPECTED_RN50_SHA256
+
+
+def test_rn50_cli_exposes_preprocess_and_sampling_version_ids():
+    from tools.benchmark_cn_clip_cpu import build_parser
+
+    args = build_parser().parse_args([
+        "--checkpoint", "clip_cn_rn50.pt",
+        "--dataset", "dataset.json",
+        "--preprocess-version", "preprocess-v1",
+        "--sampling-policy", "sampling-v1",
+    ])
+    assert args.preprocess_version == "preprocess-v1"
+    assert args.sampling_policy == "sampling-v1"
