@@ -657,6 +657,23 @@ def run_benchmark(
     model_sha256 = sha256_directory(model_path)
     dataset_path = Path(args.dataset).expanduser().resolve()
     assets, queries = load_dataset(dataset_path, args.input_mode)
+    output_path = Path(args.output).expanduser().resolve()
+    protected_inputs = {dataset_path}
+    for asset in assets:
+        if args.input_mode == "native_video":
+            protected_inputs.add(asset["_resolved_video"].resolve())
+        else:
+            protected_inputs.update(
+                frame["image_path"].resolve() for frame in asset["_resolved_frames"]
+            )
+    if output_path in protected_inputs:
+        raise ValueError("output must not overwrite the dataset or any source media asset")
+    try:
+        output_path.relative_to(model_path)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("output must not be placed inside the local model directory")
     query_texts = [item["text"] for item in queries]
 
     memory: dict[str, Any] = {"before_model_load": process_memory_mb()}
@@ -821,7 +838,6 @@ def run_benchmark(
         },
         "retrieval": retrieval,
     }
-    output_path = Path(args.output).expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n",

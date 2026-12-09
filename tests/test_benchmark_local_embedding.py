@@ -514,3 +514,27 @@ def test_candidate_dataset_loader_rejects_overlapping_truth_labels_before_model_
 
     with pytest.raises(ValueError, match="both relevant and hard-negative"):
         load_dataset(dataset_path, "frame_aggregate")
+
+
+@pytest.mark.parametrize("output_target", ["dataset", "source_media", "model_file"])
+def test_run_benchmark_rejects_output_that_would_overwrite_inputs(tmp_path, output_target):
+    dataset_path = _dataset(tmp_path)
+    args = _args(tmp_path, dataset_path)
+    if output_target == "dataset":
+        args.output = str(dataset_path)
+    elif output_target == "source_media":
+        args.output = str(tmp_path / "asset-a-1.jpg")
+    else:
+        args.output = str(tmp_path / "models" / "config.json")
+
+    with pytest.raises(ValueError, match="output must not"):
+        run_benchmark(
+            args,
+            adapter_factory=lambda _args: (_ for _ in ()).throw(
+                AssertionError("must reject output collision before model loading")
+            ),
+        )
+
+    assert dataset_path.is_file()
+    assert (tmp_path / "asset-a-1.jpg").read_bytes() == b"frame-a-1"
+    assert (tmp_path / "models" / "config.json").read_text(encoding="utf-8") == "{}"
