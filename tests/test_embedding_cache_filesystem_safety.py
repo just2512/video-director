@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, Lock
@@ -173,3 +174,102 @@ def test_cache_concurrent_writers_publish_only_complete_entries(monkeypatch, tmp
     assert all(destination == cache_file for _source, destination in replace_calls)
     assert cache.read(key) == _segment()
     assert list(cache_file.parent.glob(f".{key}.*.tmp")) == []
+
+
+
+def test_atomic_replace_retries_transient_windows_permission_error(monkeypatch, tmp_path):
+    from video_director import embedding_cache
+
+    source = tmp_path / "new-entry.tmp"
+    destination = tmp_path / "entry.json"
+    source.write_text("new", encoding="utf-8")
+    destination.write_text("old", encoding="utf-8")
+    real_replace = os.replace
+    attempts = []
+    sleeps = []
+
+    def transient_replace(src, dst):
+        attempts.append((Path(src), Path(dst)))
+        if len(attempts) == 1:
+            raise PermissionError("simulated Windows sharing violation")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(
+        embedding_cache,
+        "os",
+        SimpleNamespace(name="nt", path=os.path, replace=transient_replace),
+    )
+    monkeypatch.setattr(embedding_cache.time, "sleep", sleeps.append)
+
+    embedding_cache._atomic_replace_cache_entry(source, destination)
+
+    assert len(attempts) == 2
+    assert attempts[0] == attempts[1] == (source, destination)
+    assert sleeps == [0.005]
+    assert destination.read_text(encoding="utf-8") == "new"
+    assert not source.exists()
+
+
+def test_atomic_replace_does_not_retry_when_destination_disappears(
+    monkeypatch, tmp_path
+):
+    from video_director import embedding_cache
+
+    source = tmp_path / "new-entry.tmp"
+    destination = tmp_path / "entry.json"
+    source.write_text("new", encoding="utf-8")
+    destination.write_text("old", encoding="utf-8")
+    attempts = []
+    sleeps = []
+
+    def remove_destination_then_fail(_src, dst):
+        attempts.append(Path(dst))
+        Path(dst).unlink()
+        raise PermissionError("simulated Windows sharing violation")
+
+    monkeypatch.setattr(
+        embedding_cache,
+        "os",
+        SimpleNamespace(name="nt", path=os.path, replace=remove_destination_then_fail),
+    )
+    monkeypatch.setattr(embedding_cache.time, "sleep", sleeps.append)
+
+    with pytest.raises(PermissionError, match="sharing violation"):
+        embedding_cache._atomic_replace_cache_entry(source, destination)
+
+    assert attempts == [destination]
+    assert sleeps == []
+    assert source.read_text(encoding="utf-8") == "new"
+    assert not destination.exists()
+
+
+def test_atomic_replace_caps_windows_permission_retries_at_eight(
+    monkeypatch, tmp_path
+):
+    from video_director import embedding_cache
+
+    source = tmp_path / "new-entry.tmp"
+    destination = tmp_path / "entry.json"
+    source.write_text("new", encoding="utf-8")
+    destination.write_text("old", encoding="utf-8")
+    attempts = []
+    sleeps = []
+
+    def always_busy(_src, _dst):
+        attempts.append(1)
+        raise PermissionError("simulated persistent Windows sharing violation")
+
+    monkeypatch.setattr(
+        embedding_cache,
+        "os",
+        SimpleNamespace(name="nt", path=os.path, replace=always_busy),
+    )
+    monkeypatch.setattr(embedding_cache.time, "sleep", sleeps.append)
+
+    with pytest.raises(PermissionError, match="persistent Windows sharing violation"):
+        embedding_cache._atomic_replace_cache_entry(source, destination)
+
+    assert len(attempts) == 8
+    assert sleeps == [0.005, 0.01, 0.02, 0.04, 0.08, 0.08, 0.08]
+    assert destination.read_text(encoding="utf-8") == "old"
+    assert source.read_text(encoding="utf-8") == "new"
