@@ -211,6 +211,19 @@ def _batched(items: Sequence[Any], batch_size: int):
         yield items[start : start + batch_size]
 
 
+def _loaded_parameter_dtype(model) -> str | None:
+    """Return the dtype of an actually loaded model parameter, never a CLI default."""
+    parameters = getattr(model, "parameters", None)
+    if not callable(parameters):
+        return None
+    try:
+        parameter = next(iter(parameters()))
+    except (StopIteration, TypeError):
+        return None
+    dtype = getattr(parameter, "dtype", None)
+    return str(dtype).removeprefix("torch.") if dtype is not None else None
+
+
 class Siglip2Adapter:
     """Transformers adapter using one local SigLIP 2 text/image model pair."""
 
@@ -227,6 +240,7 @@ class Siglip2Adapter:
                 str(model_path), local_files_only=True
             )
         self.model.to("cpu").eval()
+        self.model_dtype = _loaded_parameter_dtype(self.model)
         self.torch = torch
         self.batch_size = batch_size
         text_config = getattr(self.model.config, "text_config", None)
@@ -240,7 +254,7 @@ class Siglip2Adapter:
             "model_id": MODEL_SOURCES["siglip2"],
             "architecture": "SigLIP2 base patch16 224",
             "runtime": "transformers",
-            "dtype": "float32",
+            "dtype": self.model_dtype,
             "max_text_tokens": self.max_text_tokens,
             "input_modes": ["frame_aggregate"],
         }
@@ -317,6 +331,7 @@ class EmbeddingGemma2Adapter:
             )
 
         self.torch = torch
+        self.model_dtype = _loaded_parameter_dtype(self.model)
         self.batch_size = batch_size
         self.query_prompt_name = "SearchQuery"
         prompts = getattr(self.model, "prompts", None)
@@ -368,7 +383,7 @@ class EmbeddingGemma2Adapter:
             "model_id": MODEL_SOURCES["embeddinggemma2"],
             "architecture": "EmbeddingGemma 2 text+vision (audio encoder disabled)",
             "runtime": "sentence-transformers",
-            "dtype": "float32",
+            "dtype": self.model_dtype,
             "max_text_tokens": self.max_text_tokens,
             "embedding_dimension": dimension,
             "query_prompt_name": self.query_prompt_name,
@@ -516,6 +531,7 @@ class Qwen3VLAdapter:
         self.fps = fps
         self.max_frames = max_frames
         self.dtype = dtype
+        self.model_dtype = _loaded_parameter_dtype(self.embedder)
         self.model_info = {
             "model_id": MODEL_SOURCES["qwen3-vl"],
             "architecture": "Qwen3-VL-Embedding-2B",
@@ -815,7 +831,7 @@ def run_benchmark(
             "model_revision": args.model_revision or None,
             "weights_or_directory_sha256": model_sha256,
             "input_mode": args.input_mode,
-            "dtype": getattr(args, "dtype", None),
+            "dtype": adapter.model_info.get("dtype"),
             "preprocess_version": getattr(args, "preprocess_version", "") or None,
             "sampling_policy": getattr(args, "sampling_policy", "") or None,
             "instruction_sha256": hashlib.sha256(
@@ -824,6 +840,7 @@ def run_benchmark(
             "missing_required_fields": [
                 field for field, value in (
                     ("model_revision", args.model_revision or None),
+                    ("dtype", adapter.model_info.get("dtype")),
                     ("preprocess_version", getattr(args, "preprocess_version", "") or None),
                     ("sampling_policy", getattr(args, "sampling_policy", "") or None),
                 ) if not value
@@ -831,6 +848,7 @@ def run_benchmark(
             "status": (
                 "COMPLETE" if all((
                     args.model_revision,
+                    adapter.model_info.get("dtype"),
                     getattr(args, "preprocess_version", ""),
                     getattr(args, "sampling_policy", ""),
                 )) else "INCOMPLETE"
