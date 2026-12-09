@@ -100,8 +100,11 @@ def _model_identity(report: dict[str, Any], model_label: str) -> dict[str, Any]:
         if value is not None and not isinstance(value, str):
             raise ReportError(f"{model_label}: {field_name} must be a string when present")
 
-    # Aggregate only reports that identify the same model and weight content.
-    # Missing preprocessing/sampling metadata is retained as MISSING below.
+    # Known inference-fingerprint fields must all participate in grouping.
+    # Otherwise reports with different revisions, preprocessing, or sampling
+    # can be silently pooled under the same model label and weight hash.
+    # Missing fields remain explicit in the identity and keep the aggregate
+    # marked EXPLORATORY_ONLY by the fingerprint gate below.
     known_identity = {
         "model_label": model_label,
         "model_id": model_id,
@@ -111,12 +114,7 @@ def _model_identity(report: dict[str, Any], model_label: str) -> dict[str, Any]:
         "preprocess_version": model.get("preprocess_version") or report.get("preprocess_version"),
         "sampling_policy": model.get("sampling_policy") or report.get("sampling_policy"),
     }
-    group_material = {
-        "model_label": model_label,
-        "model_id": model_id,
-        "weights_sha256": weights_sha256,
-        "input_mode": input_mode,
-    }
+    group_material = known_identity
     identity_key = hashlib.sha256(
         json.dumps(group_material, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()
@@ -324,12 +322,18 @@ def _aggregate_model(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "model_label": rows[0]["model_label"],
         "model_id": rows[0]["model"]["model_id"],
         "weights_sha256": rows[0]["model"]["weights_sha256"],
+        "revision": rows[0]["model"]["revision"],
+        "preprocess_version": rows[0]["model"]["preprocess_version"],
+        "sampling_policy": rows[0]["model"]["sampling_policy"],
         "known_identity_key": rows[0]["model"]["identity_key"],
         "fingerprint_status": "PASS" if not fingerprint_missing else "MISSING",
         "aggregation_status": (
             "EXACT_FINGERPRINT_MATCH" if not fingerprint_missing else "EXPLORATORY_ONLY"
         ),
-        "aggregation_basis": "model ID + weight SHA-256 + declared input mode; missing fields are listed above",
+        "aggregation_basis": (
+            "model label + model ID + weight SHA-256 + input mode + revision + "
+            "preprocess version + sampling policy; missing fields are listed above"
+        ),
         "missing_fingerprint_fields": fingerprint_missing,
         "project_count": len(rows),
         "query_count": query_total,
