@@ -55,10 +55,10 @@ def _model_identity(report: dict[str, Any], model_label: str) -> dict[str, Any]:
         or model.get("weights_sha256")
     )
     revision = model.get("revision") or model.get("model_revision")
-    input_modes = model.get("input_modes")
-    if isinstance(input_modes, list) and input_modes:
-        input_mode = ",".join(sorted(str(item) for item in input_modes))
-    elif report.get("embedding_kind"):
+    # Model input_modes lists supported capabilities, not the mode used by
+    # this report. Only report-level or observed dataset evidence can identify
+    # the actual inference mode used for these metrics.
+    if report.get("embedding_kind"):
         input_mode = str(report["embedding_kind"])
     else:
         assets = (report.get("dataset") or {}).get("assets") or (report.get("dataset") or {}).get("segments") or []
