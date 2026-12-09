@@ -574,4 +574,3 @@ def test_run_benchmark_rejects_hardlinked_output_before_model_load(
 
     assert protected_path.read_bytes() == original_bytes
     assert output_path.read_bytes() == original_bytes
-
