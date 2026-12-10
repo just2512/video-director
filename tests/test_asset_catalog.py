@@ -984,3 +984,82 @@ def test_load_asset_shot_index_rejects_non_integer_schema_version(
     )
 
     assert ac.load_asset_shot_index(entry["asset_id"]) is None
+
+
+def test_library_path_guard_detects_windows_reparse_attribute(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import stat
+    from video_director import asset_catalog as ac
+
+    redirected = tmp_path / "junction-like-path"
+    original_lstat = Path.lstat
+
+    def fake_lstat(path):
+        if path == redirected:
+            return SimpleNamespace(
+                st_mode=stat.S_IFDIR,
+                st_file_attributes=getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400),
+            )
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+
+    with pytest.raises(ac.AssetLibraryError) as exc:
+        ac._ensure_library_path_has_no_redirects(redirected)
+
+    assert exc.value.code == "ASSET_PATH_INVALID"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory junction integration test")
+def test_library_root_rejects_windows_junction_before_creating_catalog(
+    monkeypatch, tmp_path
+):
+    from video_director import asset_catalog as ac
+
+    target = tmp_path / "outside-library"
+    target.mkdir()
+    storage = tmp_path / "composer"
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(storage), str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        pytest.skip(f"Windows directory junction creation unavailable: {result.stderr}")
+    monkeypatch.setattr(ac.config, "composer_storage_root", lambda: storage)
+
+    with pytest.raises(ac.AssetLibraryError) as exc:
+        ac._catalog_path()
+
+    assert exc.value.code == "ASSET_PATH_INVALID"
+    assert not (target / "assets" / "catalog.json").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory junction integration test")
+def test_library_subdirectory_rejects_windows_junction_before_writing(
+    monkeypatch, tmp_path
+):
+    from video_director import asset_catalog as ac
+
+    storage = tmp_path / "composer"
+    root = storage / "assets"
+    root.mkdir(parents=True)
+    target = tmp_path / "outside-local"
+    target.mkdir()
+    local = root / "local"
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(local), str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        pytest.skip(f"Windows directory junction creation unavailable: {result.stderr}")
+    monkeypatch.setattr(ac.config, "composer_storage_root", lambda: storage)
+
+    with pytest.raises(ac.AssetLibraryError) as exc:
+        ac._ensure_library_subdir(root, "local")
+
+    assert exc.value.code == "ASSET_PATH_INVALID"
+    assert list(target.iterdir()) == []

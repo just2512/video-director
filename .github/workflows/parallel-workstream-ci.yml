@@ -214,3 +214,27 @@ jobs:
           python -m pytest -q --tb=short
           tests/test_embedding.py
           tests/test_embedding_cache_filesystem_safety.py
+
+
+  asset-library-windows:
+    if: startsWith(github.ref, 'refs/heads/work/w1-')
+    name: W1 Asset Library Windows reparse-point regression
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Install focused Asset Library test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest
+      - name: Verify Windows junctions are rejected on the exact branch SHA
+        run: >-
+          python -m pytest -q --tb=short
+          tests/test_asset_catalog.py::test_library_path_guard_detects_windows_reparse_attribute
+          tests/test_asset_catalog.py::test_library_root_rejects_windows_junction_before_creating_catalog
+          tests/test_asset_catalog.py::test_library_subdirectory_rejects_windows_junction_before_writing
