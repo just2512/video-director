@@ -399,7 +399,11 @@ def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key:
 
 
 def _write_cache(index_path: Path, payload: dict) -> None:
-    index_path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep this low-level publisher safe even when called outside the normal
+    # build/load path. A parent symlink or Windows junction must never redirect
+    # the cache write into another directory.
+    _ensure_cache_directory(index_path.parent, parents=True)
+    _ensure_cache_file(index_path)
     fd, temporary_name = tempfile.mkstemp(
         prefix=f".{index_path.stem}-", suffix=".tmp", dir=str(index_path.parent)
     )
@@ -409,6 +413,11 @@ def _write_cache(index_path: Path, payload: dict) -> None:
             json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
             handle.flush()
             os.fsync(handle.fileno())
+        # Revalidate after serialization, immediately before publication.
+        # This catches a cache leaf replaced with a symlink/reparse point while
+        # the temporary file was being written.
+        _ensure_cache_path_has_no_redirects(index_path.parent)
+        _ensure_cache_file(index_path)
         os.replace(temporary, index_path)
     finally:
         temporary.unlink(missing_ok=True)
