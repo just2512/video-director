@@ -7,6 +7,14 @@ import pytest
 
 from video_director import asset_catalog
 
+def _symlink_or_skip(link: Path, target: Path, **kwargs) -> None:
+    """Create a test symlink or skip when the Windows account lacks privilege."""
+    try:
+        link.symlink_to(target, **kwargs)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+
+
 
 @pytest.fixture
 def isolated_library(monkeypatch, tmp_path):
@@ -61,7 +69,7 @@ def test_make_thumbnail_rejects_destination_redirected_during_ffmpeg(
     original = external.read_bytes()
 
     def redirect_destination(_command, **_kwargs):
-        destination.symlink_to(external)
+        _symlink_or_skip(destination, external)
         return _result(stdout=b"generated-thumbnail")
 
     monkeypatch.setattr(asset_catalog.subprocess, "run", redirect_destination)
@@ -110,7 +118,7 @@ def test_make_thumbnail_rejects_existing_destination_symlink(
     destination.parent.mkdir(parents=True)
     external = tmp_path / "external.jpg"
     external.write_bytes(b"external-original")
-    destination.symlink_to(external)
+    _symlink_or_skip(destination, external)
     invoked = []
 
     monkeypatch.setattr(
@@ -139,7 +147,9 @@ def test_make_thumbnail_does_not_write_when_parent_redirects_during_ffmpeg(
 
     def redirect_parent_during_ffmpeg(_command, **_kwargs):
         thumbnail_dir.rename(moved_dir)
-        thumbnail_dir.symlink_to(external_dir, target_is_directory=True)
+        _symlink_or_skip(
+            thumbnail_dir, external_dir, target_is_directory=True
+        )
         return _result(stdout=b"generated-thumbnail")
 
     monkeypatch.setattr(
