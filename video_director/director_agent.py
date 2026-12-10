@@ -452,6 +452,50 @@ def _tool_narration(spec: dict, state: dict) -> dict:
     }
 
 
+def _run_material_match_with_evidence(
+    scenes: List[dict],
+    assets: Dict[str, object],
+    llm_call=None,
+    *,
+    policy_by_scene: Optional[Dict[str, Dict[str, str]]] = None,
+    policy_decisions_out: Optional[List[dict]] = None,
+    provenance_out: Optional[Dict[str, str]] = None,
+    semantic_verdicts_out: Optional[Dict[str, str]] = None,
+) -> tuple[Dict[str, str], List[dict], List[dict]]:
+    """Run the production retriever and retain its scored/rejected candidate evidence."""
+    candidate_results: List[dict] = []
+    match_results: List[dict] = []
+    assignments = matcher.match_assets(
+        scenes,
+        assets,
+        llm_call,
+        policy_by_scene=policy_by_scene,
+        policy_decisions_out=policy_decisions_out,
+        provenance_out=provenance_out,
+        semantic_verdicts_out=semantic_verdicts_out,
+        candidate_results_out=candidate_results,
+        match_results_out=match_results,
+    ) or {}
+    return assignments, candidate_results, match_results
+
+
+def _match_assignment_evidence_payload(
+    assignments: Dict[str, str],
+    selection_reasons: Dict[str, str],
+    source_usage_policy: str,
+    retrieval_candidates: List[dict],
+    match_results: List[dict],
+) -> dict:
+    """Serialize actual P0' retrieval evidence beside the legacy assignment mapping."""
+    return {
+        "assignments": dict(assignments),
+        "selection_reasons": dict(selection_reasons),
+        "retrieval_candidates": list(retrieval_candidates),
+        "match_results": list(match_results),
+        "source_usage_policy": source_usage_policy,
+    }
+
+
 def _tool_material(spec: dict, state: dict) -> dict:
     pid = state["project_id"]
     # 2026-10-17 生产事故：依赖图曾漏声明 narration（material_match 硬读
@@ -508,6 +552,7 @@ def _tool_material(spec: dict, state: dict) -> dict:
     # 必须如实报给用户：顺序兜底是「按素材顺序硬排」，不能写成「语义匹配」。
     match_provenance: Dict[str, str] = {}
     match_results: List[dict] = []
+    retrieval_candidates: List[dict] = []
     match_enabled = bool(spec.get("match_materials_to_script", True))
     can_materialize_unmatched = match_enabled and visual_source != "online"
 
@@ -625,14 +670,17 @@ def _tool_material(spec: dict, state: dict) -> dict:
             match_scenes = [s for s in _scenes_for_intent
                             if s["id"] not in locked_scenes]
             semantic_verdicts: Dict[str, str] = {}
-            assignments = matcher.match_assets(
-                match_scenes, all_assets, llm_call,
-                policy_by_scene=source_policy_by_scene,
-                policy_decisions_out=policy_decisions,
-                provenance_out=match_provenance,
-                semantic_verdicts_out=semantic_verdicts,
-                match_results_out=match_results,
-            ) or {}
+            assignments, retrieval_candidates, match_results = (
+                _run_material_match_with_evidence(
+                    match_scenes,
+                    all_assets,
+                    llm_call,
+                    policy_by_scene=source_policy_by_scene,
+                    policy_decisions_out=policy_decisions,
+                    provenance_out=match_provenance,
+                    semantic_verdicts_out=semantic_verdicts,
+                )
+            )
             state["semantic_verdicts"] = semantic_verdicts
         except Exception as exc:
             warnings.append("本地素材匹配失败：" + str(exc))
@@ -686,16 +734,19 @@ def _tool_material(spec: dict, state: dict) -> dict:
             # 否则网络素材把用户锁定的绑定顶掉——2026-10-20 对抗复现实锚）
             _match_scenes2 = [s for s in state["narration_scenes"]
                               if s["id"] not in locked_scenes]
-            assignments = (
-                matcher.match_assets(
-                    _match_scenes2, all_assets, llm_call,
-                    policy_by_scene=source_policy_by_scene,
-                    policy_decisions_out=policy_decisions,
-                    provenance_out=match_provenance,
-                    match_results_out=match_results,
+            if match_enabled and visual_source != "online":
+                assignments, retrieval_candidates, match_results = (
+                    _run_material_match_with_evidence(
+                        _match_scenes2,
+                        all_assets,
+                        llm_call,
+                        policy_by_scene=source_policy_by_scene,
+                        policy_decisions_out=policy_decisions,
+                        provenance_out=match_provenance,
+                    )
                 )
-                if match_enabled and visual_source != "online" else {}
-            )
+            else:
+                assignments = {}
         except Exception as exc:
             warnings.append("网络素材补足失败：" + str(exc))
 
@@ -1063,11 +1114,16 @@ def _tool_material(spec: dict, state: dict) -> dict:
         "decisions": policy_decisions,
         "source_policy": "selection_then_usage",
     })
-    path = _json_file(base / "assets" / "match_assignments.json", {
-        "assignments": assignments,
-        "selection_reasons": selection_reasons,
-        "source_usage_policy": str(policy_path),
-    })
+    path = _json_file(
+        base / "assets" / "match_assignments.json",
+        _match_assignment_evidence_payload(
+            assignments,
+            selection_reasons,
+            str(policy_path),
+            retrieval_candidates,
+            match_results,
+        ),
+    )
     scene_ids = [str(scene.get("id") or "") for scene in state["narration_scenes"]]
     coverage_ok = (
         bool(scene_ids)
