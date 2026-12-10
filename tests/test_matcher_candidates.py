@@ -85,6 +85,32 @@ def test_reuse_when_needed_only_after_unique_global_allocation_is_exhausted():
     assert all(row["status"] == "MATCHED" for row in results)
 
 
+def test_reuse_fallback_is_not_added_to_global_reservation_map(monkeypatch):
+    from video_director import matcher
+
+    scenes = [
+        {"id": "S1", "text": "咖啡特写"},
+        {"id": "S2", "text": "咖啡特写"},
+    ]
+    assets = {
+        "coffee": _asset("coffee", "coffee.mp4", keywords=["咖啡特写"]),
+    }
+    observed_reservations = {}
+    original_enforce = matcher.enforce_assignments
+
+    def capture_reservations(*args, **kwargs):
+        observed_reservations.update(kwargs["reserved_asset_ids_by_scene"])
+        return original_enforce(*args, **kwargs)
+
+    monkeypatch.setattr(matcher, "enforce_assignments", capture_reservations)
+    assignments = matcher.match_assets(scenes, assets)
+
+    assert assignments == {"S1": "coffee", "S2": "coffee"}
+    # S1 owns the first-pass unique allocation. S2 is a later reuse fallback,
+    # so it sees S1's reservation but must not reserve the same asset in turn.
+    assert observed_reservations == {"S1": [], "S2": ["coffee"]}
+
+
 def test_never_reuse_leaves_exhausted_scene_unmatched():
     scenes = [
         {"id": "S1", "text": "咖啡特写"},
