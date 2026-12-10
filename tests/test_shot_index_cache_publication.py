@@ -41,3 +41,46 @@ def test_cache_publish_failure_preserves_previous_entry_and_cleans_temp(
         assert index_path.read_bytes() == previous_bytes
     else:
         assert not index_path.exists()
+
+
+def test_cache_publisher_rejects_redirected_parent_before_writing(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    redirected = tmp_path / "cache"
+    try:
+        redirected.symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"directory symlink creation is unavailable: {exc}")
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index._write_cache(
+            redirected / "index.json", {"schema_version": 2, "value": "new"}
+        )
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert list(outside.iterdir()) == []
+
+
+def test_cache_publisher_rechecks_leaf_before_atomic_replace(monkeypatch, tmp_path):
+    index_path = tmp_path / "shot-index" / "index.json"
+    index_path.parent.mkdir(parents=True)
+    external = tmp_path / "external.json"
+    external.write_bytes(b'{"external": true}\\n')
+    original = external.read_bytes()
+    real_fsync = shot_index.os.fsync
+
+    def redirect_leaf_during_temp_write(fd):
+        index_path.symlink_to(external)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(shot_index.os, "fsync", redirect_leaf_during_temp_write)
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index._write_cache(
+            index_path, {"schema_version": 2, "value": "new"}
+        )
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert external.read_bytes() == original
+    assert index_path.is_symlink()
+    assert list(index_path.parent.glob(f".{index_path.stem}-*.tmp")) == []
