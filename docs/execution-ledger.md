@@ -2071,3 +2071,35 @@ All required default push workflows completed successfully on the same exact int
 - T2 cache filesystem safety was hardened; this does not change the existing T1 admission boundary.
 - RN50 remains blocked from production Provider/vector routing. Rejection calibration remains MISSING and cross-project generalization remains UNKNOWN.
 - No new user-facing feature, paid API dependency, model download, or production retrieval path was added.
+
+
+## 82. 2026-12-10 W1 Asset Library thumbnail publisher guard integration
+
+### Integrated implementation
+
+- Frozen main before integration: `c5f312dfffc19ac8f0156ba87619b8336904370e`.
+- PR #357 candidate: `19d333872f08c22fd1c211f74d9ebd33641f0245`, based on the frozen main above.
+- PR #357 squash-merged to main as `5a4b8478c87b4ddeb7da0032784dc310a1485358`.
+- Owned files: `video_director/asset_catalog.py`, `tests/test_asset_catalog_thumbnail_safety.py`.
+- The thumbnail producer writes FFmpeg output to a unique same-directory temporary file, validates the temporary artifact and rechecks the destination namespace before atomic publication. Existing image/video thumbnail behavior, idempotency and short-video first-frame fallback are preserved.
+- No semantic retrieval, embedding Provider, model routing, T1 calibration, or user-facing feature was added.
+
+### Exact-candidate acceptance
+
+| Gate | Evidence | Result |
+|---|---|---|
+| Windows local focused acceptance | Candidate `19d333872f08c22fd1c211f74d9ebd33641f0245` | PASS — 4 passed, 3 skipped, 0 failed |
+| Full hosted Python/browser regression | Run 48547420306, job 149155147557 | PASS |
+| Studio release gate | Run 48547420306, job 149155147896 | PASS |
+| Parallel governance | Run 48549727022 | PASS |
+| NVIDIA live token-stream | Job 149160151709 | SKIPPED; not counted as PASS |
+
+- Three local skips are the symlink redirect tests blocked by Windows WinError 1314 (symlink privilege unavailable). They remain SKIPPED, not PASS.
+- Real video/image thumbnail generation, idempotency and short-video first-frame fallback passed on the exact candidate.
+- Main advanced to `5a4b8478c87b4ddeb7da0032784dc310a1485358` after squash merge. The subsequent main-push regression must be tracked independently; PR candidate checks above are the exact candidate evidence.
+
+### Remaining boundary
+
+- This closes the W1 thumbnail publisher path-safety task only.
+- PR #359 offline no-egress test remains an independent task and must sync the new main SHA `5a4b8478c87b4ddeb7da0032784dc310a1485358` and rerun exact-head checks before merge.
+- T1 automatic rejection calibration and cross-project generalization remain MISSING/UNKNOWN. This integration does not change those statuses.
