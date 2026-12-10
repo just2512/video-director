@@ -211,3 +211,50 @@ def test_read_cache_rejects_descriptor_not_matching_validated_index(
     assert shot_index._read_cache(
         index_path, tmp_path, "a" * 64, "b" * 64
     ) is None
+
+
+def test_read_cache_rejects_descriptor_not_matching_validated_keyframe(
+    monkeypatch, tmp_path
+):
+    import hashlib
+    import json
+    import os
+
+    frame_dir = tmp_path / "frames"
+    frame_dir.mkdir()
+    frame_path = frame_dir / "shot-00000.jpg"
+    frame_path.write_bytes(b"validated frame bytes")
+    external_path = tmp_path / "external-frame.jpg"
+    external_path.write_bytes(b"external frame bytes")
+
+    asset_sha256 = "a" * 64
+    cache_key = "b" * 64
+    index_path = tmp_path / "index.json"
+    index_path.write_text(json.dumps({
+        "schema_version": shot_index.CACHE_SCHEMA_VERSION,
+        "algorithm_version": shot_index.ALGORITHM_VERSION,
+        "asset_sha256": asset_sha256,
+        "cache_key": cache_key,
+        "duration": 1.0,
+        "shots": [{
+            "index": 0,
+            "start": 0.0,
+            "end": 1.0,
+            "keyframe_timestamp": 0.5,
+            "keyframe_file": frame_path.name,
+            "keyframe_sha256": hashlib.sha256(frame_path.read_bytes()).hexdigest(),
+        }],
+    }), encoding="utf-8")
+
+    real_open = os.open
+    def open_external_for_frame(path, flags, *args, **kwargs):
+        if os.fspath(path) == os.fspath(frame_path):
+            return real_open(os.fspath(external_path), flags, *args, **kwargs)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(shot_index.os, "open", open_external_for_frame)
+
+    assert shot_index._read_cache(
+        index_path, frame_dir, asset_sha256, cache_key
+    ) is None
+
