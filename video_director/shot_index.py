@@ -324,7 +324,8 @@ def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key:
         if not isinstance(data, dict):
             return None
         if (
-            data.get("schema_version") != CACHE_SCHEMA_VERSION
+            type(data.get("schema_version")) is not int
+            or data.get("schema_version") != CACHE_SCHEMA_VERSION
             or data.get("algorithm_version") != ALGORITHM_VERSION
             or data.get("asset_sha256") != asset_sha256
             or data.get("cache_key") != cache_key
@@ -536,6 +537,15 @@ def build_shot_index(
             "keyframe_file": filename,
             "keyframe_sha256": frame_sha256,
         })
+
+    # FFmpeg reads the source after the initial content hash. If the file is
+    # replaced or modified during probing/extraction, never publish frames under
+    # the pre-build content identity.
+    if _sha256_file(media) != asset_sha256:
+        raise ShotIndexError(
+            "SOURCE_CHANGED_DURING_INDEX",
+            "源视频在镜头索引期间发生变化，拒绝发布缓存",
+        )
 
     payload = {
         "schema_version": CACHE_SCHEMA_VERSION,
