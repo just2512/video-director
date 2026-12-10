@@ -23,11 +23,11 @@ def isolated_library(monkeypatch, tmp_path):
     return storage / "assets" / "thumbnails" / "asset-1.jpg", source
 
 
-def _result(returncode=0, stderr="", stdout=""):
+def _result(returncode=0, stderr=b"", stdout=b""):
     return SimpleNamespace(returncode=returncode, stderr=stderr, stdout=stdout)
 
 
-def test_make_thumbnail_publishes_complete_temp_file_atomically(
+def test_make_thumbnail_publishes_pipe_output_atomically(
     monkeypatch, isolated_library
 ):
     destination, source = isolated_library
@@ -35,8 +35,7 @@ def test_make_thumbnail_publishes_complete_temp_file_atomically(
 
     def fake_run(command, **_kwargs):
         calls.append(command)
-        Path(command[-1]).write_bytes(b"complete-thumbnail")
-        return _result()
+        return _result(stdout=b"complete-thumbnail")
 
     monkeypatch.setattr(asset_catalog.subprocess, "run", fake_run)
 
@@ -47,8 +46,9 @@ def test_make_thumbnail_publishes_complete_temp_file_atomically(
     assert result == str(destination)
     assert destination.read_bytes() == b"complete-thumbnail"
     assert len(calls) == 1
-    assert Path(calls[0][-1]) != destination
-    assert calls[0][-1].endswith(".tmp.jpg")
+    assert calls[0][-1] == "pipe:1"
+    assert "-f" in calls[0] and calls[0][calls[0].index("-f") + 1] == "image2pipe"
+    assert all(str(destination) not in str(arg) for arg in calls[0])
     assert list(destination.parent.glob(".asset-1.*.tmp.jpg")) == []
 
 
@@ -60,10 +60,9 @@ def test_make_thumbnail_rejects_destination_redirected_during_ffmpeg(
     external.write_bytes(b"external-original")
     original = external.read_bytes()
 
-    def redirect_destination(command, **_kwargs):
-        Path(command[-1]).write_bytes(b"generated-thumbnail")
+    def redirect_destination(_command, **_kwargs):
         destination.symlink_to(external)
-        return _result()
+        return _result(stdout=b"generated-thumbnail")
 
     monkeypatch.setattr(asset_catalog.subprocess, "run", redirect_destination)
 
@@ -77,7 +76,7 @@ def test_make_thumbnail_rejects_destination_redirected_during_ffmpeg(
     assert list(destination.parent.glob(".asset-1.*.tmp.jpg")) == []
 
 
-def test_make_thumbnail_short_video_fallback_uses_temp_and_publishes(
+def test_make_thumbnail_short_video_fallback_uses_pipe_and_publishes(
     monkeypatch, isolated_library
 ):
     destination, source = isolated_library
@@ -86,9 +85,8 @@ def test_make_thumbnail_short_video_fallback_uses_temp_and_publishes(
     def first_frame_attempt(command, **_kwargs):
         calls.append(command)
         if "-ss" in command:
-            return _result(returncode=1, stderr="no frame at one second")
-        Path(command[-1]).write_bytes(b"first-frame-thumbnail")
-        return _result()
+            return _result(returncode=1, stderr=b"no frame at one second")
+        return _result(stdout=b"first-frame-thumbnail")
 
     monkeypatch.setattr(asset_catalog.subprocess, "run", first_frame_attempt)
 
@@ -101,7 +99,7 @@ def test_make_thumbnail_short_video_fallback_uses_temp_and_publishes(
     assert len(calls) == 2
     assert "-ss" in calls[0]
     assert "-ss" not in calls[1]
-    assert all(Path(call[-1]) != destination for call in calls)
+    assert all(command[-1] == "pipe:1" for command in calls)
     assert list(destination.parent.glob(".asset-1.*.tmp.jpg")) == []
 
 
@@ -128,3 +126,30 @@ def test_make_thumbnail_rejects_existing_destination_symlink(
     assert result is None
     assert invoked == []
     assert external.read_bytes() == b"external-original"
+
+
+def test_make_thumbnail_does_not_write_when_parent_redirects_during_ffmpeg(
+    monkeypatch, isolated_library, tmp_path
+):
+    destination, source = isolated_library
+    thumbnail_dir = destination.parent
+    moved_dir = tmp_path / "moved-thumbnails"
+    external_dir = tmp_path / "external-thumbnails"
+    external_dir.mkdir()
+
+    def redirect_parent_during_ffmpeg(_command, **_kwargs):
+        thumbnail_dir.rename(moved_dir)
+        thumbnail_dir.symlink_to(external_dir, target_is_directory=True)
+        return _result(stdout=b"generated-thumbnail")
+
+    monkeypatch.setattr(
+        asset_catalog.subprocess, "run", redirect_parent_during_ffmpeg
+    )
+
+    result = asset_catalog.make_thumbnail(
+        "asset-1", src_file=str(source), media_type="image"
+    )
+
+    assert result is None
+    assert list(external_dir.iterdir()) == []
+    assert list(moved_dir.iterdir()) == []
