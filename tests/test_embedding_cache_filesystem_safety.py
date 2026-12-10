@@ -273,3 +273,47 @@ def test_atomic_replace_caps_windows_permission_retries_at_eight(
     assert sleeps == [0.005, 0.01, 0.02, 0.04, 0.08, 0.08, 0.08]
     assert destination.read_text(encoding="utf-8") == "old"
     assert source.read_text(encoding="utf-8") == "new"
+
+
+def test_atomic_replace_does_not_retry_if_destination_becomes_reparse_point(
+    monkeypatch, tmp_path
+):
+    from video_director import embedding_cache
+
+    source = tmp_path / "new-entry.tmp"
+    destination = tmp_path / "entry.json"
+    external_file = tmp_path / "external-entry.json"
+    source.write_text("new", encoding="utf-8")
+    destination.write_text("old", encoding="utf-8")
+    external_file.write_text("external", encoding="utf-8")
+    original_external = external_file.read_bytes()
+    attempts = []
+
+    def redirect_destination_then_fail(_src, dst):
+        attempts.append(Path(dst))
+        Path(dst).unlink()
+        try:
+            Path(dst).symlink_to(external_file)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"file symlink creation is unavailable: {exc}")
+        raise PermissionError("simulated Windows sharing violation")
+
+    monkeypatch.setattr(
+        embedding_cache,
+        "os",
+        SimpleNamespace(
+            name="nt",
+            path=os.path,
+            fspath=os.fspath,
+            replace=redirect_destination_then_fail,
+        ),
+    )
+    monkeypatch.setattr(embedding_cache.time, "sleep", lambda _delay: None)
+
+    with pytest.raises(ValueError, match="regular file|symlink|reparse point"):
+        embedding_cache._atomic_replace_cache_entry(source, destination)
+
+    assert attempts == [destination]
+    assert destination.is_symlink()
+    assert external_file.read_bytes() == original_external
+    assert source.read_text(encoding="utf-8") == "new"
