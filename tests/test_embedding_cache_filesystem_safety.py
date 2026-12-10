@@ -292,7 +292,10 @@ def test_atomic_replace_does_not_retry_if_destination_becomes_reparse_point(
     def redirect_destination_then_fail(_src, dst):
         attempts.append(Path(dst))
         Path(dst).unlink()
-        Path(dst).symlink_to(external_file)
+        try:
+            Path(dst).symlink_to(external_file)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"file symlink creation is unavailable: {exc}")
         raise PermissionError("simulated Windows sharing violation")
 
     monkeypatch.setattr(
