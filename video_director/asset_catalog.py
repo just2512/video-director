@@ -230,6 +230,43 @@ def _validated_thumbnail_path(asset_id: str) -> Path:
     return thumb
 
 
+
+def _read_catalog_text_verified(path: Path) -> str:
+    """Read the exact regular file validated before open; reject path swaps."""
+    _ensure_library_path_has_no_redirects(path)
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise AssetLibraryError("CATALOG_UNSAFE", "素材台账不是普通文件")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(os.fspath(path), flags)
+    try:
+        opened = os.fstat(descriptor)
+        identity = (before.st_dev, before.st_ino)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_ino == 0
+            or (opened.st_dev, opened.st_ino) != identity
+        ):
+            raise AssetLibraryError(
+                "CATALOG_UNSAFE", "素材台账在打开期间发生路径替换"
+            )
+        _ensure_library_path_has_no_redirects(path)
+        current = path.lstat()
+        if (
+            not stat.S_ISREG(current.st_mode)
+            or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+        ):
+            raise AssetLibraryError(
+                "CATALOG_UNSAFE", "素材台账在读取期间发生路径替换"
+            )
+        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+            descriptor = -1
+            return handle.read()
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
 def _load_catalog() -> dict:
     """读取素材台账；损坏/不可读时必须失败，绝不能伪装成空库。"""
     p = _catalog_path()
@@ -249,7 +286,7 @@ def _load_catalog() -> dict:
     if not stat.S_ISREG(mode):
         raise AssetLibraryError("CATALOG_UNSAFE", "素材台账不是普通文件")
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(_read_catalog_text_verified(p))
     except json.JSONDecodeError as exc:
         raise AssetLibraryError("CATALOG_CORRUPT", f"素材台账 JSON 已损坏：{exc}") from exc
     except OSError as exc:
