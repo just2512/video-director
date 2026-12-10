@@ -324,7 +324,8 @@ def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key:
         if not isinstance(data, dict):
             return None
         if (
-            data.get("schema_version") != CACHE_SCHEMA_VERSION
+            type(data.get("schema_version")) is not int
+            or data.get("schema_version") != CACHE_SCHEMA_VERSION
             or data.get("algorithm_version") != ALGORITHM_VERSION
             or data.get("asset_sha256") != asset_sha256
             or data.get("cache_key") != cache_key
