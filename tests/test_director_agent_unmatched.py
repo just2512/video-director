@@ -196,7 +196,7 @@ def test_material_match_wrapper_captures_ranked_and_rejected_candidate_evidence(
     assert matches == match_evidence
 
 
-def test_match_assignment_artifact_persists_actual_retrieval_evidence():
+def test_match_assignment_artifact_persists_actual_retrieval_evidence(tmp_path):
     candidate_evidence = [{
         "scene_id": "S02",
         "candidates": [{
@@ -223,7 +223,9 @@ def test_match_assignment_artifact_persists_actual_retrieval_evidence():
     )
 
     import json
-    decoded = json.loads(json.dumps(payload, ensure_ascii=False))
+    artifact_path = tmp_path / "assets" / "match_assignments.json"
+    agent._json_file(artifact_path, payload)
+    decoded = json.loads(artifact_path.read_text(encoding="utf-8"))
     assert decoded["assignments"] == {"S01": "asset-coffee"}
     assert decoded["retrieval_candidates"] == candidate_evidence
     assert decoded["match_results"] == match_evidence
