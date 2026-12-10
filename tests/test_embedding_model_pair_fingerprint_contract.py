@@ -44,10 +44,15 @@ def _segment(meta):
     ("field", "different_value"),
     [
         ("provider", "another-provider"),
+        ("model_id", "example/other-paired-encoder"),
         ("model_version", "revision-2"),
         ("weights_sha256", "b" * 64),
+        ("dimension", 3),
         ("dtype", "float16"),
         ("normalized", False),
+        ("preprocess_version", "image-preprocess-v2"),
+        ("sampling_policy", "uniform-8"),
+        ("shot_split_version", "shot-index-v2"),
     ],
 )
 def test_text_similarity_rejects_each_model_pair_identity_mismatch(
@@ -58,3 +63,11 @@ def test_text_similarity_rejects_each_model_pair_identity_mismatch(
 
     with pytest.raises(ValueError, match="different model pairs"):
         text_segment_similarity((1.0, 0.0), text_meta, _segment(image_meta))
+
+
+def test_text_similarity_accepts_matching_model_pair_fingerprint():
+    meta = _meta()
+
+    score = text_segment_similarity((2.0, 0.0), meta, _segment(meta))
+
+    assert score == pytest.approx(1.0)
