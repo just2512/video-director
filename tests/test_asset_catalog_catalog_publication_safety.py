@@ -113,7 +113,7 @@ def test_content_hash_rejects_descriptor_not_matching_validated_source(
 def test_asset_import_copy_rejects_source_mutation_and_cleans_temporary(
     monkeypatch, tmp_path
 ):
-    import shutil
+    from contextlib import contextmanager
 
     source = tmp_path / "source.mp4"
     source.write_bytes(b"stable media snapshot")
@@ -122,14 +122,15 @@ def test_asset_import_copy_rejects_source_mutation_and_cleans_temporary(
 
     source_version = asset_catalog._asset_file_version(source.stat())
     source_hash = asset_catalog.content_hash(str(source))
-    real_copy = shutil.copy2
+    real_open_source = asset_catalog._open_asset_source_verified
 
-    def copy_then_mutate(src, dst):
-        result = real_copy(src, dst)
+    @contextmanager
+    def read_then_mutate(path):
+        with real_open_source(path) as handle:
+            yield handle
         source.write_bytes(b"source changed during import")
-        return result
 
-    monkeypatch.setattr(shutil, "copy2", copy_then_mutate)
+    monkeypatch.setattr(asset_catalog, "_open_asset_source_verified", read_then_mutate)
     with pytest.raises(asset_catalog.AssetLibraryError) as exc:
         asset_catalog._copy_asset_source_verified(
             source,
@@ -146,7 +147,8 @@ def test_asset_import_copy_rejects_source_mutation_and_cleans_temporary(
 def test_asset_import_copy_rejects_payload_hash_mismatch_and_cleans_temporary(
     monkeypatch, tmp_path
 ):
-    import shutil
+    import io
+    from contextlib import contextmanager
 
     source = tmp_path / "source.mp4"
     source.write_bytes(b"stable media snapshot")
@@ -155,14 +157,12 @@ def test_asset_import_copy_rejects_payload_hash_mismatch_and_cleans_temporary(
 
     source_version = asset_catalog._asset_file_version(source.stat())
     source_hash = asset_catalog.content_hash(str(source))
-    real_copy = shutil.copy2
 
-    def copy_wrong_bytes(src, dst):
-        real_copy(src, dst)
-        Path(dst).write_bytes(b"not the validated source bytes")
-        return dst
+    @contextmanager
+    def wrong_bytes(_path):
+        yield io.BytesIO(b"not the validated source bytes")
 
-    monkeypatch.setattr(shutil, "copy2", copy_wrong_bytes)
+    monkeypatch.setattr(asset_catalog, "_open_asset_source_verified", wrong_bytes)
     with pytest.raises(asset_catalog.AssetLibraryError) as exc:
         asset_catalog._copy_asset_source_verified(
             source,
@@ -194,4 +194,3 @@ def test_asset_import_copy_publishes_exact_verified_bytes(tmp_path):
     assert destination.read_bytes() == source.read_bytes()
     assert asset_catalog.content_hash(str(destination)) == source_hash
     assert list(destination.parent.glob(".*.import.tmp")) == []
-
