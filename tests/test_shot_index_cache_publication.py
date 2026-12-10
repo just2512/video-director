@@ -84,3 +84,60 @@ def test_cache_publisher_rechecks_leaf_before_atomic_replace(monkeypatch, tmp_pa
     assert external.read_bytes() == original
     assert index_path.is_symlink()
     assert list(index_path.parent.glob(f".{index_path.stem}-*.tmp")) == []
+
+
+def test_keyframe_publisher_rejects_redirected_parent_before_ffmpeg(
+    monkeypatch, tmp_path
+):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    redirected = tmp_path / "frames"
+    try:
+        redirected.symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"directory symlink creation is unavailable: {exc}")
+
+    called = []
+    monkeypatch.setattr(
+        shot_index,
+        "_run",
+        lambda command, **_kwargs: called.append(command),
+    )
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index._extract_keyframe(
+            tmp_path / "source.mp4", "ffmpeg", 1.0, 640,
+            redirected / "shot-00000.jpg",
+        )
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert called == []
+    assert list(outside.iterdir()) == []
+
+
+def test_keyframe_publisher_rechecks_destination_before_replace(
+    monkeypatch, tmp_path
+):
+    frame_dir = tmp_path / "frames"
+    frame_dir.mkdir()
+    destination = frame_dir / "shot-00000.jpg"
+    external = tmp_path / "external.jpg"
+    external.write_bytes(b"external-original")
+    original = external.read_bytes()
+
+    def write_temp_then_redirect(command, **_kwargs):
+        Path(command[-1]).write_bytes(b"generated-frame")
+        destination.symlink_to(external)
+        return type("Completed", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+
+    monkeypatch.setattr(shot_index, "_run", write_temp_then_redirect)
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index._extract_keyframe(
+            tmp_path / "source.mp4", "ffmpeg", 1.0, 640, destination
+        )
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert destination.is_symlink()
+    assert external.read_bytes() == original
+    assert list(frame_dir.glob("*.tmp.jpg")) == []
