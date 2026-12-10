@@ -154,13 +154,15 @@ def _run(
         raise ShotIndexError("FFMPEG_UNAVAILABLE", f"无法启动媒体工具：{exc}") from exc
 
 
-def _tool_version(ffmpeg: str) -> str:
-    result = _run([ffmpeg, "-version"], timeout=15)
+def _tool_version(executable: str, *, tool_name: str = "FFmpeg") -> str:
+    result = _run([executable, "-version"], timeout=15)
     if result.returncode != 0:
-        raise ShotIndexError("FFMPEG_UNAVAILABLE", result.stderr.strip()[:300])
+        error_code = "FFPROBE_UNAVAILABLE" if tool_name == "FFprobe" else "FFMPEG_UNAVAILABLE"
+        raise ShotIndexError(error_code, (result.stderr or "").strip()[:300])
     first_line = (result.stdout or result.stderr).splitlines()
     if not first_line:
-        raise ShotIndexError("FFMPEG_VERSION_UNKNOWN", "FFmpeg 未返回版本信息")
+        error_code = "FFPROBE_VERSION_UNKNOWN" if tool_name == "FFprobe" else "FFMPEG_VERSION_UNKNOWN"
+        raise ShotIndexError(error_code, f"{tool_name} 未返回版本信息")
     return first_line[0].strip()
 
 
@@ -301,11 +303,13 @@ def _extract_keyframe(
 def _cache_key(
     asset_sha256: str, ffmpeg_version: str, threshold: float,
     min_shot_duration: float, keyframe_width: int,
+    ffprobe_version: Optional[str] = None,
 ) -> str:
     fingerprint = {
         "algorithm_version": ALGORITHM_VERSION,
         "asset_sha256": asset_sha256,
         "ffmpeg_version": ffmpeg_version,
+        "ffprobe_version": ffprobe_version,
         "scene_threshold": threshold,
         "min_shot_duration": min_shot_duration,
         "keyframe_policy": f"midpoint-width-{keyframe_width}-v1",
@@ -720,8 +724,18 @@ def build_shot_index(
         raise ShotIndexError("FFMPEG_UNAVAILABLE", "未找到 FFmpeg")
     ffprobe = ffprobe_path if ffprobe_path is not None else _resolve_ffprobe()
     asset_sha256 = _sha256_file(media)
-    version = _tool_version(ffmpeg)
-    key = _cache_key(asset_sha256, version, scene_threshold, min_shot_duration, keyframe_width)
+    ffmpeg_version = _tool_version(ffmpeg)
+    ffprobe_version = (
+        _tool_version(ffprobe, tool_name="FFprobe") if ffprobe else None
+    )
+    key = _cache_key(
+        asset_sha256,
+        ffmpeg_version,
+        scene_threshold,
+        min_shot_duration,
+        keyframe_width,
+        ffprobe_version=ffprobe_version,
+    )
 
     cache_root = Path(cache_dir)
     _ensure_cache_directory(cache_root, parents=True)
