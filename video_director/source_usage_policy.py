@@ -357,12 +357,19 @@ def enforce_assignments(
             # choose() may reuse one only when policy permits and no unique
             # alternative survives. Never promote a reserved preference ahead
             # of an unreserved retrieved candidate.
+            # The global allocator has already reserved each scene's unique
+            # assignment for that scene. A later source-diversity preference
+            # must not steal another scene's reserved candidate and create a
+            # duplicate (or starve a NEVER_REUSE scene). Apply preferences only
+            # within this scene's unreserved retrieved candidates.
             if preferred_id not in retrieved_ids or preferred_id in reserved:
                 preferred_id = ""
             if preferred_id:
                 candidate_ids.append(preferred_id)
-            candidate_ids.extend(a for a in retrieved_ids if a not in reserved)
-            candidate_ids.extend(a for a in retrieved_ids if a in reserved)
+            candidate_ids.extend(
+                a for a in retrieved_ids
+                if a not in reserved and a != preferred_id
+            )
         else:
             if preferred_id and preferred_id not in reserved:
                 candidate_ids.append(preferred_id)
