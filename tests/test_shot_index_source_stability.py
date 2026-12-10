@@ -15,7 +15,7 @@ def test_source_change_during_keyframe_extraction_is_not_published(
 
     # Keep this regression self-contained. Pytest fixtures declared inside
     # test_shot_index.py are module-scoped by discovery and are not visible here.
-    monkeypatch.setattr(shot_index, "_tool_version", lambda _ffmpeg: "ffmpeg test")
+    monkeypatch.setattr(shot_index, "_tool_version", lambda _executable, *, tool_name="FFmpeg": f"{tool_name} test")
     monkeypatch.setattr(shot_index, "_probe_duration", lambda *_args: 10.0)
     monkeypatch.setattr(shot_index, "_detect_cut_times", lambda *_args: [5.0])
 

@@ -101,7 +101,12 @@ def test_ffmpeg_version_change_invalidates_cache(tmp_path, fake_ffmpeg, monkeypa
     first = shot_index.build_shot_index(video, tmp_path / "cache")
 
     monkeypatch.setattr(
-        shot_index, "_tool_version", lambda _ffmpeg: "ffmpeg version n8.0"
+        shot_index,
+        "_tool_version",
+        lambda _executable, *, tool_name="FFmpeg": (
+            "ffprobe version n7.0" if tool_name == "FFprobe"
+            else "ffmpeg version n8.0"
+        ),
     )
     second = shot_index.build_shot_index(video, tmp_path / "cache")
 
@@ -110,6 +115,41 @@ def test_ffmpeg_version_change_invalidates_cache(tmp_path, fake_ffmpeg, monkeypa
     assert fake_ffmpeg["detect"] == 2
     assert fake_ffmpeg["extract"] == 6
 
+
+
+def test_ffprobe_version_change_invalidates_cache(tmp_path, fake_ffmpeg, monkeypatch):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    versions = {"ffmpeg": "ffmpeg version n7.0", "ffprobe": "ffprobe version n7.0"}
+
+    def tool_version(_executable, *, tool_name="FFmpeg"):
+        return versions["ffprobe" if tool_name == "FFprobe" else "ffmpeg"]
+
+    monkeypatch.setattr(shot_index, "_tool_version", tool_version)
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    versions["ffprobe"] = "ffprobe version n8.0"
+    second = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert second.cache_hit is False
+    assert second.cache_key != first.cache_key
+    assert second.asset_sha256 == first.asset_sha256
+    assert fake_ffmpeg["detect"] == 2
+    assert fake_ffmpeg["extract"] == 6
+
+
+def test_ffprobe_version_is_part_of_shot_index_cache_fingerprint():
+    common = ("a" * 64, "ffmpeg version n7.0", 0.35, 0.5, 640)
+    without_probe = shot_index._cache_key(*common, ffprobe_version=None)
+    with_probe_v1 = shot_index._cache_key(
+        *common, ffprobe_version="ffprobe version n7.0"
+    )
+    with_probe_v2 = shot_index._cache_key(
+        *common, ffprobe_version="ffprobe version n8.0"
+    )
+
+    assert without_probe != with_probe_v1
+    assert with_probe_v1 != with_probe_v2
 
 def test_minimum_shot_duration_filters_nearby_and_tail_cuts():
     boundaries = shot_index._build_boundaries(
