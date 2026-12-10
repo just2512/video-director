@@ -242,6 +242,70 @@ def _asset_file_version(metadata) -> tuple:
     )
 
 
+def _require_asset_source_version(path: Path, expected_version: tuple) -> None:
+    """Reject source replacement or in-place mutation during one import transaction."""
+    try:
+        current = _asset_file_version(path.stat())
+    except OSError as exc:
+        raise AssetLibraryError(
+            "SOURCE_CHANGED_DURING_IMPORT", "导入期间源素材已不可读取"
+        ) from exc
+    if current != expected_version:
+        raise AssetLibraryError(
+            "SOURCE_CHANGED_DURING_IMPORT",
+            "源素材在校验、探测或复制期间发生变化，拒绝登记",
+        )
+
+
+def _copy_asset_source_verified(
+    source: Path,
+    destination: Path,
+    *,
+    expected_content_hash: str,
+    expected_source_version: tuple,
+) -> None:
+    """Copy one stable source snapshot and publish only a hash-verified payload."""
+    import shutil
+
+    parent = destination.parent
+    _ensure_library_path_has_no_redirects(parent)
+    _require_asset_source_version(source, expected_source_version)
+
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".import.tmp", dir=str(parent)
+    )
+    os.close(descriptor)
+    temporary = Path(temporary_name)
+    try:
+        _ensure_library_path_has_no_redirects(temporary)
+        shutil.copy2(str(source), str(temporary))
+        _require_asset_source_version(source, expected_source_version)
+
+        try:
+            copied_hash = content_hash(str(temporary))
+        except OSError as exc:
+            raise AssetLibraryError(
+                "COPY_FAILED", f"无法验证素材副本：{exc}"
+            ) from exc
+        if copied_hash != expected_content_hash:
+            raise AssetLibraryError(
+                "ASSET_COPY_HASH_MISMATCH",
+                "入库副本内容与已校验源素材不一致，拒绝发布",
+            )
+
+        _require_asset_source_version(source, expected_source_version)
+        _ensure_library_path_has_no_redirects(parent)
+        _ensure_library_path_has_no_redirects(temporary)
+        _ensure_library_path_has_no_redirects(destination)
+        os.replace(temporary, destination)
+    except AssetLibraryError:
+        raise
+    except OSError as exc:
+        raise AssetLibraryError("COPY_FAILED", f"素材入库失败：{exc}") from exc
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 @contextmanager
 def _open_asset_source_verified(path: Path):
     """Open a user-selected asset and bind reads to its validated file identity.
@@ -579,11 +643,20 @@ def import_asset(file_path: str, source: str = "user",
     else:
         raise AssetLibraryError("UNSUPPORTED_EXT", f"不支持的素材类型 {ext}")
 
-    _check_magic(p)
+    # Track one source-file version across magic validation, dedup, probe and copy.
+    try:
+        source_version = _asset_file_version(p.stat())
+    except OSError as exc:
+        raise AssetLibraryError("UNREADABLE", f"源素材不可读：{exc}") from exc
 
-    # 内容 hash 查重：同一文件 = 同一 Asset（§25）
+    _check_magic(p)
+    _require_asset_source_version(p, source_version)
+
+    # 内容 hash 查重：同一文件 = 同一 Asset（§25）。The digest is
+    # bound to the same source identity used by probe and eventual Library copy.
     existing = find_by_hash(str(p))
     chash = content_hash(str(p))
+    _require_asset_source_version(p, source_version)
     if existing:
         return _index_asset_import_result(existing)
 
@@ -601,6 +674,7 @@ def import_asset(file_path: str, source: str = "user",
     else:
         probe = prober.probe_image(str(p))
         meta.update({"width": probe.width, "height": probe.height})
+    _require_asset_source_version(p, source_version)
     orientation = ("portrait" if meta.get("height", 0) > meta.get("width", 0)
                    else "landscape" if meta.get("width", 0) > meta.get("height", 0)
                    else "square")
@@ -628,12 +702,13 @@ def import_asset(file_path: str, source: str = "user",
             dst = dst_dir / f"{asset_id}{ext}"
             stored_file = file_path
             if p.resolve() != dst.resolve():
-                try:
-                    import shutil
-                    shutil.copy2(str(p), str(dst))
-                    stored_file = str(dst)
-                except OSError as exc:
-                    raise AssetLibraryError("COPY_FAILED", f"素材入库失败：{exc}")
+                _copy_asset_source_verified(
+                    p,
+                    dst,
+                    expected_content_hash=chash,
+                    expected_source_version=source_version,
+                )
+                stored_file = str(dst)
 
             entry = {
                 "asset_id": asset_id, "type": kind, "source": source,
