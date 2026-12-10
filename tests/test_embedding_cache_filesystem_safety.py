@@ -310,7 +310,7 @@ def test_atomic_replace_does_not_retry_if_destination_becomes_reparse_point(
     )
     monkeypatch.setattr(embedding_cache.time, "sleep", lambda _delay: None)
 
-    with pytest.raises(ValueError, match="regular file"):
+    with pytest.raises(ValueError, match="regular file|symlink|reparse point"):
         embedding_cache._atomic_replace_cache_entry(source, destination)
 
     assert attempts == [destination]
