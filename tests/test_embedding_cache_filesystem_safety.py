@@ -317,3 +317,60 @@ def test_atomic_replace_does_not_retry_if_destination_becomes_reparse_point(
     assert destination.is_symlink()
     assert external_file.read_bytes() == original_external
     assert source.read_text(encoding="utf-8") == "new"
+
+
+
+def test_cache_write_revalidates_temp_namespace_before_serializing(
+    monkeypatch, tmp_path
+):
+    from video_director import embedding_cache
+
+    cache = EmbeddingCache(tmp_path / "cache")
+    key = _key()
+    namespace = cache._namespace_dir()
+    moved_namespace = tmp_path / "moved-embedding-cache"
+    external = tmp_path / "outside-cache"
+    external.mkdir()
+    real_mkstemp = embedding_cache.tempfile.mkstemp
+    real_fdopen = os.fdopen
+    writes = []
+
+    def redirect_namespace_before_temp_create(*args, **kwargs):
+        namespace.rename(moved_namespace)
+        _create_directory_redirect(namespace, external)
+        return real_mkstemp(*args, **kwargs)
+
+    class TrackingWriter:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            self.handle.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.handle.__exit__(*args)
+
+        def write(self, value):
+            writes.append(value)
+            return self.handle.write(value)
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+    def tracked_fdopen(descriptor, *args, **kwargs):
+        return TrackingWriter(real_fdopen(descriptor, *args, **kwargs))
+
+    monkeypatch.setattr(
+        embedding_cache.tempfile, "mkstemp", redirect_namespace_before_temp_create
+    )
+    monkeypatch.setattr(embedding_cache.os, "fdopen", tracked_fdopen)
+
+    with pytest.raises(ValueError, match="redirect|reparse"):
+        cache.write(asset_sha256="b" * 64, key=key, segment=_segment())
+
+    # The temp file may be created empty before the path recheck, but no
+    # serialized embedding payload may be written through the redirected path.
+    assert writes == []
+    assert list(external.iterdir()) == []
+    assert list(moved_namespace.iterdir()) == []
