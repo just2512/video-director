@@ -231,6 +231,58 @@ def _validated_thumbnail_path(asset_id: str) -> Path:
 
 
 
+
+def _asset_file_version(metadata) -> tuple:
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
+@contextmanager
+def _open_asset_source_verified(path: Path):
+    """Open a user-selected asset and bind reads to its validated file identity.
+
+    Source symlinks remain supported: stat/open follow the selected target, but
+    the target identity and file version must remain stable for the full read.
+    """
+    descriptor = None
+    try:
+        before = path.stat()
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError("asset source is not a regular file")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        descriptor = os.open(os.fspath(path), flags)
+        opened = os.fstat(descriptor)
+        opened_version = _asset_file_version(opened)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_ino == 0
+            or opened_version != _asset_file_version(before)
+        ):
+            raise OSError("asset source changed while opening")
+        current = path.stat()
+        if _asset_file_version(current) != opened_version:
+            raise OSError("asset source path changed while opening")
+
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = None
+            yield handle
+            after = os.fstat(handle.fileno())
+        current = path.stat()
+        if (
+            _asset_file_version(after) != opened_version
+            or _asset_file_version(current) != opened_version
+        ):
+            raise OSError("asset source changed while reading")
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
 def _read_catalog_text_verified(path: Path) -> str:
     """Read the exact regular file validated before open; reject path swaps."""
     _ensure_library_path_has_no_redirects(path)
@@ -432,12 +484,12 @@ def _save_catalog(catalog: dict) -> None:
 def content_hash(file_path: str, chunk: int = 1 << 20) -> str:
     """§25 内容 hash（sha256；1MB 块流式读，大视频不爆内存）。"""
     h = hashlib.sha256()
-    with open(file_path, "rb") as f:
+    with _open_asset_source_verified(Path(file_path)) as handle:
         while True:
-            b = f.read(chunk)
-            if not b:
+            block = handle.read(chunk)
+            if not block:
                 break
-            h.update(b)
+            h.update(block)
     return h.hexdigest()[:24]
 
 
@@ -485,7 +537,8 @@ def find_by_path(file_path: str) -> Optional[dict]:
 def _check_magic(path: Path) -> None:
     """magic bytes 校验（扩展名说谎直接拒）。"""
     try:
-        head = path.read_bytes()[:16]
+        with _open_asset_source_verified(path) as handle:
+            head = handle.read(16)
     except OSError as exc:
         raise AssetLibraryError("UNREADABLE", f"文件不可读：{exc}")
     if head.startswith(b"\x1a\x45\xdf\xa3") or head.startswith(b"RIFF"):
