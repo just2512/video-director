@@ -2029,3 +2029,45 @@ All required default push workflows completed successfully on the same exact int
 - T1 automatic rejection calibration remains MISSING; required query-type coverage and long-text information-loss validation remain MISSING; cross-project generalization remains UNKNOWN. The completed local model comparison does not promote overall T1 admission to PASS.
 - T2 Embedding Provider/new vector cache remains BLOCKED by T1 admission. FilmDocument/timeline/preview/export-level UNMATCHED remains BLOCKED pending the explicit product behavior contract and end-to-end acceptance. must_show/must_not_show visual verification remains NOT_EVALUATED.
 - No UNKNOWN or MISSING state is upgraded by this entry. Reopen work only for a reproducible contract violation or when the documented admission/product inputs are supplied.
+
+
+## 81. 2026-12-10 T2 EmbeddingCache pre-write namespace revalidation
+
+### Integrated code change
+
+- Frozen implementation baseline before this batch: `431e20de24a1f6e3e5a82b205c674a0d17606ee6`.
+- PR #358: `work/w5-cache-temp-path-revalidation-20261210`, candidate `f90b30a6d6f216a9b5baeb253153dcb19123d877`; squash-merged to main as `c66d43f60f10e6c427bc781805aeb464770d1a3e`.
+- Owned files: `video_director/embedding_cache.py`, `tests/test_embedding_cache_filesystem_safety.py`.
+- Defect: `EmbeddingCache.write()` checked the namespace before `mkstemp()`, but did not revalidate the namespace and newly created temp entry before writing serialized payload bytes through the returned descriptor.
+- Fix: immediately after `mkstemp()`, revalidate the namespace, verify the temporary path is a regular cache file, and verify the returned descriptor with `fstat` before the first payload write. If validation fails, close the descriptor and remove any temporary entry. Existing atomic replacement and Windows retry semantics are retained.
+- Regression: redirect the cache namespace during `mkstemp()`, record writes through the returned handle, and assert that no serialized cache payload is written through the redirected namespace.
+
+### Exact-candidate acceptance for PR #358
+
+| Gate | Run / evidence | Result |
+|---|---|---|
+| W5 embedding cache focused lane | Run 48525268380, job 149078280088 | PASS — 58 passed in 0.47s |
+| Full Python/browser regression | Run 48525485286, job 149078985426 | PASS — 2,529 passed, 4 skipped, 0 failures |
+| Studio release gate | Run 48525485286, job 149078985928 | PASS |
+| Workflow syntax | Run 48525268312 | PASS |
+| Parallel governance | Run 48531649766, plus prior successful exact-head checks | PASS |
+| Local Windows acceptance | Windows 11 10.0.26300, exact candidate SHA | PASS — five focused files: 31 passed, 2 skipped, 0 failed |
+
+- The two local skips are file-symlink tests skipped because this Windows account cannot create file symlinks without the required privilege. They are not PASS. Directory-junction redirection and the new pre-serialization namespace recheck executed and passed. The three isolated local worktrees were clean; no source or test files were modified locally.
+- The exact-candidate local log is retained at `C:\Users\Jerry\.claude\jobs\dab36e0b\tmp\acc-logs\w5.log`.
+- PR #358 is integrated. This change is a cache-write integrity fix only. It does not authorize a new embedding model, Provider, semantic retrieval path, production vector routing, or T1 admission.
+
+### Main after merge
+
+- Integrated main SHA: `c66d43f60f10e6c427bc781805aeb464770d1a3e`.
+- Main workflow syntax: PASS, run 48531740540.
+- Windows-native publication: PASS, run 48531740721.
+- Studio release gate: PASS, run 48531740658.
+- Full Python/browser regression: RUNNING at the time this entry was written, run 48531740658, job 149100626274. Do not record it as PASS until that exact main job completes.
+
+### Remaining plan status
+
+- P0/P0' implementation scope is unchanged by this entry.
+- T2 cache filesystem safety was hardened; this does not change the existing T1 admission boundary.
+- RN50 remains blocked from production Provider/vector routing. Rejection calibration remains MISSING and cross-project generalization remains UNKNOWN.
+- No new user-facing feature, paid API dependency, model download, or production retrieval path was added.
