@@ -347,22 +347,34 @@ def enforce_assignments(
         preferred_id = str(assignments.get(sid) or "")
         reserved = set(str(a) for a in reserved_asset_ids_by_scene.get(sid, []) if a)
         candidate_ids = []
+        reserved_reuse_ids = []
+        fallback_preferred_id = preferred_id
         if candidate_ids_by_scene is not None:
             # Keep policy enforcement inside the retriever's explicit candidate scope.
             retrieved_ids = [
                 str(a) for a in (candidate_ids_by_scene.get(sid) or [])
                 if a
             ]
-            # Retrieved candidates remain in scope even when already reserved:
-            # choose() may reuse one only when policy permits and no unique
-            # alternative survives. Never promote a reserved preference ahead
-            # of an unreserved retrieved candidate.
+            # Evaluate unreserved candidates first. A source-diversity preference
+            # must never promote a candidate reserved for another scene ahead of
+            # this scene's own globally allocated / unreserved candidates.
             if preferred_id not in retrieved_ids or preferred_id in reserved:
                 preferred_id = ""
             if preferred_id:
                 candidate_ids.append(preferred_id)
-            candidate_ids.extend(a for a in retrieved_ids if a not in reserved)
-            candidate_ids.extend(a for a in retrieved_ids if a in reserved)
+            candidate_ids.extend(
+                a for a in retrieved_ids
+                if a not in reserved and a != preferred_id
+            )
+            # A reserved candidate may be reconsidered only as a final reuse
+            # fallback, and only if an earlier scene has already used it.
+            # This preserves reuse_when_needed without stealing a future scene's
+            # still-unused global reservation.
+            if policy.reuse_policy == REUSE_WHEN_NEEDED:
+                reserved_reuse_ids = [
+                    a for a in retrieved_ids
+                    if a in reserved and state.used_assets.get(a, 0) > 0
+                ]
         else:
             if preferred_id and preferred_id not in reserved:
                 candidate_ids.append(preferred_id)
@@ -381,6 +393,21 @@ def enforce_assignments(
             policy,
             preferred_asset_id=preferred_id,
         )
+        if (
+            chosen is None
+            and candidate_ids_by_scene is not None
+            and policy.reuse_policy == REUSE_WHEN_NEEDED
+            and reserved_reuse_ids
+        ):
+            reserved_candidates = [
+                assets[aid] for aid in reserved_reuse_ids if aid in assets
+            ]
+            chosen, decision = choose(
+                reserved_candidates,
+                state,
+                policy,
+                preferred_asset_id=fallback_preferred_id,
+            )
         if chosen is not None:
             aid = asset_id(chosen)
             result[sid] = aid

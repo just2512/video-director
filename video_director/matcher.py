@@ -596,6 +596,11 @@ def match_assets(
 
     # First pass: globally maximize positive-evidence unique assignments.
     assignments = _global_unique_assignment(scenes, candidates_by_scene)
+    # Keep the original one-to-one allocation separate from the second-pass
+    # reuse fallback below. Only this snapshot owns global reservations;
+    # reuse assignments must not reserve their asset against their own
+    # fallback path when the source-usage policy is applied afterward.
+    globally_reserved_assignments = dict(assignments)
     for sid, aid in assignments.items():
         selected = next(item for item in candidates_by_scene[sid] if item.asset_id == aid)
         provenance[sid] = str(selected.provenance.get("source") or "deterministic")
@@ -632,7 +637,10 @@ def match_assets(
             policy_by_scene=policy_by_scene,
             candidate_ids_by_scene=restricted_ids,
             reserved_asset_ids_by_scene={
-                sid: [aid for other_sid, aid in before.items() if other_sid != sid]
+                sid: [
+                    aid for other_sid, aid in globally_reserved_assignments.items()
+                    if other_sid != sid
+                ]
                 for sid in before
             },
         )

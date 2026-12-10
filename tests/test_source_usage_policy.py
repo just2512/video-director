@@ -162,3 +162,43 @@ def test_source_kind_prefers_explicit_source_when_provenance_shape_is_invalid():
         "source": "uploaded",
         "provenance": ["unexpected", "shape"],
     }) == "uploaded"
+
+def test_source_diversity_cannot_steal_another_scenes_reserved_global_candidate():
+    assets = {
+        "a": _asset("a", "uploaded"),
+        "b": _asset("b", "uploaded"),
+        "c": _asset("c", "stock", "pexels"),
+    }
+    scenes = [{"id": "S01"}, {"id": "S02"}, {"id": "S03"}]
+    assignments = {"S01": "a", "S02": "b", "S03": "c"}
+
+    result, decisions = enforce_assignments(
+        scenes,
+        assets,
+        assignments,
+        ["a", "b", "c"],
+        policy_by_scene={
+            sid: {
+                "reuse_policy": REUSE_WHEN_NEEDED,
+                "diversity_policy": PREFER_UNIQUE_SOURCE,
+            }
+            for sid in ("S01", "S02", "S03")
+        },
+        candidate_ids_by_scene={
+            "S01": ["a"],
+            "S02": ["b", "c"],
+            "S03": ["c"],
+        },
+        reserved_asset_ids_by_scene={
+            "S01": ["b", "c"],
+            "S02": ["a", "c"],
+            "S03": ["a", "b"],
+        },
+    )
+
+    # S02's uploaded candidate is the only unreserved choice. The stock
+    # candidate is already globally assigned to S03 and must not be stolen
+    # merely to satisfy the soft source-diversity preference.
+    assert result == assignments
+    assert [row["asset_id"] for row in decisions] == ["a", "b", "c"]
+
