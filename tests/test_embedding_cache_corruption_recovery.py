@@ -62,3 +62,23 @@ def test_read_rejects_corrupted_cache_entry_without_raising(tmp_path, corruption
         path.write_text(json.dumps(payload), encoding="utf-8")
 
     assert cache.read(key) is None
+
+def test_read_rejects_finite_vector_mutation_without_updated_integrity_digest(tmp_path):
+    cache, key, path = _fixture(tmp_path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+
+    # Keep the vector finite, correctly shaped, and inside the same cache key's
+    # asset/model metadata. Only the per-record integrity digest can detect it.
+    payload["frames"][0]["vector"] = [0.5, 0.5]
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    assert cache.read(key) is None
+
+
+def test_write_records_schema_v3_payload_integrity_digest(tmp_path):
+    cache, key, path = _fixture(tmp_path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+
+    assert payload["schema_version"] == 3
+    assert len(payload["payload_sha256"]) == 64
+    assert cache.read(key) is not None

@@ -27,7 +27,7 @@ from .segment_embedding import (
     VALID_KINDS,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def _is_finite_json_number(value: object) -> bool:
@@ -76,8 +76,25 @@ def cache_key(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _payload_integrity_sha256(payload: dict) -> str:
+    """Hash the canonical cache record, excluding its own integrity field."""
+    unsigned = {
+        key: value for key, value in payload.items()
+        if key != "payload_sha256"
+    }
+    canonical = json.dumps(
+        unsigned,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+
 def _to_dict(segment: SegmentEmbedding, *, asset_sha256: str, key: str) -> dict:
-    return {
+    payload = {
         "schema_version": SCHEMA_VERSION,
         "cache_key": key,
         "asset_sha256": asset_sha256,
@@ -93,6 +110,8 @@ def _to_dict(segment: SegmentEmbedding, *, asset_sha256: str, key: str) -> dict:
         ],
         "embedding_meta": segment.meta.fingerprint(),
     }
+    payload["payload_sha256"] = _payload_integrity_sha256(payload)
+    return payload
 
 
 def _from_dict(payload: dict) -> tuple[SegmentEmbedding, str]:
@@ -104,6 +123,14 @@ def _from_dict(payload: dict) -> tuple[SegmentEmbedding, str]:
         or payload["schema_version"] != SCHEMA_VERSION
     ):
         raise ValueError(f"unsupported schema_version: {payload.get('schema_version')!r}")
+
+    stored_payload_sha256 = payload.get("payload_sha256")
+    if (
+        not isinstance(stored_payload_sha256, str)
+        or re.fullmatch(r"[0-9a-f]{64}", stored_payload_sha256) is None
+        or _payload_integrity_sha256(payload) != stored_payload_sha256
+    ):
+        raise ValueError("embedding cache payload integrity check failed")
 
     stored_key = payload.get("cache_key")
     if (
@@ -385,7 +412,7 @@ class EmbeddingCache:
 
         payload = _to_dict(segment, asset_sha256=asset_sha256, key=key)
         serialized = (
-            json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
             + chr(10)
         )
         descriptor, temporary_name = tempfile.mkstemp(

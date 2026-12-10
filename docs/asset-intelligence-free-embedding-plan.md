@@ -377,7 +377,7 @@ PR #214 已合入 main（合并提交 `4903bd04dd74db43947f1eca401bc91910dd5b4f`
 **已落地范围（维护者 2026-12-05 明确授权）：**
 
 - `video_director/segment_embedding.py`：逐帧向量数据模型，区分 `frame_aggregate` 与 `native_video`。
-- `video_director/embedding_cache.py`：schema-v2 独立 `embedding_cache/` 命名空间，缓存指纹覆盖资产、片段、采样、预处理和模型元数据；不复用 Marengo 缓存。
+- `video_director/embedding_cache.py`：schema-v3 独立 `embedding_cache/` 命名空间，缓存指纹覆盖资产、片段、采样、预处理和模型元数据；每条缓存记录增加规范化 JSON 的 `payload_sha256`，读取时校验完整记录，发现有限向量数值被静默改写也会拒绝并重算；不复用 Marengo 缓存。schema-v2 条目因版本和缓存键变化自动失效，不迁移。
 - `video_director/embedding_provider.py`：Provider Protocol、注册表及本地 Provider 状态。
 - `visual_qa.py`：增加 `local_semantic_score()` 注入点；没有 Provider 时返回 `None`，不替代默认确定性基线。
 - `tests/test_embedding.py`：Fake Embedder 测试；CI 不下载真实模型。

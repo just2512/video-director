@@ -75,3 +75,11 @@ def test_read_rejects_non_finite_vectors_and_non_monotonic_frames(tmp_path, corr
     path.write_text(json.dumps(payload), encoding="utf-8")
 
     assert cache.read(key) is None
+
+def test_cache_read_rejects_finite_frame_vector_mutation(tmp_path):
+    cache, key, path = _write_valid_entry(tmp_path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["frames"][0]["vector"][0] = 0.75
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert cache.read(key) is None
