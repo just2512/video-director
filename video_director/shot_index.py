@@ -537,6 +537,15 @@ def build_shot_index(
             "keyframe_sha256": frame_sha256,
         })
 
+    # FFmpeg reads the source after the initial content hash. If the file is
+    # replaced or modified during probing/extraction, never publish frames under
+    # the pre-build content identity.
+    if _sha256_file(media) != asset_sha256:
+        raise ShotIndexError(
+            "SOURCE_CHANGED_DURING_INDEX",
+            "源视频在镜头索引期间发生变化，拒绝发布缓存",
+        )
+
     payload = {
         "schema_version": CACHE_SCHEMA_VERSION,
         "algorithm_version": ALGORITHM_VERSION,
