@@ -141,3 +141,35 @@ def test_keyframe_publisher_rechecks_destination_before_replace(
     assert destination.is_symlink()
     assert external.read_bytes() == original
     assert list(frame_dir.glob("*.tmp.jpg")) == []
+
+
+
+def test_keyframe_publisher_rejects_parent_redirect_during_ffmpeg(
+    monkeypatch, tmp_path
+):
+    frame_dir = tmp_path / "frames"
+    frame_dir.mkdir()
+    moved_frame_dir = tmp_path / "moved-frames"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    destination = frame_dir / "shot-00000.jpg"
+
+    def redirect_parent_during_extraction(command, **_kwargs):
+        Path(command[-1]).write_bytes(b"generated-frame")
+        frame_dir.rename(moved_frame_dir)
+        try:
+            frame_dir.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"directory symlink creation is unavailable: {exc}")
+        return type("Completed", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+
+    monkeypatch.setattr(shot_index, "_run", redirect_parent_during_extraction)
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index._extract_keyframe(
+            tmp_path / "source.mp4", "ffmpeg", 1.0, 640, destination
+        )
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert list(outside.iterdir()) == []
+    assert not (outside / destination.name).exists()
