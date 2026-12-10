@@ -83,14 +83,16 @@ def _sha256_file(
     return digest.hexdigest()
 
 
-def _run(command: list[str], *, timeout: int = 300) -> subprocess.CompletedProcess:
+def _run(
+    command: list[str], *, timeout: int = 300, text: bool = True,
+) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(
             command,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            text=text,
+            encoding="utf-8" if text else None,
+            errors="replace" if text else None,
             timeout=timeout,
             check=False,
         )
@@ -174,32 +176,74 @@ def _extract_keyframe(
 ) -> None:
     _ensure_cache_directory(destination.parent, parents=True)
     _ensure_cache_file(destination)
-    temporary = destination.with_name(
-        f".{destination.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp.jpg"
-    )
+    descriptor: Optional[int] = None
+    temporary: Optional[Path] = None
     try:
+        # FFmpeg must never open a path inside the cache namespace. Capture the
+        # encoded JPEG over stdout so a directory symlink/junction race during
+        # decoding cannot redirect the child process' output outside the cache.
         result = _run([
             ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
             "-ss", f"{timestamp:.6f}", "-i", str(media),
             "-frames:v", "1", "-vf",
             f"scale={width}:-2:force_original_aspect_ratio=decrease",
-            "-q:v", "2", str(temporary),
-        ], timeout=120)
-        # The destination namespace may have changed while FFmpeg was running.
-        # Revalidate before even inspecting the temporary output through that path.
+            "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+        ], timeout=120, text=False)
+        output = result.stdout
+        if result.returncode != 0 or not isinstance(output, bytes) or not output:
+            raw_detail = result.stderr or output or b""
+            detail = (
+                raw_detail.decode("utf-8", "replace")
+                if isinstance(raw_detail, bytes)
+                else str(raw_detail)
+            ).strip()[:400]
+            raise ShotIndexError(
+                "KEYFRAME_EXTRACTION_FAILED",
+                detail or f"关键帧提取失败：{timestamp:.3f}s",
+            )
+
+        # Revalidate after FFmpeg exits and before creating any cache entry.
         _ensure_cache_path_has_no_redirects(destination.parent)
-        if result.returncode != 0 or not temporary.is_file() or temporary.stat().st_size == 0:
-            detail = (result.stderr or result.stdout or "").strip()[:400]
-            raise ShotIndexError("KEYFRAME_EXTRACTION_FAILED", detail or f"关键帧提取失败：{timestamp:.3f}s")
-        # FFmpeg writes a temporary frame first. Revalidate both the
-        # namespace and destination immediately before publication because
-        # the frame directory or leaf may have been redirected during decode.
+        _ensure_cache_file(destination)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{destination.stem}.{os.getpid()}.",
+            suffix=".tmp.jpg",
+            dir=str(destination.parent),
+        )
+        temporary = Path(temporary_name)
+
+        # mkstemp creates the entry by path. A concurrent directory redirect
+        # must be detected before the captured frame bytes are written.
+        _ensure_cache_path_has_no_redirects(destination.parent)
+        _ensure_cache_file(temporary)
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ShotIndexError(
+                "CACHE_PATH_UNSAFE",
+                "关键帧临时文件描述符必须指向普通文件",
+            )
+
+        with os.fdopen(descriptor, "wb") as handle:
+            descriptor = None
+            handle.write(output)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        # Check both namespace and destination immediately before publication.
         _ensure_cache_path_has_no_redirects(destination.parent)
         _ensure_cache_file(destination)
         _ensure_cache_file(temporary)
         os.replace(temporary, destination)
     finally:
-        temporary.unlink(missing_ok=True)
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _cache_key(
