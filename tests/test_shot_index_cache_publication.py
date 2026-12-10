@@ -5,6 +5,14 @@ import pytest
 
 from video_director import shot_index
 
+def _symlink_or_skip(link: Path, target: Path, **kwargs) -> None:
+    """Create a test symlink or skip when the Windows account lacks privilege."""
+    try:
+        link.symlink_to(target, **kwargs)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+
+
 
 @pytest.mark.parametrize("existing_cache", [False, True])
 def test_cache_publish_failure_preserves_previous_entry_and_cleans_temp(
@@ -70,7 +78,7 @@ def test_cache_publisher_rechecks_leaf_before_atomic_replace(monkeypatch, tmp_pa
     real_fsync = shot_index.os.fsync
 
     def redirect_leaf_during_temp_write(fd):
-        index_path.symlink_to(external)
+        _symlink_or_skip(index_path, external)
         return real_fsync(fd)
 
     monkeypatch.setattr(shot_index.os, "fsync", redirect_leaf_during_temp_write)
@@ -84,3 +92,92 @@ def test_cache_publisher_rechecks_leaf_before_atomic_replace(monkeypatch, tmp_pa
     assert external.read_bytes() == original
     assert index_path.is_symlink()
     assert list(index_path.parent.glob(f".{index_path.stem}-*.tmp")) == []
+
+
+def test_keyframe_publisher_rejects_redirected_parent_before_ffmpeg(
+    monkeypatch, tmp_path
+):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    redirected = tmp_path / "frames"
+    try:
+        redirected.symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"directory symlink creation is unavailable: {exc}")
+
+    called = []
+    monkeypatch.setattr(
+        shot_index,
+        "_run",
+        lambda command, **_kwargs: called.append(command),
+    )
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index._extract_keyframe(
+            tmp_path / "source.mp4", "ffmpeg", 1.0, 640,
+            redirected / "shot-00000.jpg",
+        )
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert called == []
+    assert list(outside.iterdir()) == []
+
+
+def test_keyframe_publisher_rechecks_destination_before_replace(
+    monkeypatch, tmp_path
+):
+    frame_dir = tmp_path / "frames"
+    frame_dir.mkdir()
+    destination = frame_dir / "shot-00000.jpg"
+    external = tmp_path / "external.jpg"
+    external.write_bytes(b"external-original")
+    original = external.read_bytes()
+
+    def write_temp_then_redirect(command, **_kwargs):
+        Path(command[-1]).write_bytes(b"generated-frame")
+        _symlink_or_skip(destination, external)
+        return type("Completed", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+
+    monkeypatch.setattr(shot_index, "_run", write_temp_then_redirect)
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index._extract_keyframe(
+            tmp_path / "source.mp4", "ffmpeg", 1.0, 640, destination
+        )
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert destination.is_symlink()
+    assert external.read_bytes() == original
+    assert list(frame_dir.glob("*.tmp.jpg")) == []
+
+
+
+def test_keyframe_publisher_rejects_parent_redirect_during_ffmpeg(
+    monkeypatch, tmp_path
+):
+    frame_dir = tmp_path / "frames"
+    frame_dir.mkdir()
+    moved_frame_dir = tmp_path / "moved-frames"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    destination = frame_dir / "shot-00000.jpg"
+
+    def redirect_parent_during_extraction(command, **_kwargs):
+        Path(command[-1]).write_bytes(b"generated-frame")
+        frame_dir.rename(moved_frame_dir)
+        try:
+            frame_dir.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"directory symlink creation is unavailable: {exc}")
+        return type("Completed", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+
+    monkeypatch.setattr(shot_index, "_run", redirect_parent_during_extraction)
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index._extract_keyframe(
+            tmp_path / "source.mp4", "ffmpeg", 1.0, 640, destination
+        )
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert list(outside.iterdir()) == []
+    assert not (outside / destination.name).exists()

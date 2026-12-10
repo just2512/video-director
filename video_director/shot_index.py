@@ -172,7 +172,8 @@ def _build_boundaries(
 def _extract_keyframe(
     media: Path, ffmpeg: str, timestamp: float, width: int, destination: Path,
 ) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_cache_directory(destination.parent, parents=True)
+    _ensure_cache_file(destination)
     temporary = destination.with_name(
         f".{destination.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp.jpg"
     )
@@ -184,9 +185,18 @@ def _extract_keyframe(
             f"scale={width}:-2:force_original_aspect_ratio=decrease",
             "-q:v", "2", str(temporary),
         ], timeout=120)
+        # The destination namespace may have changed while FFmpeg was running.
+        # Revalidate before even inspecting the temporary output through that path.
+        _ensure_cache_path_has_no_redirects(destination.parent)
         if result.returncode != 0 or not temporary.is_file() or temporary.stat().st_size == 0:
             detail = (result.stderr or result.stdout or "").strip()[:400]
             raise ShotIndexError("KEYFRAME_EXTRACTION_FAILED", detail or f"关键帧提取失败：{timestamp:.3f}s")
+        # FFmpeg writes a temporary frame first. Revalidate both the
+        # namespace and destination immediately before publication because
+        # the frame directory or leaf may have been redirected during decode.
+        _ensure_cache_path_has_no_redirects(destination.parent)
+        _ensure_cache_file(destination)
+        _ensure_cache_file(temporary)
         os.replace(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
