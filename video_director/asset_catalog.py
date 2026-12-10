@@ -84,45 +84,83 @@ class AssetLibraryError(Exception):
 # §26 目录与台账
 # ---------------------------------------------------------------------------
 
+def _is_library_redirect(path: Path) -> bool:
+    """Detect symlinks and Windows reparse points without following them."""
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise AssetLibraryError(
+            "ASSET_PATH_INVALID", f"无法安全检查素材库路径 {path}：{exc}"
+        ) from exc
+    if stat.S_ISLNK(metadata.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if getattr(metadata, "st_file_attributes", 0) & reparse_flag:
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction and is_junction())
+
+
+def _ensure_library_path_has_no_redirects(path: Path) -> None:
+    """Reject redirected ancestors (including Windows junctions) before access."""
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    if not absolute.anchor:
+        raise AssetLibraryError(
+            "ASSET_PATH_INVALID", f"素材库路径无法规范化：{path}"
+        )
+    current = Path(absolute.anchor)
+    for component in absolute.parts[1:]:
+        current = current / component
+        if _is_library_redirect(current):
+            raise AssetLibraryError(
+                "ASSET_PATH_INVALID",
+                f"素材库路径不能经过符号链接或 Windows reparse point：{current}",
+            )
+
+
 def library_root() -> Path:
-    """storage/assets/（Library 根）；拒绝根目录被符号链接替换。"""
+    """storage/assets/（Library 根）；拒绝符号链接和 Windows reparse point。"""
     storage = config.composer_storage_root()
-    if storage.is_symlink():
-        raise AssetLibraryError("ASSET_PATH_INVALID", "项目存储根目录是符号链接，已拒绝访问")
+    _ensure_library_path_has_no_redirects(storage)
     try:
         storage.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise AssetLibraryError("ASSET_PATH_INVALID", f"项目存储根目录无法安全创建：{exc}") from exc
-    if storage.is_symlink() or not storage.is_dir():
+    _ensure_library_path_has_no_redirects(storage)
+    if not storage.is_dir():
         raise AssetLibraryError("ASSET_PATH_INVALID", "项目存储根目录不是可信的普通目录")
 
     p = storage / "assets"
-    if p.is_symlink():
-        raise AssetLibraryError("ASSET_PATH_INVALID", "素材库根目录是符号链接，已拒绝访问")
+    _ensure_library_path_has_no_redirects(p)
     try:
         p.mkdir()
     except FileExistsError:
-        if p.is_symlink() or not p.is_dir():
+        _ensure_library_path_has_no_redirects(p)
+        if not p.is_dir():
             raise AssetLibraryError("ASSET_PATH_INVALID", "素材库根目录不是可信的普通目录")
     except OSError as exc:
         raise AssetLibraryError("ASSET_PATH_INVALID", f"素材库根目录无法安全创建：{exc}") from exc
-    if p.is_symlink() or not p.is_dir():
+    _ensure_library_path_has_no_redirects(p)
+    if not p.is_dir():
         raise AssetLibraryError("ASSET_PATH_INVALID", "素材库根目录不是可信的普通目录")
     return p
 
 
 def _ensure_library_subdir(root: Path, name: str) -> Path:
     path = root / name
-    if path.is_symlink():
-        raise AssetLibraryError("ASSET_PATH_INVALID", f"素材库 {name} 分区是符号链接")
+    _ensure_library_path_has_no_redirects(path)
     try:
         path.mkdir()
     except FileExistsError:
-        if path.is_symlink() or not path.is_dir():
+        _ensure_library_path_has_no_redirects(path)
+        if not path.is_dir():
             raise AssetLibraryError("ASSET_PATH_INVALID", f"素材库 {name} 分区不是可信的普通目录")
     except OSError as exc:
         raise AssetLibraryError("ASSET_PATH_INVALID", f"素材库 {name} 分区无法安全创建：{exc}") from exc
-    if path.is_symlink() or not path.is_dir():
+    _ensure_library_path_has_no_redirects(path)
+    if not path.is_dir():
         raise AssetLibraryError("ASSET_PATH_INVALID", f"素材库 {name} 分区不是可信的普通目录")
     return path
 
@@ -154,9 +192,9 @@ def _validated_asset_payload_path(asset_id: str, entry: dict) -> Path:
     if not candidate.is_absolute():
         raise AssetLibraryError("ASSET_PATH_INVALID", "素材文件路径必须是绝对路径")
     try:
+        _ensure_library_path_has_no_redirects(candidate)
         root = library_root()
-        if root.is_symlink():
-            raise AssetLibraryError("ASSET_PATH_INVALID", "素材库根目录是符号链接")
+        _ensure_library_path_has_no_redirects(root)
         root_resolved = root.resolve(strict=True)
         resolved = candidate.resolve(strict=True)
         if candidate.is_symlink() or candidate.absolute() != resolved:
@@ -164,7 +202,8 @@ def _validated_asset_payload_path(asset_id: str, entry: dict) -> Path:
         allowed = {root_resolved / zone for zone in ("local", "generated", "stock")}
         if resolved.parent not in allowed or resolved.stem != asset_id:
             raise AssetLibraryError("ASSET_PATH_INVALID", "素材文件不属于该素材 ID 的 Library 分区")
-        if resolved.parent.is_symlink() or not resolved.parent.is_dir():
+        _ensure_library_path_has_no_redirects(resolved.parent)
+        if not resolved.parent.is_dir():
             raise AssetLibraryError("ASSET_PATH_INVALID", "素材分区目录不安全")
         mode = resolved.lstat().st_mode
         if not stat.S_ISREG(mode):
@@ -180,17 +219,14 @@ def _validated_thumbnail_path(asset_id: str) -> Path:
     if not isinstance(asset_id, str) or not _ASSET_ID_RE.fullmatch(asset_id):
         raise AssetLibraryError("ASSET_PATH_INVALID", "素材 ID 格式非法，已拒绝访问缩略图")
     root = library_root()
-    if root.is_symlink():
-        raise AssetLibraryError("ASSET_PATH_INVALID", "素材库根目录是符号链接")
     thumb_dir = root / "thumbnails"
-    if thumb_dir.is_symlink():
-        raise AssetLibraryError("ASSET_PATH_INVALID", "缩略图目录是符号链接")
+    _ensure_library_path_has_no_redirects(thumb_dir)
     thumb_dir.mkdir(parents=True, exist_ok=True)
-    if thumb_dir.is_symlink() or not thumb_dir.is_dir():
+    _ensure_library_path_has_no_redirects(thumb_dir)
+    if not thumb_dir.is_dir():
         raise AssetLibraryError("ASSET_PATH_INVALID", "缩略图目录不安全")
     thumb = thumb_dir / f"{asset_id}.jpg"
-    if thumb.is_symlink():
-        raise AssetLibraryError("ASSET_PATH_INVALID", "缩略图是符号链接，已拒绝访问")
+    _ensure_library_path_has_no_redirects(thumb)
     return thumb
 
 
@@ -198,8 +234,13 @@ def _load_catalog() -> dict:
     """读取素材台账；损坏/不可读时必须失败，绝不能伪装成空库。"""
     p = _catalog_path()
     try:
-        if p.is_symlink():
-            raise AssetLibraryError("CATALOG_UNSAFE", "素材台账不能是符号链接")
+        # Preserve the catalog-specific public error code for a redirected
+        # catalog leaf; ancestor redirects have already been rejected by
+        # library_root() and retain ASSET_PATH_INVALID.
+        if _is_library_redirect(p):
+            raise AssetLibraryError(
+                "CATALOG_UNSAFE", "素材台账不能是符号链接或 reparse point"
+            )
         mode = p.lstat().st_mode
     except FileNotFoundError:
         return {}
