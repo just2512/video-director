@@ -263,7 +263,23 @@ def _load_catalog() -> dict:
 def _catalog_file_lock():
     """Serialize Library catalog transactions across threads and processes."""
     lock_path = library_root() / ".catalog.lock"
-    with lock_path.open("a+b") as handle:
+    # The lock is part of the trusted Library namespace. Never follow a
+    # pre-existing symlink/reparse point to an external lock target.
+    _ensure_library_path_has_no_redirects(lock_path)
+    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(os.fspath(lock_path), flags, 0o600)
+    except OSError as exc:
+        raise AssetLibraryError(
+            "CATALOG_LOCK_UNSAFE", f"无法安全打开素材台账锁文件：{exc}"
+        ) from exc
+    with os.fdopen(descriptor, "a+b") as handle:
+        _ensure_library_path_has_no_redirects(lock_path)
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise AssetLibraryError(
+                "CATALOG_LOCK_UNSAFE", "素材台账锁文件必须是普通文件"
+            )
         if os.name == "nt":
             import msvcrt
 

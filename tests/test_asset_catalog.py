@@ -1063,3 +1063,28 @@ def test_library_subdirectory_rejects_windows_junction_before_writing(
 
     assert exc.value.code == "ASSET_PATH_INVALID"
     assert list(target.iterdir()) == []
+
+
+def test_catalog_file_lock_rejects_redirected_lock_path(monkeypatch, tmp_path):
+    from video_director import asset_catalog as ac
+
+    storage = tmp_path / "composer"
+    root = storage / "assets"
+    root.mkdir(parents=True)
+    lock_path = root / ".catalog.lock"
+    monkeypatch.setattr(ac.config, "composer_storage_root", lambda: storage)
+    original_guard = ac._is_library_redirect
+
+    def reject_lock_leaf(path):
+        if path == lock_path:
+            return True
+        return original_guard(path)
+
+    monkeypatch.setattr(ac, "_is_library_redirect", reject_lock_leaf)
+
+    with pytest.raises(ac.AssetLibraryError) as exc:
+        with ac._catalog_file_lock():
+            pytest.fail("redirected lock file must never be opened")
+
+    assert exc.value.code == "ASSET_PATH_INVALID"
+    assert not lock_path.exists()
