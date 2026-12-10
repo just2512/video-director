@@ -408,6 +408,85 @@ def _read_cache_text_verified(path: Path) -> str:
             os.close(descriptor)
 
 
+
+def _sha256_cache_frame_verified(path: Path) -> str:
+    """Hash only the regular cache frame bound to the validated filesystem identity."""
+    _ensure_cache_path_has_no_redirects(path)
+    try:
+        before = path.lstat()
+    except OSError as exc:
+        raise ShotIndexError(
+            "CACHE_FRAME_UNREADABLE", f"无法检查关键帧缓存：{exc}"
+        ) from exc
+    if not stat.S_ISREG(before.st_mode):
+        raise ShotIndexError(
+            "CACHE_PATH_UNSAFE", "关键帧缓存不是普通文件"
+        )
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(os.fspath(path), flags)
+    try:
+        opened = os.fstat(descriptor)
+        opened_version = (
+            opened.st_dev, opened.st_ino, opened.st_size,
+            opened.st_mtime_ns, opened.st_ctime_ns,
+        )
+        before_version = (
+            before.st_dev, before.st_ino, before.st_size,
+            before.st_mtime_ns, before.st_ctime_ns,
+        )
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_ino == 0
+            or opened_version != before_version
+            or opened.st_size <= 0
+        ):
+            raise ShotIndexError(
+                "CACHE_PATH_UNSAFE", "关键帧缓存路径在打开期间发生替换"
+            )
+
+        _ensure_cache_path_has_no_redirects(path)
+        current = path.lstat()
+        if (
+            not stat.S_ISREG(current.st_mode)
+            or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+        ):
+            raise ShotIndexError(
+                "CACHE_PATH_UNSAFE", "关键帧缓存路径在读取期间发生替换"
+            )
+
+        digest = hashlib.sha256()
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = -1
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+            after = os.fstat(handle.fileno())
+
+        _ensure_cache_path_has_no_redirects(path)
+        current = path.lstat()
+        after_version = (
+            after.st_dev, after.st_ino, after.st_size,
+            after.st_mtime_ns, after.st_ctime_ns,
+        )
+        current_version = (
+            current.st_dev, current.st_ino, current.st_size,
+            current.st_mtime_ns, current.st_ctime_ns,
+        )
+        if (
+            not stat.S_ISREG(after.st_mode)
+            or not stat.S_ISREG(current.st_mode)
+            or after_version != opened_version
+            or current_version != opened_version
+        ):
+            raise ShotIndexError(
+                "CACHE_PATH_UNSAFE", "关键帧缓存读取期间内容或路径发生变化"
+            )
+        return digest.hexdigest()
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
 def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key: str) -> Optional[ShotIndex]:
     try:
         data = json.loads(_read_cache_text_verified(index_path))
@@ -447,12 +526,9 @@ def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key:
             if (
                 not isinstance(frame_sha256, str)
                 or re.fullmatch(r"[0-9a-f]{64}", frame_sha256) is None
-                or not frame.is_file()
-                or frame.stat().st_size == 0
-                or _sha256_file(
-                    frame, error_code="CACHE_FRAME_UNREADABLE"
-                ) != frame_sha256
             ):
+                return None
+            if _sha256_cache_frame_verified(frame) != frame_sha256:
                 return None
             shots.append(Shot(
                 index=index_value,
