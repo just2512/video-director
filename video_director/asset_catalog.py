@@ -265,8 +265,6 @@ def _copy_asset_source_verified(
     expected_source_version: tuple,
 ) -> None:
     """Copy one stable source snapshot and publish only a hash-verified payload."""
-    import shutil
-
     parent = destination.parent
     _ensure_library_path_has_no_redirects(parent)
     _require_asset_source_version(source, expected_source_version)
@@ -274,20 +272,28 @@ def _copy_asset_source_verified(
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{destination.name}.", suffix=".import.tmp", dir=str(parent)
     )
-    os.close(descriptor)
     temporary = Path(temporary_name)
+    descriptor_open = True
     try:
         _ensure_library_path_has_no_redirects(temporary)
-        shutil.copy2(str(source), str(temporary))
-        _require_asset_source_version(source, expected_source_version)
-
+        digest = hashlib.sha256()
         try:
-            copied_hash = content_hash(str(temporary))
+            with os.fdopen(descriptor, "wb") as output:
+                descriptor_open = False
+                with _open_asset_source_verified(source) as input_handle:
+                    for block in iter(lambda: input_handle.read(1024 * 1024), b""):
+                        digest.update(block)
+                        output.write(block)
+                output.flush()
+                os.fsync(output.fileno())
+                temporary_identity = os.fstat(output.fileno())
         except OSError as exc:
             raise AssetLibraryError(
-                "COPY_FAILED", f"无法验证素材副本：{exc}"
+                "SOURCE_CHANGED_DURING_IMPORT",
+                f"读取或复制源素材期间发生变化：{exc}",
             ) from exc
-        if copied_hash != expected_content_hash:
+
+        if digest.hexdigest()[:24] != expected_content_hash:
             raise AssetLibraryError(
                 "ASSET_COPY_HASH_MISMATCH",
                 "入库副本内容与已校验源素材不一致，拒绝发布",
@@ -296,6 +302,16 @@ def _copy_asset_source_verified(
         _require_asset_source_version(source, expected_source_version)
         _ensure_library_path_has_no_redirects(parent)
         _ensure_library_path_has_no_redirects(temporary)
+        current_temporary = temporary.lstat()
+        if (
+            not stat.S_ISREG(current_temporary.st_mode)
+            or (current_temporary.st_dev, current_temporary.st_ino)
+            != (temporary_identity.st_dev, temporary_identity.st_ino)
+        ):
+            raise AssetLibraryError(
+                "ASSET_COPY_PATH_UNSAFE",
+                "入库临时文件在发布前发生路径替换，拒绝发布",
+            )
         _ensure_library_path_has_no_redirects(destination)
         os.replace(temporary, destination)
     except AssetLibraryError:
@@ -303,10 +319,11 @@ def _copy_asset_source_verified(
     except OSError as exc:
         raise AssetLibraryError("COPY_FAILED", f"素材入库失败：{exc}") from exc
     finally:
+        if descriptor_open:
+            os.close(descriptor)
         temporary.unlink(missing_ok=True)
 
 
-@contextmanager
 def _open_asset_source_verified(path: Path):
     """Open a user-selected asset and bind reads to its validated file identity.
 
