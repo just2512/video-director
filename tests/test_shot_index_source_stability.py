@@ -33,3 +33,18 @@ def test_source_change_during_keyframe_extraction_is_not_published(
     assert exc.value.code == "SOURCE_CHANGED_DURING_INDEX"
     index_files = list((tmp_path / "cache" / "shot-index").glob("*/index.json"))
     assert index_files == []
+
+
+def test_cache_reader_rejects_float_schema_version(tmp_path):
+    """JSON 2.0 must not be accepted as the integer shot-index schema version 2."""
+    import json
+
+    index_path = tmp_path / "index.json"
+    index_path.write_text(
+        json.dumps({"schema_version": float(shot_index.CACHE_SCHEMA_VERSION)}),
+        encoding="utf-8",
+    )
+
+    assert shot_index._read_cache(
+        index_path, tmp_path / "frames", "a" * 64, "b" * 64
+    ) is None
