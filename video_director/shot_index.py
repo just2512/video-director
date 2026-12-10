@@ -372,9 +372,45 @@ def _finite_json_number(value: object) -> Optional[float]:
     return number if math.isfinite(number) else None
 
 
+
+def _read_cache_text_verified(path: Path) -> str:
+    """Read only the regular index file validated before and after open."""
+    _ensure_cache_path_has_no_redirects(path)
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ShotIndexError("CACHE_PATH_UNSAFE", "Shot index is not a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(os.fspath(path), flags)
+    try:
+        opened = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_ino == 0
+            or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
+        ):
+            raise ShotIndexError(
+                "CACHE_PATH_UNSAFE", "Shot index path changed while opening"
+            )
+        _ensure_cache_path_has_no_redirects(path)
+        current = path.lstat()
+        if (
+            not stat.S_ISREG(current.st_mode)
+            or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+        ):
+            raise ShotIndexError(
+                "CACHE_PATH_UNSAFE", "Shot index path changed while reading"
+            )
+        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+            descriptor = -1
+            return handle.read()
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
 def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key: str) -> Optional[ShotIndex]:
     try:
-        data = json.loads(index_path.read_text(encoding="utf-8"))
+        data = json.loads(_read_cache_text_verified(index_path))
         if not isinstance(data, dict):
             return None
         if (
