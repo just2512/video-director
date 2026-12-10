@@ -137,7 +137,11 @@ class FrameVisionProvider(VisionProvider):
             cfg = {"api_key": self._api_key, "base_url": self._base_url, "model": self._model}
             return provider_matrix.state("vision", "vision.frame_analyze", cfg).status == provider_matrix.READY
         except Exception:
-            return bool(self._api_key)
+            # Capability lookup failure is UNKNOWN, not proof that a configured
+            # key represents an executable provider. Fail closed: analyze_assets
+            # must keep the deterministic offline path and must not invoke a
+            # provider whose capability state could not be established.
+            return False
 
     def analyze(self, asset: AssetRef, frame_dir: Path) -> dict:
         import base64
