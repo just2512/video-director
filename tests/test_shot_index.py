@@ -27,8 +27,9 @@ def _fake_runner_factory():
                 stderr="[Parsed_showinfo] n:0 pts_time:2.000\n[Parsed_showinfo] n:1 pts_time:6.000\n",
             )
         calls["extract"] += 1
-        Path(command[-1]).write_bytes(b"jpeg-fixture")
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        assert command[-1] == "pipe:1"
+        assert kwargs.get("text") is False
+        return SimpleNamespace(returncode=0, stdout=b"jpeg-fixture", stderr=b"")
 
     return run, calls
 
