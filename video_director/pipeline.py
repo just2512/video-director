@@ -373,6 +373,100 @@ def estimate_scene_durations(scene_texts: List[str]) -> List[dict]:
     return scenes
 
 
+
+def _should_run_content_matcher(match_enabled: bool, scenes: List[dict]) -> bool:
+    """The deterministic filename retriever works without descriptions or an LLM."""
+    return bool(match_enabled and scenes)
+
+
+def _match_assets_with_unmatched_reasons(
+    scenes: List[dict], assets: Dict[str, AssetRef], llm_call=None,
+) -> tuple[Dict[str, str], Dict[str, str]]:
+    """Run P0' retrieval and preserve its structured rejection reason for Film IR."""
+    match_results: List[dict] = []
+    assignments = matcher_mod.match_assets(
+        scenes, assets, llm_call, match_results_out=match_results,
+    ) or {}
+    unmatched_reasons = {
+        str(row.get("scene_id")): str(row.get("reason") or "NO_CANDIDATE")
+        for row in match_results
+        if isinstance(row, dict)
+        and row.get("status") == "UNMATCHED"
+        and str(row.get("scene_id") or "")
+    }
+    return assignments, unmatched_reasons
+
+
+def _record_unmatched_reasons_in_storyboard(storyboard: dict, ir) -> dict:
+    """Persist P0' unmatched reasons alongside the existing human-confirmation storyboard."""
+    rows = {
+        str(row.get("scene_id")): row
+        for row in storyboard.get("scenes", [])
+        if isinstance(row, dict) and row.get("scene_id")
+    }
+    for scene_ir in ir.scenes:
+        row = rows.get(str(scene_ir.id))
+        if row is None:
+            continue
+        unmatched_layer = next(
+            (
+                layer for layer in scene_ir.layers
+                if str(getattr(layer.type, "value", layer.type)) == "unmatched"
+            ),
+            None,
+        )
+        if unmatched_layer is not None:
+            row["unmatched_reason"] = str(
+                getattr(unmatched_layer, "unmatched_reason", None) or "NO_CANDIDATE"
+            )
+        else:
+            row.pop("unmatched_reason", None)
+    return storyboard
+
+
+def _content_match_planner_from_storyboard(
+    storyboard: dict,
+    assets: Dict[str, AssetRef],
+    *,
+    scene_ids: Optional[List[str]] = None,
+):
+    """Rebuild the already-confirmed primary assignments and UNMATCHED states.
+
+    This is a replay of the confirmed storyboard, not a new retrieval pass.
+    When narration edits re-number scenes, storyboard rows map to the regenerated
+    scene IDs by their preserved display order.
+    """
+    rows = [
+        row for row in (storyboard.get("scenes") or [])
+        if isinstance(row, dict)
+    ]
+    target_ids = (
+        [str(scene_id) for scene_id in scene_ids]
+        if scene_ids is not None and len(scene_ids) == len(rows)
+        else [str(row.get("scene_id") or "") for row in rows]
+    )
+    assignments: Dict[str, str] = {}
+    unmatched_reasons: Dict[str, str] = {}
+    for row, scene_id in zip(rows, target_ids):
+        if not scene_id:
+            continue
+        used = row.get("assets_used") or []
+        primary_asset_id = (
+            str(used[0].get("asset_id") or "")
+            if used and isinstance(used[0], dict) else ""
+        )
+        if primary_asset_id and primary_asset_id in assets:
+            assignments[scene_id] = primary_asset_id
+        else:
+            unmatched_reasons[scene_id] = str(
+                row.get("unmatched_reason") or "NO_CANDIDATE"
+            )
+    return planner_mod.ContentMatchPlanner(
+        assignments,
+        unmatched_reasons=unmatched_reasons,
+    )
+
+
 def compose_project(
     script: str,
     video_files: List[str],
@@ -795,6 +889,7 @@ def _compose_to_pending(
         style=style_contract,
         assets=merged_assets,
     )
+    _record_unmatched_reasons_in_storyboard(storyboard, ir)
     confirm_mod.save_storyboard(storyboard, dirs["plans"] / "storyboard.json")
 
     # Style 契约落盘（与 auto_confirm=True 路径一致，resume 时不重做）
@@ -992,28 +1087,6 @@ def resume_after_confirm(project_id: str, edits: Optional[dict] = None, profile:
             merged_assets[ref.id] = ref
             merged_order.append(ref.id)
 
-    # 构造 planner：若 edits 涉及 asset 改动，用 ContentMatchPlanner
-    # 带新 assignments；否则用 RulePlanner 重跑（幂等）
-    active_planner = None
-    if effective_edits:
-        # 从分镜书 scenes 里提新 assignments（主素材 = 每场景 assets_used 第一条）。
-        # 防御：只信 manifest 里真实存在的 asset_id（分镜书展示层可能有
-        # 语义增强的别名 id，不进 planner，否则 KeyError）。
-        new_assignments: Dict[str, str] = {}
-        for sc in storyboard.get("scenes", []):
-            used = sc.get("assets_used") or []
-            if used and used[0].get("asset_id"):
-                aid = str(used[0]["asset_id"])
-                if aid in merged_assets:
-                    new_assignments[sc["scene_id"]] = aid
-        if new_assignments and merged_assets:
-            active_planner = planner_mod.ContentMatchPlanner(new_assignments)
-            logger.info(f"resume: edits 应用，ContentMatchPlanner 重规划（{len(new_assignments)} 场景）")
-        else:
-            logger.warning("resume: edits 无有效素材改动，用 RulePlanner 重规划")
-    if active_planner is None:
-        active_planner = planner_mod.RulePlanner()
-
     # 读回 narration_audio + 字幕文件；改稿涉及删段/改文案时重合成旁白+字幕
     narration_audio_path = dirs["audio"] / "narration.mp3"
     narration_changed = _edits_change_narration(effective_edits)
@@ -1052,6 +1125,23 @@ def resume_after_confirm(project_id: str, edits: Optional[dict] = None, profile:
         sub_file = dirs["render"] / "master.ass"
         sub_entries = subtitle_mod.srt_entries(narration_scenes) if sub_file.is_file() else None
         sub_file_arg = str(sub_file) if sub_file.is_file() else None
+
+    # 复用确认页的主素材分配与 UNMATCHED 原因；确认继续不能退回顺序填充。
+    # 若删除/重排/修改文案导致 narration 重新编号，按分镜书当前顺序映射到新 scene id。
+    final_scene_ids = [
+        str(scene.get("id") or "")
+        for scene in narration_scenes
+    ]
+    active_planner = _content_match_planner_from_storyboard(
+        storyboard,
+        merged_assets,
+        scene_ids=final_scene_ids,
+    )
+    logger.info(
+        "resume: 重放已确认分镜分配 "
+        f"({len(active_planner._assignments)} matched, "
+        f"{len(active_planner._unmatched_reasons)} unmatched)"
+    )
 
     # 复用 compose_project 完成规划→渲染→QC
     result = compose_project(
@@ -1323,8 +1413,7 @@ def compose_auto(
         local_assignments = {}
         can_match_local = (
             visual_source != "online"
-            and match_materials_to_script
-            and (local_has_semantics or llm_call is not None)
+            and _should_run_content_matcher(match_materials_to_script, narration_scenes)
             and bool(local_assets)
         )
         if can_match_local:
@@ -1394,11 +1483,15 @@ def compose_auto(
         )
         merged_assets = {**enhanced, **image_assets}
         has_semantics = any(a.description or a.keywords for a in enhanced.values())
-        if match_materials_to_script and (has_semantics or llm_call is not None):
-            assignments = matcher_mod.match_assets(narration_scenes, merged_assets, llm_call)
+        if _should_run_content_matcher(match_materials_to_script, narration_scenes):
+            assignments, unmatched_reasons = _match_assets_with_unmatched_reasons(
+                narration_scenes, merged_assets, llm_call,
+            )
             with open(dirs["assets"] / "match_assignments.json", "w", encoding="utf-8") as f:
                 json.dump(assignments, f, ensure_ascii=False, indent=2)
-            active_planner = planner_mod.ContentMatchPlanner(assignments)
+            active_planner = planner_mod.ContentMatchPlanner(
+                assignments, unmatched_reasons=unmatched_reasons,
+            )
             logger.info(f"planner: ContentMatchPlanner（匹配 {len(assignments)} 场景，语义={has_semantics}）")
         else:
             active_planner = planner_mod.RulePlanner()
