@@ -185,6 +185,9 @@ def _extract_keyframe(
             f"scale={width}:-2:force_original_aspect_ratio=decrease",
             "-q:v", "2", str(temporary),
         ], timeout=120)
+        # The destination namespace may have changed while FFmpeg was running.
+        # Revalidate before even inspecting the temporary output through that path.
+        _ensure_cache_path_has_no_redirects(destination.parent)
         if result.returncode != 0 or not temporary.is_file() or temporary.stat().st_size == 0:
             detail = (result.stderr or result.stdout or "").strip()[:400]
             raise ShotIndexError("KEYFRAME_EXTRACTION_FAILED", detail or f"关键帧提取失败：{timestamp:.3f}s")
