@@ -960,3 +960,27 @@ def test_shot_index_catalog_state_write_failure_is_reported_as_missing(
     assert entry["shot_index"]["error_code"] == "SHOT_INDEX_STATUS_SAVE_FAILED"
     assert entry["shot_index"]["status_persisted"] is False
     assert "shot_index" not in ac.get_asset(entry["asset_id"])
+
+
+def test_load_asset_shot_index_rejects_non_integer_schema_version(
+    _iso, fixtures, monkeypatch,
+):
+    """JSON 2.0 is not the integer schema version 2 required by the catalog contract."""
+    from video_director import asset_catalog as ac, shot_index
+
+    entry = ac.import_asset(fixtures["clip"])
+    corrupted = dict(entry)
+    corrupted_state = dict(entry["shot_index"])
+    corrupted_state["schema_version"] = float(shot_index.CACHE_SCHEMA_VERSION)
+    corrupted["shot_index"] = corrupted_state
+
+    monkeypatch.setattr(ac, "_load_catalog", lambda: {entry["asset_id"]: corrupted})
+    monkeypatch.setattr(
+        shot_index,
+        "load_shot_index",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("invalid catalog schema must be rejected before cache access")
+        ),
+    )
+
+    assert ac.load_asset_shot_index(entry["asset_id"]) is None

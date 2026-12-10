@@ -614,6 +614,7 @@ def load_asset_shot_index(asset_id: str):
             or re.fullmatch(r"[0-9a-f]{64}", asset_sha256) is None
             or asset_sha256[:24] != content_hash
             or re.fullmatch(r"[0-9a-f]{64}", cache_key) is None
+            or type(state.get("schema_version")) is not int
             or state.get("schema_version") != shot_index.CACHE_SCHEMA_VERSION
             or state.get("algorithm_version") != shot_index.ALGORITHM_VERSION
         ):
