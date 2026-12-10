@@ -374,6 +374,11 @@ def estimate_scene_durations(scene_texts: List[str]) -> List[dict]:
 
 
 
+def _should_run_content_matcher(match_enabled: bool, scenes: List[dict]) -> bool:
+    """The deterministic filename retriever works without descriptions or an LLM."""
+    return bool(match_enabled and scenes)
+
+
 def _match_assets_with_unmatched_reasons(
     scenes: List[dict], assets: Dict[str, AssetRef], llm_call=None,
 ) -> tuple[Dict[str, str], Dict[str, str]]:
@@ -1342,8 +1347,7 @@ def compose_auto(
         local_assignments = {}
         can_match_local = (
             visual_source != "online"
-            and match_materials_to_script
-            and (local_has_semantics or llm_call is not None)
+            and _should_run_content_matcher(match_materials_to_script, narration_scenes)
             and bool(local_assets)
         )
         if can_match_local:
@@ -1413,7 +1417,7 @@ def compose_auto(
         )
         merged_assets = {**enhanced, **image_assets}
         has_semantics = any(a.description or a.keywords for a in enhanced.values())
-        if match_materials_to_script and (has_semantics or llm_call is not None):
+        if _should_run_content_matcher(match_materials_to_script, narration_scenes):
             assignments, unmatched_reasons = _match_assets_with_unmatched_reasons(
                 narration_scenes, merged_assets, llm_call,
             )
