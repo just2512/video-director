@@ -324,6 +324,7 @@ def _copy_asset_source_verified(
         temporary.unlink(missing_ok=True)
 
 
+@contextmanager
 def _open_asset_source_verified(path: Path):
     """Open a user-selected asset and bind reads to its validated file identity.
 
