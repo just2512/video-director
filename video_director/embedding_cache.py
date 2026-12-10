@@ -271,6 +271,38 @@ def _atomic_replace_cache_entry(source: Path, destination: Path) -> None:
             time.sleep(min(0.005 * (2 ** attempt), 0.08))
 
 
+
+def _read_cache_text_verified(path: Path) -> str:
+    """Read only the regular file whose identity was checked before open."""
+    _ensure_cache_path_has_no_redirects(path)
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("embedding cache entry is not a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(os.fspath(path), flags)
+    try:
+        opened = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_ino == 0
+            or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
+        ):
+            raise ValueError("embedding cache path changed while opening")
+        _ensure_cache_path_has_no_redirects(path)
+        current = path.lstat()
+        if (
+            not stat.S_ISREG(current.st_mode)
+            or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+        ):
+            raise ValueError("embedding cache path changed while reading")
+        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+            descriptor = -1
+            return handle.read()
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
 class EmbeddingCache:
     """File-backed cache keyed by the full fingerprint.
 
@@ -313,7 +345,7 @@ class EmbeddingCache:
             path = self._path(key)
             if not _ensure_cache_file(path):
                 return None
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload = json.loads(_read_cache_text_verified(path))
             segment, asset_sha256 = _from_dict(payload)
             if expected_asset_id is not None and segment.asset_id != expected_asset_id:
                 return None

@@ -374,3 +374,26 @@ def test_cache_write_revalidates_temp_namespace_before_serializing(
     assert writes == []
     assert list(external.iterdir()) == []
     assert list(moved_namespace.iterdir()) == []
+
+
+def test_cache_read_rejects_descriptor_not_matching_validated_path(
+    monkeypatch, tmp_path
+):
+    from video_director import embedding_cache
+
+    cache = EmbeddingCache(tmp_path / "cache")
+    key = _key()
+    cache_file = cache._path(key)
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_text('{"cache_key": "trusted"}', encoding="utf-8")
+    external_path = tmp_path / "external.json"
+    external_path.write_text('{"cache_key": "outside"}', encoding="utf-8")
+
+    real_open = embedding_cache.os.open
+
+    def open_external(_path, flags, *args, **kwargs):
+        return real_open(os.fspath(external_path), flags, *args, **kwargs)
+
+    monkeypatch.setattr(embedding_cache.os, "open", open_external)
+
+    assert cache.read(key) is None
