@@ -5,6 +5,14 @@ import pytest
 
 from video_director import shot_index
 
+def _symlink_or_skip(link: Path, target: Path, **kwargs) -> None:
+    """Create a test symlink or skip when the Windows account lacks privilege."""
+    try:
+        link.symlink_to(target, **kwargs)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+
+
 
 @pytest.mark.parametrize("existing_cache", [False, True])
 def test_cache_publish_failure_preserves_previous_entry_and_cleans_temp(
@@ -70,7 +78,7 @@ def test_cache_publisher_rechecks_leaf_before_atomic_replace(monkeypatch, tmp_pa
     real_fsync = shot_index.os.fsync
 
     def redirect_leaf_during_temp_write(fd):
-        index_path.symlink_to(external)
+        _symlink_or_skip(index_path, external)
         return real_fsync(fd)
 
     monkeypatch.setattr(shot_index.os, "fsync", redirect_leaf_during_temp_write)
@@ -127,7 +135,7 @@ def test_keyframe_publisher_rechecks_destination_before_replace(
 
     def write_temp_then_redirect(command, **_kwargs):
         Path(command[-1]).write_bytes(b"generated-frame")
-        destination.symlink_to(external)
+        _symlink_or_skip(destination, external)
         return type("Completed", (), {"returncode": 0, "stderr": "", "stdout": ""})()
 
     monkeypatch.setattr(shot_index, "_run", write_temp_then_redirect)
