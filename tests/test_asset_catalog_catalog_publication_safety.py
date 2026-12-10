@@ -74,9 +74,10 @@ def test_magic_reader_rejects_descriptor_not_matching_validated_source(
     source = tmp_path / "source.mp4"
     source.write_bytes(b"not a video")
     external = tmp_path / "external.mp4"
-    external.write_bytes(b"\\x00\\x00\\x00\\x18ftypisom")
+    external.write_bytes(bytes([0, 0, 0, 24]) + b"ftypisom")
 
     real_open = os.open
+
     def open_external(path, flags, *args, **kwargs):
         if os.fspath(path) == os.fspath(source):
             return real_open(os.fspath(external), flags, *args, **kwargs)
