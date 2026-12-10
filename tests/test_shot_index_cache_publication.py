@@ -133,12 +133,17 @@ def test_keyframe_publisher_rechecks_destination_before_replace(
     external.write_bytes(b"external-original")
     original = external.read_bytes()
 
-    def write_temp_then_redirect(command, **_kwargs):
-        Path(command[-1]).write_bytes(b"generated-frame")
+    def return_pipe_then_redirect(command, **kwargs):
+        assert command[-1] == "pipe:1"
+        assert kwargs.get("text") is False
         _symlink_or_skip(destination, external)
-        return type("Completed", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+        return type(
+            "Completed", (), {
+                "returncode": 0, "stderr": b"", "stdout": b"generated-frame"
+            }
+        )()
 
-    monkeypatch.setattr(shot_index, "_run", write_temp_then_redirect)
+    monkeypatch.setattr(shot_index, "_run", return_pipe_then_redirect)
 
     with pytest.raises(shot_index.ShotIndexError) as exc:
         shot_index._extract_keyframe(
@@ -162,14 +167,19 @@ def test_keyframe_publisher_rejects_parent_redirect_during_ffmpeg(
     outside.mkdir()
     destination = frame_dir / "shot-00000.jpg"
 
-    def redirect_parent_during_extraction(command, **_kwargs):
-        Path(command[-1]).write_bytes(b"generated-frame")
+    def redirect_parent_during_extraction(command, **kwargs):
+        assert command[-1] == "pipe:1"
+        assert kwargs.get("text") is False
         frame_dir.rename(moved_frame_dir)
         try:
             frame_dir.symlink_to(outside, target_is_directory=True)
         except (OSError, NotImplementedError) as exc:
             pytest.skip(f"directory symlink creation is unavailable: {exc}")
-        return type("Completed", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+        return type(
+            "Completed", (), {
+                "returncode": 0, "stderr": b"", "stdout": b"generated-frame"
+            }
+        )()
 
     monkeypatch.setattr(shot_index, "_run", redirect_parent_during_extraction)
 
