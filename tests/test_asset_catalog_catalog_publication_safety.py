@@ -39,3 +39,28 @@ def test_save_catalog_revalidates_namespace_before_serializing(
     assert exc.value.code == "ASSET_PATH_INVALID"
     assert list(outside.iterdir()) == []
     assert list(moved_library.iterdir()) == []
+
+
+def test_load_catalog_rejects_descriptor_not_matching_validated_path(
+    monkeypatch, tmp_path
+):
+    library = tmp_path / "assets"
+    library.mkdir()
+    catalog_path = library / "catalog.json"
+    catalog_path.write_text('{"trusted": true}', encoding="utf-8")
+    external_path = tmp_path / "external.json"
+    external_path.write_text('{"outside": true}', encoding="utf-8")
+    monkeypatch.setattr(asset_catalog, "_catalog_path", lambda: catalog_path)
+
+    real_open = asset_catalog.os.open
+
+    def open_external(_path, flags, *args, **kwargs):
+        return real_open(os.fspath(external_path), flags, *args, **kwargs)
+
+    import os
+    monkeypatch.setattr(asset_catalog.os, "open", open_external)
+
+    with pytest.raises(asset_catalog.AssetLibraryError) as exc:
+        asset_catalog._load_catalog()
+
+    assert exc.value.code == "CATALOG_UNSAFE"
