@@ -325,25 +325,71 @@ def _catalog_lock():
 def _save_catalog(catalog: dict) -> None:
     """Atomically replace catalog.json; caller owns _catalog_lock()."""
     path = _catalog_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary_name = tempfile.mkstemp(
-        prefix=".catalog-", suffix=".tmp", dir=str(path.parent))
-    temporary = Path(temporary_name)
+    parent = path.parent
+    _ensure_library_path_has_no_redirects(parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise AssetLibraryError(
+            "ASSET_PATH_INVALID", f"素材台账目录无法安全创建：{exc}"
+        ) from exc
+    _ensure_library_path_has_no_redirects(parent)
+    if not parent.is_dir():
+        raise AssetLibraryError("ASSET_PATH_INVALID", "素材台账父目录不是可信的普通目录")
+
+    descriptor: Optional[int] = None
+    temporary: Optional[Path] = None
+    try:
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=".catalog-", suffix=".tmp", dir=str(parent)
+        )
+        temporary = Path(temporary_name)
+
+        # The path may be redirected between the pre-check and mkstemp. Verify
+        # both the namespace and the returned descriptor before writing JSON.
+        _ensure_library_path_has_no_redirects(parent)
+        _ensure_library_path_has_no_redirects(temporary)
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise AssetLibraryError(
+                "CATALOG_PATH_INVALID",
+                "素材台账临时文件描述符必须指向普通文件",
+            )
+
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            descriptor = None
             handle.write(json.dumps(catalog, ensure_ascii=False, indent=2))
             handle.flush()
             os.fsync(handle.fileno())
+
+        # Keep the catalog leaf and its ancestors trusted immediately before
+        # atomic replacement; a catalog entry is not allowed to escape Library.
+        _ensure_library_path_has_no_redirects(parent)
+        _ensure_library_path_has_no_redirects(path)
+        try:
+            destination_info = path.lstat()
+        except FileNotFoundError:
+            destination_info = None
+        if destination_info is not None and not stat.S_ISREG(destination_info.st_mode):
+            raise AssetLibraryError(
+                "CATALOG_UNSAFE", "素材台账目标必须是普通文件"
+            )
+
         if not atomic_replace(temporary, path):
             raise AssetLibraryError(
                 "CATALOG_DURABILITY_UNCONFIRMED",
                 "素材库台账已原子替换，但目录持久化未确认；请安全重试",
             )
     finally:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def content_hash(file_path: str, chunk: int = 1 << 20) -> str:
