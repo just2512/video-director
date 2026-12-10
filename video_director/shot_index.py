@@ -69,17 +69,69 @@ class ShotIndex:
         }
 
 
+def _file_identity(metadata) -> tuple:
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
 def _sha256_file(
     path: Path, chunk_size: int = 1024 * 1024, *,
     error_code: str = "SOURCE_UNREADABLE",
+    allow_symlink: bool = True,
 ) -> str:
+    """Hash one stable file descriptor, rejecting path swaps and in-place writes.
+
+    Source media paths preserve the existing symlink-following behavior. Cache
+    keyframes pass allow_symlink=False because cache entries must be regular
+    files inside the validated cache namespace.
+    """
     digest = hashlib.sha256()
+    descriptor = None
     try:
-        with path.open("rb") as handle:
+        before = path.stat() if allow_symlink else path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError("file is not a regular file")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        if not allow_symlink:
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(os.fspath(path), flags)
+        opened = os.fstat(descriptor)
+        opened_identity = _file_identity(opened)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_ino == 0
+            or opened_identity != _file_identity(before)
+        ):
+            raise OSError("file path changed while opening")
+
+        current = path.stat() if allow_symlink else path.lstat()
+        if _file_identity(current) != opened_identity:
+            raise OSError("file path changed while opening")
+
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = None
             for chunk in iter(lambda: handle.read(chunk_size), b""):
                 digest.update(chunk)
+            after = os.fstat(handle.fileno())
+
+        current = path.stat() if allow_symlink else path.lstat()
+        if (
+            not stat.S_ISREG(after.st_mode)
+            or not stat.S_ISREG(current.st_mode)
+            or _file_identity(after) != opened_identity
+            or _file_identity(current) != opened_identity
+        ):
+            raise OSError("file changed while hashing")
     except OSError as exc:
-        raise ShotIndexError(error_code, f"无法读取文件：{exc}") from exc
+        raise ShotIndexError(error_code, f"无法读取稳定文件：{exc}") from exc
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
     return digest.hexdigest()
 
 
@@ -700,7 +752,9 @@ def build_shot_index(
         _ensure_cache_file(frame_path)
         _extract_keyframe(media, ffmpeg, midpoint, keyframe_width, frame_path)
         frame_sha256 = _sha256_file(
-            frame_path, error_code="CACHE_FRAME_UNREADABLE"
+            frame_path,
+            error_code="CACHE_FRAME_UNREADABLE",
+            allow_symlink=False,
         )
         shot = Shot(index, start, end, midpoint, str(frame_path))
         shots.append(shot)
