@@ -191,3 +191,23 @@ def test_keyframe_publisher_rejects_parent_redirect_during_ffmpeg(
     assert exc.value.code == "CACHE_PATH_UNSAFE"
     assert list(outside.iterdir()) == []
     assert not (outside / destination.name).exists()
+
+
+def test_read_cache_rejects_descriptor_not_matching_validated_index(
+    monkeypatch, tmp_path
+):
+    index_path = tmp_path / "index.json"
+    index_path.write_text('{"schema_version": 2}', encoding="utf-8")
+    external_path = tmp_path / "external.json"
+    external_path.write_text('{"schema_version": 2}', encoding="utf-8")
+
+    real_open = shot_index.os.open
+
+    def open_external(_path, flags, *args, **kwargs):
+        return real_open(str(external_path), flags, *args, **kwargs)
+
+    monkeypatch.setattr(shot_index.os, "open", open_external)
+
+    assert shot_index._read_cache(
+        index_path, tmp_path, "a" * 64, "b" * 64
+    ) is None
