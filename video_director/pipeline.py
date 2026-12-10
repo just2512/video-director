@@ -373,6 +373,25 @@ def estimate_scene_durations(scene_texts: List[str]) -> List[dict]:
     return scenes
 
 
+
+def _match_assets_with_unmatched_reasons(
+    scenes: List[dict], assets: Dict[str, AssetRef], llm_call=None,
+) -> tuple[Dict[str, str], Dict[str, str]]:
+    """Run P0' retrieval and preserve its structured rejection reason for Film IR."""
+    match_results: List[dict] = []
+    assignments = matcher_mod.match_assets(
+        scenes, assets, llm_call, match_results_out=match_results,
+    ) or {}
+    unmatched_reasons = {
+        str(row.get("scene_id")): str(row.get("reason") or "NO_CANDIDATE")
+        for row in match_results
+        if isinstance(row, dict)
+        and row.get("status") == "UNMATCHED"
+        and str(row.get("scene_id") or "")
+    }
+    return assignments, unmatched_reasons
+
+
 def compose_project(
     script: str,
     video_files: List[str],
@@ -1395,10 +1414,14 @@ def compose_auto(
         merged_assets = {**enhanced, **image_assets}
         has_semantics = any(a.description or a.keywords for a in enhanced.values())
         if match_materials_to_script and (has_semantics or llm_call is not None):
-            assignments = matcher_mod.match_assets(narration_scenes, merged_assets, llm_call)
+            assignments, unmatched_reasons = _match_assets_with_unmatched_reasons(
+                narration_scenes, merged_assets, llm_call,
+            )
             with open(dirs["assets"] / "match_assignments.json", "w", encoding="utf-8") as f:
                 json.dump(assignments, f, ensure_ascii=False, indent=2)
-            active_planner = planner_mod.ContentMatchPlanner(assignments)
+            active_planner = planner_mod.ContentMatchPlanner(
+                assignments, unmatched_reasons=unmatched_reasons,
+            )
             logger.info(f"planner: ContentMatchPlanner（匹配 {len(assignments)} 场景，语义={has_semantics}）")
         else:
             active_planner = planner_mod.RulePlanner()
