@@ -8,10 +8,16 @@ from video_director import shot_index
 
 
 def test_source_change_during_keyframe_extraction_is_not_published(
-    tmp_path, fake_ffmpeg, monkeypatch
+    tmp_path, monkeypatch
 ):
     video = tmp_path / "source.mp4"
     video.write_bytes(b"video-content-before-index")
+
+    # Keep this regression self-contained. Pytest fixtures declared inside
+    # test_shot_index.py are module-scoped by discovery and are not visible here.
+    monkeypatch.setattr(shot_index, "_tool_version", lambda _ffmpeg: "ffmpeg test")
+    monkeypatch.setattr(shot_index, "_probe_duration", lambda *_args: 10.0)
+    monkeypatch.setattr(shot_index, "_detect_cut_times", lambda *_args: [5.0])
 
     def mutate_source(_media, _ffmpeg, _timestamp, _width, destination):
         Path(destination).write_bytes(b"keyframe-fixture")
@@ -20,7 +26,9 @@ def test_source_change_during_keyframe_extraction_is_not_published(
     monkeypatch.setattr(shot_index, "_extract_keyframe", mutate_source)
 
     with pytest.raises(shot_index.ShotIndexError) as exc:
-        shot_index.build_shot_index(video, tmp_path / "cache")
+        shot_index.build_shot_index(
+            video, tmp_path / "cache", ffmpeg_path="ffmpeg", ffprobe_path="ffprobe"
+        )
 
     assert exc.value.code == "SOURCE_CHANGED_DURING_INDEX"
     index_files = list((tmp_path / "cache" / "shot-index").glob("*/index.json"))
