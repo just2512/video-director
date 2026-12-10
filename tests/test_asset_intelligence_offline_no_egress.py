@@ -48,6 +48,18 @@ def test_nonempty_asset_analysis_and_matching_stay_offline_without_keys(
     monkeypatch.setattr(urllib.request, "urlopen", reject_outbound)
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", reject_outbound)
 
+    process_attempts = []
+
+    def reject_process_launch(*args, **kwargs):
+        process_attempts.append((args, kwargs))
+        raise AssertionError("offline asset analysis must not launch FFmpeg or subprocesses")
+
+    # The offline contract includes local process isolation: no available
+    # cloud provider means vision analysis must not even start FFmpeg to
+    # extract frames that cannot be sent to a configured provider.
+    monkeypatch.setattr(vision.subprocess, "run", reject_process_launch)
+    monkeypatch.setattr(vision.subprocess, "Popen", reject_process_launch)
+
     semantic_state = provider_matrix.state(
         "semantic_rerank", "visual.semantic_retrieve"
     )
@@ -96,3 +108,4 @@ def test_nonempty_asset_analysis_and_matching_stay_offline_without_keys(
     assert match_results[0]["asset_id"] == "coffee"
     assert semantic_qa_calls == []
     assert outbound_attempts == []
+    assert process_attempts == []
