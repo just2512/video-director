@@ -454,7 +454,7 @@ def _tool_narration(spec: dict, state: dict) -> dict:
 
 def _run_material_match_with_evidence(
     scenes: List[dict],
-    assets: Dict[str, AssetRef],
+    assets: Dict[str, object],
     llm_call=None,
     *,
     policy_by_scene: Optional[Dict[str, Dict[str, str]]] = None,
