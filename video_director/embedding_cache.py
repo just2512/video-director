@@ -360,8 +360,19 @@ class EmbeddingCache:
             prefix=f".{key}.", suffix=".tmp", dir=namespace
         )
         temporary_path = Path(temporary_name)
+        descriptor_open = True
         try:
+            # mkstemp creates the file by pathname. The cache directory can be
+            # redirected between the earlier namespace check and that call, so
+            # validate both the namespace and the newly created leaf before any
+            # serialized cache bytes are written through the returned handle.
+            _ensure_cache_path_has_no_redirects(namespace)
+            if not _ensure_cache_file(temporary_path):
+                raise ValueError("temporary embedding cache file disappeared")
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ValueError("temporary embedding cache descriptor is not a regular file")
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                descriptor_open = False
                 stream.write(serialized)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -371,6 +382,11 @@ class EmbeddingCache:
             _ensure_cache_file(path)
             _atomic_replace_cache_entry(temporary_path, path)
         finally:
+            if descriptor_open:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
             try:
                 temporary_path.unlink()
             except FileNotFoundError:
