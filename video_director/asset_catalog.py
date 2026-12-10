@@ -547,68 +547,145 @@ def register_stock(file_path: str, provider: str, source_id: str = "",
                         commercial_status=status, license_note=note or license_note)
 
 
+def _publish_thumbnail(temporary: Path, destination: Path) -> None:
+    """Publish a completed thumbnail only inside the validated Library namespace."""
+    parent = destination.parent
+    _ensure_library_path_has_no_redirects(parent)
+    _ensure_library_path_has_no_redirects(temporary)
+    try:
+        temporary_info = temporary.lstat()
+    except OSError as exc:
+        raise AssetLibraryError(
+            "THUMBNAIL_PATH_INVALID", f"无法检查缩略图临时文件：{exc}"
+        ) from exc
+    if not stat.S_ISREG(temporary_info.st_mode) or temporary_info.st_size <= 0:
+        raise AssetLibraryError(
+            "THUMBNAIL_PATH_INVALID", "缩略图临时产物必须是非空普通文件"
+        )
+
+    _ensure_library_path_has_no_redirects(destination)
+    try:
+        destination_info = destination.lstat()
+    except FileNotFoundError:
+        destination_info = None
+    except OSError as exc:
+        raise AssetLibraryError(
+            "THUMBNAIL_PATH_INVALID", f"无法检查缩略图目标：{exc}"
+        ) from exc
+    if destination_info is not None and not stat.S_ISREG(destination_info.st_mode):
+        raise AssetLibraryError(
+            "THUMBNAIL_PATH_INVALID", "缩略图目标必须是普通文件"
+        )
+
+    os.replace(temporary, destination)
+
+
 def make_thumbnail(asset_id: str, src_file: Optional[str] = None,
                    media_type: Optional[str] = None) -> Optional[str]:
-    """§26 缩略图（视频抽帧 1s 处 / 图片直接缩；产物在 thumbnails/）。
+    """Generate a thumbnail through FFmpeg stdout, then atomically publish it.
 
-    用项目统一 ffmpeg 二进制（prober._resolve_ffmpeg，随包 bin/ 优先），不引
-    ffmpeg-python 依赖：requirements 从未包含它，旧实现 import 即
-    ModuleNotFoundError → 恒返回 None → /api/asset_thumbnail 全 404（2026-10-09
-    实测；缩略图零测试覆盖所以从未被发现）。
-
-    ``src_file``/``media_type`` 供 Library 未收录的素材（项目本地上传）显式传入
-    源文件——否则上传素材缩略图恒 404（2026-10-15 浏览器实测）。
+    FFmpeg never opens a cache path. Its JPEG bytes are captured through stdout;
+    only after the process exits and the Library namespace is revalidated do we
+    create a private temp file and write those bytes through its open descriptor.
     """
     entry = get_asset(asset_id)
     if not entry and not src_file:
         return None
     try:
         thumb = _validated_thumbnail_path(asset_id)
+        _ensure_library_path_has_no_redirects(thumb)
+        try:
+            existing = thumb.lstat()
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if not stat.S_ISREG(existing.st_mode):
+                raise AssetLibraryError(
+                    "THUMBNAIL_PATH_INVALID", "缩略图目标必须是普通文件"
+                )
+            return str(thumb)
     except AssetLibraryError as exc:
         logger.warning(f"asset_library: 缩略图路径被拒绝 {asset_id}: {exc}")
         return None
-    thumb_dir = thumb.parent
-    if thumb.is_file():
-        return str(thumb)
+
     src = src_file or str((entry or {}).get("file") or "")
     kind = media_type or (entry or {}).get("type")
     if not src or not os.path.isfile(src):
         return None
+
+    temporary: Optional[Path] = None
+    descriptor: Optional[int] = None
     try:
+        thumb_dir = thumb.parent
+        _ensure_library_path_has_no_redirects(thumb_dir)
         from video_director import prober as _prober
         ff = _prober._resolve_ffmpeg()
         if not ff:
             logger.warning(f"asset_library: 缩略图失败 {asset_id}: 找不到 ffmpeg 可执行文件")
             return None
-        cmd = [ff, "-y", "-loglevel", "error"]
-        if kind == "video":
-            # 视频在 1s 处抽帧（短于 1s 的素材回退首帧）
-            cmd += ["-ss", "1.0", "-i", src]
-        else:
-            cmd += ["-i", src]
-        cmd += ["-vf", "scale=320:-2", "-vframes", "1", "-f", "image2", str(thumb)]
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=60)
-        if proc.returncode != 0 or not thumb.is_file():
-            # 短视频在 1s 处无帧：回退首帧（不带 -ss 再试一次）
-            if kind == "video":
-                cmd2 = [ff, "-y", "-loglevel", "error", "-i", src,
-                        "-vf", "scale=320:-2", "-vframes", "1",
-                        "-f", "image2", str(thumb)]
-                proc2 = subprocess.run(cmd2, capture_output=True, text=True,
-                                       encoding="utf-8", errors="replace", timeout=60)
-                if proc2.returncode != 0 or not thumb.is_file():
-                    logger.warning(
-                        f"asset_library: 缩略图失败 {asset_id}: {proc2.stderr[:200]}")
-                    return None
-            else:
-                logger.warning(
-                    f"asset_library: 缩略图失败 {asset_id}: {proc.stderr[:200]}")
+
+        def extract(*, seek_one_second: bool):
+            command = [ff, "-y", "-loglevel", "error"]
+            if seek_one_second:
+                command += ["-ss", "1.0"]
+            command += ["-i", src, "-vf", "scale=320:-2", "-vframes", "1",
+                        "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
+            return subprocess.run(
+                command, capture_output=True, text=False, timeout=60
+            )
+
+        # 视频优先取 1s 帧；短视频仍回退首帧。 Neither attempt is allowed
+        # to open or write any file under the thumbnail namespace.
+        proc = extract(seek_one_second=(kind == "video"))
+        output = proc.stdout if proc.returncode == 0 else b""
+        if not output and kind == "video":
+            fallback = extract(seek_one_second=False)
+            output = fallback.stdout if fallback.returncode == 0 else b""
+            if not output:
+                detail = fallback.stderr.decode("utf-8", "replace")[:200]
+                logger.warning(f"asset_library: 缩略图失败 {asset_id}: {detail}")
                 return None
+        elif not output:
+            detail = proc.stderr.decode("utf-8", "replace")[:200]
+            logger.warning(f"asset_library: 缩略图失败 {asset_id}: {detail}")
+            return None
+
+        # Revalidate after FFmpeg exits. Only now create a temp entry, and
+        # write through the already-open descriptor rather than a path reopened
+        # by a child process.
+        _ensure_library_path_has_no_redirects(thumb_dir)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{asset_id}.", suffix=".tmp.jpg", dir=str(thumb_dir)
+        )
+        temporary = Path(temporary_name)
+        _ensure_library_path_has_no_redirects(thumb_dir)
+        _ensure_library_path_has_no_redirects(temporary)
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise AssetLibraryError(
+                "THUMBNAIL_PATH_INVALID", "缩略图临时文件描述符必须是普通文件"
+            )
+        with os.fdopen(descriptor, "wb") as stream:
+            descriptor = None
+            stream.write(output)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        _publish_thumbnail(temporary, thumb)
         return str(thumb)
     except Exception as exc:  # noqa: BLE001 缩略图失败不阻断入库
         logger.warning(f"asset_library: 缩略图失败 {asset_id}: {exc}")
         return None
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def get_asset(asset_id: str) -> Optional[dict]:
