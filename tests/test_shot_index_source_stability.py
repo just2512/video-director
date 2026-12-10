@@ -48,3 +48,46 @@ def test_cache_reader_rejects_float_schema_version(tmp_path):
     assert shot_index._read_cache(
         index_path, tmp_path / "frames", "a" * 64, "b" * 64
     ) is None
+
+
+def test_source_hash_rejects_descriptor_not_matching_validated_path(
+    monkeypatch, tmp_path
+):
+    import os
+
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"maintainer source")
+    external = tmp_path / "external.mp4"
+    external.write_bytes(b"other source descriptor")
+
+    real_open = os.open
+
+    def open_external(path, flags, *args, **kwargs):
+        if os.fspath(path) == os.fspath(source):
+            return real_open(os.fspath(external), flags, *args, **kwargs)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(shot_index.os, "open", open_external)
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index._sha256_file(source)
+
+    assert exc.value.code == "SOURCE_UNREADABLE"
+    assert "changed while opening" in str(exc.value)
+
+
+def test_source_hash_rejects_cache_keyframe_symlink(tmp_path):
+    source = tmp_path / "source.jpg"
+    source.write_bytes(b"outside keyframe")
+    link = tmp_path / "cached-frame.jpg"
+    try:
+        link.symlink_to(source)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index._sha256_file(
+            link, error_code="CACHE_FRAME_UNREADABLE", allow_symlink=False
+        )
+
+    assert exc.value.code == "CACHE_FRAME_UNREADABLE"
