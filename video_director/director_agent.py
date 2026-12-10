@@ -1104,8 +1104,6 @@ def _tool_material(spec: dict, state: dict) -> dict:
         "asset_order": order,
         "assignments": assignments,
         "unmatched_reasons": unmatched_reasons,
-        "retrieval_candidates": retrieval_candidates,
-        "match_results": match_results,
         "material_intents": intent_data,
     })
     # Step ⑤ 台账：来源策略与本轮实际匹配结果分开记录，后续 compose 可继续派生实际使用情况。
