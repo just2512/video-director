@@ -757,7 +757,7 @@ def _write_cache(index_path: Path, payload: dict) -> None:
                 "缓存临时文件路径与创建时的文件描述符不一致",
             )
 
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\\n") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             fd = -1
             json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
             handle.flush()
