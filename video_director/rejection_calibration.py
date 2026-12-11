@@ -103,6 +103,9 @@ class ThresholdSpec:
     preprocess_version: str
     sampling_policy: str
     input_mode: str
+    dtype: str
+    embedding_dimension: int
+    normalized: bool
     calibration_set_version: str
     calibration_policy_version: str = "v1"
     calibration_group_ids: tuple[str, ...] = ()
@@ -129,6 +132,16 @@ class ThresholdSpec:
                 raise ValueError(f"{name} must be a non-empty string")
         if self.input_mode not in {"frame_aggregate", "native_video"}:
             raise ValueError("input_mode must be frame_aggregate or native_video")
+        if not isinstance(self.dtype, str) or not self.dtype.strip():
+            raise ValueError("dtype must be a non-empty string")
+        if (
+            isinstance(self.embedding_dimension, bool)
+            or not isinstance(self.embedding_dimension, int)
+            or self.embedding_dimension < 1
+        ):
+            raise ValueError("embedding_dimension must be a positive integer")
+        if not isinstance(self.normalized, bool):
+            raise ValueError("normalized must be a boolean")
         if any(not isinstance(group, str) or not group.strip() for group in self.calibration_group_ids):
             raise ValueError("calibration_group_ids must contain non-empty strings")
         if len(set(self.calibration_group_ids)) != len(self.calibration_group_ids):
@@ -148,6 +161,9 @@ class ThresholdSpec:
         preprocess_version: str,
         sampling_policy: str,
         input_mode: str,
+        dtype: str,
+        embedding_dimension: int,
+        normalized: bool,
     ) -> None:
         actual = (
             model_id,
@@ -155,6 +171,9 @@ class ThresholdSpec:
             preprocess_version,
             sampling_policy,
             input_mode,
+            dtype,
+            embedding_dimension,
+            normalized,
         )
         expected = (
             self.model_id,
@@ -162,6 +181,9 @@ class ThresholdSpec:
             self.preprocess_version,
             self.sampling_policy,
             self.input_mode,
+            self.dtype,
+            self.embedding_dimension,
+            self.normalized,
         )
         if actual != expected:
             raise ValueError("threshold fingerprint does not match evaluation model/input fingerprint")
@@ -206,6 +228,9 @@ def find_threshold(
     preprocess_version: str,
     sampling_policy: str,
     input_mode: str,
+    dtype: str,
+    embedding_dimension: int,
+    normalized: bool,
     calibration_set_version: str,
     calibration_policy_version: str = "v1",
 ) -> ThresholdSpec:
@@ -238,6 +263,9 @@ def find_threshold(
                 preprocess_version=preprocess_version,
                 sampling_policy=sampling_policy,
                 input_mode=input_mode,
+                dtype=dtype,
+                embedding_dimension=embedding_dimension,
+                normalized=normalized,
                 calibration_set_version=calibration_set_version,
                 calibration_policy_version=calibration_policy_version,
                 calibration_group_ids=group_ids,
@@ -266,6 +294,9 @@ def validate_threshold(
     preprocess_version: str,
     sampling_policy: str,
     input_mode: str,
+    dtype: str,
+    embedding_dimension: int,
+    normalized: bool,
 ) -> RejectionOutcome:
     """Evaluate once on held-out groups; never retune or reuse calibration groups."""
     if not samples:
@@ -278,6 +309,9 @@ def validate_threshold(
         preprocess_version=preprocess_version,
         sampling_policy=sampling_policy,
         input_mode=input_mode,
+        dtype=dtype,
+        embedding_dimension=embedding_dimension,
+        normalized=normalized,
     )
     if any(not sample.group_id for sample in samples):
         raise ValueError("every held-out sample must declare a leakage group_id")
