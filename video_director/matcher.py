@@ -708,10 +708,17 @@ def match_assets(
     semantic_verdicts: Dict[str, str] = {}
     try:
         from video_director import provider_matrix as _pm
-        rerank_ready = _pm.state("semantic_rerank", "visual.semantic_retrieve").status == "READY"
+        semantic_provider_ready = any(
+            _pm.state(role, operation).status == _pm.READY
+            for role, operation in (
+                ("semantic_rerank", "visual.semantic_retrieve"),
+                ("visual_qa", "visual.qa"),
+                ("vision", "vision.frame_analyze"),
+            )
+        )
     except Exception:
-        rerank_ready = False
-    if rerank_ready and assignments:
+        semantic_provider_ready = False
+    if semantic_provider_ready and assignments:
         try:
             from video_director.visual_qa import verify_scene_candidates
             for s in scenes:
