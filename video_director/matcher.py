@@ -358,6 +358,13 @@ class CandidateRetriever:
             str(shot_requirement.get("text") or "")
             if isinstance(shot_requirement, dict) else str(shot_requirement or "")
         )
+        embedding_query = (
+            str(shot_requirement.get("embedding_query") or "").strip()
+            if isinstance(shot_requirement, dict) else ""
+        )
+        embedding_query_source = "director_visual_intent" if embedding_query else "scene_text"
+        if not embedding_query:
+            embedding_query = scene_text
         try:
             # Optional local path: no configured checkpoint means the existing
             # deterministic retriever is returned byte-for-byte behaviorally.
@@ -369,7 +376,7 @@ class CandidateRetriever:
             if provider is None:
                 return candidates
             vector_rows = rank_assets_by_embedding(
-                scene_text, self._assets, provider=provider,
+                embedding_query, self._assets, provider=provider,
             )
         except Exception as exc:
             logger.warning(f"local embedding unavailable; preserving deterministic retrieval: {exc}")
@@ -436,6 +443,7 @@ class CandidateRetriever:
                 statuses["embedding"] = "EVALUATED"
                 fusion_score += 1.0 / (60 + vector_rank[asset_id])
                 provenance["embedding"] = dict(visual.get("provenance") or {})
+                provenance["embedding"]["query_source"] = embedding_query_source
                 provenance["embedding"]["cosine_similarity"] = float(raw_score)
                 provenance["evidence"] = list(provenance.get("evidence") or [])
                 if "embedding" not in provenance["evidence"]:
