@@ -317,6 +317,8 @@ def test_local_embedding_candidates_are_merged_without_a_cosine_reject_threshold
         {
             "asset_id": "visual-only",
             "score": 0.91,
+            "start": 3.0,
+            "end": 5.0,
             "provenance": {"provider": "cn-clip", "input_mode": "frame_aggregate"},
         },
         {
@@ -333,6 +335,8 @@ def test_local_embedding_candidates_are_merged_without_a_cosine_reject_threshold
     assert set(by_id) == {"metadata", "visual-only"}
     assert by_id["visual-only"].score_component_status["embedding"] == "EVALUATED"
     assert by_id["visual-only"].score_components["embedding"] == 0.91
+    assert by_id["visual-only"].start == 3.0
+    assert by_id["visual-only"].end == 5.0
     assert by_id["visual-only"].provenance["source"] == "local_embedding"
     assert by_id["metadata"].provenance["source"] == "hybrid"
     assert by_id["metadata"].provenance["retrieval_fusion"]["used_for"] == "ranking_only"

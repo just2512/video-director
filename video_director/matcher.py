@@ -454,14 +454,27 @@ class CandidateRetriever:
                 provenance["source"] = "hybrid"
             elif visual is not None:
                 provenance["source"] = "local_embedding"
+            visual_start = (
+                float(visual["start"])
+                if visual is not None and visual.get("start") is not None
+                else (existing.start if existing is not None else 0.0)
+            )
+            visual_end = (
+                float(visual["end"])
+                if visual is not None and visual.get("end") is not None
+                else (
+                    existing.end if existing is not None
+                    else (
+                        float(self._assets[asset_id].duration)
+                        if self._assets[asset_id].duration and self._assets[asset_id].duration > 0
+                        else None
+                    )
+                )
+            )
             merged.append(Candidate(
                 asset_id=asset_id,
-                start=existing.start if existing is not None else 0.0,
-                end=existing.end if existing is not None else (
-                    float(self._assets[asset_id].duration)
-                    if self._assets[asset_id].duration and self._assets[asset_id].duration > 0
-                    else None
-                ),
+                start=visual_start,
+                end=visual_end,
                 score_components=components,
                 provenance=provenance,
                 score_component_status=statuses,
