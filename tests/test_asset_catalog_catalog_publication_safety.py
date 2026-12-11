@@ -221,3 +221,11 @@ def test_load_catalog_rejects_in_place_modification_after_payload_read(
 
     assert exc.value.code == "CATALOG_UNSAFE"
     assert fstat_calls == 2
+
+
+def test_verified_catalog_read_accepts_real_post_write_file(tmp_path):
+    """Reading a freshly written catalog must tolerate Windows path/fd ctime semantics."""
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text('{"ready": true}', encoding="utf-8")
+
+    assert asset_catalog._read_catalog_text_verified(catalog) == '{"ready": true}'
