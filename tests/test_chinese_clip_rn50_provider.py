@@ -1,0 +1,55 @@
+from pathlib import Path
+
+import pytest
+
+from video_director.chinese_clip_rn50_provider import (
+    CONTEXT_LENGTH,
+    DIMENSION,
+    EXPECTED_WEIGHTS_SHA256,
+    MODEL_REVISION,
+    ChineseClipRN50Provider,
+    _normalize,
+    _to_vector,
+)
+
+
+def test_rn50_provider_identity_is_fixed_to_the_verified_checkpoint():
+    assert DIMENSION == 1024
+    assert len(EXPECTED_WEIGHTS_SHA256) == 64
+    assert MODEL_REVISION == "b6105b749b09abbca05625f362e2c91920e9e816"
+
+
+def test_rn50_vector_normalization_and_dimension_validation():
+    vector = _normalize([1.0] * DIMENSION)
+    assert len(vector) == DIMENSION
+    assert sum(value * value for value in vector) == pytest.approx(1.0)
+    with pytest.raises(ValueError, match="1024 dimensions"):
+        _normalize([1.0, 0.0])
+
+
+def test_rn50_tensor_conversion_accepts_single_batch_row():
+    class Tensor:
+        def detach(self): return self
+        def float(self): return self
+        def cpu(self): return self
+        def tolist(self): return [[1.0] * DIMENSION]
+
+    assert len(_to_vector(Tensor())) == DIMENSION
+
+
+def test_rn50_text_limit_is_not_silently_truncated():
+    provider = ChineseClipRN50Provider.__new__(ChineseClipRN50Provider)
+    class Tokenizer:
+        @staticmethod
+        def tokenize(value):
+            return list(range(CONTEXT_LENGTH))
+    class Clip:
+        _tokenizer = Tokenizer()
+    provider._clip = Clip()
+    with pytest.raises(ValueError, match="rejected without silent truncation"):
+        provider.encode_text("超长查询")
+
+
+def test_rn50_provider_rejects_missing_checkpoint_before_importing_runtime(tmp_path):
+    with pytest.raises(FileNotFoundError, match="already exist"):
+        ChineseClipRN50Provider(tmp_path / "clip_cn_rn50.pt")
