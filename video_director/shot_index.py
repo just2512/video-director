@@ -75,7 +75,6 @@ def _file_identity(metadata) -> tuple:
         metadata.st_ino,
         metadata.st_size,
         metadata.st_mtime_ns,
-        metadata.st_ctime_ns,
     )
 
 
@@ -274,11 +273,11 @@ def _extract_keyframe(
         current = temporary.lstat()
         opened_version = (
             opened.st_dev, opened.st_ino, opened.st_size,
-            opened.st_mtime_ns, opened.st_ctime_ns,
+            opened.st_mtime_ns,
         )
         current_version = (
             current.st_dev, current.st_ino, current.st_size,
-            current.st_mtime_ns, current.st_ctime_ns,
+            current.st_mtime_ns,
         )
         if (
             not stat.S_ISREG(opened.st_mode)
@@ -301,11 +300,11 @@ def _extract_keyframe(
             current = temporary.lstat()
             after_version = (
                 after.st_dev, after.st_ino, after.st_size,
-                after.st_mtime_ns, after.st_ctime_ns,
+                after.st_mtime_ns,
             )
             current_version = (
                 current.st_dev, current.st_ino, current.st_size,
-                current.st_mtime_ns, current.st_ctime_ns,
+                current.st_mtime_ns,
             )
             if (
                 not stat.S_ISREG(after.st_mode)
@@ -326,7 +325,7 @@ def _extract_keyframe(
         current = temporary.lstat()
         current_version = (
             current.st_dev, current.st_ino, current.st_size,
-            current.st_mtime_ns, current.st_ctime_ns,
+            current.st_mtime_ns,
         )
         if not stat.S_ISREG(current.st_mode) or current_version != after_version:
             raise ShotIndexError(
@@ -485,7 +484,7 @@ def _read_cache_text_verified(path: Path) -> str:
         raise ShotIndexError("CACHE_PATH_UNSAFE", "Shot index is not a regular file")
     before_version = (
         before.st_dev, before.st_ino, before.st_size,
-        before.st_mtime_ns, before.st_ctime_ns,
+        before.st_mtime_ns,
     )
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(os.fspath(path), flags)
@@ -493,7 +492,7 @@ def _read_cache_text_verified(path: Path) -> str:
         opened = os.fstat(descriptor)
         opened_version = (
             opened.st_dev, opened.st_ino, opened.st_size,
-            opened.st_mtime_ns, opened.st_ctime_ns,
+            opened.st_mtime_ns,
         )
         if (
             not stat.S_ISREG(opened.st_mode)
@@ -507,7 +506,7 @@ def _read_cache_text_verified(path: Path) -> str:
         current = path.lstat()
         current_version = (
             current.st_dev, current.st_ino, current.st_size,
-            current.st_mtime_ns, current.st_ctime_ns,
+            current.st_mtime_ns,
         )
         if not stat.S_ISREG(current.st_mode) or current_version != opened_version:
             raise ShotIndexError(
@@ -521,11 +520,11 @@ def _read_cache_text_verified(path: Path) -> str:
         current = path.lstat()
         after_version = (
             after.st_dev, after.st_ino, after.st_size,
-            after.st_mtime_ns, after.st_ctime_ns,
+            after.st_mtime_ns,
         )
         current_version = (
             current.st_dev, current.st_ino, current.st_size,
-            current.st_mtime_ns, current.st_ctime_ns,
+            current.st_mtime_ns,
         )
         if (
             not stat.S_ISREG(after.st_mode)
@@ -563,11 +562,11 @@ def _sha256_cache_frame_verified(path: Path) -> str:
         opened = os.fstat(descriptor)
         opened_version = (
             opened.st_dev, opened.st_ino, opened.st_size,
-            opened.st_mtime_ns, opened.st_ctime_ns,
+            opened.st_mtime_ns,
         )
         before_version = (
             before.st_dev, before.st_ino, before.st_size,
-            before.st_mtime_ns, before.st_ctime_ns,
+            before.st_mtime_ns,
         )
         if (
             not stat.S_ISREG(opened.st_mode)
@@ -600,11 +599,11 @@ def _sha256_cache_frame_verified(path: Path) -> str:
         current = path.lstat()
         after_version = (
             after.st_dev, after.st_ino, after.st_size,
-            after.st_mtime_ns, after.st_ctime_ns,
+            after.st_mtime_ns,
         )
         current_version = (
             current.st_dev, current.st_ino, current.st_size,
-            current.st_mtime_ns, current.st_ctime_ns,
+            current.st_mtime_ns,
         )
         if (
             not stat.S_ISREG(after.st_mode)
@@ -740,11 +739,11 @@ def _write_cache(index_path: Path, payload: dict) -> None:
         current = temporary.lstat()
         opened_version = (
             opened.st_dev, opened.st_ino, opened.st_size,
-            opened.st_mtime_ns, opened.st_ctime_ns,
+            opened.st_mtime_ns,
         )
         current_version = (
             current.st_dev, current.st_ino, current.st_size,
-            current.st_mtime_ns, current.st_ctime_ns,
+            current.st_mtime_ns,
         )
         if (
             not stat.S_ISREG(opened.st_mode)
@@ -767,11 +766,11 @@ def _write_cache(index_path: Path, payload: dict) -> None:
             current = temporary.lstat()
             after_version = (
                 after.st_dev, after.st_ino, after.st_size,
-                after.st_mtime_ns, after.st_ctime_ns,
+                after.st_mtime_ns,
             )
             current_version = (
                 current.st_dev, current.st_ino, current.st_size,
-                current.st_mtime_ns, current.st_ctime_ns,
+                current.st_mtime_ns,
             )
             if (
                 not stat.S_ISREG(after.st_mode)
@@ -792,7 +791,7 @@ def _write_cache(index_path: Path, payload: dict) -> None:
         current = temporary.lstat()
         current_version = (
             current.st_dev, current.st_ino, current.st_size,
-            current.st_mtime_ns, current.st_ctime_ns,
+            current.st_mtime_ns,
         )
         if not stat.S_ISREG(current.st_mode) or current_version != after_version:
             raise ShotIndexError(
