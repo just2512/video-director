@@ -186,6 +186,7 @@ def test_does_not_merge_reports_with_different_inference_fingerprints(
     first = _report("1" * 64, [1, 2], [False, True])
     second = _report("2" * 64, [1, 2], [False, True])
     second["model"][field] = different_value
+    second["model_fingerprint"][field] = different_value
 
     result = aggregate_report_entries([
         {
