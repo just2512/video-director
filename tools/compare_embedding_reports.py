@@ -381,6 +381,11 @@ def _aggregate_model(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "revision": rows[0]["model"]["revision"],
         "preprocess_version": rows[0]["model"]["preprocess_version"],
         "sampling_policy": rows[0]["model"]["sampling_policy"],
+        "dtype": rows[0]["model"]["dtype"],
+        "embedding_dimension": rows[0]["model"]["embedding_dimension"],
+        "normalized": rows[0]["model"]["normalized"],
+        "prompt_instruction": rows[0]["model"]["prompt_instruction"],
+        "instruction_sha256": rows[0]["model"]["instruction_sha256"],
         "known_identity_key": rows[0]["model"]["identity_key"],
         "fingerprint_status": "PASS" if not fingerprint_missing else "MISSING",
         "aggregation_status": (
@@ -388,8 +393,8 @@ def _aggregate_model(rows: list[dict[str, Any]]) -> dict[str, Any]:
         ),
         "aggregation_basis": (
             "model label + model ID + weight SHA-256 + actual input mode + revision + "
-            "preprocess version + sampling policy; unknown input modes are project-isolated; "
-            "other missing fields are listed above"
+            "preprocess/sampling + dtype + vector dimension + normalization + instruction identity; "
+            "unknown input modes are project-isolated; other missing fields are listed above"
         ),
         "missing_fingerprint_fields": fingerprint_missing,
         "project_count": len(rows),
