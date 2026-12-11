@@ -840,14 +840,14 @@ def run_benchmark(
     )
     sampling_policy = resolve_sampling_policy(args)
     embedding_dimension = len(segment_vectors[0]) if segment_vectors else None
-    vectors_normalized = bool(segment_vectors) and all(
+    vectors_normalized = bool(segment_vectors and text_vectors) and all(
         math.isclose(
             math.sqrt(sum(float(value) * float(value) for value in vector)),
             1.0,
             rel_tol=0.0,
             abs_tol=1e-5,
         )
-        for vector in segment_vectors
+        for vector in (*segment_vectors, *text_vectors)
     )
 
     report = {
