@@ -1,5 +1,6 @@
 """Atomic publication failure contracts for the local shot-index cache."""
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -258,3 +259,73 @@ def test_read_cache_rejects_descriptor_not_matching_validated_keyframe(
         index_path, frame_dir, asset_sha256, cache_key
     ) is None
 
+
+
+
+def test_cache_publisher_rejects_regular_temp_replacement_during_write(
+    monkeypatch, tmp_path,
+):
+    index_path = tmp_path / "shot-index" / "index.json"
+    index_path.parent.mkdir(parents=True)
+    previous_bytes = b'{"previous": true}\\n'
+    index_path.write_bytes(previous_bytes)
+    real_fsync = shot_index.os.fsync
+    replaced = []
+
+    def replace_temp_path(descriptor):
+        temporary_files = list(index_path.parent.glob(f".{index_path.stem}-*.tmp"))
+        assert len(temporary_files) == 1
+        temporary = temporary_files[0]
+        temporary.unlink()
+        temporary.write_text('{"replaced": true}', encoding="utf-8")
+        replaced.append(temporary)
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(shot_index.os, "fsync", replace_temp_path)
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index._write_cache(index_path, {"schema_version": 3, "value": "new"})
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert index_path.read_bytes() == previous_bytes
+    assert len(replaced) == 1
+    assert not replaced[0].exists()
+    assert list(index_path.parent.glob(f".{index_path.stem}-*.tmp")) == []
+
+
+def test_keyframe_publisher_rejects_regular_temp_replacement_during_write(
+    monkeypatch, tmp_path,
+):
+    frame_dir = tmp_path / "frames"
+    frame_dir.mkdir()
+    destination = frame_dir / "shot-00000.jpg"
+    real_fsync = shot_index.os.fsync
+    replaced = []
+
+    def return_encoded_frame(*_args, **_kwargs):
+        return SimpleNamespace(
+            returncode=0, stderr=b"", stdout=b"generated-frame",
+        )
+
+    def replace_temp_path(descriptor):
+        temporary_files = list(frame_dir.glob("*.tmp.jpg"))
+        assert len(temporary_files) == 1
+        temporary = temporary_files[0]
+        temporary.unlink()
+        temporary.write_bytes(b"replacement-frame")
+        replaced.append(temporary)
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(shot_index, "_run", return_encoded_frame)
+    monkeypatch.setattr(shot_index.os, "fsync", replace_temp_path)
+
+    with pytest.raises(shot_index.ShotIndexError) as exc:
+        shot_index._extract_keyframe(
+            tmp_path / "source.mp4", "ffmpeg", 1.0, 640, destination,
+        )
+
+    assert exc.value.code == "CACHE_PATH_UNSAFE"
+    assert not destination.exists()
+    assert len(replaced) == 1
+    assert not replaced[0].exists()
+    assert list(frame_dir.glob("*.tmp.jpg")) == []
