@@ -557,7 +557,7 @@ class Qwen3VLAdapter:
             "architecture": "Qwen3-VL-Embedding-2B",
             "runtime": "official Qwen3-VL-Embedding Transformers wrapper",
             "max_text_tokens": max_length,
-            "dtype": dtype,
+            "dtype": self.model_dtype,
             "instruction": instruction,
             "input_modes": ["frame_aggregate", "native_video"],
             "model_source_commit": self._source_commit(code_root),
@@ -839,6 +839,16 @@ def run_benchmark(
         or adapter.model_info.get("preprocess_version")
     )
     sampling_policy = resolve_sampling_policy(args)
+    embedding_dimension = len(segment_vectors[0]) if segment_vectors else None
+    vectors_normalized = bool(segment_vectors and text_vectors) and all(
+        math.isclose(
+            math.sqrt(sum(float(value) * float(value) for value in vector)),
+            1.0,
+            rel_tol=0.0,
+            abs_tol=1e-5,
+        )
+        for vector in (*segment_vectors, *text_vectors)
+    )
 
     report = {
         "schema_version": 1,
@@ -859,6 +869,8 @@ def run_benchmark(
             "weights_or_directory_sha256": model_sha256,
             "input_mode": args.input_mode,
             "dtype": adapter.model_info.get("dtype"),
+            "embedding_dimension": embedding_dimension,
+            "normalized": vectors_normalized,
             "preprocess_version": preprocess_version or None,
             "sampling_policy": sampling_policy or None,
             "instruction_sha256": hashlib.sha256(
@@ -868,6 +880,8 @@ def run_benchmark(
                 field for field, value in (
                     ("model_revision", args.model_revision or None),
                     ("dtype", adapter.model_info.get("dtype")),
+                    ("embedding_dimension", embedding_dimension),
+                    ("normalized", vectors_normalized),
                     ("preprocess_version", preprocess_version or None),
                     ("sampling_policy", sampling_policy or None),
                 ) if not value
@@ -876,6 +890,8 @@ def run_benchmark(
                 "COMPLETE" if all((
                     args.model_revision,
                     adapter.model_info.get("dtype"),
+                    embedding_dimension,
+                    vectors_normalized,
                     preprocess_version,
                     sampling_policy,
                 )) else "INCOMPLETE"

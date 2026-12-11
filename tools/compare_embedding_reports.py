@@ -48,18 +48,52 @@ def _required_text(value: Any, field: str) -> str:
 
 def _model_identity(report: dict[str, Any], model_label: str, project_id: str) -> dict[str, Any]:
     model = report.get("model") or {}
-    model_id = model.get("id") or model.get("model_id")
+    fingerprint = report.get("model_fingerprint") or {}
+    if not isinstance(fingerprint, dict):
+        raise ReportError(f"{project_id}/{model_label}: model_fingerprint must be an object")
+    retrieval_summary = (report.get("retrieval") or {}).get("summary") or {}
+    model_id = model.get("id") or model.get("model_id") or fingerprint.get("model_id")
     weights_sha256 = (
-        model.get("checkpoint_sha256")
+        fingerprint.get("weights_sha256")
+        or fingerprint.get("weights_or_directory_sha256")
+        or model.get("checkpoint_sha256")
         or model.get("local_model_directory_sha256")
         or model.get("weights_sha256")
     )
-    revision = model.get("revision") or model.get("model_revision")
+    revision = fingerprint.get("model_revision") or model.get("revision") or model.get("model_revision")
+    preprocess_version = (
+        fingerprint.get("preprocess_version")
+        or model.get("preprocess_version")
+        or report.get("preprocess_version")
+    )
+    sampling_policy = (
+        fingerprint.get("sampling_policy")
+        or model.get("sampling_policy")
+        or report.get("sampling_policy")
+    )
+    dtype = fingerprint["dtype"] if "dtype" in fingerprint else model.get("dtype")
+    if "embedding_dimension" in fingerprint:
+        embedding_dimension = fingerprint["embedding_dimension"]
+    elif "embedding_dimension" in model:
+        embedding_dimension = model["embedding_dimension"]
+    else:
+        embedding_dimension = retrieval_summary.get("embedding_dimension")
+    normalized = (
+        fingerprint.get("normalized")
+        if "normalized" in fingerprint else model.get("normalized")
+    )
+    prompt_instruction = (
+        fingerprint.get("prompt_instruction") or model.get("prompt_instruction")
+    )
+    instruction_sha256 = (
+        fingerprint.get("instruction_sha256") or model.get("instruction_sha256")
+    )
+
     # Model input_modes lists supported capabilities, not the mode used by
-    # this report. Only report-level or observed dataset evidence can identify
-    # the actual inference mode used for these metrics.
-    if report.get("embedding_kind"):
-        input_mode = str(report["embedding_kind"])
+    # this report. Only report-level or fingerprint/observed dataset evidence
+    # can identify the actual inference mode.
+    if report.get("embedding_kind") or fingerprint.get("input_mode"):
+        input_mode = str(report.get("embedding_kind") or fingerprint.get("input_mode"))
     else:
         assets = (report.get("dataset") or {}).get("assets") or (report.get("dataset") or {}).get("segments") or []
         kinds = {
@@ -79,12 +113,20 @@ def _model_identity(report: dict[str, Any], model_label: str, project_id: str) -
         ("model_id", model_id),
         ("weights_sha256", weights_sha256),
         ("revision", revision),
-        ("preprocess_version", model.get("preprocess_version") or report.get("preprocess_version")),
-        ("sampling_policy", model.get("sampling_policy") or report.get("sampling_policy")),
+        ("preprocess_version", preprocess_version),
+        ("sampling_policy", sampling_policy),
         ("input_mode", input_mode),
+        ("dtype", dtype),
+        ("embedding_dimension", embedding_dimension),
+        ("normalized", normalized),
     ):
-        if value in (None, ""):
+        if value in (None, "") or (name == "normalized" and value is not True):
             missing.append(name)
+    if not (
+        (isinstance(prompt_instruction, str) and bool(prompt_instruction.strip()))
+        or (isinstance(instruction_sha256, str) and bool(instruction_sha256.strip()))
+    ):
+        missing.append("prompt_instruction_identity")
 
     if weights_sha256 is not None and (
         not isinstance(weights_sha256, str)
@@ -94,33 +136,50 @@ def _model_identity(report: dict[str, Any], model_label: str, project_id: str) -
     for field_name, value in (
         ("model_id", model_id),
         ("revision", revision),
-        ("preprocess_version", model.get("preprocess_version") or report.get("preprocess_version")),
-        ("sampling_policy", model.get("sampling_policy") or report.get("sampling_policy")),
+        ("preprocess_version", preprocess_version),
+        ("sampling_policy", sampling_policy),
+        ("dtype", dtype),
+        ("prompt_instruction", prompt_instruction),
     ):
         if value is not None and not isinstance(value, str):
             raise ReportError(f"{model_label}: {field_name} must be a string when present")
+    if embedding_dimension is not None and (
+        isinstance(embedding_dimension, bool)
+        or not isinstance(embedding_dimension, int)
+        or embedding_dimension < 1
+    ):
+        raise ReportError(f"{model_label}: embedding_dimension must be a positive integer")
+    if normalized is not None and not isinstance(normalized, bool):
+        raise ReportError(f"{model_label}: normalized must be boolean when present")
+    if instruction_sha256 is not None and (
+        not isinstance(instruction_sha256, str)
+        or not re.fullmatch(r"[0-9a-fA-F]{64}", instruction_sha256)
+    ):
+        raise ReportError(f"{model_label}: instruction_sha256 must be a SHA-256 digest")
 
-    # Known inference-fingerprint fields must all participate in grouping.
-    # Otherwise reports with different revisions, preprocessing, or sampling
-    # can be silently pooled under the same model label and weight hash.
-    # Missing fields remain explicit in the identity and keep the aggregate
-    # marked EXPLORATORY_ONLY by the fingerprint gate below.
+    # Every known field that changes the vector space or query transform is
+    # part of the grouping key. Missing fields stay explicit and never become
+    # proof that two reports used the same inference configuration.
     known_identity = {
         "model_label": model_label,
         "model_id": model_id,
         "weights_sha256": weights_sha256,
         "input_mode": input_mode,
-        # Unknown inference mode cannot safely be pooled across projects.
-        # Keep the report exploratory and isolate its metrics by project until
-        # report-level or dataset evidence identifies the actual mode.
         "input_mode_scope_project_id": project_id if input_mode is None else None,
+        # Any incomplete inference identity is project-scoped: missing fields
+        # cannot prove two projects used the same vector space.
+        "identity_scope_project_id": project_id if missing else None,
         "revision": revision,
-        "preprocess_version": model.get("preprocess_version") or report.get("preprocess_version"),
-        "sampling_policy": model.get("sampling_policy") or report.get("sampling_policy"),
+        "preprocess_version": preprocess_version,
+        "sampling_policy": sampling_policy,
+        "dtype": dtype,
+        "embedding_dimension": embedding_dimension,
+        "normalized": normalized,
+        "prompt_instruction": prompt_instruction,
+        "instruction_sha256": instruction_sha256,
     }
-    group_material = known_identity
     identity_key = hashlib.sha256(
-        json.dumps(group_material, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        json.dumps(known_identity, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()
     return {
         **known_identity,
@@ -327,10 +386,16 @@ def _aggregate_model(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "model_id": rows[0]["model"]["model_id"],
         "input_mode": rows[0]["model"]["input_mode"],
         "input_mode_scope_project_id": rows[0]["model"]["input_mode_scope_project_id"],
+        "identity_scope_project_id": rows[0]["model"]["identity_scope_project_id"],
         "weights_sha256": rows[0]["model"]["weights_sha256"],
         "revision": rows[0]["model"]["revision"],
         "preprocess_version": rows[0]["model"]["preprocess_version"],
         "sampling_policy": rows[0]["model"]["sampling_policy"],
+        "dtype": rows[0]["model"]["dtype"],
+        "embedding_dimension": rows[0]["model"]["embedding_dimension"],
+        "normalized": rows[0]["model"]["normalized"],
+        "prompt_instruction": rows[0]["model"]["prompt_instruction"],
+        "instruction_sha256": rows[0]["model"]["instruction_sha256"],
         "known_identity_key": rows[0]["model"]["identity_key"],
         "fingerprint_status": "PASS" if not fingerprint_missing else "MISSING",
         "aggregation_status": (
@@ -338,8 +403,8 @@ def _aggregate_model(rows: list[dict[str, Any]]) -> dict[str, Any]:
         ),
         "aggregation_basis": (
             "model label + model ID + weight SHA-256 + actual input mode + revision + "
-            "preprocess version + sampling policy; unknown input modes are project-isolated; "
-            "other missing fields are listed above"
+            "preprocess/sampling + dtype + vector dimension + normalization + instruction identity; "
+            "any incomplete inference identity is project-isolated and listed above"
         ),
         "missing_fingerprint_fields": fingerprint_missing,
         "project_count": len(rows),
