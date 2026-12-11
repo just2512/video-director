@@ -48,6 +48,7 @@ def _report(dataset_sha: str, ranks: list[int], hard: list[bool], model_id: str 
             "normalized": True,
             "preprocess_version": "p1",
             "sampling_policy": "three-frame-mean",
+            "instruction_sha256": "b" * 64,
         },
         "dataset": {
             "sha256": dataset_sha,
@@ -267,6 +268,43 @@ def test_missing_vector_representation_fields_keep_aggregate_exploratory(tmp_pat
     assert set(aggregate["missing_fingerprint_fields"]) >= {
         "dtype", "embedding_dimension", "normalized"
     }
+
+
+def test_does_not_merge_reports_with_different_query_instruction_identity(tmp_path):
+    first = _report("1" * 64, [1, 2], [False, True])
+    second = _report("2" * 64, [1, 2], [False, True])
+    second["model_fingerprint"]["instruction_sha256"] = "c" * 64
+
+    result = aggregate_report_entries([
+        {
+            "project_id": "project-a",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "first-instruction.json", first),
+        },
+        {
+            "project_id": "project-b",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "second-instruction.json", second),
+        },
+    ])
+
+    assert len(result["model_aggregates"]) == 2
+    assert {row["instruction_sha256"] for row in result["model_aggregates"]} == {
+        "b" * 64, "c" * 64,
+    }
+
+
+def test_missing_query_instruction_identity_keeps_aggregate_exploratory(tmp_path):
+    data = _report("1" * 64, [1], [False])
+    data["model_fingerprint"].pop("instruction_sha256")
+    result = aggregate_report_entries([{
+        "project_id": "project-a",
+        "model_label": "RN50",
+        "path": _write_report(tmp_path, "missing-instruction-identity.json", data),
+    }])
+    aggregate = result["model_aggregates"][0]
+    assert aggregate["fingerprint_status"] == "MISSING"
+    assert "prompt_instruction_identity" in aggregate["missing_fingerprint_fields"]
 
 
 def test_does_not_merge_different_input_modes_under_one_model_identity(tmp_path):
