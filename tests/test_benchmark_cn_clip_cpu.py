@@ -3,11 +3,39 @@ from __future__ import annotations
 import pytest
 
 from tools.benchmark_cn_clip_cpu import (
+    build_model_fingerprint,
     cosine_similarity,
     evaluate_retrieval,
     latency_summary,
     normalize_vector,
 )
+
+
+def test_rn50_fingerprint_requires_vector_dimension_and_normalization():
+    complete = build_model_fingerprint(
+        checkpoint_sha256="a" * 64,
+        preprocess_version="cnclip-preprocess-v1",
+        sampling_policy="frame-midpoint-v1",
+        prompt_instruction="none",
+        dtype="float32",
+        embedding_dimension=1024,
+        normalized=True,
+    )
+    assert complete["status"] == "COMPLETE"
+    assert complete["embedding_dimension"] == 1024
+    assert complete["normalized"] is True
+
+    incomplete = build_model_fingerprint(
+        checkpoint_sha256="a" * 64,
+        preprocess_version="cnclip-preprocess-v1",
+        sampling_policy="frame-midpoint-v1",
+        prompt_instruction="none",
+        dtype="float32",
+        embedding_dimension=None,
+        normalized=True,
+    )
+    assert incomplete["status"] == "INCOMPLETE"
+    assert "embedding_dimension" in incomplete["missing_required_fields"]
 
 
 def test_normalize_and_cosine_similarity_are_finite_and_dimension_safe():
