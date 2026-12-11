@@ -1,12 +1,18 @@
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+
+from video_director.segment_embedding import model_pair_compatible
 
 from video_director.chinese_clip_rn50_provider import (
     CONTEXT_LENGTH,
     DIMENSION,
     EXPECTED_WEIGHTS_SHA256,
     MODEL_REVISION,
+    PREPROCESS_VERSION,
+    SAMPLING_POLICY,
+    SHOT_SPLIT_VERSION,
     ChineseClipRN50Provider,
     _normalize,
     _to_vector,
@@ -17,6 +23,45 @@ def test_rn50_provider_identity_is_fixed_to_the_verified_checkpoint():
     assert DIMENSION == 1024
     assert len(EXPECTED_WEIGHTS_SHA256) == 64
     assert MODEL_REVISION == "b6105b749b09abbca05625f362e2c91920e9e816"
+
+
+def test_rn50_provider_fingerprint_covers_verified_inference_contract():
+    provider = ChineseClipRN50Provider.__new__(ChineseClipRN50Provider)
+    provider._weights_sha256 = EXPECTED_WEIGHTS_SHA256
+    provider._dtype = "float32"
+
+    fingerprint = provider.fingerprint().fingerprint()
+
+    assert fingerprint["provider"] == "cn-clip"
+    assert fingerprint["model_id"] == "OFA-Sys/chinese-clip-rn50"
+    assert fingerprint["model_version"] == MODEL_REVISION
+    assert fingerprint["weights_sha256"] == EXPECTED_WEIGHTS_SHA256
+    assert fingerprint["dimension"] == DIMENSION
+    assert fingerprint["normalized"] is True
+    assert fingerprint["dtype"] == "float32"
+    assert fingerprint["preprocess_version"] == PREPROCESS_VERSION
+    assert fingerprint["sampling_policy"] == SAMPLING_POLICY
+    assert fingerprint["shot_split_version"] == SHOT_SPLIT_VERSION
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("dtype", "float16"),
+        ("dimension", 768),
+        ("normalized", False),
+    ],
+)
+def test_rn50_model_pair_rejects_incompatible_vector_representations(field, value):
+    provider = ChineseClipRN50Provider.__new__(ChineseClipRN50Provider)
+    provider._weights_sha256 = EXPECTED_WEIGHTS_SHA256
+    provider._dtype = "float32"
+    image_meta = provider.fingerprint()
+
+    assert model_pair_compatible(image_meta, image_meta)
+    assert not model_pair_compatible(
+        image_meta, replace(image_meta, **{field: value})
+    )
 
 
 def test_rn50_vector_normalization_and_dimension_validation():
