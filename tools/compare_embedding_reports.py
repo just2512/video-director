@@ -71,12 +71,13 @@ def _model_identity(report: dict[str, Any], model_label: str, project_id: str) -
         or model.get("sampling_policy")
         or report.get("sampling_policy")
     )
-    dtype = fingerprint.get("dtype") or model.get("dtype")
-    embedding_dimension = (
-        fingerprint.get("embedding_dimension")
-        or model.get("embedding_dimension")
-        or retrieval_summary.get("embedding_dimension")
-    )
+    dtype = fingerprint["dtype"] if "dtype" in fingerprint else model.get("dtype")
+    if "embedding_dimension" in fingerprint:
+        embedding_dimension = fingerprint["embedding_dimension"]
+    elif "embedding_dimension" in model:
+        embedding_dimension = model["embedding_dimension"]
+    else:
+        embedding_dimension = retrieval_summary.get("embedding_dimension")
     normalized = (
         fingerprint.get("normalized")
         if "normalized" in fingerprint else model.get("normalized")
