@@ -255,3 +255,68 @@ def test_semantic_rerank_converts_fingerprint_io_error_to_unknown_and_continues(
     stale = ranked[1]
     assert stale["semantic_status"] == "UNKNOWN"
     assert expected_code in stale["semantic_reason"]
+
+
+def test_marengo_video_cache_isolated_by_endpoint_and_model(monkeypatch, tmp_path):
+    """A model or endpoint change must never reuse another embedding space."""
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"fake-video")
+
+    class Probe:
+        duration = 5.0
+
+    monkeypatch.setattr("video_director.prober.probe_media", lambda _path: Probe())
+    monkeypatch.setattr(visual_qa, "_asset_fingerprint", lambda _path: "asset-sha256")
+    monkeypatch.setattr(visual_qa, "_read_inline_video", lambda *_args: "encoded")
+
+    cache = {
+        # Legacy keys lack the effective endpoint/model fingerprint and are unsafe.
+        "marengo3.5:video:asset-sha256": [9.0, 9.0],
+    }
+    monkeypatch.setattr(visual_qa, "_load_cache", lambda: cache)
+    monkeypatch.setattr(visual_qa, "_save_cache", lambda updated: cache.update(updated))
+
+    active_config = {
+        "base_url": "https://api.twelvelabs.io",
+        "api_key": "test-key",
+        "model": "marengo3.5",
+    }
+    monkeypatch.setattr(
+        visual_qa, "_api",
+        lambda _role: (
+            active_config["base_url"],
+            active_config["api_key"],
+            active_config["model"],
+        ),
+    )
+    requests = []
+
+    def fake_post(url, key, payload, timeout=120):
+        requests.append((url, payload["model_name"]))
+        return {"data": [{"embedding": [1.0, 0.0]}]}
+
+    monkeypatch.setattr(visual_qa, "_post_json", fake_post)
+
+    first = visual_qa.marengo_embed_video(str(video))
+    assert first == [1.0, 0.0]
+    assert requests == [("https://api.twelvelabs.io/v1.3/embed-v2", "marengo3.5")]
+
+    # Same endpoint/model reuses exactly the matching vector.
+    assert visual_qa.marengo_embed_video(str(video)) == [1.0, 0.0]
+    assert len(requests) == 1
+
+    # A different model is a different embedding space.
+    active_config["model"] = "marengo3.5-custom"
+    assert visual_qa.marengo_embed_video(str(video)) == [1.0, 0.0]
+    assert len(requests) == 2
+    assert requests[-1][1] == "marengo3.5-custom"
+
+    # Same model at a different endpoint is also isolated.
+    active_config["base_url"] = "https://alternate.example/v1"
+    assert visual_qa.marengo_embed_video(str(video)) == [1.0, 0.0]
+    assert len(requests) == 3
+    assert requests[-1][0] == "https://alternate.example/v1/v1.3/embed-v2"
+
+    keys = [key for key in cache if key.startswith("marengo-v2:video:")]
+    assert len(keys) == 3
+    assert cache["marengo3.5:video:asset-sha256"] == [9.0, 9.0]
