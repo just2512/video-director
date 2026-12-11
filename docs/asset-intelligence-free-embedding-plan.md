@@ -499,8 +499,9 @@ P0' 先使用素材级 Retriever；后续 P0 只替换 Retriever 实现，不重
 
 ### 11.1 当前主线与代码交付
 
-- 当前主线：`4b450ace1d4ae3dda66286f73374504efd017b32`。
+- 当前主线（含状态文档同步）：`c56b7d2b506402da15946375cf1a212118925228`；生产代码基线为 PR #442 合并提交 `4b450ace1d4ae3dda66286f73374504efd017b32`。
 - [PR #430：RN50 视觉候选进入现有 Matcher 并与确定性候选 RRF 融合](https://github.com/just2512/video-director/pull/430)，合并提交 `ec72a18abf2bd1de1efa4a8c9378d3decc627a01`。复用既有 FFmpeg Shot Index、Embedding Cache、CandidateRetriever、全局分配和 LLM 选择路径；只增加 ranking-only 视觉候选，不用未校准余弦阈值拒绝素材。模型缺失时保留原确定性/LLM 路径。
+- [PR #433：使用 Director 已选定的 visual_intent 作为本地向量查询](https://github.com/just2512/video-director/pull/433)。简洁的 `visual_intent` 仅进入本地 embedding query；原始 narration 仍保留给 LLM 和确定性匹配，不做静默截断，不改变 Planner 或分配逻辑。
 - [PR #436：拒绝校准阈值绑定完整向量身份](https://github.com/just2512/video-director/pull/436)，合并提交 `415a35a1f0ff1214d8e8fd132767cd64fb9ebe78`。阈值身份包含输入模式、模型/权重、revision、预处理/采样、dtype、向量维度和归一化；这是校准身份契约，不代表拒绝可靠性已经通过。
 - [PR #438：RN50 Provider 指纹契约测试](https://github.com/just2512/video-director/pull/438)，合并提交 `35e5f7a2cb0b6c101b71f7c5853d20902e4d2ad5`。锁定真实 Provider 的 model/revision/weights SHA、1024 维、float32、归一化、预处理、采样和镜头切分指纹，并测试不兼容向量表示拒绝。
 - [PR #442：Benchmark 指纹与报告聚合防错](https://github.com/just2512/video-director/pull/442)，合并提交 `4b450ace1d4ae3dda66286f73374504efd017b32`。报告记录实际加载 dtype、维度、归一化、输入模式和文本指令身份；不同向量表示不按同一模型标签混算；缺少任一推理身份字段的报告按项目隔离，保持 `MISSING / EXPLORATORY_ONLY`，不把未知当成相同。
@@ -516,10 +517,11 @@ P0' 先使用素材级 Retriever；后续 P0 只替换 Retriever 实现，不重
 | UNMATCHED 下游产品链路 | PASS（限定已实现路径） | Timeline / Inspector / Preview / QC / 默认正式导出阻断 / NON_FINAL 占位导出均已实现 |
 | Marengo / FrameVision 显式可选与离线基线 | PASS（限定自动化覆盖范围） | Marengo 不进入默认路径；无 Key 离线基础检索/匹配测试已存在；FrameVision 是可选云增强 |
 | RN50 本地 Provider 与生产候选召回 | PASS（ranking-only MVP） | PR #430 已接入现有 Retriever/Matcher；不等于开放式召回质量、自动拒绝或完整模型准入均已通过 |
+| Director visual_intent 短查询接入 | PASS | PR #433 将短视觉意图只传给本地向量查询，原旁白仍用于 LLM/确定性匹配；不宣称长文本被 RN50 直接完整编码 |
 | RN50 Provider 指纹契约 | PASS | PR #438 及其精确 head 的 Full Python/browser、Studio gate、governance、workflow syntax 均通过 |
 | 校准阈值向量身份绑定 | PASS（仅身份契约） | PR #436 已合入；不等于已有可靠阈值 |
 | Benchmark / 聚合身份完整性 | PASS（代码与 CI 契约） | PR #442 已合入；实际私有旧报告仍需本机重新聚合以确认缺失字段 |
-| RN50 两项目现有排序报告 | PASS（限定 2 项目 / 12 查询） | query-weighted MRR 0.6980；hard-negative Top-1 5/12；仅描述既有数据，不证明泛化 |
+| RN50 两项目历史排序报告 | PASS（仅各项目既有排序实验）；跨项目合并值 EXPLORATORY_ONLY | 旧报告 query-weighted MRR 0.6980 / hard-negative Top-1 5/12 是 PR #442 前的历史合并快照。报告缺失部分推理指纹字段；PR #442 已按项目隔离不完整身份。不得将 0.6980 当作有效跨项目 PASS，待本机按新身份契约重新聚合 |
 | Baikal RN50 闭集排序 | PASS（限定 72 个单源 unit） | micro MRR 0.5093、Hit@1 22/72、Hit@5 53/72；不证明开放候选池召回或生产质量 |
 | 长旁白事实保真 | PASS（限定 5 集 / 73 units） | 42/42 required facts 保留；不外推为检索、拒绝或泛化 PASS |
 | 独立 curated hard-negative 校准数据 | MISSING | 现有 12 条视觉混淆项仍是候选，不能自动升级为正式人工确认负例 |
