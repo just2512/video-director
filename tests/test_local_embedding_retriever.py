@@ -92,3 +92,32 @@ def test_local_retriever_skips_non_video_and_missing_sources(tmp_path):
         "咖啡特写", assets, provider=provider, cache_root=tmp_path,
     ) == []
     assert provider.encode_frame_calls == 0
+
+
+def test_configured_rn50_provider_registers_with_existing_provider_registry(monkeypatch, tmp_path):
+    from video_director import embedding_provider, local_embedding_retriever
+
+    checkpoint = tmp_path / "clip_cn_rn50.pt"
+    checkpoint.write_bytes(b"already-present-test-checkpoint")
+
+    class FakeRegisteredProvider:
+        def __init__(self, path, *, threads):
+            self.path = Path(path)
+            self.threads = threads
+
+    monkeypatch.setenv("VIDEO_DIRECTOR_CHINESE_CLIP_CHECKPOINT", str(checkpoint))
+    monkeypatch.setattr(
+        local_embedding_retriever,
+        "ChineseClipRN50Provider",
+        FakeRegisteredProvider,
+        raising=False,
+    )
+    monkeypatch.setattr(local_embedding_retriever, "_provider_identity", None)
+    monkeypatch.setattr(local_embedding_retriever, "_provider_instance", None)
+    monkeypatch.setattr(embedding_provider, "_REGISTRY", {})
+
+    provider = local_embedding_retriever.get_configured_provider()
+
+    assert isinstance(provider, FakeRegisteredProvider)
+    assert embedding_provider.get_provider("chinese-clip-rn50") is provider
+    assert embedding_provider.local_embedder_state("chinese-clip-rn50") == "LOCAL_EMBEDDER_READY"

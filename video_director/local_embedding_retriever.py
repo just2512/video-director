@@ -23,6 +23,7 @@ def get_configured_provider():
         ChineseClipRN50Provider,
         configured_checkpoint_path,
     )
+    from .embedding_provider import get_provider, register_provider
 
     checkpoint = configured_checkpoint_path()
     try:
@@ -31,12 +32,15 @@ def get_configured_provider():
         return None
     identity = (str(checkpoint.resolve()), stat.st_size, stat.st_mtime_ns)
     with _provider_lock:
-        if _provider_instance is not None and _provider_identity == identity:
-            return _provider_instance
+        registered = get_provider("chinese-clip-rn50")
+        if registered is not None and _provider_identity == identity:
+            return registered
         threads = int(os.environ.get("VIDEO_DIRECTOR_EMBEDDING_THREADS", "8"))
-        _provider_instance = ChineseClipRN50Provider(checkpoint, threads=threads)
+        provider = ChineseClipRN50Provider(checkpoint, threads=threads)
+        register_provider("chinese-clip-rn50", provider)
+        _provider_instance = provider
         _provider_identity = identity
-        return _provider_instance
+        return provider
 
 
 def rank_assets_by_embedding(
