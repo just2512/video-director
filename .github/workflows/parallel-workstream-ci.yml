@@ -318,4 +318,5 @@ jobs:
           tests/test_asset_catalog.py::test_library_path_guard_detects_windows_reparse_attribute
           tests/test_asset_catalog.py::test_library_root_rejects_windows_junction_before_creating_catalog
           tests/test_asset_catalog.py::test_library_subdirectory_rejects_windows_junction_before_writing
+          tests/test_asset_catalog_catalog_publication_safety.py
           tests/test_asset_catalog_windows_process.py
