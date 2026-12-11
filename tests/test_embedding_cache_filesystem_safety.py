@@ -493,3 +493,24 @@ def test_windows_atomic_replace_rejects_replaced_temp_on_retry(
     assert sleeps == [0.005]
     assert destination.read_text(encoding="utf-8") == "previous cache payload"
     assert source.read_text(encoding="utf-8") == "substituted ordinary file"
+
+
+def test_temp_cache_file_verification_accepts_real_post_write_descriptor(tmp_path):
+    """Path/fd identity must not compare Windows' different ctime views."""
+    path = tmp_path / "written-after-create.tmp"
+    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    try:
+        os.write(descriptor, b"cache payload written after file creation")
+        os.fsync(descriptor)
+        identity = cache_module._verify_temp_file_descriptor(path, descriptor)
+        assert identity == cache_module._cache_file_version(os.fstat(descriptor))
+    finally:
+        os.close(descriptor)
+
+
+def test_verified_cache_read_accepts_real_post_write_file(tmp_path):
+    """Reading a real cache file must tolerate Windows path/fd ctime semantics."""
+    path = tmp_path / "cache-entry.json"
+    path.write_text('{"cache": true}', encoding="utf-8")
+
+    assert cache_module._read_cache_text_verified(path) == '{"cache": true}'
