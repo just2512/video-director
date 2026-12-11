@@ -48,10 +48,27 @@ jobs:
           python -m pytest -q --tb=short \
             tests/test_shot_index.py \
             tests/test_shot_index_cache_publication.py \
+            tests/test_shot_index_numeric_parameters.py \
+            tests/test_shot_index_pts_regression.py \
+            tests/test_shot_index_source_stability.py \
+            tests/test_shot_index_timestamp_formats.py \
+            tests/test_assets_shot_index.py \
+            tests/test_director_agent_unmatched.py \
             tests/test_material_match_planner.py \
             tests/test_matcher_provenance.py \
             tests/test_source_usage_policy.py \
+            tests/test_source_usage_candidate_scope.py \
+            tests/test_shot_index_numeric_parameters.py \
+            tests/test_shot_index_pts_regression.py \
+            tests/test_shot_index_source_stability.py \
+            tests/test_shot_index_timestamp_formats.py \
+            tests/test_assets_shot_index.py \
+            tests/test_material_match_planner.py \
+            tests/test_matcher_provenance.py \
+            tests/test_source_usage_policy.py \
+            tests/test_source_usage_candidate_scope.py \
             tests/test_marengo_direct_entry_offline.py \
+            tests/test_marengo_direct_entry_opt_in.py \
             tests/test_vision_provider_matrix.py
 
   generation-durability:
@@ -145,7 +162,13 @@ jobs:
             tests/test_embedding_cache_filesystem_safety.py \
             tests/test_embedding_cache_read_stability.py \
             tests/test_embedding_cache_fingerprint_integrity.py \
-            tests/test_embedding_cache_corruption_recovery.py
+            tests/test_embedding_cache_corruption_recovery.py \
+            tests/test_embedding_cache_complete_payload_integrity.py \
+            tests/test_embedding_cache_fingerprint_invalidation.py \
+            tests/test_embedding_cache_frame_integrity.py \
+            tests/test_embedding_cache_segment_bounds.py \
+            tests/test_embedding_cache_verified_read.py \
+            tests/test_embedding_provider_request_scope.py
 
   lifecycle-export:
     if: startsWith(github.ref, 'refs/heads/work/w3-')
@@ -264,6 +287,12 @@ jobs:
           tests/test_embedding_cache_read_stability.py
           tests/test_embedding_cache_fingerprint_integrity.py
           tests/test_embedding_cache_corruption_recovery.py
+          tests/test_embedding_cache_complete_payload_integrity.py
+          tests/test_embedding_cache_fingerprint_invalidation.py
+          tests/test_embedding_cache_frame_integrity.py
+          tests/test_embedding_cache_segment_bounds.py
+          tests/test_embedding_cache_verified_read.py
+          tests/test_embedding_provider_request_scope.py
           tests/test_benchmark_local_embedding.py
 
 
@@ -289,3 +318,4 @@ jobs:
           tests/test_asset_catalog.py::test_library_path_guard_detects_windows_reparse_attribute
           tests/test_asset_catalog.py::test_library_root_rejects_windows_junction_before_creating_catalog
           tests/test_asset_catalog.py::test_library_subdirectory_rejects_windows_junction_before_writing
+          tests/test_asset_catalog_windows_process.py
