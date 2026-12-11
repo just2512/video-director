@@ -304,6 +304,7 @@ def test_global_assignment_matches_exhaustive_oracle_for_all_small_candidate_gra
 
 
 def test_local_embedding_candidates_are_merged_without_a_cosine_reject_threshold(monkeypatch):
+    """Visual-only candidates keep their actual shot bounds during rank fusion."""
     import sys
     import types
 
