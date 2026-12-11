@@ -484,8 +484,10 @@ def llm_match(
     # 或「禁止出现与文案不符的细节」直接影响素材适配判断。
     def _scene_line(s: dict) -> str:
         line = f"- {s['id']}: {s['text']}"
-        show = [str(x) for x in (s.get("must_show") or []) if str(x or "").strip()]
-        not_show = [str(x) for x in (s.get("must_not_show") or []) if str(x or "").strip()]
+        # Accept both scalar text and list/tuple constraints. A scalar must
+        # remain one semantic phrase rather than being split into characters.
+        show = _constraint_values(s.get("must_show"))
+        not_show = _constraint_values(s.get("must_not_show"))
         if show:
             line += f"｜必须呈现: {'、'.join(show)}"
         if not_show:
