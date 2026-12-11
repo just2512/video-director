@@ -7,6 +7,9 @@ from video_director.chinese_clip_rn50_provider import (
     DIMENSION,
     EXPECTED_WEIGHTS_SHA256,
     MODEL_REVISION,
+    PREPROCESS_VERSION,
+    SAMPLING_POLICY,
+    SHOT_SPLIT_VERSION,
     ChineseClipRN50Provider,
     _normalize,
     _to_vector,
@@ -17,6 +20,25 @@ def test_rn50_provider_identity_is_fixed_to_the_verified_checkpoint():
     assert DIMENSION == 1024
     assert len(EXPECTED_WEIGHTS_SHA256) == 64
     assert MODEL_REVISION == "b6105b749b09abbca05625f362e2c91920e9e816"
+
+
+def test_rn50_provider_fingerprint_covers_verified_inference_contract():
+    provider = ChineseClipRN50Provider.__new__(ChineseClipRN50Provider)
+    provider._weights_sha256 = EXPECTED_WEIGHTS_SHA256
+    provider._dtype = "float32"
+
+    fingerprint = provider.fingerprint().fingerprint()
+
+    assert fingerprint["provider"] == "cn-clip"
+    assert fingerprint["model_id"] == "OFA-Sys/chinese-clip-rn50"
+    assert fingerprint["model_version"] == MODEL_REVISION
+    assert fingerprint["weights_sha256"] == EXPECTED_WEIGHTS_SHA256
+    assert fingerprint["dimension"] == DIMENSION
+    assert fingerprint["normalized"] is True
+    assert fingerprint["dtype"] == "float32"
+    assert fingerprint["preprocess_version"] == PREPROCESS_VERSION
+    assert fingerprint["sampling_policy"] == SAMPLING_POLICY
+    assert fingerprint["shot_split_version"] == SHOT_SPLIT_VERSION
 
 
 def test_rn50_vector_normalization_and_dimension_validation():
