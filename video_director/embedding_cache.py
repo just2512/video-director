@@ -279,10 +279,62 @@ def _ensure_cache_file(path: Path) -> bool:
     return True
 
 
-def _atomic_replace_cache_entry(source: Path, destination: Path) -> None:
+def _cache_file_version(metadata: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (
+        metadata.st_dev, metadata.st_ino, metadata.st_size,
+        metadata.st_mtime_ns, metadata.st_ctime_ns,
+    )
+
+
+def _verify_temp_file_descriptor(path: Path, descriptor: int) -> tuple[int, int, int, int, int]:
+    """Require the temp path to resolve to the same regular file as its open fd."""
+    _ensure_cache_path_has_no_redirects(path.parent)
+    try:
+        opened = os.fstat(descriptor)
+        current = path.lstat()
+    except OSError as exc:
+        raise ValueError(f"cannot verify temporary embedding cache file {path}: {exc}") from exc
+    opened_version = _cache_file_version(opened)
+    current_version = _cache_file_version(current)
+    if (
+        not stat.S_ISREG(opened.st_mode)
+        or not stat.S_ISREG(current.st_mode)
+        or opened.st_ino == 0
+        or opened_version != current_version
+    ):
+        raise ValueError(
+            "temporary embedding cache path no longer matches its open file descriptor"
+        )
+    return opened_version
+
+
+def _verify_cache_file_version(path: Path, expected_version: tuple[int, int, int, int, int]) -> None:
+    """Reject a temp path changed after its descriptor was closed and before replace."""
+    _ensure_cache_path_has_no_redirects(path.parent)
+    try:
+        current = path.lstat()
+    except OSError as exc:
+        raise ValueError(f"cannot verify temporary embedding cache file {path}: {exc}") from exc
+    if (
+        not stat.S_ISREG(current.st_mode)
+        or _cache_file_version(current) != expected_version
+    ):
+        raise ValueError("temporary embedding cache file changed before publication")
+
+
+def _atomic_replace_cache_entry(
+    source: Path,
+    destination: Path,
+    *,
+    expected_source_version: Optional[tuple[int, int, int, int, int]] = None,
+) -> None:
     """Atomically publish a cache entry, retrying transient Windows replace contention."""
     max_attempts = 8 if os.name == "nt" else 1
     for attempt in range(max_attempts):
+        if expected_source_version is not None:
+            # Recheck on every retry: a transient Windows sharing violation must
+            # not turn a replacement temp file into the next published entry.
+            _verify_cache_file_version(source, expected_source_version)
         try:
             os.replace(source, destination)
             return
@@ -296,6 +348,8 @@ def _atomic_replace_cache_entry(source: Path, destination: Path) -> None:
             if not _ensure_cache_file(destination):
                 raise
             time.sleep(min(0.005 * (2 ** attempt), 0.08))
+
+
 
 
 
@@ -448,26 +502,37 @@ class EmbeddingCache:
         )
         temporary_path = Path(temporary_name)
         descriptor_open = True
+        temporary_file_version: Optional[tuple[int, int, int, int, int]] = None
         try:
-            # mkstemp creates the file by pathname. The cache directory can be
-            # redirected between the earlier namespace check and that call, so
-            # validate both the namespace and the newly created leaf before any
-            # serialized cache bytes are written through the returned handle.
+            # Validate both identity and file version before writing. A regular
+            # replacement is not a reparse point, but it is not the mkstemp file.
             _ensure_cache_path_has_no_redirects(namespace)
-            if not _ensure_cache_file(temporary_path):
-                raise ValueError("temporary embedding cache file disappeared")
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise ValueError("temporary embedding cache descriptor is not a regular file")
+            temporary_file_version = _verify_temp_file_descriptor(
+                temporary_path, descriptor
+            )
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                 descriptor_open = False
                 stream.write(serialized)
                 stream.flush()
                 os.fsync(stream.fileno())
-            # Recheck immediately before atomic replacement. os.replace replaces
-            # a destination symlink itself; it never writes through that symlink.
+                after_version = _verify_temp_file_descriptor(
+                    temporary_path, stream.fileno()
+                )
+                if after_version[:2] != temporary_file_version[:2]:
+                    raise ValueError(
+                        "temporary embedding cache file identity changed while writing"
+                    )
+                temporary_file_version = after_version
+
+            # Revalidate the exact file version immediately before publication.
             _ensure_cache_path_has_no_redirects(namespace)
             _ensure_cache_file(path)
-            _atomic_replace_cache_entry(temporary_path, path)
+            _verify_cache_file_version(temporary_path, temporary_file_version)
+            _atomic_replace_cache_entry(
+                temporary_path,
+                path,
+                expected_source_version=temporary_file_version,
+            )
         finally:
             if descriptor_open:
                 try:
