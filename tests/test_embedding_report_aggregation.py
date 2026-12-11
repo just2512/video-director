@@ -37,6 +37,18 @@ def _report(dataset_sha: str, ranks: list[int], hard: list[bool], model_id: str 
             "checkpoint_sha256": "a" * 64,
             "preprocess_version": "p1",
             "sampling_policy": "three-frame-mean",
+            "dtype": "float32",
+            "embedding_dimension": 1024,
+            "normalized": True,
+        },
+        "model_fingerprint": {
+            "input_mode": "frame_aggregate",
+            "dtype": "float32",
+            "embedding_dimension": 1024,
+            "normalized": True,
+            "preprocess_version": "p1",
+            "sampling_policy": "three-frame-mean",
+            "instruction_sha256": "b" * 64,
         },
         "dataset": {
             "sha256": dataset_sha,
@@ -175,6 +187,7 @@ def test_does_not_merge_reports_with_different_inference_fingerprints(
     first = _report("1" * 64, [1, 2], [False, True])
     second = _report("2" * 64, [1, 2], [False, True])
     second["model"][field] = different_value
+    second["model_fingerprint"][field] = different_value
 
     result = aggregate_report_entries([
         {
@@ -196,6 +209,118 @@ def test_does_not_merge_reports_with_different_inference_fingerprints(
         aggregate[field]
         for aggregate in result["model_aggregates"]
     } == {first["model"][field], second["model"][field]}
+
+
+@pytest.mark.parametrize(
+    ("field", "different_value"),
+    [
+        ("dtype", "float16"),
+        ("embedding_dimension", 768),
+        ("normalized", False),
+    ],
+)
+def test_does_not_merge_reports_with_different_vector_representations(
+    tmp_path, field, different_value
+):
+    first = _report("1" * 64, [1, 2], [False, True])
+    second = _report("2" * 64, [1, 2], [False, True])
+    second["model"][field] = different_value
+    second["model_fingerprint"][field] = different_value
+
+    result = aggregate_report_entries([
+        {
+            "project_id": "project-a",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "first.json", first),
+        },
+        {
+            "project_id": "project-b",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "second.json", second),
+        },
+    ])
+
+    assert len(result["model_aggregates"]) == 2
+    assert {
+        aggregate[field]
+        for aggregate in result["model_aggregates"]
+    } == {first["model_fingerprint"][field], different_value}
+    if field == "normalized":
+        status_by_value = {
+            aggregate["normalized"]: aggregate["fingerprint_status"]
+            for aggregate in result["model_aggregates"]
+        }
+        assert status_by_value == {True: "PASS", False: "MISSING"}
+
+
+def test_invalid_explicit_vector_dimension_is_not_masked_by_legacy_fallback(tmp_path):
+    data = _report("1" * 64, [1], [False])
+    data["model_fingerprint"]["embedding_dimension"] = 0
+    data["model"]["embedding_dimension"] = 1024
+    data["retrieval"]["summary"]["embedding_dimension"] = 1024
+    reports = [{
+        "project_id": "project-a",
+        "model_label": "RN50",
+        "path": _write_report(tmp_path, "invalid-explicit-dimension.json", data),
+    }]
+
+    with pytest.raises(ReportError, match="embedding_dimension must be a positive integer"):
+        aggregate_report_entries(reports)
+
+
+def test_missing_vector_representation_fields_keep_aggregate_exploratory(tmp_path):
+    data = _report("1" * 64, [1], [False])
+    for field in ("dtype", "embedding_dimension", "normalized"):
+        data["model_fingerprint"].pop(field)
+        data["model"].pop(field)
+    result = aggregate_report_entries([{
+        "project_id": "project-a",
+        "model_label": "RN50",
+        "path": _write_report(tmp_path, "missing-vector-fingerprint.json", data),
+    }])
+    aggregate = result["model_aggregates"][0]
+    assert aggregate["fingerprint_status"] == "MISSING"
+    assert aggregate["aggregation_status"] == "EXPLORATORY_ONLY"
+    assert set(aggregate["missing_fingerprint_fields"]) >= {
+        "dtype", "embedding_dimension", "normalized"
+    }
+
+
+def test_does_not_merge_reports_with_different_query_instruction_identity(tmp_path):
+    first = _report("1" * 64, [1, 2], [False, True])
+    second = _report("2" * 64, [1, 2], [False, True])
+    second["model_fingerprint"]["instruction_sha256"] = "c" * 64
+
+    result = aggregate_report_entries([
+        {
+            "project_id": "project-a",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "first-instruction.json", first),
+        },
+        {
+            "project_id": "project-b",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "second-instruction.json", second),
+        },
+    ])
+
+    assert len(result["model_aggregates"]) == 2
+    assert {row["instruction_sha256"] for row in result["model_aggregates"]} == {
+        "b" * 64, "c" * 64,
+    }
+
+
+def test_missing_query_instruction_identity_keeps_aggregate_exploratory(tmp_path):
+    data = _report("1" * 64, [1], [False])
+    data["model_fingerprint"].pop("instruction_sha256")
+    result = aggregate_report_entries([{
+        "project_id": "project-a",
+        "model_label": "RN50",
+        "path": _write_report(tmp_path, "missing-instruction-identity.json", data),
+    }])
+    aggregate = result["model_aggregates"][0]
+    assert aggregate["fingerprint_status"] == "MISSING"
+    assert "prompt_instruction_identity" in aggregate["missing_fingerprint_fields"]
 
 
 def test_does_not_merge_different_input_modes_under_one_model_identity(tmp_path):
@@ -281,6 +406,8 @@ def test_does_not_pool_cross_project_metrics_when_actual_input_mode_is_missing(t
     second = _report("1" * 64, [1, 2], [False, True])
     first.pop("embedding_kind")
     second.pop("embedding_kind")
+    first["model_fingerprint"].pop("input_mode")
+    second["model_fingerprint"].pop("input_mode")
 
     result = aggregate_report_entries([
         {
