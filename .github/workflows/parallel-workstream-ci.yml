@@ -63,6 +63,19 @@ jobs:
             tests/test_source_usage_candidate_scope.py \
             tests/test_marengo_direct_entry_offline.py \
             tests/test_marengo_direct_entry_opt_in.py \
+            tests/test_asset_catalog_catalog_publication_safety.py \
+            tests/test_embedding.py \
+            tests/test_embedding_cache_filesystem_safety.py \
+            tests/test_embedding_cache_read_stability.py \
+            tests/test_embedding_cache_fingerprint_integrity.py \
+            tests/test_embedding_cache_corruption_recovery.py \
+            tests/test_embedding_cache_complete_payload_integrity.py \
+            tests/test_embedding_cache_fingerprint_invalidation.py \
+            tests/test_embedding_cache_frame_integrity.py \
+            tests/test_embedding_cache_segment_bounds.py \
+            tests/test_embedding_cache_verified_read.py \
+            tests/test_embedding_provider_request_scope.py \
+            tests/test_benchmark_local_embedding.py \
             tests/test_vision_provider_matrix.py
 
   generation-durability:
