@@ -488,6 +488,8 @@ def test_windows_atomic_replace_rejects_replaced_temp_on_retry(
         )
 
     assert attempts == [(source, destination)]
-    assert sleeps == []
+    # The first sharing violation incurs the existing bounded 5 ms backoff;
+    # the next loop iteration rejects the changed source before a second replace.
+    assert sleeps == [0.005]
     assert destination.read_text(encoding="utf-8") == "previous cache payload"
     assert source.read_text(encoding="utf-8") == "substituted ordinary file"
