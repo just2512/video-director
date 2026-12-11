@@ -266,14 +266,29 @@ def _extract_keyframe(
         )
         temporary = Path(temporary_name)
 
-        # mkstemp creates the entry by path. A concurrent directory redirect
-        # must be detected before the captured frame bytes are written.
+        # Bind the temporary pathname to the file created by mkstemp. Checking
+        # only that both entries are regular files misses a replacement with a
+        # different ordinary file.
         _ensure_cache_path_has_no_redirects(destination.parent)
-        _ensure_cache_file(temporary)
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        opened = os.fstat(descriptor)
+        current = temporary.lstat()
+        opened_version = (
+            opened.st_dev, opened.st_ino, opened.st_size,
+            opened.st_mtime_ns, opened.st_ctime_ns,
+        )
+        current_version = (
+            current.st_dev, current.st_ino, current.st_size,
+            current.st_mtime_ns, current.st_ctime_ns,
+        )
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or not stat.S_ISREG(current.st_mode)
+            or opened.st_ino == 0
+            or opened_version != current_version
+        ):
             raise ShotIndexError(
                 "CACHE_PATH_UNSAFE",
-                "关键帧临时文件描述符必须指向普通文件",
+                "关键帧临时文件路径与创建时的文件描述符不一致",
             )
 
         with os.fdopen(descriptor, "wb") as handle:
@@ -281,11 +296,43 @@ def _extract_keyframe(
             handle.write(output)
             handle.flush()
             os.fsync(handle.fileno())
+            after = os.fstat(handle.fileno())
+            _ensure_cache_path_has_no_redirects(destination.parent)
+            current = temporary.lstat()
+            after_version = (
+                after.st_dev, after.st_ino, after.st_size,
+                after.st_mtime_ns, after.st_ctime_ns,
+            )
+            current_version = (
+                current.st_dev, current.st_ino, current.st_size,
+                current.st_mtime_ns, current.st_ctime_ns,
+            )
+            if (
+                not stat.S_ISREG(after.st_mode)
+                or not stat.S_ISREG(current.st_mode)
+                or after.st_ino == 0
+                or (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino)
+                or after_version != current_version
+            ):
+                raise ShotIndexError(
+                    "CACHE_PATH_UNSAFE",
+                    "关键帧临时文件在写入期间被替换或修改",
+                )
 
         # Check both namespace and destination immediately before publication.
         _ensure_cache_path_has_no_redirects(destination.parent)
         _ensure_cache_file(destination)
         _ensure_cache_file(temporary)
+        current = temporary.lstat()
+        current_version = (
+            current.st_dev, current.st_ino, current.st_size,
+            current.st_mtime_ns, current.st_ctime_ns,
+        )
+        if not stat.S_ISREG(current.st_mode) or current_version != after_version:
+            raise ShotIndexError(
+                "CACHE_PATH_UNSAFE",
+                "关键帧临时文件在发布前发生变化",
+            )
         os.replace(temporary, destination)
     finally:
         if descriptor is not None:
@@ -298,6 +345,7 @@ def _extract_keyframe(
                 temporary.unlink(missing_ok=True)
             except OSError:
                 pass
+
 
 
 def _cache_key(
@@ -676,23 +724,91 @@ def _write_cache(index_path: Path, payload: dict) -> None:
     # the cache write into another directory.
     _ensure_cache_directory(index_path.parent, parents=True)
     _ensure_cache_file(index_path)
-    fd, temporary_name = tempfile.mkstemp(
-        prefix=f".{index_path.stem}-", suffix=".tmp", dir=str(index_path.parent)
-    )
-    temporary = Path(temporary_name)
+    fd = -1
+    temporary: Optional[Path] = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=f".{index_path.stem}-", suffix=".tmp", dir=str(index_path.parent)
+        )
+        temporary = Path(temporary_name)
+
+        # Bind the temporary namespace entry to the descriptor returned by
+        # mkstemp. A regular-file replacement is not a symlink, but must not
+        # be published as if it contained the bytes written through this fd.
+        _ensure_cache_path_has_no_redirects(index_path.parent)
+        opened = os.fstat(fd)
+        current = temporary.lstat()
+        opened_version = (
+            opened.st_dev, opened.st_ino, opened.st_size,
+            opened.st_mtime_ns, opened.st_ctime_ns,
+        )
+        current_version = (
+            current.st_dev, current.st_ino, current.st_size,
+            current.st_mtime_ns, current.st_ctime_ns,
+        )
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or not stat.S_ISREG(current.st_mode)
+            or opened.st_ino == 0
+            or opened_version != current_version
+        ):
+            raise ShotIndexError(
+                "CACHE_PATH_UNSAFE",
+                "缓存临时文件路径与创建时的文件描述符不一致",
+            )
+
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\\n") as handle:
+            fd = -1
             json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
             handle.flush()
             os.fsync(handle.fileno())
-        # Revalidate after serialization, immediately before publication.
-        # This catches a cache leaf replaced with a symlink/reparse point while
-        # the temporary file was being written.
+            after = os.fstat(handle.fileno())
+            _ensure_cache_path_has_no_redirects(index_path.parent)
+            current = temporary.lstat()
+            after_version = (
+                after.st_dev, after.st_ino, after.st_size,
+                after.st_mtime_ns, after.st_ctime_ns,
+            )
+            current_version = (
+                current.st_dev, current.st_ino, current.st_size,
+                current.st_mtime_ns, current.st_ctime_ns,
+            )
+            if (
+                not stat.S_ISREG(after.st_mode)
+                or not stat.S_ISREG(current.st_mode)
+                or after.st_ino == 0
+                or (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino)
+                or after_version != current_version
+            ):
+                raise ShotIndexError(
+                    "CACHE_PATH_UNSAFE",
+                    "缓存临时文件在写入期间被替换或修改",
+                )
+
+        # Revalidate both the destination and the exact temporary-file version
+        # immediately before atomic publication.
         _ensure_cache_path_has_no_redirects(index_path.parent)
         _ensure_cache_file(index_path)
+        current = temporary.lstat()
+        current_version = (
+            current.st_dev, current.st_ino, current.st_size,
+            current.st_mtime_ns, current.st_ctime_ns,
+        )
+        if not stat.S_ISREG(current.st_mode) or current_version != after_version:
+            raise ShotIndexError(
+                "CACHE_PATH_UNSAFE",
+                "缓存临时文件在发布前发生变化",
+            )
         os.replace(temporary, index_path)
     finally:
-        temporary.unlink(missing_ok=True)
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
 
 
 def load_shot_index(
