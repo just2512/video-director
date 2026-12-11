@@ -514,6 +514,7 @@ P0' 先使用素材级 Retriever；后续 P0 只替换 Retriever 实现，不重
 
 **本轮正在执行的评估工具修复：**
 - PR #442 正在将评估报告聚合绑定到完整向量表示身份，并确保不完整身份按项目隔离。该 PR 在合并且精确 SHA 的 CI 完成前保持 ACTIVE，不在本文件提前标记 PASS。
+- PR #442 当前候选为 `4724ecc6523943a965e66fb6fe169007c15cb654`：并行治理与 Studio release gate 已 PASS；Full Python/browser regression run `48818891283` 尚在执行。此处为审计快照，PR 合并后必须更新为主线合并 SHA 和 Push CI 结果。
 
 **执行边界：** 不重抓媒体、不重下模型、不重复已完成 benchmark、不重复人工标注；只复用已有本地报告/标签/剪辑金标准。缺少的身份字段、标签或 held-out 证据继续标记 MISSING / UNKNOWN，不推测、不伪造。ranking-only MVP 已交付，不为追求表面上的“全 PASS”改变 Matcher、Planner、分配/UNMATCHED、云端路由或 UI。
 
