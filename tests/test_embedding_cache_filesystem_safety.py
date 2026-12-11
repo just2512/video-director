@@ -506,3 +506,11 @@ def test_temp_cache_file_verification_accepts_real_post_write_descriptor(tmp_pat
         assert identity == cache_module._cache_file_version(os.fstat(descriptor))
     finally:
         os.close(descriptor)
+
+
+def test_verified_cache_read_accepts_real_post_write_file(tmp_path):
+    """Reading a real cache file must tolerate Windows path/fd ctime semantics."""
+    path = tmp_path / "cache-entry.json"
+    path.write_text('{"cache": true}', encoding="utf-8")
+
+    assert cache_module._read_cache_text_verified(path) == '{"cache": true}'
