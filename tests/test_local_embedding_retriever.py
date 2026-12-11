@@ -56,6 +56,8 @@ def test_local_retriever_uses_shot_index_and_persistent_embedding_cache(monkeypa
         ),),
     )
     monkeypatch.setattr(shot_index, "build_shot_index", lambda *a, **k: index)
+    from video_director import asset_catalog
+    monkeypatch.setattr(asset_catalog, "load_asset_shot_index", lambda *_: None)
     provider = FakeProvider()
     assets = {
         "asset-1": AssetRef(
