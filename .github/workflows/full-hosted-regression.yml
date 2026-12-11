@@ -34,7 +34,34 @@ concurrency:
 
 jobs:
   full_regression:
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    # Lane-specific PR checks run owned subsystem tests on the exact pushed SHA.
+    # Keep the complete Python/browser suite as the post-integration main gate.
+    # The Studio release gate below remains active for every PR.
+    if: >-
+      ${{
+        github.event_name != 'pull_request' ||
+        (
+          !github.event.pull_request.draft &&
+          !(
+            startsWith(github.event.pull_request.head.ref, 'work/w0-p0-') ||
+            startsWith(github.event.pull_request.head.ref, 'work/w0-p0p-') ||
+            startsWith(github.event.pull_request.head.ref, 'work/w0-marengo-') ||
+            startsWith(github.event.pull_request.head.ref, 'work/w0-framevision-direct-entry-') ||
+            startsWith(github.event.pull_request.head.ref, 'work/w0-offline-egress-') ||
+            startsWith(github.event.pull_request.head.ref, 'work/w1-asset-') ||
+            startsWith(github.event.pull_request.head.ref, 'work/w1-catalog-') ||
+            startsWith(github.event.pull_request.head.ref, 'work/w1-thumbnail-') ||
+            startsWith(github.event.pull_request.head.ref, 'work/w2-embedding-cache-') ||
+            startsWith(github.event.pull_request.head.ref, 'work/w2-t2-cache-') ||
+            startsWith(github.event.pull_request.head.ref, 'work/w3-shot-index-') ||
+            startsWith(github.event.pull_request.head.ref, 'work/w3-keyframe-') ||
+            startsWith(github.event.pull_request.head.ref, 'work/w3-shot-frame-') ||
+            startsWith(github.event.pull_request.head.ref, 'work/w3-p0p-') ||
+            startsWith(github.event.pull_request.head.ref, 'work/w5-embedding-') ||
+            startsWith(github.event.pull_request.head.ref, 'work/w5-rn50-')
+          )
+        )
+      }}
     name: Full Python and browser regression
     runs-on: ubuntu-24.04
     timeout-minutes: 55
