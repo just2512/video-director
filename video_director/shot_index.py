@@ -21,7 +21,7 @@ from typing import Optional
 from video_director.prober import _resolve_ffmpeg, _resolve_ffprobe
 
 ALGORITHM_VERSION = "ffmpeg-scene-select-v1"
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 3
 DEFAULT_SCENE_THRESHOLD = 0.35
 DEFAULT_MIN_SHOT_DURATION = 0.5
 DEFAULT_KEYFRAME_WIDTH = 640
