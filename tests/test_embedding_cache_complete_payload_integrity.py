@@ -1,10 +1,14 @@
-"""Integrity regression for embedding-cache fingerprint fields and kind."""
+"""Regression coverage for remaining schema-v3 cache payload fields."""
 import json
 
 import pytest
 
 from video_director.embedding_cache import EmbeddingCache, cache_key
-from video_director.segment_embedding import EmbeddingMeta, FrameEmbedding, SegmentEmbedding
+from video_director.segment_embedding import (
+    EmbeddingMeta,
+    FrameEmbedding,
+    SegmentEmbedding,
+)
 
 
 def _fixture(tmp_path):
@@ -45,13 +49,14 @@ def _fixture(tmp_path):
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("model_id", "example/other-encoder"),
-        ("model_version", "revision-2"),
-        ("preprocess_version", "image-preprocess-v2"),
-        ("sampling_policy", "uniform-8"),
+        ("provider", "other-local-runtime"),
+        ("weights_sha256", "b" * 64),
+        ("dtype", "float16"),
+        ("shot_split_version", "shot-index-v2"),
+        ("normalized", False),
     ],
 )
-def test_read_rejects_fingerprint_field_mutation_without_new_digest(
+def test_read_rejects_remaining_metadata_mutation_without_new_digest(
     tmp_path, field, value
 ):
     cache, key, path = _fixture(tmp_path)
@@ -62,10 +67,31 @@ def test_read_rejects_fingerprint_field_mutation_without_new_digest(
     assert cache.read(key) is None
 
 
-def test_read_rejects_embedding_kind_mutation_without_new_digest(tmp_path):
+def test_read_rejects_dimension_mutation_with_matching_vector_shape(tmp_path):
     cache, key, path = _fixture(tmp_path)
     payload = json.loads(path.read_text(encoding="utf-8"))
-    payload["kind"] = "native_video"
+    payload["embedding_meta"]["dimension"] = 3
+    for frame in payload["frames"]:
+        frame["vector"].append(0.25)
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    # The mutated payload remains schema-valid; only its stale digest rejects it.
+    assert cache.read(key) is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("start_ms", 900),
+        ("end_ms", 3100),
+    ],
+)
+def test_read_rejects_valid_segment_bound_mutation_without_new_digest(
+    tmp_path, field, value
+):
+    cache, key, path = _fixture(tmp_path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["segment"][field] = value
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
     assert cache.read(key) is None
