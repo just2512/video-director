@@ -238,7 +238,6 @@ def _asset_file_version(metadata) -> tuple:
         metadata.st_ino,
         metadata.st_size,
         metadata.st_mtime_ns,
-        metadata.st_ctime_ns,
     )
 
 
