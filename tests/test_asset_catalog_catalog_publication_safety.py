@@ -194,3 +194,30 @@ def test_asset_import_copy_publishes_exact_verified_bytes(tmp_path):
     assert destination.read_bytes() == source.read_bytes()
     assert asset_catalog.content_hash(str(destination)) == source_hash
     assert list(destination.parent.glob(".*.import.tmp")) == []
+
+
+def test_load_catalog_rejects_in_place_modification_after_payload_read(
+    monkeypatch, tmp_path
+):
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text('{"stable": true}', encoding="utf-8")
+    monkeypatch.setattr(asset_catalog, "_catalog_path", lambda: catalog)
+    real_fstat = asset_catalog.os.fstat
+    fstat_calls = 0
+
+    def append_after_read(descriptor):
+        nonlocal fstat_calls
+        fstat_calls += 1
+        if fstat_calls == 2:
+            # Mutate the same inode after reading and before the post-read check.
+            with catalog.open("ab") as stream:
+                stream.write(b" ")
+        return real_fstat(descriptor)
+
+    monkeypatch.setattr(asset_catalog.os, "fstat", append_after_read)
+
+    with pytest.raises(asset_catalog.AssetLibraryError) as exc:
+        asset_catalog._load_catalog()
+
+    assert exc.value.code == "CATALOG_UNSAFE"
+    assert fstat_calls == 2
