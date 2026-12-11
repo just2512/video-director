@@ -358,6 +358,31 @@ def test_keyframe_symlink_is_rejected_without_hashing_target(tmp_path, fake_ffmp
     assert external_frame.read_bytes() == original
 
 
+def test_cache_metadata_digest_rejects_structurally_valid_boundary_tampering(
+    tmp_path, fake_ffmpeg,
+):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    first = shot_index.build_shot_index(video, tmp_path / "cache")
+    index_file = tmp_path / "cache" / "shot-index" / first.cache_key / "index.json"
+    payload = json.loads(index_file.read_text(encoding="utf-8"))
+
+    # Keep all boundary, duration and midpoint invariants valid. Without an
+    # integrity digest this forged metadata would be accepted even though the
+    # cached JPEG was extracted at the original midpoint (1.0s, not 1.5s).
+    payload["shots"][0]["end"] = 3.0
+    payload["shots"][0]["keyframe_timestamp"] = 1.5
+    index_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    rebuilt = shot_index.build_shot_index(video, tmp_path / "cache")
+
+    assert rebuilt.cache_hit is False
+    assert [(shot.start, shot.end) for shot in rebuilt.shots] == [
+        (0.0, 2.0), (2.0, 6.0), (6.0, 10.0),
+    ]
+    assert fake_ffmpeg["detect"] == 2
+
+
 def test_cache_records_schema_and_fingerprint(tmp_path, fake_ffmpeg):
     video = tmp_path / "source.mp4"
     video.write_bytes(b"video-content")
