@@ -55,3 +55,55 @@ def test_director_agent_no_longer_claims_every_match_is_semantic():
     assert "场景语义匹配：结合场景文案、素材语义与素材可用性选择" not in src
     assert "match_provenance" in src
     assert "顺序兜底" in src
+
+
+def test_llm_prompt_preserves_scalar_constraint_phrases():
+    prompts = []
+
+    def llm(prompt):
+        prompts.append(prompt)
+        return '{"assignments": [{"scene_id": "S01", "asset_id": "a0"}]}'
+
+    assignments = matcher.llm_match(
+        [{
+            "id": "S01",
+            "text": "人物停顿",
+            "must_show": "人物停顿",
+            "must_not_show": "酒瓶",
+        }],
+        _assets(["人物停顿"]),
+        llm,
+    )
+
+    assert assignments == {"S01": "a0"}
+    assert "必须呈现: 人物停顿" in prompts[0]
+    assert "禁止呈现: 酒瓶" in prompts[0]
+    assert "人、物、停、顿" not in prompts[0]
+    assert "酒、瓶" not in prompts[0]
+
+
+
+def test_llm_candidate_provenance_preserves_scalar_constraint_phrases():
+    candidate_results = []
+
+    def llm(_prompt):
+        return '{"assignments": [{"scene_id": "S01", "asset_id": "a0"}]}'
+
+    matcher.match_assets(
+        [{
+            "id": "S01",
+            "text": "人物停顿",
+            "must_show": "人物停顿",
+            "must_not_show": "酒瓶",
+        }],
+        _assets(["人物停顿"]),
+        llm,
+        candidate_results_out=candidate_results,
+    )
+
+    llm_candidate = next(
+        item for item in candidate_results[0]["candidates"]
+        if item["provenance"]["source"] == "llm"
+    )
+    assert llm_candidate["provenance"]["constraints"]["must_show"] == ["人物停顿"]
+    assert llm_candidate["provenance"]["constraints"]["must_not_show"] == ["酒瓶"]

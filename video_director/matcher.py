@@ -484,8 +484,10 @@ def llm_match(
     # 或「禁止出现与文案不符的细节」直接影响素材适配判断。
     def _scene_line(s: dict) -> str:
         line = f"- {s['id']}: {s['text']}"
-        show = [str(x) for x in (s.get("must_show") or []) if str(x or "").strip()]
-        not_show = [str(x) for x in (s.get("must_not_show") or []) if str(x or "").strip()]
+        # Accept both scalar text and list/tuple constraints. A scalar must
+        # remain one semantic phrase rather than being split into characters.
+        show = _constraint_values(s.get("must_show"))
+        not_show = _constraint_values(s.get("must_not_show"))
         if show:
             line += f"｜必须呈现: {'、'.join(show)}"
         if not_show:
@@ -581,8 +583,8 @@ def match_assets(
                         "index_version": "llm-match-v1",
                         "evidence": ["llm_scene_asset_selection"],
                         "constraints": {
-                            "must_show": list(next((scene.get("must_show") or [] for scene in scenes if str(scene.get("id")) == sid), [])),
-                            "must_not_show": list(next((scene.get("must_not_show") or [] for scene in scenes if str(scene.get("id")) == sid), [])),
+                            "must_show": _constraint_values(next((scene.get("must_show") for scene in scenes if str(scene.get("id")) == sid), None)),
+                            "must_not_show": _constraint_values(next((scene.get("must_not_show") for scene in scenes if str(scene.get("id")) == sid), None)),
                             "evaluation": "LLM_PROMPT_ONLY_NOT_VISUALLY_VERIFIED",
                         },
                     },
