@@ -352,6 +352,8 @@ def test_does_not_pool_cross_project_metrics_when_actual_input_mode_is_missing(t
     second = _report("1" * 64, [1, 2], [False, True])
     first.pop("embedding_kind")
     second.pop("embedding_kind")
+    first["model_fingerprint"].pop("input_mode")
+    second["model_fingerprint"].pop("input_mode")
 
     result = aggregate_report_entries([
         {
