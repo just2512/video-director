@@ -7,6 +7,10 @@ import threading
 from pathlib import Path
 from typing import Mapping, Optional
 
+from .chinese_clip_rn50_provider import (
+    ChineseClipRN50Provider,
+    configured_checkpoint_path,
+)
 from .embedding_cache import EmbeddingCache, cache_key
 from .embedding_provider import encode_frame_aggregate
 from .segment_embedding import text_segment_similarity
@@ -19,10 +23,6 @@ _provider_identity = None
 def get_configured_provider():
     """Load the selected local model once; absent weights keep the old path intact."""
     global _provider_instance, _provider_identity
-    from .chinese_clip_rn50_provider import (
-        ChineseClipRN50Provider,
-        configured_checkpoint_path,
-    )
     from .embedding_provider import get_provider, register_provider
 
     checkpoint = configured_checkpoint_path()
