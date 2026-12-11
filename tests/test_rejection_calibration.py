@@ -33,6 +33,9 @@ def _spec(
         preprocess_version="pre1",
         sampling_policy="midpoint",
         input_mode="frame_aggregate",
+        dtype="float32",
+        embedding_dimension=1024,
+        normalized=True,
         calibration_set_version="calib1",
         calibration_policy_version="v1",
         calibration_group_ids=groups,
@@ -47,6 +50,9 @@ def _find(samples: list[CalibrationSample]) -> ThresholdSpec:
         preprocess_version="pre1",
         sampling_policy="midpoint",
         input_mode="frame_aggregate",
+        dtype="float32",
+        embedding_dimension=1024,
+        normalized=True,
         calibration_set_version="calib1",
     )
 
@@ -165,6 +171,9 @@ def test_validate_threshold_requires_held_out_group_and_matching_fingerprint():
         preprocess_version="pre1",
         sampling_policy="midpoint",
         input_mode="frame_aggregate",
+        dtype="float32",
+        embedding_dimension=1024,
+        normalized=True,
     )
     assert outcome.correct_accept == 1 and outcome.correct_reject == 1
 
@@ -177,6 +186,9 @@ def test_validate_threshold_requires_held_out_group_and_matching_fingerprint():
             preprocess_version="pre1",
             sampling_policy="midpoint",
             input_mode="frame_aggregate",
+            dtype="float32",
+            embedding_dimension=1024,
+            normalized=True,
         )
     with pytest.raises(ValueError, match="fingerprint"):
         validate_threshold(
@@ -187,6 +199,9 @@ def test_validate_threshold_requires_held_out_group_and_matching_fingerprint():
             preprocess_version="pre1",
             sampling_policy="midpoint",
             input_mode="frame_aggregate",
+            dtype="float32",
+            embedding_dimension=1024,
+            normalized=True,
         )
 
 
@@ -201,7 +216,74 @@ def test_find_threshold_requires_both_classes_and_groups():
             preprocess_version="pre1",
             sampling_policy="midpoint",
             input_mode="frame_aggregate",
+            dtype="float32",
+            embedding_dimension=1024,
+            normalized=True,
             calibration_set_version="calib1",
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("dtype", "", "dtype"),
+        ("embedding_dimension", 0, "embedding_dimension"),
+        ("embedding_dimension", True, "embedding_dimension"),
+        ("normalized", 1, "normalized"),
+    ],
+)
+def test_threshold_requires_valid_vector_representation_identity(field, value, message):
+    values = {
+        "min_top1_score": 0.5,
+        "min_top1_top2_margin": 0.1,
+        "model_id": "fake-model",
+        "weights_sha256": "a" * 64,
+        "preprocess_version": "pre1",
+        "sampling_policy": "midpoint",
+        "input_mode": "frame_aggregate",
+        "dtype": "float32",
+        "embedding_dimension": 1024,
+        "normalized": True,
+        "calibration_set_version": "calib1",
+    }
+    values[field] = value
+    with pytest.raises(ValueError, match=message):
+        ThresholdSpec(**values)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("dtype", "float16"),
+        ("embedding_dimension", 768),
+        ("normalized", False),
+    ],
+)
+def test_validate_threshold_rejects_changed_vector_representation(field, value):
+    calibration = [
+        _sample(0.9, 0.4, True, "calibration-project"),
+        _sample(0.5, 0.1, False, "calibration-project"),
+    ]
+    spec = _find(calibration)
+    actual = {
+        "model_id": "fake-model",
+        "weights_sha256": "a" * 64,
+        "preprocess_version": "pre1",
+        "sampling_policy": "midpoint",
+        "input_mode": "frame_aggregate",
+        "dtype": "float32",
+        "embedding_dimension": 1024,
+        "normalized": True,
+    }
+    actual[field] = value
+    with pytest.raises(ValueError, match="fingerprint"):
+        validate_threshold(
+            [
+                _sample(0.95, 0.45, True, "held-out-project"),
+                _sample(0.45, 0.05, False, "held-out-project"),
+            ],
+            spec,
+            **actual,
         )
 
 
@@ -214,6 +296,12 @@ def test_sample_rejects_nonfinite_and_invalid_labels():
 
 def test_threshold_fingerprint_requires_sha256_and_supported_input_mode():
     with pytest.raises(ValueError, match="SHA-256"):
-        ThresholdSpec(0.5, 0.1, "m", "not-a-sha", "p", "s", "frame_aggregate", "c")
+        ThresholdSpec(
+            0.5, 0.1, "m", "not-a-sha", "p", "s",
+            "frame_aggregate", "float32", 1024, True, "c",
+        )
     with pytest.raises(ValueError, match="input_mode"):
-        ThresholdSpec(0.5, 0.1, "m", "a" * 64, "p", "s", "unknown", "c")
+        ThresholdSpec(
+            0.5, 0.1, "m", "a" * 64, "p", "s",
+            "unknown", "float32", 1024, True, "c",
+        )
