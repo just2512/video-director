@@ -509,13 +509,14 @@ def test_rn50_model_fingerprint_keeps_missing_recipe_ids_explicit():
         checkpoint_sha256=EXPECTED_RN50_SHA256,
         preprocess_version="",
         sampling_policy="",
+        prompt_instruction="",
         dtype="float32",
     )
     assert report["status"] == "INCOMPLETE"
     assert report["input_mode"] == "frame_aggregate"
     assert report["dtype"] == "float32"
     assert report["missing_required_fields"] == [
-        "preprocess_version", "sampling_policy"
+        "prompt_instruction", "preprocess_version", "sampling_policy"
     ]
 
 
@@ -523,6 +524,7 @@ def test_rn50_model_fingerprint_accepts_only_explicit_versioned_recipe_ids():
     from tools.benchmark_cn_clip_cpu import (
         EXPECTED_RN50_SHA256,
         MODEL_REVISION,
+        RN50_PROMPT_INSTRUCTION,
         build_model_fingerprint,
     )
 
@@ -530,12 +532,14 @@ def test_rn50_model_fingerprint_accepts_only_explicit_versioned_recipe_ids():
         checkpoint_sha256=EXPECTED_RN50_SHA256,
         preprocess_version="cnclip-rgb224-normalize-v1",
         sampling_policy="uniform-3frames-per-segment-v2",
+        prompt_instruction=RN50_PROMPT_INSTRUCTION,
         dtype="float32",
     )
     assert report["status"] == "COMPLETE"
     assert report["missing_required_fields"] == []
     assert report["model_revision"] == MODEL_REVISION
     assert report["weights_sha256"] == EXPECTED_RN50_SHA256
+    assert report["prompt_instruction"] == "none"
 
 
 def test_rn50_cli_defaults_to_verified_preprocess_and_dataset_frame_policy():
