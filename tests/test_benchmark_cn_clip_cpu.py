@@ -539,12 +539,15 @@ def test_rn50_model_fingerprint_keeps_missing_recipe_ids_explicit():
         sampling_policy="",
         prompt_instruction="",
         dtype="float32",
+        embedding_dimension=None,
+        normalized=None,
     )
     assert report["status"] == "INCOMPLETE"
     assert report["input_mode"] == "frame_aggregate"
     assert report["dtype"] == "float32"
     assert report["missing_required_fields"] == [
-        "prompt_instruction", "preprocess_version", "sampling_policy"
+        "prompt_instruction", "embedding_dimension", "normalized",
+        "preprocess_version", "sampling_policy"
     ]
 
 
@@ -562,6 +565,8 @@ def test_rn50_model_fingerprint_accepts_only_explicit_versioned_recipe_ids():
         sampling_policy="uniform-3frames-per-segment-v2",
         prompt_instruction=RN50_PROMPT_INSTRUCTION,
         dtype="float32",
+        embedding_dimension=1024,
+        normalized=True,
     )
     assert report["status"] == "COMPLETE"
     assert report["missing_required_fields"] == []
