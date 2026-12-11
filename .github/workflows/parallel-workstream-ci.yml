@@ -63,6 +63,19 @@ jobs:
             tests/test_source_usage_candidate_scope.py \
             tests/test_marengo_direct_entry_offline.py \
             tests/test_marengo_direct_entry_opt_in.py \
+            tests/test_asset_catalog_catalog_publication_safety.py \
+            tests/test_embedding.py \
+            tests/test_embedding_cache_filesystem_safety.py \
+            tests/test_embedding_cache_read_stability.py \
+            tests/test_embedding_cache_fingerprint_integrity.py \
+            tests/test_embedding_cache_corruption_recovery.py \
+            tests/test_embedding_cache_complete_payload_integrity.py \
+            tests/test_embedding_cache_fingerprint_invalidation.py \
+            tests/test_embedding_cache_frame_integrity.py \
+            tests/test_embedding_cache_segment_bounds.py \
+            tests/test_embedding_cache_verified_read.py \
+            tests/test_embedding_provider_request_scope.py \
+            tests/test_benchmark_local_embedding.py \
             tests/test_vision_provider_matrix.py
 
   generation-durability:
@@ -291,7 +304,9 @@ jobs:
 
 
   asset-library-windows:
-    if: startsWith(github.ref, 'refs/heads/work/w1-')
+    if: >-
+      startsWith(github.ref, 'refs/heads/work/w1-') ||
+      startsWith(github.ref, 'refs/heads/work/w0-p0-')
     name: W1 Asset Library Windows reparse-point regression
     runs-on: windows-latest
     timeout-minutes: 20
@@ -313,4 +328,8 @@ jobs:
           tests/test_asset_catalog.py::test_library_root_rejects_windows_junction_before_creating_catalog
           tests/test_asset_catalog.py::test_library_subdirectory_rejects_windows_junction_before_writing
           tests/test_asset_catalog_catalog_publication_safety.py
+          tests/test_embedding.py
+          tests/test_embedding_cache_filesystem_safety.py
+          tests/test_embedding_cache_read_stability.py
+          tests/test_shot_index_source_stability.py
           tests/test_asset_catalog_windows_process.py

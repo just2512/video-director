@@ -120,9 +120,12 @@ class Candidate:
     score_components: Dict[str, float] = field(default_factory=dict)
     provenance: Dict[str, Any] = field(default_factory=dict)
     score_component_status: Dict[str, str] = field(default_factory=dict)
+    ranking_score: Optional[float] = None
 
     @property
     def score(self) -> float:
+        if self.ranking_score is not None:
+            return round(float(self.ranking_score), 9)
         return round(sum(float(value) for value in self.score_components.values()), 6)
 
     def to_dict(self) -> dict:
@@ -337,7 +340,7 @@ def retrieve_candidates(
 
 
 class CandidateRetriever:
-    """Material-level Retriever implementation; P0 can replace this adapter only."""
+    """Material-level hybrid retriever; global allocation remains unchanged."""
 
     def __init__(self, assets: Dict[str, AssetRef]):
         self._assets = assets
@@ -350,7 +353,135 @@ class CandidateRetriever:
         )
         scene_id = str(shot_requirement.get("id") or "") if isinstance(shot_requirement, dict) else ""
         self.rejections_by_scene[scene_id] = rejected
-        return candidates
+
+        scene_text = (
+            str(shot_requirement.get("text") or "")
+            if isinstance(shot_requirement, dict) else str(shot_requirement or "")
+        )
+        try:
+            # Optional local path: no configured checkpoint means the existing
+            # deterministic retriever is returned byte-for-byte behaviorally.
+            from video_director.local_embedding_retriever import (
+                get_configured_provider,
+                rank_assets_by_embedding,
+            )
+            provider = get_configured_provider()
+            if provider is None:
+                return candidates
+            vector_rows = rank_assets_by_embedding(
+                scene_text, self._assets, provider=provider,
+            )
+        except Exception as exc:
+            logger.warning(f"local embedding unavailable; preserving deterministic retrieval: {exc}")
+            return candidates
+
+        rejected_ids = {
+            str(item.get("asset_id") or "")
+            for item in rejected
+            if item.get("status") == "REJECTED"
+        }
+        vector_rows = [
+            row for row in vector_rows
+            if isinstance(row, dict) and str(row.get("asset_id") or "") not in rejected_ids
+        ]
+        if not vector_rows:
+            return candidates
+
+        deterministic_rank = {
+            item.asset_id: rank
+            for rank, item in enumerate(candidates, start=1)
+        }
+        vector_rank = {
+            str(row["asset_id"]): rank
+            for rank, row in enumerate(vector_rows, start=1)
+        }
+        vector_by_id = {str(row["asset_id"]): row for row in vector_rows}
+        existing_by_id = {item.asset_id: item for item in candidates}
+        merged: List[Candidate] = []
+
+        # Reciprocal-rank fusion combines the existing metadata retriever and
+        # the local visual retriever without pretending their raw scores share
+        # a calibrated numeric scale. It is ranking only, never a reject gate.
+        for asset_id in sorted(set(existing_by_id) | set(vector_by_id)):
+            existing = existing_by_id.get(asset_id)
+            visual = vector_by_id.get(asset_id)
+            components = dict(existing.score_components) if existing else {}
+            statuses = dict(existing.score_component_status) if existing else {
+                "keyword_overlap": "NOT_EVALUATED",
+                "filename_metadata_overlap": "NOT_EVALUATED",
+                "concept_bridge": "NOT_EVALUATED",
+                "description_overlap": "NOT_EVALUATED",
+                "embedding": "NOT_INTEGRATED",
+                "ocr": "NOT_INTEGRATED",
+                "asr": "NOT_INTEGRATED",
+            }
+            provenance = dict(existing.provenance) if existing else {
+                "source": "local_embedding",
+                "index_version": "ffmpeg-shot-index-v1",
+                "evidence": [],
+                "constraints": {
+                    "must_show": _constraint_values(shot_requirement.get("must_show")) if isinstance(shot_requirement, dict) else [],
+                    "must_not_show": _constraint_values(shot_requirement.get("must_not_show")) if isinstance(shot_requirement, dict) else [],
+                    "evaluation": "NOT_EVALUATED_BY_LOCAL_EMBEDDING",
+                },
+            }
+            fusion_score = 0.0
+            if asset_id in deterministic_rank:
+                fusion_score += 1.0 / (60 + deterministic_rank[asset_id])
+            if visual is not None:
+                raw_score = visual.get("score")
+                if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+                    continue
+                components["embedding"] = float(raw_score)
+                statuses["embedding"] = "EVALUATED"
+                fusion_score += 1.0 / (60 + vector_rank[asset_id])
+                provenance["embedding"] = dict(visual.get("provenance") or {})
+                provenance["embedding"]["cosine_similarity"] = float(raw_score)
+                provenance["evidence"] = list(provenance.get("evidence") or [])
+                if "embedding" not in provenance["evidence"]:
+                    provenance["evidence"].append("embedding")
+            else:
+                statuses["embedding"] = "NOT_AVAILABLE"
+            components["retrieval_rank_fusion"] = fusion_score
+            provenance["retrieval_fusion"] = {
+                "method": "reciprocal_rank_fusion",
+                "constant": 60,
+                "deterministic_rank": deterministic_rank.get(asset_id),
+                "embedding_rank": vector_rank.get(asset_id),
+                "used_for": "ranking_only",
+            }
+            if existing is not None and visual is not None:
+                provenance["source"] = "hybrid"
+            elif visual is not None:
+                provenance["source"] = "local_embedding"
+            visual_start = (
+                float(visual["start"])
+                if visual is not None and visual.get("start") is not None
+                else (existing.start if existing is not None else 0.0)
+            )
+            visual_end = (
+                float(visual["end"])
+                if visual is not None and visual.get("end") is not None
+                else (
+                    existing.end if existing is not None
+                    else (
+                        float(self._assets[asset_id].duration)
+                        if self._assets[asset_id].duration and self._assets[asset_id].duration > 0
+                        else None
+                    )
+                )
+            )
+            merged.append(Candidate(
+                asset_id=asset_id,
+                start=visual_start,
+                end=visual_end,
+                score_components=components,
+                provenance=provenance,
+                score_component_status=statuses,
+                ranking_score=fusion_score,
+            ))
+        merged.sort(key=lambda item: (-item.score, item.asset_id))
+        return merged
 
 
 def deterministic_match(
@@ -560,7 +691,14 @@ def match_assets(
                 existing = next((item for item in current if item.asset_id == aid), None)
                 highest = max((item.score for item in current), default=0.0)
                 components = dict(existing.score_components) if existing else {}
-                components["llm_rank_preference"] = highest + 1.0
+                # With the local visual route active, LLM selection is a third
+                # rank signal. Do not let an arbitrary raw-score boost erase
+                # visual/metadata agreement; fuse its rank on the same RRF scale.
+                hybrid_active = any(item.ranking_score is not None for item in current)
+                llm_rank_score = 1.0 / 61.0
+                components["llm_rank_preference"] = (
+                    llm_rank_score if hybrid_active else highest + 1.0
+                )
                 component_status = dict(existing.score_component_status) if existing else {
                     "keyword_overlap": "NOT_EVALUATED",
                     "filename_metadata_overlap": "NOT_EVALUATED",
@@ -572,13 +710,7 @@ def match_assets(
                 }
                 component_status["llm_rank_preference"] = "RANKING_ADJUSTMENT"
                 duration = assets[aid].duration
-                llm_candidate = Candidate(
-                    asset_id=aid,
-                    start=0.0,
-                    end=(float(duration) if duration and duration > 0 else None),
-                    score_components=components,
-                    score_component_status=component_status,
-                    provenance={
+                llm_provenance = {
                         "source": "llm",
                         "index_version": "llm-match-v1",
                         "evidence": ["llm_scene_asset_selection"],
@@ -587,7 +719,34 @@ def match_assets(
                             "must_not_show": _constraint_values(next((scene.get("must_not_show") for scene in scenes if str(scene.get("id")) == sid), None)),
                             "evaluation": "LLM_PROMPT_ONLY_NOT_VISUALLY_VERIFIED",
                         },
-                    },
+                    }
+                if hybrid_active:
+                    llm_provenance["retrieval_fusion"] = {
+                        **dict(llm_provenance.get("retrieval_fusion") or {}),
+                        "llm_rank": 1,
+                        "method": "reciprocal_rank_fusion",
+                        "constant": 60,
+                        "used_for": "ranking_only",
+                    }
+                    if existing is not None:
+                        llm_provenance["source"] = "hybrid"
+                        llm_provenance["embedding"] = dict(existing.provenance.get("embedding") or {})
+                        llm_provenance["evidence"] = list(existing.provenance.get("evidence") or [])
+                        if "llm_scene_asset_selection" not in llm_provenance["evidence"]:
+                            llm_provenance["evidence"].append("llm_scene_asset_selection")
+                llm_candidate = Candidate(
+                    asset_id=aid,
+                    start=existing.start if existing is not None else 0.0,
+                    end=existing.end if existing is not None else (
+                        float(duration) if duration and duration > 0 else None
+                    ),
+                    score_components=components,
+                    score_component_status=component_status,
+                    provenance=llm_provenance,
+                    ranking_score=(
+                        (existing.ranking_score if existing is not None else 0.0) + llm_rank_score
+                        if hybrid_active else None
+                    ),
                 )
                 current = [item for item in current if item.asset_id != aid]
                 current.append(llm_candidate)

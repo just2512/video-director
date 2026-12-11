@@ -1,6 +1,8 @@
 """P0' multi-candidate retrieval, global assignment and explicit unmatched tests."""
 
 from itertools import product
+
+import pytest
 from video_director.matcher import (
     Candidate,
     CandidateRetriever,
@@ -299,3 +301,121 @@ def test_global_assignment_matches_exhaustive_oracle_for_all_small_candidate_gra
         actual_weight = sum(normalized[(sid, aid)] for sid, aid in actual.items())
         assert len(actual) == best_cardinality
         assert abs(actual_weight - best_weight) < 1e-9
+
+
+def test_local_embedding_candidates_are_merged_without_a_cosine_reject_threshold(monkeypatch):
+    """Visual-only candidates keep their actual shot bounds during rank fusion."""
+    import sys
+    import types
+
+    assets = {
+        "metadata": _asset("metadata", "coffee-close.mp4", keywords=["咖啡特写"]),
+        "visual-only": _asset("visual-only", "opaque-video.mp4", keywords=[]),
+    }
+    fake = types.ModuleType("video_director.local_embedding_retriever")
+    fake.get_configured_provider = lambda: object()
+    fake.rank_assets_by_embedding = lambda text, rows, provider=None: [
+        {
+            "asset_id": "visual-only",
+            "score": 0.91,
+            "start": 3.0,
+            "end": 5.0,
+            "provenance": {"provider": "cn-clip", "input_mode": "frame_aggregate"},
+        },
+        {
+            "asset_id": "metadata",
+            "score": 0.72,
+            "provenance": {"provider": "cn-clip", "input_mode": "frame_aggregate"},
+        },
+    ]
+    monkeypatch.setitem(sys.modules, "video_director.local_embedding_retriever", fake)
+
+    candidates = CandidateRetriever(assets).retrieve({"id": "S1", "text": "咖啡特写"})
+    by_id = {item.asset_id: item for item in candidates}
+
+    assert set(by_id) == {"metadata", "visual-only"}
+    assert by_id["visual-only"].score_component_status["embedding"] == "EVALUATED"
+    assert by_id["visual-only"].score_components["embedding"] == 0.91
+    assert by_id["visual-only"].start == 3.0
+    assert by_id["visual-only"].end == 5.0
+    assert by_id["visual-only"].provenance["source"] == "local_embedding"
+    assert by_id["metadata"].provenance["source"] == "hybrid"
+    assert by_id["metadata"].provenance["retrieval_fusion"]["used_for"] == "ranking_only"
+    assert all(item.score > 0 for item in candidates)
+
+
+def test_local_embedding_does_not_resurrect_must_not_show_rejected_assets(monkeypatch):
+    import sys
+    import types
+
+    assets = {
+        "blocked": _asset("blocked", "wine-bottle.mp4", keywords=["酒瓶"]),
+        "safe": _asset("safe", "coffee.mp4", keywords=["咖啡"]),
+    }
+    fake = types.ModuleType("video_director.local_embedding_retriever")
+    fake.get_configured_provider = lambda: object()
+    fake.rank_assets_by_embedding = lambda text, rows, provider=None: [
+        {"asset_id": "blocked", "score": 0.99, "provenance": {}},
+        {"asset_id": "safe", "score": 0.60, "provenance": {}},
+    ]
+    monkeypatch.setitem(sys.modules, "video_director.local_embedding_retriever", fake)
+
+    candidates = CandidateRetriever(assets).retrieve({
+        "id": "S1", "text": "咖啡", "must_not_show": ["酒瓶"],
+    })
+
+    assert [item.asset_id for item in candidates] == ["safe"]
+
+
+def test_candidate_retriever_keeps_deterministic_path_when_local_provider_missing(monkeypatch):
+    import sys
+    import types
+
+    assets = {"coffee": _asset("coffee", "coffee.mp4", keywords=["咖啡"])}
+    fake = types.ModuleType("video_director.local_embedding_retriever")
+    fake.get_configured_provider = lambda: None
+    fake.rank_assets_by_embedding = lambda *args, **kwargs: (_ for _ in ()).throw(
+        AssertionError("ranker must not run without a configured local provider")
+    )
+    monkeypatch.setitem(sys.modules, "video_director.local_embedding_retriever", fake)
+
+    candidates = CandidateRetriever(assets).retrieve("咖啡")
+
+    assert len(candidates) == 1
+    assert candidates[0].provenance["source"] == "deterministic"
+    assert "embedding" not in candidates[0].score_components
+
+
+def test_llm_selection_joins_visual_and_metadata_rank_fusion_when_rn50_is_active(monkeypatch):
+    import sys
+    import types
+
+    assets = {
+        "metadata": _asset("metadata", "coffee-close.mp4", keywords=["咖啡特写"]),
+        "visual": _asset("visual", "clip.mp4", keywords=[]),
+    }
+    fake = types.ModuleType("video_director.local_embedding_retriever")
+    fake.get_configured_provider = lambda: object()
+    fake.rank_assets_by_embedding = lambda text, rows, provider=None: [
+        {"asset_id": "visual", "score": 0.92, "provenance": {"provider": "cn-clip"}},
+        {"asset_id": "metadata", "score": 0.70, "provenance": {"provider": "cn-clip"}},
+    ]
+    monkeypatch.setitem(sys.modules, "video_director.local_embedding_retriever", fake)
+    candidate_results = []
+
+    assignments = match_assets(
+        [{"id": "S1", "text": "咖啡特写"}],
+        assets,
+        lambda _prompt: '{"assignments":[{"scene_id":"S1","asset_id":"visual"}]}',
+        candidate_results_out=candidate_results,
+    )
+
+    visual = next(
+        item for item in candidate_results[0]["candidates"]
+        if item["asset_id"] == "visual"
+    )
+    assert assignments == {"S1": "visual"}
+    assert visual["score_components"]["llm_rank_preference"] == pytest.approx(1 / 61)
+    assert visual["score"] == pytest.approx(2 / 61)
+    assert visual["provenance"]["source"] == "hybrid"
+    assert visual["provenance"]["retrieval_fusion"]["llm_rank"] == 1
