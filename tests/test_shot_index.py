@@ -545,3 +545,37 @@ def test_load_shot_index_rejects_malformed_cache_key(tmp_path):
             cache_key="../../outside",
         )
     assert exc.value.code == "INVALID_CACHE_KEY"
+
+
+
+def test_index_cache_reader_rejects_in_place_mutation_after_payload_read(
+    monkeypatch, tmp_path, fake_ffmpeg,
+):
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video-content")
+    built = shot_index.build_shot_index(video, tmp_path / "cache")
+    index_file = (
+        tmp_path / "cache" / "shot-index" / built.cache_key / "index.json"
+    )
+    real_fstat = shot_index.os.fstat
+    fstat_calls = 0
+
+    def append_after_read(descriptor):
+        nonlocal fstat_calls
+        fstat_calls += 1
+        if fstat_calls == 2:
+            # Mutate the same inode after JSON has been read from the descriptor.
+            with index_file.open("ab") as stream:
+                stream.write(b" ")
+        return real_fstat(descriptor)
+
+    monkeypatch.setattr(shot_index.os, "fstat", append_after_read)
+
+    loaded = shot_index.load_shot_index(
+        tmp_path / "cache",
+        asset_sha256=built.asset_sha256,
+        cache_key=built.cache_key,
+    )
+
+    assert loaded is None
+    assert fstat_calls == 2

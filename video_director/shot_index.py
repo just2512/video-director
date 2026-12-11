@@ -430,35 +430,65 @@ def _finite_json_number(value: object) -> Optional[float]:
 
 
 def _read_cache_text_verified(path: Path) -> str:
-    """Read only the regular index file validated before and after open."""
+    """Read only the same regular index-file version validated before and after I/O."""
     _ensure_cache_path_has_no_redirects(path)
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode):
         raise ShotIndexError("CACHE_PATH_UNSAFE", "Shot index is not a regular file")
+    before_version = (
+        before.st_dev, before.st_ino, before.st_size,
+        before.st_mtime_ns, before.st_ctime_ns,
+    )
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(os.fspath(path), flags)
     try:
         opened = os.fstat(descriptor)
+        opened_version = (
+            opened.st_dev, opened.st_ino, opened.st_size,
+            opened.st_mtime_ns, opened.st_ctime_ns,
+        )
         if (
             not stat.S_ISREG(opened.st_mode)
             or opened.st_ino == 0
-            or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
+            or opened_version != before_version
         ):
             raise ShotIndexError(
                 "CACHE_PATH_UNSAFE", "Shot index path changed while opening"
             )
         _ensure_cache_path_has_no_redirects(path)
         current = path.lstat()
-        if (
-            not stat.S_ISREG(current.st_mode)
-            or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
-        ):
+        current_version = (
+            current.st_dev, current.st_ino, current.st_size,
+            current.st_mtime_ns, current.st_ctime_ns,
+        )
+        if not stat.S_ISREG(current.st_mode) or current_version != opened_version:
             raise ShotIndexError(
                 "CACHE_PATH_UNSAFE", "Shot index path changed while reading"
             )
         with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
             descriptor = -1
-            return handle.read()
+            content = handle.read()
+            after = os.fstat(handle.fileno())
+        _ensure_cache_path_has_no_redirects(path)
+        current = path.lstat()
+        after_version = (
+            after.st_dev, after.st_ino, after.st_size,
+            after.st_mtime_ns, after.st_ctime_ns,
+        )
+        current_version = (
+            current.st_dev, current.st_ino, current.st_size,
+            current.st_mtime_ns, current.st_ctime_ns,
+        )
+        if (
+            not stat.S_ISREG(after.st_mode)
+            or not stat.S_ISREG(current.st_mode)
+            or after_version != opened_version
+            or current_version != opened_version
+        ):
+            raise ShotIndexError(
+                "CACHE_PATH_UNSAFE", "Shot index changed while reading"
+            )
+        return content
     finally:
         if descriptor >= 0:
             os.close(descriptor)
