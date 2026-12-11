@@ -466,15 +466,16 @@ def test_nonempty_corrupt_keyframe_invalidates_cache_and_rebuilds(tmp_path, fake
     assert fake_ffmpeg["detect"] == 2
 
 
-def test_legacy_cache_schema_without_frame_digests_is_rebuilt(tmp_path, fake_ffmpeg):
+def test_legacy_schema_v2_cache_without_metadata_digest_is_rebuilt(
+    tmp_path, fake_ffmpeg,
+):
     video = tmp_path / "source.mp4"
     video.write_bytes(b"video-content")
     first = shot_index.build_shot_index(video, tmp_path / "cache")
     index_file = Path(first.shots[0].keyframe_path).parent.parent / "index.json"
     payload = json.loads(index_file.read_text(encoding="utf-8"))
-    payload["schema_version"] = 1
-    for shot in payload["shots"]:
-        shot.pop("keyframe_sha256", None)
+    payload["schema_version"] = 2
+    payload.pop("index_sha256", None)
     index_file.write_text(json.dumps(payload), encoding="utf-8")
 
     rebuilt = shot_index.build_shot_index(video, tmp_path / "cache")
