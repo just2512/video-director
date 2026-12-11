@@ -45,6 +45,8 @@ MODEL_NAME = "RN50"
 CONTEXT_LENGTH = 52
 IMAGE_RESOLUTION = 224
 RN50_PREPROCESS_VERSION = "cnclip-rn50-rgb224-bicubic-rgb-totensor-normalize-v1"
+# The verified RN50 path encodes the supplied text directly without an instruction prefix.
+RN50_PROMPT_INSTRUCTION = "none"
 RN50_SAMPLING_POLICY = "dataset-explicit-timestamps-all-frames-v1"
 
 QUERY_TYPES = ("surface_texture", "action", "spatial_relation", "object_state", "other")
@@ -163,6 +165,7 @@ def build_model_fingerprint(
     checkpoint_sha256: str,
     preprocess_version: str,
     sampling_policy: str,
+    prompt_instruction: str | None,
     dtype: str | None,
 ) -> dict[str, Any]:
     """Describe only verified RN50 execution identity; never infer version IDs."""
@@ -170,12 +173,13 @@ def build_model_fingerprint(
         "model_revision": MODEL_REVISION,
         "weights_sha256": checkpoint_sha256,
         "input_mode": "frame_aggregate",
+        "prompt_instruction": prompt_instruction.strip() or None,
         "dtype": dtype,
         "preprocess_version": preprocess_version.strip() or None,
         "sampling_policy": sampling_policy.strip() or None,
     }
-    required = ("model_revision", "weights_sha256", "input_mode", "dtype",
-                "preprocess_version", "sampling_policy")
+    required = ("model_revision", "weights_sha256", "input_mode", "prompt_instruction",
+                "dtype", "preprocess_version", "sampling_policy")
     missing = [field for field in required if not values[field]]
     return {
         **values,
@@ -798,6 +802,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             checkpoint_sha256=actual_sha256,
             preprocess_version=(getattr(args, "preprocess_version", "") or RN50_PREPROCESS_VERSION),
             sampling_policy=(getattr(args, "sampling_policy", "") or RN50_SAMPLING_POLICY),
+            prompt_instruction=RN50_PROMPT_INSTRUCTION,
             dtype=model_dtype,
         ),
         "model": {
