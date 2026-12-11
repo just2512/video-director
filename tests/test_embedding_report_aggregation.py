@@ -244,6 +244,11 @@ def test_does_not_merge_reports_with_different_vector_representations(
         aggregate[field]
         for aggregate in result["model_aggregates"]
     } == {first["model_fingerprint"][field], different_value}
+    if field == "normalized":
+        assert all(
+            aggregate["fingerprint_status"] == "MISSING"
+            for aggregate in result["model_aggregates"]
+        )
 
 
 def test_missing_vector_representation_fields_keep_aggregate_exploratory(tmp_path):
