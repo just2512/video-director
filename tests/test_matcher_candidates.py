@@ -1,6 +1,8 @@
 """P0' multi-candidate retrieval, global assignment and explicit unmatched tests."""
 
 from itertools import product
+
+import pytest
 from video_director.matcher import (
     Candidate,
     CandidateRetriever,
@@ -377,3 +379,38 @@ def test_candidate_retriever_keeps_deterministic_path_when_local_provider_missin
     assert len(candidates) == 1
     assert candidates[0].provenance["source"] == "deterministic"
     assert "embedding" not in candidates[0].score_components
+
+
+def test_llm_selection_joins_visual_and_metadata_rank_fusion_when_rn50_is_active(monkeypatch):
+    import sys
+    import types
+
+    assets = {
+        "metadata": _asset("metadata", "coffee-close.mp4", keywords=["咖啡特写"]),
+        "visual": _asset("visual", "clip.mp4", keywords=[]),
+    }
+    fake = types.ModuleType("video_director.local_embedding_retriever")
+    fake.get_configured_provider = lambda: object()
+    fake.rank_assets_by_embedding = lambda text, rows, provider=None: [
+        {"asset_id": "visual", "score": 0.92, "provenance": {"provider": "cn-clip"}},
+        {"asset_id": "metadata", "score": 0.70, "provenance": {"provider": "cn-clip"}},
+    ]
+    monkeypatch.setitem(sys.modules, "video_director.local_embedding_retriever", fake)
+    candidate_results = []
+
+    assignments = match_assets(
+        [{"id": "S1", "text": "咖啡特写"}],
+        assets,
+        lambda _prompt: '{"assignments":[{"scene_id":"S1","asset_id":"visual"}]}',
+        candidate_results_out=candidate_results,
+    )
+
+    visual = next(
+        item for item in candidate_results[0]["candidates"]
+        if item["asset_id"] == "visual"
+    )
+    assert assignments == {"S1": "visual"}
+    assert visual["score_components"]["llm_rank_preference"] == pytest.approx(1 / 61)
+    assert visual["score"] == pytest.approx(2 / 61)
+    assert visual["provenance"]["source"] == "hybrid"
+    assert visual["provenance"]["retrieval_fusion"]["llm_rank"] == 1

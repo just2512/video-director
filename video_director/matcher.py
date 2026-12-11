@@ -678,7 +678,14 @@ def match_assets(
                 existing = next((item for item in current if item.asset_id == aid), None)
                 highest = max((item.score for item in current), default=0.0)
                 components = dict(existing.score_components) if existing else {}
-                components["llm_rank_preference"] = highest + 1.0
+                # With the local visual route active, LLM selection is a third
+                # rank signal. Do not let an arbitrary raw-score boost erase
+                # visual/metadata agreement; fuse its rank on the same RRF scale.
+                hybrid_active = any(item.ranking_score is not None for item in current)
+                llm_rank_score = 1.0 / 61.0
+                components["llm_rank_preference"] = (
+                    llm_rank_score if hybrid_active else highest + 1.0
+                )
                 component_status = dict(existing.score_component_status) if existing else {
                     "keyword_overlap": "NOT_EVALUATED",
                     "filename_metadata_overlap": "NOT_EVALUATED",
@@ -690,13 +697,7 @@ def match_assets(
                 }
                 component_status["llm_rank_preference"] = "RANKING_ADJUSTMENT"
                 duration = assets[aid].duration
-                llm_candidate = Candidate(
-                    asset_id=aid,
-                    start=0.0,
-                    end=(float(duration) if duration and duration > 0 else None),
-                    score_components=components,
-                    score_component_status=component_status,
-                    provenance={
+                llm_provenance = {
                         "source": "llm",
                         "index_version": "llm-match-v1",
                         "evidence": ["llm_scene_asset_selection"],
@@ -705,7 +706,34 @@ def match_assets(
                             "must_not_show": _constraint_values(next((scene.get("must_not_show") for scene in scenes if str(scene.get("id")) == sid), None)),
                             "evaluation": "LLM_PROMPT_ONLY_NOT_VISUALLY_VERIFIED",
                         },
-                    },
+                    }
+                if hybrid_active:
+                    llm_provenance["retrieval_fusion"] = {
+                        **dict(llm_provenance.get("retrieval_fusion") or {}),
+                        "llm_rank": 1,
+                        "method": "reciprocal_rank_fusion",
+                        "constant": 60,
+                        "used_for": "ranking_only",
+                    }
+                    if existing is not None:
+                        llm_provenance["source"] = "hybrid"
+                        llm_provenance["embedding"] = dict(existing.provenance.get("embedding") or {})
+                        llm_provenance["evidence"] = list(existing.provenance.get("evidence") or [])
+                        if "llm_scene_asset_selection" not in llm_provenance["evidence"]:
+                            llm_provenance["evidence"].append("llm_scene_asset_selection")
+                llm_candidate = Candidate(
+                    asset_id=aid,
+                    start=existing.start if existing is not None else 0.0,
+                    end=existing.end if existing is not None else (
+                        float(duration) if duration and duration > 0 else None
+                    ),
+                    score_components=components,
+                    score_component_status=component_status,
+                    provenance=llm_provenance,
+                    ranking_score=(
+                        (existing.ranking_score if existing is not None else 0.0) + llm_rank_score
+                        if hybrid_active else None
+                    ),
                 )
                 current = [item for item in current if item.asset_id != aid]
                 current.append(llm_candidate)
