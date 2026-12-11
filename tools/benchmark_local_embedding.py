@@ -59,6 +59,24 @@ MODEL_SOURCES = {
 DEFAULT_QUERY_INSTRUCTION = (
     "Retrieve video segments that visually match the user's shot requirement."
 )
+PREPROCESS_VERSIONS = {
+    # The local model-directory SHA-256 in each report binds the exact processor/config files.
+    "siglip2": "siglip2-transformers-auto-processor-v1",
+    "embeddinggemma2": "embeddinggemma2-sentence-transformers-text-vision-v1",
+    "qwen3-vl": "qwen3-vl-official-multimodal-processor-v1",
+}
+FRAME_AGGREGATE_SAMPLING_POLICY = "dataset-explicit-timestamps-all-frames-v1"
+
+
+def resolve_sampling_policy(args: argparse.Namespace) -> str:
+    """Return the declared policy or the exact sampling contract used by this runner."""
+    declared = getattr(args, "sampling_policy", "")
+    if isinstance(declared, str) and declared.strip():
+        return declared.strip()
+    if args.input_mode == "frame_aggregate":
+        return FRAME_AGGREGATE_SAMPLING_POLICY
+    fps = format(float(args.fps), ".12g")
+    return f"qwen3-vl-native-video-fps-{fps}-max-frames-{int(args.max_frames)}-v1"
 
 
 def sha256_file(path: Path) -> str:
@@ -257,6 +275,7 @@ class Siglip2Adapter:
             "dtype": self.model_dtype,
             "max_text_tokens": self.max_text_tokens,
             "input_modes": ["frame_aggregate"],
+            "preprocess_version": PREPROCESS_VERSIONS["siglip2"],
         }
 
     def encode_texts(self, texts: Sequence[str]) -> list[list[float]]:
@@ -394,6 +413,7 @@ class EmbeddingGemma2Adapter:
                 "This adapter scores timestamped image frames and mean-aggregates "
                 "them; it does not claim native_video temporal encoding."
             ),
+            "preprocess_version": PREPROCESS_VERSIONS["embeddinggemma2"],
         }
 
     def _validate_query_lengths(self, texts: Sequence[str]) -> None:
@@ -541,6 +561,7 @@ class Qwen3VLAdapter:
             "instruction": instruction,
             "input_modes": ["frame_aggregate", "native_video"],
             "model_source_commit": self._source_commit(code_root),
+            "preprocess_version": PREPROCESS_VERSIONS["qwen3-vl"],
         }
 
     @staticmethod
@@ -813,6 +834,12 @@ def run_benchmark(
             for asset in assets
         ]
 
+    preprocess_version = (
+        getattr(args, "preprocess_version", "")
+        or adapter.model_info.get("preprocess_version")
+    )
+    sampling_policy = resolve_sampling_policy(args)
+
     report = {
         "schema_version": 1,
         "embedding_kind": args.input_mode,
@@ -832,8 +859,8 @@ def run_benchmark(
             "weights_or_directory_sha256": model_sha256,
             "input_mode": args.input_mode,
             "dtype": adapter.model_info.get("dtype"),
-            "preprocess_version": getattr(args, "preprocess_version", "") or None,
-            "sampling_policy": getattr(args, "sampling_policy", "") or None,
+            "preprocess_version": preprocess_version or None,
+            "sampling_policy": sampling_policy or None,
             "instruction_sha256": hashlib.sha256(
                 str(args.instruction).encode("utf-8")
             ).hexdigest(),
@@ -841,16 +868,16 @@ def run_benchmark(
                 field for field, value in (
                     ("model_revision", args.model_revision or None),
                     ("dtype", adapter.model_info.get("dtype")),
-                    ("preprocess_version", getattr(args, "preprocess_version", "") or None),
-                    ("sampling_policy", getattr(args, "sampling_policy", "") or None),
+                    ("preprocess_version", preprocess_version or None),
+                    ("sampling_policy", sampling_policy or None),
                 ) if not value
             ],
             "status": (
                 "COMPLETE" if all((
                     args.model_revision,
                     adapter.model_info.get("dtype"),
-                    getattr(args, "preprocess_version", ""),
-                    getattr(args, "sampling_policy", ""),
+                    preprocess_version,
+                    sampling_policy,
                 )) else "INCOMPLETE"
             ),
         },
@@ -916,11 +943,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-revision", default="", help="local model revision identifier")
     parser.add_argument(
         "--preprocess-version", default="",
-        help="verified, versioned preprocessing recipe identifier; blank remains MISSING",
+        help="explicit version override; otherwise use the adapter's versioned local processor contract",
     )
     parser.add_argument(
         "--sampling-policy", default="",
-        help="verified, versioned frame/video sampling policy identifier; blank remains MISSING",
+        help="explicit version override; otherwise derive from frame-manifest or Qwen FPS/max-frames inputs",
     )
     parser.add_argument("--dataset", required=True, help="local JSON dataset")
     parser.add_argument("--output", default="local-embedding-report.json")

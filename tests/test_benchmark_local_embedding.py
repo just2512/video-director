@@ -389,8 +389,9 @@ def test_run_benchmark_frame_aggregate_uses_common_retrieval_report_and_hides_qu
     assert report["model"]["weights_downloaded_by_tool"] is False
     assert report["model_fingerprint"]["status"] == "INCOMPLETE"
     assert report["model_fingerprint"]["missing_required_fields"] == [
-        "preprocess_version", "sampling_policy"
+        "preprocess_version"
     ]
+    assert report["model_fingerprint"]["sampling_policy"] == "dataset-explicit-timestamps-all-frames-v1"
     assert report["model_fingerprint"]["instruction_sha256"]
     assert "find asset A" not in serialized
 
@@ -413,6 +414,26 @@ def test_run_benchmark_records_verified_preprocess_and_sampling_ids(tmp_path):
     assert fingerprint["weights_or_directory_sha256"] == report["model"]["local_model_directory_sha256"]
 
 
+
+
+def test_run_benchmark_uses_adapter_preprocess_and_derived_sampling_ids(tmp_path):
+    dataset_path = _dataset(tmp_path)
+    args = _args(tmp_path, dataset_path)
+
+    class AdapterWithPreprocessVersion(FakeAdapter):
+        model_info = {
+            **FakeAdapter.model_info,
+            "preprocess_version": "fixture-versioned-image-pipeline-v1",
+        }
+
+    report = run_benchmark(
+        args, adapter_factory=lambda _args: AdapterWithPreprocessVersion()
+    )
+    fingerprint = report["model_fingerprint"]
+    assert fingerprint["status"] == "COMPLETE"
+    assert fingerprint["preprocess_version"] == "fixture-versioned-image-pipeline-v1"
+    assert fingerprint["sampling_policy"] == "dataset-explicit-timestamps-all-frames-v1"
+    assert fingerprint["missing_required_fields"] == []
 
 
 def test_run_benchmark_requires_actual_loaded_model_dtype_for_complete_fingerprint(tmp_path):
@@ -452,6 +473,9 @@ def test_run_benchmark_native_video_keeps_native_video_kind_and_sampling_manifes
     report = run_benchmark(args, adapter_factory=lambda _args: fake)
 
     assert report["embedding_kind"] == "native_video"
+    assert report["model_fingerprint"]["sampling_policy"] == (
+        "qwen3-vl-native-video-fps-1-max-frames-8-v1"
+    )
     assert report["dataset"]["assets"][0] == {
         "asset_id": "a",
         "kind": "native_video",
