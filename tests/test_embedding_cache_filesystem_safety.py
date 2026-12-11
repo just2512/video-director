@@ -9,6 +9,7 @@ from threading import Barrier, Lock
 
 import pytest
 
+from video_director import embedding_cache as cache_module
 from video_director.embedding_cache import EmbeddingCache, cache_key
 from video_director.segment_embedding import (
     EmbeddingMeta,
@@ -397,3 +398,98 @@ def test_cache_read_rejects_descriptor_not_matching_validated_path(
     monkeypatch.setattr(embedding_cache.os, "open", open_external)
 
     assert cache.read(key) is None
+
+
+
+def test_cache_write_rejects_regular_temp_replacement_during_serialization(
+    monkeypatch, tmp_path,
+):
+    cache = EmbeddingCache(tmp_path / "cache")
+    key = _key()
+    cache.write(asset_sha256="b" * 64, key=key, segment=_segment())
+    cache_file = tmp_path / "cache" / "embedding_cache" / f"{key}.json"
+    original_bytes = cache_file.read_bytes()
+
+    real_fsync = cache_module.os.fsync
+    real_lstat = Path.lstat
+    replacement = tmp_path / "replacement-cache-entry.json"
+    temporary_path = None
+    replacement_is_current = False
+
+    def report_replacement_for_temp(path):
+        if replacement_is_current and path == temporary_path:
+            # Model the temp namespace path resolving to another ordinary file.
+            # The open descriptor remains valid, including on Windows.
+            return real_lstat(replacement)
+        return real_lstat(path)
+
+    def replace_temp_path(descriptor):
+        nonlocal temporary_path, replacement_is_current
+        temporary_files = list(cache_file.parent.glob(f".{key}.*.tmp"))
+        assert len(temporary_files) == 1
+        temporary_path = temporary_files[0]
+        replacement.write_bytes(b"replaced embedding cache entry")
+        replacement_is_current = True
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(Path, "lstat", report_replacement_for_temp)
+    monkeypatch.setattr(cache_module.os, "fsync", replace_temp_path)
+
+    with pytest.raises(ValueError, match="temporary embedding cache path"):
+        cache.write(asset_sha256="b" * 64, key=key, segment=_segment())
+
+    assert cache_file.read_bytes() == original_bytes
+    assert temporary_path is not None and not temporary_path.exists()
+    assert list(cache_file.parent.glob(f".{key}.*.tmp")) == []
+    assert replacement.is_file()
+    replacement.unlink()
+
+
+
+def test_windows_atomic_replace_rejects_replaced_temp_on_retry(
+    monkeypatch, tmp_path,
+):
+    source = tmp_path / "source.tmp"
+    destination = tmp_path / "entry.json"
+    source.write_text("original cache payload", encoding="utf-8")
+    destination.write_text("previous cache payload", encoding="utf-8")
+    expected_version = cache_module._cache_file_version(source.lstat())
+    real_replace = os.replace
+    attempts = []
+    sleeps = []
+
+    def replace_then_substitute_temp(src, dst):
+        source_path = Path(src)
+        destination_path = Path(dst)
+        attempts.append((source_path, destination_path))
+        assert source_path == source
+        assert destination_path == destination
+        source_path.unlink()
+        source_path.write_text("substituted ordinary file", encoding="utf-8")
+        raise PermissionError("simulated Windows sharing violation")
+
+    monkeypatch.setattr(
+        cache_module,
+        "os",
+        SimpleNamespace(
+            name="nt",
+            path=os.path,
+            fspath=os.fspath,
+            replace=replace_then_substitute_temp,
+        ),
+    )
+    monkeypatch.setattr(cache_module.time, "sleep", sleeps.append)
+
+    with pytest.raises(ValueError, match="temporary embedding cache file changed"):
+        cache_module._atomic_replace_cache_entry(
+            source,
+            destination,
+            expected_source_version=expected_version,
+        )
+
+    assert attempts == [(source, destination)]
+    # The first sharing violation incurs the existing bounded 5 ms backoff;
+    # the next loop iteration rejects the changed source before a second replace.
+    assert sleeps == [0.005]
+    assert destination.read_text(encoding="utf-8") == "previous cache payload"
+    assert source.read_text(encoding="utf-8") == "substituted ordinary file"
