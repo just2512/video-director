@@ -119,7 +119,7 @@ def _model_identity(report: dict[str, Any], model_label: str, project_id: str) -
         ("embedding_dimension", embedding_dimension),
         ("normalized", normalized),
     ):
-        if value in (None, ""):
+        if value in (None, "") or (name == "normalized" and value is not True):
             missing.append(name)
 
     if weights_sha256 is not None and (
