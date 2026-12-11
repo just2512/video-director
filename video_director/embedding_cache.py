@@ -279,14 +279,14 @@ def _ensure_cache_file(path: Path) -> bool:
     return True
 
 
-def _cache_file_version(metadata: os.stat_result) -> tuple[int, int, int, int, int]:
+def _cache_file_version(metadata: os.stat_result) -> tuple[int, int, int, int]:
     return (
         metadata.st_dev, metadata.st_ino, metadata.st_size,
-        metadata.st_mtime_ns, metadata.st_ctime_ns,
+        metadata.st_mtime_ns,
     )
 
 
-def _verify_temp_file_descriptor(path: Path, descriptor: int) -> tuple[int, int, int, int, int]:
+def _verify_temp_file_descriptor(path: Path, descriptor: int) -> tuple[int, int, int, int]:
     """Require the temp path to resolve to the same regular file as its open fd."""
     _ensure_cache_path_has_no_redirects(path.parent)
     try:
@@ -308,7 +308,7 @@ def _verify_temp_file_descriptor(path: Path, descriptor: int) -> tuple[int, int,
     return opened_version
 
 
-def _verify_cache_file_version(path: Path, expected_version: tuple[int, int, int, int, int]) -> None:
+def _verify_cache_file_version(path: Path, expected_version: tuple[int, int, int, int]) -> None:
     """Reject a temp path changed after its descriptor was closed and before replace."""
     _ensure_cache_path_has_no_redirects(path.parent)
     try:
@@ -326,7 +326,7 @@ def _atomic_replace_cache_entry(
     source: Path,
     destination: Path,
     *,
-    expected_source_version: Optional[tuple[int, int, int, int, int]] = None,
+    expected_source_version: Optional[tuple[int, int, int, int]] = None,
 ) -> None:
     """Atomically publish a cache entry, retrying transient Windows replace contention."""
     max_attempts = 8 if os.name == "nt" else 1
@@ -359,18 +359,12 @@ def _read_cache_text_verified(path: Path) -> str:
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode):
         raise ValueError("embedding cache entry is not a regular file")
-    before_version = (
-        before.st_dev, before.st_ino, before.st_size,
-        before.st_mtime_ns, before.st_ctime_ns,
-    )
+    before_version = _cache_file_version(before)
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(os.fspath(path), flags)
     try:
         opened = os.fstat(descriptor)
-        opened_version = (
-            opened.st_dev, opened.st_ino, opened.st_size,
-            opened.st_mtime_ns, opened.st_ctime_ns,
-        )
+        opened_version = _cache_file_version(opened)
         if (
             not stat.S_ISREG(opened.st_mode)
             or opened.st_ino == 0
@@ -379,10 +373,7 @@ def _read_cache_text_verified(path: Path) -> str:
             raise ValueError("embedding cache path changed while opening")
         _ensure_cache_path_has_no_redirects(path)
         current = path.lstat()
-        current_version = (
-            current.st_dev, current.st_ino, current.st_size,
-            current.st_mtime_ns, current.st_ctime_ns,
-        )
+        current_version = _cache_file_version(current)
         if not stat.S_ISREG(current.st_mode) or current_version != opened_version:
             raise ValueError("embedding cache path changed while reading")
         with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
@@ -391,14 +382,8 @@ def _read_cache_text_verified(path: Path) -> str:
             after = os.fstat(handle.fileno())
         _ensure_cache_path_has_no_redirects(path)
         current = path.lstat()
-        after_version = (
-            after.st_dev, after.st_ino, after.st_size,
-            after.st_mtime_ns, after.st_ctime_ns,
-        )
-        current_version = (
-            current.st_dev, current.st_ino, current.st_size,
-            current.st_mtime_ns, current.st_ctime_ns,
-        )
+        after_version = _cache_file_version(after)
+        current_version = _cache_file_version(current)
         if (
             not stat.S_ISREG(after.st_mode)
             or not stat.S_ISREG(current.st_mode)
