@@ -443,3 +443,51 @@ def test_cache_write_rejects_regular_temp_replacement_during_serialization(
     assert list(cache_file.parent.glob(f".{key}.*.tmp")) == []
     assert replacement.is_file()
     replacement.unlink()
+
+
+
+def test_windows_atomic_replace_rejects_replaced_temp_on_retry(
+    monkeypatch, tmp_path,
+):
+    source = tmp_path / "source.tmp"
+    destination = tmp_path / "entry.json"
+    source.write_text("original cache payload", encoding="utf-8")
+    destination.write_text("previous cache payload", encoding="utf-8")
+    expected_version = cache_module._cache_file_version(source.lstat())
+    real_replace = os.replace
+    attempts = []
+    sleeps = []
+
+    def replace_then_substitute_temp(src, dst):
+        source_path = Path(src)
+        destination_path = Path(dst)
+        attempts.append((source_path, destination_path))
+        assert source_path == source
+        assert destination_path == destination
+        source_path.unlink()
+        source_path.write_text("substituted ordinary file", encoding="utf-8")
+        raise PermissionError("simulated Windows sharing violation")
+
+    monkeypatch.setattr(
+        cache_module,
+        "os",
+        SimpleNamespace(
+            name="nt",
+            path=os.path,
+            fspath=os.fspath,
+            replace=replace_then_substitute_temp,
+        ),
+    )
+    monkeypatch.setattr(cache_module.time, "sleep", sleeps.append)
+
+    with pytest.raises(ValueError, match="temporary embedding cache file changed"):
+        cache_module._atomic_replace_cache_entry(
+            source,
+            destination,
+            expected_source_version=expected_version,
+        )
+
+    assert attempts == [(source, destination)]
+    assert sleeps == []
+    assert destination.read_text(encoding="utf-8") == "previous cache payload"
+    assert source.read_text(encoding="utf-8") == "substituted ordinary file"
