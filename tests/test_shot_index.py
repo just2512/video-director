@@ -372,6 +372,8 @@ def test_cache_metadata_digest_rejects_structurally_valid_boundary_tampering(
     # cached JPEG was extracted at the original midpoint (1.0s, not 1.5s).
     payload["shots"][0]["end"] = 3.0
     payload["shots"][0]["keyframe_timestamp"] = 1.5
+    payload["shots"][1]["start"] = 3.0
+    payload["shots"][1]["keyframe_timestamp"] = 4.5
     index_file.write_text(json.dumps(payload), encoding="utf-8")
 
     rebuilt = shot_index.build_shot_index(video, tmp_path / "cache")
