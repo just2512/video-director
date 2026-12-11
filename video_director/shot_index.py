@@ -543,10 +543,30 @@ def _sha256_cache_frame_verified(path: Path) -> str:
             os.close(descriptor)
 
 
+def _index_payload_sha256(payload: dict) -> str:
+    """Hash canonical shot-index metadata, excluding its own digest."""
+    unsigned = {key: value for key, value in payload.items() if key != "index_sha256"}
+    canonical = json.dumps(
+        unsigned,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _read_cache(index_path: Path, frame_dir: Path, asset_sha256: str, cache_key: str) -> Optional[ShotIndex]:
     try:
         data = json.loads(_read_cache_text_verified(index_path))
         if not isinstance(data, dict):
+            return None
+        stored_index_sha256 = data.get("index_sha256")
+        if (
+            not isinstance(stored_index_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", stored_index_sha256) is None
+            or _index_payload_sha256(data) != stored_index_sha256
+        ):
             return None
         if (
             type(data.get("schema_version")) is not int
@@ -801,6 +821,7 @@ def build_shot_index(
         "keyframe_policy": f"midpoint-width-{keyframe_width}-v1",
         "shots": cached_shots,
     }
+    payload["index_sha256"] = _index_payload_sha256(payload)
     _ensure_cache_file(index_path)
     _write_cache(index_path, payload)
     return ShotIndex(asset_sha256, key, duration, tuple(shots), False)
