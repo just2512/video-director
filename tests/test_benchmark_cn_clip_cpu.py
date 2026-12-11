@@ -538,14 +538,42 @@ def test_rn50_model_fingerprint_accepts_only_explicit_versioned_recipe_ids():
     assert report["weights_sha256"] == EXPECTED_RN50_SHA256
 
 
-def test_rn50_cli_exposes_preprocess_and_sampling_version_ids():
-    from tools.benchmark_cn_clip_cpu import build_parser
+def test_rn50_cli_defaults_to_verified_preprocess_and_dataset_frame_policy():
+    from tools.benchmark_cn_clip_cpu import (
+        RN50_PREPROCESS_VERSION,
+        RN50_SAMPLING_POLICY,
+        build_parser,
+    )
 
     args = build_parser().parse_args([
         "--checkpoint", "clip_cn_rn50.pt",
         "--dataset", "dataset.json",
-        "--preprocess-version", "preprocess-v1",
-        "--sampling-policy", "sampling-v1",
     ])
-    assert args.preprocess_version == "preprocess-v1"
-    assert args.sampling_policy == "sampling-v1"
+    assert args.preprocess_version == RN50_PREPROCESS_VERSION
+    assert args.sampling_policy == RN50_SAMPLING_POLICY
+
+
+def test_rn50_sampling_manifest_fingerprint_is_ordered_and_path_free(tmp_path):
+    from tools.benchmark_cn_clip_cpu import build_sampling_manifest_sha256
+
+    assets = [
+        {"asset_id": "a", "_resolved_frames": [
+            {"timestamp_ms": 1000, "image_path": tmp_path / "secret-a.jpg"},
+            {"timestamp_ms": 2000, "image_path": tmp_path / "secret-b.jpg"},
+        ]},
+        {"asset_id": "b", "_resolved_frames": [
+            {"timestamp_ms": 500, "image_path": tmp_path / "secret-c.jpg"},
+        ]},
+    ]
+    first = build_sampling_manifest_sha256(assets)
+    changed_time = [
+        {"asset_id": "a", "_resolved_frames": [
+            {"timestamp_ms": 1000, "image_path": tmp_path / "secret-a.jpg"},
+            {"timestamp_ms": 2100, "image_path": tmp_path / "secret-b.jpg"},
+        ]},
+        assets[1],
+    ]
+    changed_order = [assets[1], assets[0]]
+    assert build_sampling_manifest_sha256(changed_time) != first
+    assert build_sampling_manifest_sha256(changed_order) != first
+    assert len(first) == 64

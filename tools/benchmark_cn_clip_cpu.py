@@ -44,6 +44,8 @@ MODEL_REVISION = "b6105b749b09abbca05625f362e2c91920e9e816"
 MODEL_NAME = "RN50"
 CONTEXT_LENGTH = 52
 IMAGE_RESOLUTION = 224
+RN50_PREPROCESS_VERSION = "cnclip-rn50-rgb224-bicubic-rgb-totensor-normalize-v1"
+RN50_SAMPLING_POLICY = "dataset-explicit-timestamps-all-frames-v1"
 
 QUERY_TYPES = ("surface_texture", "action", "spatial_relation", "object_state", "other")
 REQUIRED_QUERY_TYPES = ("surface_texture", "action", "spatial_relation", "object_state")
@@ -136,6 +138,24 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def build_sampling_manifest_sha256(assets: Sequence[dict[str, Any]]) -> str:
+    """Fingerprint the exact ordered asset/frame/timestamp manifest without paths."""
+    manifest = [
+        {
+            "asset_id": str(asset["asset_id"]),
+            "frames": [
+                {"timestamp_ms": int(frame["timestamp_ms"])}
+                for frame in asset["_resolved_frames"]
+            ],
+        }
+        for asset in assets
+    ]
+    encoded = json.dumps(
+        manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def build_model_fingerprint(
@@ -776,8 +796,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "schema_version": 1,
         "model_fingerprint": build_model_fingerprint(
             checkpoint_sha256=actual_sha256,
-            preprocess_version=getattr(args, "preprocess_version", ""),
-            sampling_policy=getattr(args, "sampling_policy", ""),
+            preprocess_version=(getattr(args, "preprocess_version", "") or RN50_PREPROCESS_VERSION),
+            sampling_policy=(getattr(args, "sampling_policy", "") or RN50_SAMPLING_POLICY),
             dtype=model_dtype,
         ),
         "model": {
@@ -806,6 +826,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         },
         "dataset": {
             "sha256": sha256_file(dataset_path),
+            "sampling_manifest_sha256": build_sampling_manifest_sha256(assets),
             "segment_count": len(assets),
             "frame_count": len(frame_rows),
             "query_count": len(queries),
@@ -849,12 +870,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", default="cn-clip-rn50-cpu-report.json")
     parser.add_argument("--expected-sha256", default=EXPECTED_RN50_SHA256)
     parser.add_argument(
-        "--preprocess-version", default="",
-        help="verified, versioned preprocessing recipe identifier; blank remains MISSING",
+        "--preprocess-version", default=RN50_PREPROCESS_VERSION,
+        help="verified Chinese-CLIP RN50 image-transform recipe identifier",
     )
     parser.add_argument(
-        "--sampling-policy", default="",
-        help="verified, versioned frame sampling policy identifier; blank remains MISSING",
+        "--sampling-policy", default=RN50_SAMPLING_POLICY,
+        help="all dataset-provided frames are consumed in strict timestamp order",
     )
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=3)
