@@ -20,6 +20,15 @@ def _report(dataset_sha256: str, embedding_kind: str) -> dict:
             "input_modes": ["frame_aggregate", "native_video"],
         },
         "embedding_kind": embedding_kind,
+        "model_fingerprint": {
+            "input_mode": embedding_kind,
+            "dtype": "float32",
+            "embedding_dimension": 1024,
+            "normalized": True,
+            "preprocess_version": "preprocess-v1",
+            "sampling_policy": "three-frame-mean",
+            "instruction_sha256": "b" * 64,
+        },
         "dataset": {
             "sha256": dataset_sha256,
             "query_count": 1,
