@@ -1,6 +1,9 @@
 """Embedding cache reads must reject files mutated or replaced during I/O."""
 
+import os
 from pathlib import Path
+
+import pytest
 
 from video_director import embedding_cache
 from video_director.embedding_cache import EmbeddingCache, cache_key
@@ -73,7 +76,14 @@ def test_read_rejects_path_replacement_after_payload_read(tmp_path, monkeypatch)
         if fstat_calls == 2:
             replacement = path.with_suffix(".replacement")
             replacement.write_text('{"replacement": true}', encoding="utf-8")
-            replacement.replace(path)
+            try:
+                replacement.replace(path)
+            except PermissionError:
+                if os.name == "nt":
+                    pytest.skip(
+                        "Windows denies replacing a cache file while its read descriptor is open"
+                    )
+                raise
         return real_fstat(descriptor)
 
     monkeypatch.setattr(embedding_cache.os, "fstat", replace_after_read)
