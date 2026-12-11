@@ -230,6 +230,32 @@ def _asset_fingerprint(path: str) -> str:
     return h.hexdigest()[:24]
 
 
+def _marengo_video_cache_key(
+    asset_fingerprint: str,
+    *,
+    base_url: str,
+    model: str,
+) -> str:
+    """Bind legacy Marengo video vectors to the actual endpoint and model.
+
+    Old un-fingerprinted keys omit the configured model and endpoint, so their
+    embedding space cannot be verified. They remain untouched but are not reused.
+    """
+    fingerprint_payload = {
+        "cache_version": 2,
+        "provider": "twelvelabs-marengo",
+        "base_url": str(base_url or "").strip().rstrip("/"),
+        "model_id": str(model or "").strip() or "marengo3.5",
+    }
+    canonical = json.dumps(
+        fingerprint_payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"marengo-v2:video:{fingerprint}:{asset_fingerprint}"
+
 def marengo_embed_text(text: str) -> List[float]:
     """Scene 文本 embedding。"""
     base_url, api_key, model = _api("semantic_rerank")
@@ -281,8 +307,11 @@ def marengo_embed_video(path: str, *, asset_cache_key: str = "") -> List[float]:
             "ASSET_FILE_UNREADABLE", f"无法读取素材文件：{path}: {exc}"
         ) from exc
 
+    effective_model = model or "marengo3.5"
     cache = _load_cache()
-    cache_key = f"marengo3.5:video:{key}"
+    cache_key = _marengo_video_cache_key(
+        key, base_url=base_url, model=effective_model,
+    )
     cached = cache.get(cache_key)
     if isinstance(cached, list) and cached:
         return _validated_embedding(cached, source="Marengo 缓存")
