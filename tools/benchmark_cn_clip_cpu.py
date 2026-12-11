@@ -168,7 +168,7 @@ def build_model_fingerprint(
     prompt_instruction: str | None,
     dtype: str | None,
     embedding_dimension: int | None,
-    normalized: bool,
+    normalized: bool | None,
 ) -> dict[str, Any]:
     """Describe only verified RN50 execution identity; never infer version IDs."""
     values = {
