@@ -171,6 +171,14 @@ def build_model_fingerprint(
     normalized: bool | None,
 ) -> dict[str, Any]:
     """Describe only verified RN50 execution identity; never infer version IDs."""
+    if embedding_dimension is not None and (
+        isinstance(embedding_dimension, bool)
+        or not isinstance(embedding_dimension, int)
+        or embedding_dimension < 1
+    ):
+        raise ValueError("embedding_dimension must be a positive integer")
+    if normalized is not None and not isinstance(normalized, bool):
+        raise ValueError("normalized must be a boolean or None")
     values = {
         "model_revision": MODEL_REVISION,
         "weights_sha256": checkpoint_sha256,
