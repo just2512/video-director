@@ -943,11 +943,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-revision", default="", help="local model revision identifier")
     parser.add_argument(
         "--preprocess-version", default="",
-        help="verified, versioned preprocessing recipe identifier; blank remains MISSING",
+        help="explicit version override; otherwise use the adapter's versioned local processor contract",
     )
     parser.add_argument(
         "--sampling-policy", default="",
-        help="verified, versioned frame/video sampling policy identifier; blank remains MISSING",
+        help="explicit version override; otherwise derive from frame-manifest or Qwen FPS/max-frames inputs",
     )
     parser.add_argument("--dataset", required=True, help="local JSON dataset")
     parser.add_argument("--output", default="local-embedding-report.json")
