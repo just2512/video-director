@@ -1,12 +1,12 @@
 # Asset Intelligence：零付费 API 的素材语义检索实施规约
 
-> 状态：执行基线（状态更新至 2026-12-11）
+> 状态：执行基线（状态同步至 2026-12-11；权威状态见第 11 节）
 >
-> 本文保留的 2026-12-08 T1 状态表属于历史快照。2026-12-11 的 ranking-only MVP 授权及本文末尾的最新实施状态对照优先于旧快照；排序接入 PASS 不等于拒绝可靠性、跨项目泛化或完整模型准入 PASS。
+> T2 模型无关基础设施已获维护者明确授权并合入 main。2026-12-11 已另行授权并合入 RN50 ranking-only 生产候选召回；这不等同于 T1 全量模型准入、自动拒绝可靠性或跨项目泛化通过。
 >>
 > **MVP 执行授权（2026-12-11，优先于下文旧快照中的 T1 前置门禁）：** 维护者明确要求在现有系统中增加一个本地向量模型，用于提高 AI 导演的视频画面识别与素材匹配准确度。现有 RN50 CPU 实测、固定权重指纹、P0 镜头索引、T2 Provider/SegmentEmbedding/缓存及 P0' 多候选分配/UNMATCHED 已满足 ranking-only MVP 的基础条件。允许将 Chinese-CLIP RN50 接入现有候选召回并参与排序；无需等待新增人工 hard-negative、完整 0–3 分级或 calibration/held-out split。**这项授权只覆盖补充视觉候选排序，不授权使用未经校准的余弦阈值拒绝素材、宣称拒绝可靠性/跨项目泛化已通过，或改变现有 Planner、分配、UNMATCHED、云端路由和 UI。** 本地模型必须离线加载，沿用现有镜头索引与 embedding cache；模型缺失时原确定性/LLM 路径保持可用。
 >
-> **最新实施状态（2026-12-08；最近一次包含实现/测试变更的主线提交 `b566c91267456200011dc07889293348aece0486`；其后的提交仅同步文档/证据）：**
+> **历史实施状态快照（截至 2026-12-08；其中“RN50 生产 Provider 仍 BLOCKED”等判断已被 2026-12-11 的 ranking-only MVP 实施覆盖。当前权威状态见第 11 节）：**
 > - **P0**：镜头切分、逐段关键帧与持久化缓存已有实现；PR #285/#289 已补齐 Asset Catalog 按已保存资产身份读取 READY 镜头索引。此能力仍是镜头索引，不是语义向量检索。
 > - **P0' / UNMATCHED**：PR #289 将 Director 无有效分配结果传到 CompositionIR `LayerType.unmatched`，保留需求、时长与原因，不再按素材顺序兜底；PR #284/#289 将该状态接入 FilmDocument。Timeline / Inspector / Preview（#226）、生产 QC（#234/#237）、默认正式导出阻断（#228）和显式 NON_FINAL 占位导出（#238）均已合并。
 > - **T2**：PR #289 增加内容寻址缓存读取的 `expected_asset_id` 保护；该保护不等于真实模型 Provider 或生产调用链已接入。
@@ -493,29 +493,51 @@ P0' 先使用素材级 Retriever；后续 P0 只替换 Retriever 实现，不重
 
 **执行顺序修正：** Baikal 首次排序评估已完成，不再要求重复抽帧、重跑 RN50 或重做已完成的 benchmark。后续仅在新增的、满足本规约的独立人工数据可用时推进拒绝校准或准入工作；不得为制造代码交付而放宽门禁。
 
-### 2026-12-11 实施状态对照（优先于 2026-12-08 历史快照）
+## 11. 当前主线实施与质量验收状态（2026-12-11）
 
-本节依据当前主线 `4b450ace1d4ae3dda66286f73374504efd017b32` 的生产代码、测试与已合并 PR 更新。旧快照保留作历史，不得再把其中“尚无真实 Provider/生产向量路由”的结论当作当前代码状态。
+本节是当前权威状态，优先于本文件此前的历史快照。**“ranking-only MVP 已落地”与“T1 全量模型质量准入已通过”是两个不同结论，禁止混写。**
 
-**已落地（按授权范围）：**
-- **本地 RN50 ranking-only 检索：PASS。** PR #430 将离线 Chinese-CLIP RN50 接入现有 FFmpeg 镜头索引、embedding cache 与 Matcher；向量候选与确定性候选做 RRF 融合，保留镜头起止时间、来源信息与 LLM 选择信号。模型缺失/不可用时原确定性路径继续工作。此路径不使用未经校准的 cosine reject threshold。
-- **导演视觉意图作为向量查询：PASS。** PR #433 将选定候选的简洁 `visual_intent` 只传入本地向量查询；原始 narration 仍用于 LLM/确定性匹配，不被替换或截断。
-- **拒绝阈值向量身份约束：PASS（代码契约）。** PR #436 将 dtype、dimension、normalized 与模型权重等信息绑定到 ThresholdSpec，并拒绝不兼容的阈值复用；它不证明实际阈值的拒绝可靠性通过。
-- **RN50 Provider 指纹与模型对兼容性：PASS（代码/测试契约）。** PR #437/#438 覆盖权重 SHA、revision、dimension、dtype、normalization、预处理、采样和镜头切分身份。
-- **P0 镜头索引、T2 向量数据模型/独立缓存、P0' 候选召回/全局分配/UNMATCHED 下游：PASS（已合并实现范围）。** 见相应 PR 与 §10，不再重复建设。
-- **长旁白事实保真：PASS（仅贝加尔湖 5 集、73 units、42/42 required facts）。** 不外推为模型排名或拒绝质量通过。
-- **Marengo Legacy 显式 opt-in / 默认离线保护：PASS（代码/测试范围）。** 本地 RN50 基础链路不依赖 Marengo Key 或云端回退。
+### 11.1 当前主线与代码交付
 
-**仍未通过的独立质量门禁：**
-- **拒绝可靠性：MISSING。** 当前无维护者确认的独立 curated hard-negative 校准集及 held-out 结果。12 条视觉混淆候选仍为 `AGENT_VISUAL_CANDIDATE_NOT_OWNER_CONFIRMED`，不得升级为正式 hard-negative；不得据此启用自动拒绝阈值。
-- **跨项目泛化：UNKNOWN。** 现有小样本排序结果是探索性证据，不替代独立 held-out 泛化评估。
-- **完整 Grade 0–3 / query_type 覆盖：MISSING。** 已确认的 12 条正例仍可复用；未确认标签不得自动补齐。当前语料 spatial_relation=0 不得人为伪造补齐。
-- **完整历史 gap/unmatched 项目迁移：UNKNOWN。** 目前真实历史项目缺少含 gap/unmatched 的样本；这不是已复现的生产缺陷。只读审计见 `film-document-migration-fidelity-audit-20261208.md`。
+- 当前主线（含状态文档同步）：`c56b7d2b506402da15946375cf1a212118925228`；生产代码基线为 PR #442 合并提交 `4b450ace1d4ae3dda66286f73374504efd017b32`。
+- [PR #430：RN50 视觉候选进入现有 Matcher 并与确定性候选 RRF 融合](https://github.com/just2512/video-director/pull/430)，合并提交 `ec72a18abf2bd1de1efa4a8c9378d3decc627a01`。复用既有 FFmpeg Shot Index、Embedding Cache、CandidateRetriever、全局分配和 LLM 选择路径；只增加 ranking-only 视觉候选，不用未校准余弦阈值拒绝素材。模型缺失时保留原确定性/LLM 路径。
+- [PR #433：使用 Director 已选定的 visual_intent 作为本地向量查询](https://github.com/just2512/video-director/pull/433)。简洁的 `visual_intent` 仅进入本地 embedding query；原始 narration 仍保留给 LLM 和确定性匹配，不做静默截断，不改变 Planner 或分配逻辑。
+- [PR #436：拒绝校准阈值绑定完整向量身份](https://github.com/just2512/video-director/pull/436)，合并提交 `415a35a1f0ff1214d8e8fd132767cd64fb9ebe78`。阈值身份包含输入模式、模型/权重、revision、预处理/采样、dtype、向量维度和归一化；这是校准身份契约，不代表拒绝可靠性已经通过。
+- [PR #438：RN50 Provider 指纹契约测试](https://github.com/just2512/video-director/pull/438)，合并提交 `35e5f7a2cb0b6c101b71f7c5853d20902e4d2ad5`。锁定真实 Provider 的 model/revision/weights SHA、1024 维、float32、归一化、预处理、采样和镜头切分指纹，并测试不兼容向量表示拒绝。
+- [PR #442：Benchmark 指纹与报告聚合防错](https://github.com/just2512/video-director/pull/442)，合并提交 `4b450ace1d4ae3dda66286f73374504efd017b32`。报告记录实际加载 dtype、维度、归一化、输入模式和文本指令身份；不同向量表示不按同一模型标签混算；缺少任一推理身份字段的报告按项目隔离，保持 `MISSING / EXPLORATORY_ONLY`，不把未知当成相同。
 
-**本轮正在执行的评估工具修复：**
-- PR #442 正在将评估报告聚合绑定到完整向量表示身份，并确保不完整身份按项目隔离。该 PR 在合并且精确 SHA 的 CI 完成前保持 ACTIVE，不在本文件提前标记 PASS。
-- **报告向量身份聚合：PASS（代码、测试及 PR 精确 SHA CI）。** PR #442 已于 2026-12-11 合入，PR HEAD `4724ecc6523943a965e66fb6fe169007c15cb654`，主线合并 SHA `4b450ace1d4ae3dda66286f73374504efd017b32`。该 PR 的 Parallel governance、Studio release gate 和 Full hosted regression（run `48818891283`）均 PASS；合并后 Push CI 的 Windows native publication（run `48820756615`）与 workflow syntax（run `48820756593`）PASS。主线 Push Full hosted regression（run `48820756597`）在本审计快照生成时仍为 ACTIVE。
-- **本地历史报告重新聚合：MISSING（待本机执行）。** 只需用新聚合器对原有 4 份报告/原 manifest 重新汇总；禁止重新抽帧、重跑 RN50、重下模型或改写原始报告。输出需记录 manifest SHA 与聚合 JSON SHA；不存在的指纹字段仍保留 MISSING。
+### 11.2 全规约实施状态
 
-**执行边界：** 不重抓媒体、不重下模型、不重复已完成 benchmark、不重复人工标注；只复用已有本地报告/标签/剪辑金标准。缺少的身份字段、标签或 held-out 证据继续标记 MISSING / UNKNOWN，不推测、不伪造。ranking-only MVP 已交付，不为追求表面上的“全 PASS”改变 Matcher、Planner、分配/UNMATCHED、云端路由或 UI。
+| 范围 | 状态 | 当前裁定 |
+|---|---|---|
+| T0 只读代码审计 | PASS（限定既有源码与测试审计范围） | 现有 Provider、缓存、Matcher、Planner、FilmDocument、QC、Preview/Export 调用关系已有记录；不代表历史项目迁移全覆盖 |
+| T2 Provider / SegmentEmbedding / 独立缓存 | PASS | 模型无关数据契约、缓存指纹、逐帧向量、缓存完整性和资产身份校验已合入 |
+| P0 镜头级索引 | PASS | FFmpeg 镜头切分、关键帧、持久化索引、失效和缓存完整性已有实现与测试 |
+| P0' 多候选召回 / 全局分配 | PASS | 现有素材级召回、全局唯一分配、显式 UNMATCHED 已贯通 |
+| UNMATCHED 下游产品链路 | PASS（限定已实现路径） | Timeline / Inspector / Preview / QC / 默认正式导出阻断 / NON_FINAL 占位导出均已实现 |
+| Marengo / FrameVision 显式可选与离线基线 | PASS（限定自动化覆盖范围） | Marengo 不进入默认路径；无 Key 离线基础检索/匹配测试已存在；FrameVision 是可选云增强 |
+| RN50 本地 Provider 与生产候选召回 | PASS（ranking-only MVP） | PR #430 已接入现有 Retriever/Matcher；不等于开放式召回质量、自动拒绝或完整模型准入均已通过 |
+| Director visual_intent 短查询接入 | PASS | PR #433 将短视觉意图只传给本地向量查询，原旁白仍用于 LLM/确定性匹配；不宣称长文本被 RN50 直接完整编码 |
+| RN50 Provider 指纹契约 | PASS | PR #438 及其精确 head 的 Full Python/browser、Studio gate、governance、workflow syntax 均通过 |
+| 校准阈值向量身份绑定 | PASS（仅身份契约） | PR #436 已合入；不等于已有可靠阈值 |
+| Benchmark / 聚合身份完整性 | PASS（代码与 CI 契约） | PR #442 已合入；实际私有旧报告仍需本机重新聚合以确认缺失字段 |
+| RN50 两项目历史排序报告 | PASS（仅各项目既有排序实验）；跨项目合并值 EXPLORATORY_ONLY | 旧报告 query-weighted MRR 0.6980 / hard-negative Top-1 5/12 是 PR #442 前的历史合并快照。报告缺失部分推理指纹字段；PR #442 已按项目隔离不完整身份。不得将 0.6980 当作有效跨项目 PASS，待本机按新身份契约重新聚合 |
+| Baikal RN50 闭集排序 | PASS（限定 72 个单源 unit） | micro MRR 0.5093、Hit@1 22/72、Hit@5 53/72；不证明开放候选池召回或生产质量 |
+| 长旁白事实保真 | PASS（限定 5 集 / 73 units） | 42/42 required facts 保留；不外推为检索、拒绝或泛化 PASS |
+| 独立 curated hard-negative 校准数据 | MISSING | 现有 12 条视觉混淆项仍是候选，不能自动升级为正式人工确认负例 |
+| 拒绝可靠性 / held-out | MISSING | 现有双向阈值实验已显示单一绝对阈值跨项目失败；不得启用未校准自动拒绝 |
+| 跨项目泛化 | UNKNOWN | 现有两项目/12 查询证据不足，不能证明泛化 |
+| query_type / 0–3 分级完整覆盖 | MISSING（数据范围边界已知） | 当前 spatial_relation=0 是现有语料无样本，不阻断其余既有语料评估；不得创造标签或样本 |
+| 历史 FilmDocument 项目迁移全覆盖 | UNKNOWN | 尚无完整真实历史 gap/unmatched 项目样本审计；已有代码测试不等于全量迁移审计 |
+
+### 11.3 当前剩余执行动作
+
+1. **本机只做既有报告重新聚合，不重跑模型。** 在 PR #442 合入后，使用当前 `tools/compare_embedding_reports.py` 读取维护者本机已有 manifest 和历史 JSON 报告；输出新的脱敏聚合报告、manifest SHA、各报告 SHA、缺失指纹字段及输出 SHA-256。不得重新下载权重、重抓媒体、重编码、重标注或重复已完成 benchmark。
+2. **检查已有 hard-negative 的签核证据。** 只接受现有数据中明确的 owner-confirmed / curated 证据和可追溯分组；不能把 12 条视觉候选、闭集机械补集或非 gold 素材自动升级为正式 hard negatives。不存在签核证据时拒绝可靠性仍为 MISSING。
+3. 若现有本机产物没有新的、独立且合格的人工校准/held-out 数据，则停止重复计算旧阈值，继续将拒绝可靠性记为 MISSING、跨项目泛化记为 UNKNOWN。不得为了使状态变绿而更改标签含义或降低验收标准。
+4. 不增加模型、不增加云服务、不修改 Planner/分配/UNMATCHED/UI，不新增校准算法或额外基础设施；任何超出本规约的功能必须另行取得维护者授权。
+
+### 11.4 质量状态解释
+
+当前已交付的是**本地 RN50 ranking-only 视觉候选增强**：它可以参与现有匹配排序，同时保留确定性/LLM 原路径。完整自动拒绝可靠性、跨项目泛化及全部人工标签门禁仍未通过。不能把上述 MISSING / UNKNOWN 说成代码没落地，也不能因代码和 CI 通过把这些数据质量门槛升级为 PASS。
 
