@@ -411,6 +411,8 @@ def test_run_benchmark_records_verified_preprocess_and_sampling_ids(tmp_path):
     assert fingerprint["sampling_policy"] == "uniform-3frames-v2"
     assert fingerprint["input_mode"] == "frame_aggregate"
     assert fingerprint["dtype"] == "float32"
+    assert fingerprint["embedding_dimension"] == 2
+    assert fingerprint["normalized"] is True
     assert fingerprint["weights_or_directory_sha256"] == report["model"]["local_model_directory_sha256"]
 
 
