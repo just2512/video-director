@@ -42,6 +42,29 @@ def _file_ok(path: str) -> bool:
     p = Path(path)
     return p.is_file() and p.stat().st_size > 0
 
+def _embedding_query_from_scene_plan(scene_plan_item: dict) -> str:
+    """Select the concise visual intent used only by local embedding retrieval."""
+    if not isinstance(scene_plan_item, dict):
+        return ""
+    candidates = scene_plan_item.get("candidates")
+    if not isinstance(candidates, list):
+        candidates = []
+    selected_id = str(scene_plan_item.get("selected_candidate_id") or "")
+    selected = next(
+        (
+            item for item in candidates
+            if isinstance(item, dict) and str(item.get("id") or "") == selected_id
+        ),
+        None,
+    )
+    for value in (
+        (selected or {}).get("visual_intent"),
+        scene_plan_item.get("visual_intent"),
+    ):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
 
 def _strip_code_fence(text: str) -> str:
     fence = chr(96) * 3
@@ -639,6 +662,11 @@ def _tool_material(spec: dict, state: dict) -> dict:
         for _k in ("purpose", "must_show", "must_not_show"):
             if planned.get(_k) is not None:
                 _merged[_k] = planned[_k]
+        embedding_query = _embedding_query_from_scene_plan(planned)
+        if embedding_query:
+            # Keep full narration for LLM/deterministic matching; use the
+            # selected short visual intent only for the local embedding channel.
+            _merged["embedding_query"] = embedding_query
         _merged_scenes.append(_merged)
     state["narration_scenes"] = _merged_scenes
     _scenes_for_intent = _merged_scenes
