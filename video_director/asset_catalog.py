@@ -366,36 +366,50 @@ def _open_asset_source_verified(path: Path):
 
 
 def _read_catalog_text_verified(path: Path) -> str:
-    """Read the exact regular file validated before open; reject path swaps."""
+    """Read the same regular catalog-file version validated before and after I/O."""
     _ensure_library_path_has_no_redirects(path)
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode):
         raise AssetLibraryError("CATALOG_UNSAFE", "素材台账不是普通文件")
+    before_version = _asset_file_version(before)
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(os.fspath(path), flags)
     try:
         opened = os.fstat(descriptor)
-        identity = (before.st_dev, before.st_ino)
+        opened_version = _asset_file_version(opened)
         if (
             not stat.S_ISREG(opened.st_mode)
             or opened.st_ino == 0
-            or (opened.st_dev, opened.st_ino) != identity
+            or opened_version != before_version
         ):
             raise AssetLibraryError(
-                "CATALOG_UNSAFE", "素材台账在打开期间发生路径替换"
+                "CATALOG_UNSAFE", "素材台账在打开期间发生路径或文件版本变化"
             )
         _ensure_library_path_has_no_redirects(path)
         current = path.lstat()
         if (
             not stat.S_ISREG(current.st_mode)
-            or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+            or _asset_file_version(current) != opened_version
         ):
             raise AssetLibraryError(
-                "CATALOG_UNSAFE", "素材台账在读取期间发生路径替换"
+                "CATALOG_UNSAFE", "素材台账在读取期间发生路径或文件版本变化"
             )
         with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
             descriptor = -1
-            return handle.read()
+            content = handle.read()
+            after = os.fstat(handle.fileno())
+        _ensure_library_path_has_no_redirects(path)
+        current = path.lstat()
+        if (
+            not stat.S_ISREG(after.st_mode)
+            or not stat.S_ISREG(current.st_mode)
+            or _asset_file_version(after) != opened_version
+            or _asset_file_version(current) != opened_version
+        ):
+            raise AssetLibraryError(
+                "CATALOG_UNSAFE", "素材台账在读取期间发生路径或文件版本变化"
+            )
+        return content
     finally:
         if descriptor >= 0:
             os.close(descriptor)
