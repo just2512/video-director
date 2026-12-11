@@ -167,19 +167,32 @@ def build_model_fingerprint(
     sampling_policy: str,
     prompt_instruction: str | None,
     dtype: str | None,
+    embedding_dimension: int | None,
+    normalized: bool | None,
 ) -> dict[str, Any]:
     """Describe only verified RN50 execution identity; never infer version IDs."""
+    if embedding_dimension is not None and (
+        isinstance(embedding_dimension, bool)
+        or not isinstance(embedding_dimension, int)
+        or embedding_dimension < 1
+    ):
+        raise ValueError("embedding_dimension must be a positive integer")
+    if normalized is not None and not isinstance(normalized, bool):
+        raise ValueError("normalized must be a boolean or None")
     values = {
         "model_revision": MODEL_REVISION,
         "weights_sha256": checkpoint_sha256,
         "input_mode": "frame_aggregate",
         "prompt_instruction": prompt_instruction.strip() or None,
         "dtype": dtype,
+        "embedding_dimension": embedding_dimension,
+        "normalized": normalized,
         "preprocess_version": preprocess_version.strip() or None,
         "sampling_policy": sampling_policy.strip() or None,
     }
     required = ("model_revision", "weights_sha256", "input_mode", "prompt_instruction",
-                "dtype", "preprocess_version", "sampling_policy")
+                "dtype", "embedding_dimension", "normalized",
+                "preprocess_version", "sampling_policy")
     missing = [field for field in required if not values[field]]
     return {
         **values,
@@ -804,6 +817,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             sampling_policy=(getattr(args, "sampling_policy", "") or RN50_SAMPLING_POLICY),
             prompt_instruction=RN50_PROMPT_INSTRUCTION,
             dtype=model_dtype,
+            embedding_dimension=retrieval["summary"].get("embedding_dimension"),
+            normalized=True,
         ),
         "model": {
             "id": MODEL_ID,
