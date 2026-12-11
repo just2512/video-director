@@ -48,21 +48,15 @@ jobs:
           python -m pytest -q --tb=short \
             tests/test_shot_index.py \
             tests/test_shot_index_cache_publication.py \
+            tests/test_chinese_clip_rn50_provider.py \
+            tests/test_local_embedding_retriever.py \
+            tests/test_matcher_candidates.py \
             tests/test_shot_index_numeric_parameters.py \
             tests/test_shot_index_pts_regression.py \
             tests/test_shot_index_source_stability.py \
             tests/test_shot_index_timestamp_formats.py \
             tests/test_assets_shot_index.py \
             tests/test_director_agent_unmatched.py \
-            tests/test_material_match_planner.py \
-            tests/test_matcher_provenance.py \
-            tests/test_source_usage_policy.py \
-            tests/test_source_usage_candidate_scope.py \
-            tests/test_shot_index_numeric_parameters.py \
-            tests/test_shot_index_pts_regression.py \
-            tests/test_shot_index_source_stability.py \
-            tests/test_shot_index_timestamp_formats.py \
-            tests/test_assets_shot_index.py \
             tests/test_material_match_planner.py \
             tests/test_matcher_provenance.py \
             tests/test_source_usage_policy.py \
