@@ -166,6 +166,9 @@ def _model_identity(report: dict[str, Any], model_label: str, project_id: str) -
         "weights_sha256": weights_sha256,
         "input_mode": input_mode,
         "input_mode_scope_project_id": project_id if input_mode is None else None,
+        # Any incomplete inference identity is project-scoped: missing fields
+        # cannot prove two projects used the same vector space.
+        "identity_scope_project_id": project_id if missing else None,
         "revision": revision,
         "preprocess_version": preprocess_version,
         "sampling_policy": sampling_policy,
@@ -383,6 +386,7 @@ def _aggregate_model(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "model_id": rows[0]["model"]["model_id"],
         "input_mode": rows[0]["model"]["input_mode"],
         "input_mode_scope_project_id": rows[0]["model"]["input_mode_scope_project_id"],
+        "identity_scope_project_id": rows[0]["model"]["identity_scope_project_id"],
         "weights_sha256": rows[0]["model"]["weights_sha256"],
         "revision": rows[0]["model"]["revision"],
         "preprocess_version": rows[0]["model"]["preprocess_version"],
@@ -400,7 +404,7 @@ def _aggregate_model(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "aggregation_basis": (
             "model label + model ID + weight SHA-256 + actual input mode + revision + "
             "preprocess/sampling + dtype + vector dimension + normalization + instruction identity; "
-            "unknown input modes are project-isolated; other missing fields are listed above"
+            "any incomplete inference identity is project-isolated and listed above"
         ),
         "missing_fingerprint_fields": fingerprint_missing,
         "project_count": len(rows),
