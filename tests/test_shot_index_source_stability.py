@@ -91,3 +91,21 @@ def test_source_hash_rejects_cache_keyframe_symlink(tmp_path):
         )
 
     assert exc.value.code == "CACHE_FRAME_UNREADABLE"
+
+
+def test_source_hash_accepts_real_file_written_after_creation(tmp_path):
+    """Stable source hashing must not compare Windows path/fd ctime values."""
+    import hashlib
+
+    source = tmp_path / "written-after-create.mp4"
+    source.write_bytes(b"video bytes written after file creation")
+
+    assert shot_index._sha256_file(source) == hashlib.sha256(source.read_bytes()).hexdigest()
+
+
+def test_verified_shot_index_read_accepts_real_post_write_file(tmp_path):
+    """Reading a real index must tolerate Windows path/fd ctime semantics."""
+    index_file = tmp_path / "index.json"
+    index_file.write_text('{"schema_version": 1}', encoding="utf-8")
+
+    assert shot_index._read_cache_text_verified(index_file) == '{"schema_version": 1}'
