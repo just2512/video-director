@@ -65,8 +65,15 @@ def rank_assets_by_embedding(
         if not source_path.is_file():
             continue
         try:
-            index = shot_index.build_shot_index(source_path, root)
-        except (OSError, shot_index.ShotIndexError):
+            # Imported Library assets already have a verified, persisted shot-index
+            # identity. Reuse it without re-hashing the source for every scene.
+            try:
+                index = asset_catalog.load_asset_shot_index(str(asset_id))
+            except Exception:
+                index = None
+            if index is None:
+                index = shot_index.build_shot_index(source_path, root)
+        except (OSError, shot_index.ShotIndexError, asset_catalog.AssetLibraryError):
             continue
         best = None
         for shot in index.shots:
