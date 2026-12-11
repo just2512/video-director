@@ -344,6 +344,42 @@ def test_local_embedding_candidates_are_merged_without_a_cosine_reject_threshold
     assert all(item.score > 0 for item in candidates)
 
 
+def test_local_embedding_uses_visual_intent_while_metadata_uses_full_scene_text(monkeypatch):
+    import sys
+    import types
+
+    assets = {
+        "metadata": _asset("metadata", "long-narration.mp4", keywords=["咖啡"]),
+        "visual": _asset("visual", "opaque-video.mp4", keywords=[]),
+    }
+    seen_queries = []
+    fake = types.ModuleType("video_director.local_embedding_retriever")
+    fake.get_configured_provider = lambda: object()
+
+    def rank(query, rows, provider=None):
+        seen_queries.append(query)
+        return [{
+            "asset_id": "visual",
+            "score": 0.88,
+            "start": 2.0,
+            "end": 4.0,
+            "provenance": {"provider": "cn-clip", "input_mode": "frame_aggregate"},
+        }]
+
+    fake.rank_assets_by_embedding = rank
+    monkeypatch.setitem(sys.modules, "video_director.local_embedding_retriever", fake)
+
+    candidates = CandidateRetriever(assets).retrieve({
+        "id": "S1",
+        "text": "一段较长的叙事旁白，描述事情背景、原因和结果，但不是画面检索短句",
+        "embedding_query": "咖啡制作过程的近景特写",
+    })
+
+    assert seen_queries == ["咖啡制作过程的近景特写"]
+    visual = next(item for item in candidates if item.asset_id == "visual")
+    assert visual.provenance["embedding"]["query_source"] == "director_visual_intent"
+
+
 def test_local_embedding_does_not_resurrect_must_not_show_rejected_assets(monkeypatch):
     import sys
     import types
