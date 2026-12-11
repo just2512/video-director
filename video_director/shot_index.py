@@ -75,7 +75,6 @@ def _file_identity(metadata) -> tuple:
         metadata.st_ino,
         metadata.st_size,
         metadata.st_mtime_ns,
-        metadata.st_ctime_ns,
     )
 
 
