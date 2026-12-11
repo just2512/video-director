@@ -432,3 +432,33 @@ def test_does_not_pool_cross_project_metrics_when_actual_input_mode_is_missing(t
     assert all(aggregate["input_mode"] is None for aggregate in result["model_aggregates"])
     assert all(aggregate["fingerprint_status"] == "MISSING" for aggregate in result["model_aggregates"])
     assert all(aggregate["project_count"] == 1 for aggregate in result["model_aggregates"])
+
+
+def test_does_not_pool_cross_project_metrics_when_any_inference_identity_is_incomplete(tmp_path):
+    first = _report("1" * 64, [1, 2], [False, True])
+    second = _report("1" * 64, [1, 2], [False, True])
+    for report in (first, second):
+        report["model_fingerprint"].pop("normalized")
+        report["model"].pop("normalized")
+
+    result = aggregate_report_entries([
+        {
+            "project_id": "project-a",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "incomplete-a.json", first),
+        },
+        {
+            "project_id": "project-b",
+            "model_label": "RN50",
+            "path": _write_report(tmp_path, "incomplete-b.json", second),
+        },
+    ])
+
+    assert len(result["model_aggregates"]) == 2
+    assert {
+        aggregate["identity_scope_project_id"]
+        for aggregate in result["model_aggregates"]
+    } == {"project-a", "project-b"}
+    assert all(aggregate["fingerprint_status"] == "MISSING" for aggregate in result["model_aggregates"])
+    assert all(aggregate["aggregation_status"] == "EXPLORATORY_ONLY" for aggregate in result["model_aggregates"])
+    assert all(aggregate["project_count"] == 1 for aggregate in result["model_aggregates"])
