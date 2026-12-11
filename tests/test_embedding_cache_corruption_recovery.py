@@ -82,3 +82,20 @@ def test_write_records_schema_v3_payload_integrity_digest(tmp_path):
     assert payload["schema_version"] == 3
     assert len(payload["payload_sha256"]) == 64
     assert cache.read(key) is not None
+
+
+
+@pytest.mark.parametrize("field", ["asset_id", "frame_timestamp"])
+def test_read_rejects_finite_cache_record_identity_mutation(tmp_path, field):
+    cache, key, path = _fixture(tmp_path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+
+    # Both mutations remain structurally valid and do not change the content
+    # address or model fingerprint. The record digest must protect them.
+    if field == "asset_id":
+        payload["asset_id"] = "asset-2"
+    else:
+        payload["frames"][0]["timestamp_ms"] = 1600
+
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    assert cache.read(key) is None
