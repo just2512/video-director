@@ -1,6 +1,9 @@
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+
+from video_director.segment_embedding import model_pair_compatible
 
 from video_director.chinese_clip_rn50_provider import (
     CONTEXT_LENGTH,
@@ -39,6 +42,26 @@ def test_rn50_provider_fingerprint_covers_verified_inference_contract():
     assert fingerprint["preprocess_version"] == PREPROCESS_VERSION
     assert fingerprint["sampling_policy"] == SAMPLING_POLICY
     assert fingerprint["shot_split_version"] == SHOT_SPLIT_VERSION
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("dtype", "float16"),
+        ("dimension", 768),
+        ("normalized", False),
+    ],
+)
+def test_rn50_model_pair_rejects_incompatible_vector_representations(field, value):
+    provider = ChineseClipRN50Provider.__new__(ChineseClipRN50Provider)
+    provider._weights_sha256 = EXPECTED_WEIGHTS_SHA256
+    provider._dtype = "float32"
+    image_meta = provider.fingerprint()
+
+    assert model_pair_compatible(image_meta, image_meta)
+    assert not model_pair_compatible(
+        image_meta, replace(image_meta, **{field: value})
+    )
 
 
 def test_rn50_vector_normalization_and_dimension_validation():
