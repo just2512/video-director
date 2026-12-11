@@ -286,7 +286,7 @@ def _cache_file_version(metadata: os.stat_result) -> tuple[int, int, int, int]:
     )
 
 
-def _verify_temp_file_descriptor(path: Path, descriptor: int) -> tuple[int, int, int, int, int]:
+def _verify_temp_file_descriptor(path: Path, descriptor: int) -> tuple[int, int, int, int]:
     """Require the temp path to resolve to the same regular file as its open fd."""
     _ensure_cache_path_has_no_redirects(path.parent)
     try:
@@ -383,10 +383,7 @@ def _read_cache_text_verified(path: Path) -> str:
         _ensure_cache_path_has_no_redirects(path)
         current = path.lstat()
         after_version = _cache_file_version(after)
-        current_version = (
-            current.st_dev, current.st_ino, current.st_size,
-            current.st_mtime_ns, current.st_ctime_ns,
-        )
+        current_version = _cache_file_version(current)
         if (
             not stat.S_ISREG(after.st_mode)
             or not stat.S_ISREG(current.st_mode)
