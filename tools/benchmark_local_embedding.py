@@ -557,7 +557,7 @@ class Qwen3VLAdapter:
             "architecture": "Qwen3-VL-Embedding-2B",
             "runtime": "official Qwen3-VL-Embedding Transformers wrapper",
             "max_text_tokens": max_length,
-            "dtype": dtype,
+            "dtype": self.model_dtype,
             "instruction": instruction,
             "input_modes": ["frame_aggregate", "native_video"],
             "model_source_commit": self._source_commit(code_root),
