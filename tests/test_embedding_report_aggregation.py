@@ -253,6 +253,21 @@ def test_does_not_merge_reports_with_different_vector_representations(
         assert status_by_value == {True: "PASS", False: "MISSING"}
 
 
+def test_invalid_explicit_vector_dimension_is_not_masked_by_legacy_fallback(tmp_path):
+    data = _report("1" * 64, [1], [False])
+    data["model_fingerprint"]["embedding_dimension"] = 0
+    data["model"]["embedding_dimension"] = 1024
+    data["retrieval"]["summary"]["embedding_dimension"] = 1024
+    reports = [{
+        "project_id": "project-a",
+        "model_label": "RN50",
+        "path": _write_report(tmp_path, "invalid-explicit-dimension.json", data),
+    }]
+
+    with pytest.raises(ReportError, match="embedding_dimension must be a positive integer"):
+        aggregate_report_entries(reports)
+
+
 def test_missing_vector_representation_fields_keep_aggregate_exploratory(tmp_path):
     data = _report("1" * 64, [1], [False])
     for field in ("dtype", "embedding_dimension", "normalized"):
