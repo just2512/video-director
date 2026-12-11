@@ -255,6 +255,7 @@ def test_missing_vector_representation_fields_keep_aggregate_exploratory(tmp_pat
     data = _report("1" * 64, [1], [False])
     for field in ("dtype", "embedding_dimension", "normalized"):
         data["model_fingerprint"].pop(field)
+        data["model"].pop(field)
     result = aggregate_report_entries([{
         "project_id": "project-a",
         "model_label": "RN50",
