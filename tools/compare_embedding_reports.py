@@ -121,6 +121,11 @@ def _model_identity(report: dict[str, Any], model_label: str, project_id: str) -
     ):
         if value in (None, "") or (name == "normalized" and value is not True):
             missing.append(name)
+    if not (
+        (isinstance(prompt_instruction, str) and bool(prompt_instruction.strip()))
+        or (isinstance(instruction_sha256, str) and bool(instruction_sha256.strip()))
+    ):
+        missing.append("prompt_instruction_identity")
 
     if weights_sha256 is not None and (
         not isinstance(weights_sha256, str)
