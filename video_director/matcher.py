@@ -583,8 +583,8 @@ def match_assets(
                         "index_version": "llm-match-v1",
                         "evidence": ["llm_scene_asset_selection"],
                         "constraints": {
-                            "must_show": list(next((scene.get("must_show") or [] for scene in scenes if str(scene.get("id")) == sid), [])),
-                            "must_not_show": list(next((scene.get("must_not_show") or [] for scene in scenes if str(scene.get("id")) == sid), [])),
+                            "must_show": _constraint_values(next((scene.get("must_show") for scene in scenes if str(scene.get("id")) == sid), None)),
+                            "must_not_show": _constraint_values(next((scene.get("must_not_show") for scene in scenes if str(scene.get("id")) == sid), None)),
                             "evaluation": "LLM_PROMPT_ONLY_NOT_VISUALLY_VERIFIED",
                         },
                     },
