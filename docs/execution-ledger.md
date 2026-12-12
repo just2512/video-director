@@ -2393,4 +2393,21 @@ All required default push workflows completed successfully on the same exact int
   detached worktree supported).
 - WINDOWS_SMOKE_TEST: PASS locally (42 checks, exit 0).
 - HOSTED_CI: MISSING — not yet triggered for the final SHA.
-- REAL_APPLY_CLEANUP: pending; to be recorded with deleted/retained lists.
+- REAL_APPLY_CLEANUP: PASS on `3200a1523a3ec649a1593bf5e384dac313aa295c`, exit 0.
+  325 merged PRs read (full pagination), 63 provably merged local branches deleted,
+  24 retained (excluding `main`): 19 are not provably merged (unmerged,
+  closed-unmerged, or unavailable proof; this includes the two CI branches and the
+  unmerged B2 and W6 branches this session is using), and 5 squash-merged branches
+  are attached to linked worktrees with uncommitted changes and are retained by the
+  dirty-worktree rule.  `git branch --merged refs/remotes/origin/main` now lists
+  only `main` plus those 5 dirty-worktree branches; 25 local branches remain and
+  every retained reason is explicit.  No worktree file content changed; the B1
+  worktree was detached at its own commit when its merged branch was deleted.
+- 2026-12-13 after PR #450 squash-merged to `d2be6fc77a5349655c841a7d1088e4c3c85922cc`,
+  the same script ran with `-Apply` again: exit 0, one merged branch deleted
+  (`work/w3-project-history-engine-20261212 [MERGED_PR_HEAD #450]`, proven through the
+  merged PR head because a squash merge does not make the branch tip a literal ancestor),
+  23 retained with explicit reasons (5 squash-merged branches whose linked worktrees are
+  dirty, 18 not provably merged). The B2 linked worktree was removed with git worktree
+  remove only after its own checks passed: clean status, HEAD equal to the merged PR head
+  `6d8679d0`, and the merge commit present in `origin/main`.
