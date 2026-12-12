@@ -99,3 +99,16 @@ Stop active polling only when:
 - all remaining work is blocked by a specific user-only decision, permission, physical acceptance, or unavailable external service.
 
 Before stopping, record the blocker, last checked SHA, local status, remote status, and next action. Do not invent extra features or widen scope merely to keep the loop busy.
+## Mandatory local cleanup at every session boundary
+
+The local Claude Code executor must be launched through `tools/Invoke-ClaudeCodeRun.ps1`; do not tell the maintainer to run bare `claude`.
+
+At the start and end of every session:
+1. `git fetch origin --prune`.
+2. Run `tools/cleanup_merged_local_branches.ps1 -Remote origin -BaseRef refs/remotes/origin/main -Apply`.
+3. Verify `git branch --merged refs/remotes/origin/main` and `git worktree list --porcelain`.
+4. Remove only branches proven to be ancestors of the current remote main. Keep main, unmerged branches and dirty worktrees. Never use `git clean`, `git reset --hard`, forced worktree removal or bulk stash.
+5. The session wrapper creates one unique OS temporary directory and deletes that exact directory in `finally`. Tests, screenshots, logs, temporary MP4s and patches must go there, not into the repository.
+6. Report cleanup exit code, cleaned branch names, retained branches/reasons and whether the run temp was removed. Any leftover is MISSING.
+
+This is required on every conversation/session, not only when the task itself changes Git or local files.

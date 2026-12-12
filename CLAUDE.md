@@ -25,3 +25,19 @@ This repository is maintained by one owner. Do not wait for the owner to repeate
 The detailed operating procedure is `.claude/skills/parallel-watch/SKILL.md`.
 
 When a required task field or ownership boundary is missing, stop and report the missing prerequisite. Do not infer permission from an old branch, issue description, or earlier conversation.
+
+## Personal-use enhancement and mandatory session wrapper
+
+For all work within the OpenFilm capability enhancement scope, read:
+- `docs/video-director-capability-enhancement-plan.md`
+- `docs/video-director-capability-enhancement-contract.md`
+- `docs/claude-code-local-execution-runbook.md`
+
+Use `pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\Invoke-ClaudeCodeRun.ps1` to start every repository Claude Code session. Do not start a bare Claude Code process. The wrapper is responsible for pre-run/post-run merged-local-branch cleanup and per-run temporary-directory cleanup. Verify its output before reporting completion.
+
+At every session start and end:
+- Fetch `origin` with prune and compare local branches against the latest `refs/remotes/origin/main`.
+- Delete every local branch that is provably merged and not protected; preserve any dirty/unmerged branch and explain why it cannot safely be deleted.
+- Do not run `git clean`, `git reset --hard`, bulk stash, or remove user files to make the tree appear clean.
+- Do not leave temporary logs, test exports, screenshots, patches, or debug files from this run in the repository or OS temp directory.
+- Follow GitHub-first execution. Local Claude work is limited to real Windows/data/media/build acceptance that hosted CI cannot establish.
