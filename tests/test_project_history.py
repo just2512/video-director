@@ -417,3 +417,71 @@ def test_read_stable_rejects_file_replaced_during_read(tmp_path, monkeypatch):
     monkeypatch.setattr(history, "_identity", mutating_identity)
     with pytest.raises(HistoryError):
         ProjectVersionStore("p1").save()
+
+@pytest.mark.parametrize("unsafe_ref", [
+    "media\\..\\..\\outside.bin",
+    "..\\outside.bin",
+    "\\\\server\\share\\outside.bin",
+    "C:\\outside.bin",
+])
+def test_restore_rejects_windows_path_syntax_in_forged_manifest(
+    tmp_path, monkeypatch, unsafe_ref
+):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-bytes")
+    store = ProjectVersionStore("p1")
+    saved = store.save()
+
+    import json as _json
+    snapshot_path = (
+        root / ".video-director/history/snapshots" / f"{saved['version_id']}.json"
+    )
+    forged = _json.loads(snapshot_path.read_text(encoding="utf-8"))
+    payload = b"x"
+    digest = hashlib.sha256(payload).hexdigest()
+    forged["entries"].append({
+        "ref": unsafe_ref,
+        "kind": "object",
+        "sha256": digest,
+        "size_bytes": len(payload),
+        "source": "closure",
+    })
+    (root / ".video-director/history/objects" / digest).write_bytes(payload)
+    snapshot_path.write_text(_json.dumps(forged), encoding="utf-8")
+
+    before = {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*") if path.is_file()
+    }
+    with pytest.raises(HistoryError):
+        store.restore(saved["version_id"])
+    after = {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*") if path.is_file()
+    }
+    assert after == before, "unsafe refs must be rejected before project writes"
+
+
+def test_read_stable_rejects_path_identity_change_after_read(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-bytes")
+    target = root / "media/clip.mp4"
+
+    from video_director import project_history as history
+
+    real_identity = history._identity
+    calls = 0
+
+    def changed_path_identity(metadata):
+        nonlocal calls
+        calls += 1
+        identity = real_identity(metadata)
+        if calls == 3:
+            # Simulate path.stat() resolving to a replacement inode after the
+            # already-open descriptor has completed its read.
+            return (identity[0], identity[1] + 1, identity[2], identity[3])
+        return identity
+
+    monkeypatch.setattr(history, "_identity", changed_path_identity)
+    with pytest.raises(HistoryError):
+        history._read_stable(target, "media/clip.mp4")
