@@ -2,7 +2,9 @@
 
 ## 结论
 
-**执行治理以 `docs/execution-ledger.md` 与 `docs/parallel-workstreams.md` 为准：独立任务从冻结的 main SHA 创建短生命周期分支，按文件所有权并行开发和执行 hosted scoped CI，完成后由协调者直接、串行集成到 main；不使用 PR/人工审核交接。**
+**执行治理以 `docs/parallel-execution-protocol.md` 为准：每个写入任务先冻结最新 `origin/main` 的 40 位 SHA，创建短生命周期 `work/wN-*` 分支，同一文件同一时间只有一个写入 owner；通过 PR 集成到 `main`，并满足精确 SHA 的 hosted CI 与本机 Windows 验收。**
+
+（2026-12-12 更正）本节早前记录的「完成后由协调者直接、串行集成到 main；不使用 PR/人工审核交接」与现行 PR-only 规约冲突，已按现行规约更正；旧记录保留仅为历史留痕。本轮同时确认执行角色划分：本地 Claude Code 负责连续阅读、实现、构建、测试与修复；远端（GitHub / CI / 维护者审核）只在完整交付批次结束时做代码、架构、差异与 CI 审核，不逐小步骤轮询或等待本地。
 
 实施策略已于 2026-12-12 更新：本项目是维护者个人本机使用，允许按需直接移植和复用 OpenFilm 的成熟 Edit、Screening、Color、History、Dependency Closure 和 Plugin 模块；不再把“只吸收思想、不复制代码”作为限制。仍然必须做依赖适配、FilmDocument/revision 对接、Windows/Renderer 验收，并且不得建立第二条影片事实源。完整六领域设计和复用文件清单以 [Video Director Capability Enhancement Plan](video-director-capability-enhancement-plan.md) 为准。
 
