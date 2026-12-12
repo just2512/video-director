@@ -264,7 +264,7 @@ def test_verify_detects_corrupt_object(tmp_path, monkeypatch):
 
 def test_corrupt_object_is_never_reused_by_a_later_save(tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
-    root = _make_project("p1", storage, b"clip-v1", b"<html><head></head><body>scene</body></html>")
+    _make_project("p1", storage, b"clip-v1", b"<html><head></head><body>scene</body></html>")
     store = history.ProjectVersionStore("p1")
     first = store.save()
     entry = _object_by_ref(first, "media/clip.mp4")
@@ -380,7 +380,7 @@ def test_restore_rejects_windows_path_syntax_in_manifest(tmp_path, monkeypatch, 
 
 def test_restore_reports_missing_dependency_status(tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
-    root = _make_project("p1", storage, b"clip-v1",
+    _make_project("p1", storage, b"clip-v1",
                          b'<html><head></head><body>v1'
                          b'<iframe src="b.html#t=0,1"></iframe></body></html>')
     store = history.ProjectVersionStore("p1")
@@ -704,6 +704,215 @@ def test_v2_history_survives_a_v1_descriptor_without_snapshots(tmp_path, monkeyp
     assert rows and rows[0]["version_id"] == legacy["version_id"]
 
 
+# ------------------------------------------- migration mapping / head integrity
+
+
+def _migration_git(project_id: str):
+    from video_director import history_git_store as git_store
+    from video_director.project_history import _git_dir, _project_root
+
+    git_dir = _git_dir(project_id)
+    work_tree = _project_root(project_id)
+    git_store.init_repository(git_dir, work_tree)
+    return git_store, git_dir, work_tree
+
+
+def _forge_migrated_commit(project_id: str, *, migrated_from: str,
+                           entries: list[dict], parents: list[str],
+                           pointer_overrides: dict[str, bytes] | None = None) -> str:
+    """Create a commit that looks like a migration import, valid or not."""
+    git_store, git_dir, work_tree = _migration_git(project_id)
+    tree_entries: dict[str, str] = {}
+    recorded = []
+    for entry in entries:
+        tree_entries[entry["ref"]] = git_store.write_blob(
+            git_dir, work_tree,
+            history._pointer_bytes(entry["kind"], entry["sha256"], entry["size_bytes"]))
+        recorded.append({
+            "ref": entry["ref"], "kind": entry["kind"], "sha256": entry["sha256"],
+            "size_bytes": entry["size_bytes"], "cas": entry["sha256"],
+        })
+    for ref, payload in (pointer_overrides or {}).items():
+        tree_entries[ref] = git_store.write_blob(git_dir, work_tree, payload)
+    tree = git_store.build_tree(git_dir, work_tree, tree_entries)
+    message = manifest_codec._message_from_manifest({
+        "parent": parents[0] if parents else None,
+        "parents": list(parents),
+        "entries": sorted(recorded, key=lambda item: item["ref"]),
+        "migrated_from_version": migrated_from,
+    })
+    return git_store.commit_tree(
+        git_dir, work_tree, tree, message=message, parents=list(parents))
+
+
+def _v1_manifest(history_root: Path, version_id: str) -> dict:
+    return json.loads(
+        (history_root / "snapshots" / f"{version_id}.json").read_text(encoding="utf-8"))
+
+
+def _write_migration_mapping(history_root: Path, mapping: dict) -> None:
+    (history_root / "migration.json").write_text(
+        json.dumps({"source_format": 1, "mapping": mapping}), encoding="utf-8")
+
+
+def _assert_still_v1(root: Path) -> None:
+    descriptor = json.loads(
+        (root / ".video-director/history/format.json").read_text(encoding="utf-8"))
+    assert descriptor["format_version"] == 1, "a failed migration must not switch format"
+
+
+def _single_version_project(tmp_path, monkeypatch, *, blob: bytes = b"<html></html>"):
+    storage = _storage(tmp_path, monkeypatch)
+    root = storage / "p1"
+    root.mkdir(parents=True)
+    ids = [_v1_id(1)]
+    history_root = _write_v1_store(root, [
+        {"version_id": ids[0], "parent": None, "created_ns": 10,
+         "entries": [("film.html", "object", blob),
+                     ("scenes/a.html", "object", b"<html>scene</html>")]},
+    ])
+    return root, history_root, ids
+
+
+def test_v1_resume_rejects_mapping_to_a_foreign_commit(tmp_path, monkeypatch):
+    root, history_root, ids = _single_version_project(tmp_path, monkeypatch)
+    manifest = _v1_manifest(history_root, ids[0])
+    forged = _forge_migrated_commit(
+        "p1", migrated_from=_v1_id(9), entries=manifest["entries"], parents=[])
+    _write_migration_mapping(history_root, {ids[0]: forged})
+
+    with pytest.raises(history.HistoryError):
+        history.ProjectVersionStore("p1").ensure_format()
+    _assert_still_v1(root)
+    assert (history_root / "snapshots" / f"{ids[0]}.json").is_file()
+    assert (history_root / "objects").is_dir()
+
+
+def test_v1_resume_rejects_mapping_to_a_non_commit_object(tmp_path, monkeypatch):
+    root, history_root, ids = _single_version_project(tmp_path, monkeypatch)
+    git_store, git_dir, work_tree = _migration_git("p1")
+    blob = git_store.write_blob(git_dir, work_tree, b"not a commit")
+    _write_migration_mapping(history_root, {ids[0]: blob})
+
+    with pytest.raises(history.HistoryError):
+        history.ProjectVersionStore("p1").ensure_format()
+    _assert_still_v1(root)
+
+
+def test_v1_resume_rejects_parent_mismatch(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = storage / "p1"
+    root.mkdir(parents=True)
+    ids = [_v1_id(1), _v1_id(2)]
+    history_root = _write_v1_store(root, [
+        {"version_id": ids[0], "parent": None, "created_ns": 10,
+         "entries": [("film.html", "object", b"<html>v1</html>")]},
+        {"version_id": ids[1], "parent": ids[0], "created_ns": 20,
+         "entries": [("film.html", "object", b"<html>v2</html>")]},
+    ])
+    manifest = _v1_manifest(history_root, ids[1])
+    forged = _forge_migrated_commit(
+        "p1", migrated_from=ids[1], entries=manifest["entries"], parents=[])
+    _write_migration_mapping(history_root, {ids[1]: forged})
+
+    with pytest.raises(history.HistoryError):
+        history.ProjectVersionStore("p1").ensure_format()
+    _assert_still_v1(root)
+
+
+def test_v1_resume_rejects_tree_that_omits_a_reference(tmp_path, monkeypatch):
+    root, history_root, ids = _single_version_project(tmp_path, monkeypatch)
+    manifest = _v1_manifest(history_root, ids[0])
+    # The tree carries only the first reference; the old manifest has two.
+    forged = _forge_migrated_commit(
+        "p1", migrated_from=ids[0], entries=[manifest["entries"][0]], parents=[])
+    _write_migration_mapping(history_root, {ids[0]: forged})
+
+    with pytest.raises(history.HistoryError):
+        history.ProjectVersionStore("p1").ensure_format()
+    _assert_still_v1(root)
+
+
+def test_v1_resume_rejects_mismatched_cas_pointer(tmp_path, monkeypatch):
+    root, history_root, ids = _single_version_project(tmp_path, monkeypatch)
+    manifest = _v1_manifest(history_root, ids[0])
+    entry = manifest["entries"][0]
+    forged = _forge_migrated_commit(
+        "p1", migrated_from=ids[0], entries=manifest["entries"], parents=[],
+        pointer_overrides={entry["ref"]: history._pointer_bytes(
+            "object", "d" * 64, entry["size_bytes"])})
+
+    _write_migration_mapping(history_root, {ids[0]: forged})
+    with pytest.raises(history.HistoryError):
+        history.ProjectVersionStore("p1").ensure_format()
+    _assert_still_v1(root)
+
+
+def test_v1_resume_rejects_unknown_or_malformed_mapping_entries(tmp_path, monkeypatch):
+    for mapping in (
+        {_v1_id(9): "a" * 40},      # unknown legacy version
+        {_v1_id(1): "zzzz"},        # illegal commit id
+        {_v1_id(1): "a" * 40},      # well-formed but nonexistent commit
+    ):
+        storage = _storage(tmp_path, monkeypatch)
+        root = storage / "p1"
+        root.mkdir(parents=True, exist_ok=True)
+        ids = [_v1_id(1)]
+        history_root = _write_v1_store(root, [
+            {"version_id": ids[0], "parent": None, "created_ns": 10,
+             "entries": [("film.html", "object", b"<html></html>")]},
+        ])
+        _write_migration_mapping(history_root, mapping)
+        with pytest.raises(history.HistoryError):
+            history.ProjectVersionStore("p1").ensure_format()
+        _assert_still_v1(root)
+
+
+def test_v1_migration_requires_a_unique_tip_without_head_json(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = storage / "p1"
+    root.mkdir(parents=True)
+    ids = [_v1_id(1), _v1_id(2)]
+    history_root = _write_v1_store(root, [
+        {"version_id": ids[0], "parent": None, "created_ns": 10,
+         "entries": [("film.html", "object", b"<html>a</html>")]},
+        {"version_id": ids[1], "parent": None, "created_ns": 20,
+         "entries": [("film.html", "object", b"<html>b</html>")]},
+    ])
+    (history_root / "head.json").unlink()
+
+    with pytest.raises(history.HistoryError):
+        history.ProjectVersionStore("p1").ensure_format()
+    _assert_still_v1(root)
+
+
+def test_v1_migration_rebuilds_head_from_a_unique_tip(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = storage / "p1"
+    root.mkdir(parents=True)
+    ids = [_v1_id(1), _v1_id(2)]
+    history_root = _write_v1_store(root, [
+        {"version_id": ids[0], "parent": None, "created_ns": 10,
+         "entries": [("film.html", "object", b"<html>v1</html>")]},
+        {"version_id": ids[1], "parent": ids[0], "created_ns": 20,
+         "entries": [("film.html", "object", b"<html>v2</html>")]},
+    ])
+    (history_root / "head.json").unlink()
+
+    migrated = history.ProjectVersionStore("p1").ensure_format()
+    assert migrated["format_version"] == history.FORMAT_VERSION
+    assert history.ProjectVersionStore("p1").head() == migrated["version_id_map"][ids[1]]
+
+
+def test_v1_migration_rejects_a_head_pointer_without_a_version(tmp_path, monkeypatch):
+    root, history_root, _ids = _single_version_project(tmp_path, monkeypatch)
+    (history_root / "head.json").write_text(json.dumps({"saved_ns": 1}), encoding="utf-8")
+
+    with pytest.raises(history.HistoryError):
+        history.ProjectVersionStore("p1").ensure_format()
+    _assert_still_v1(root)
+
+
 # ------------------------------------------------------------------ media & io
 
 
@@ -968,7 +1177,7 @@ def _cas_bytes(entry):
 
 def test_journal_traversal_reference_fails_closed(tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
-    root = _project_with_media("p1", storage, b"clip-bytes")
+    _project_with_media("p1", storage, b"clip-bytes")
     store = history.ProjectVersionStore("p1")
     saved = store.save()
     outside = tmp_path / "escaped.bin"
@@ -1086,7 +1295,7 @@ def test_journal_rollback_restores_the_recorded_before_bytes(tmp_path, monkeypat
 
 def test_corrupt_journal_fails_closed_for_save_and_restore(tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
-    root = _project_with_media("p1", storage, b"clip-bytes")
+    _project_with_media("p1", storage, b"clip-bytes")
     store = history.ProjectVersionStore("p1")
     saved = store.save()
     corrupt = _journal_path("p1", "restore-corrupt")
@@ -1103,48 +1312,185 @@ def test_corrupt_journal_fails_closed_for_save_and_restore(tmp_path, monkeypatch
     assert store.save()["version_id"]
 
 
+def test_unrecognized_journal_file_name_fails_closed(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    _project_with_media("p1", storage, b"clip-bytes")
+    store = history.ProjectVersionStore("p1")
+    saved = store.save()
+    bad = _history_root("p1") / "transactions" / "not a legal id!.json"
+    bad.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(journal.TransactionError):
+        store.save()
+    with pytest.raises(journal.TransactionError):
+        store.restore(saved["version_id"])
+    with pytest.raises(journal.TransactionError):
+        store.pending_transactions()
+    with pytest.raises(journal.TransactionError):
+        journal.list_records("p1")
+    assert bad.is_file(), "an unrecognized journal file must be retained for the owner"
+
+    bad.unlink()
+    assert store.save()["version_id"]
+
+
+# ------------------------------------------------ journal before-state integrity
+
+
+def _journal_record(operations: list[dict]) -> dict:
+    return {
+        "transaction_id": "restore-before-state",
+        "version_id": "f" * 40,
+        "state": "PENDING",
+        "created_ns": 1,
+        "operations": operations,
+    }
+
+
+def _before_operation(**overrides) -> dict:
+    operation = {
+        "ref": "scenes/a.html",
+        "kind": "object",
+        "cas": "a" * 64,
+        "after_sha": "b" * 64,
+        "before_sha": "c" * 64,
+        "before_exists": True,
+        "before_backup": "backup-path",
+    }
+    operation.update(overrides)
+    return operation
+
+
+@pytest.mark.parametrize("operation", [
+    _before_operation(before_sha=None),
+    _before_operation(before_sha="not-a-digest"),
+    _before_operation(before_sha=""),
+    _before_operation(before_backup=None),
+    _before_operation(before_backup=""),
+    _before_operation(before_exists=False),  # digest + backup for a new file
+    _before_operation(before_exists=False, before_sha=None),  # backup for a new file
+], ids=[
+    "missing-before-sha", "invalid-before-sha", "empty-before-sha",
+    "missing-backup", "empty-backup",
+    "new-file-with-digest-and-backup", "new-file-with-backup",
+])
+def test_journal_rejects_inconsistent_before_state(tmp_path, monkeypatch, operation):
+    storage = _storage(tmp_path, monkeypatch)
+    _project_with_media("p1", storage, b"clip-bytes")
+    history.ProjectVersionStore("p1").save()
+    _write_journal("p1", _journal_record([operation]))
+
+    with pytest.raises(journal.TransactionError):
+        journal.list_pending("p1")
+    with pytest.raises(journal.TransactionError):
+        history.ProjectVersionStore("p1").save()
+    assert _journal_path("p1", "restore-before-state").is_file()
+
+
+def test_journal_rejects_missing_backup_file_before_rollback(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    store = history.ProjectVersionStore("p1")
+    store.save()
+    before = (root / "scenes/a.html").read_bytes()
+    transaction_id = "restore-missing-backup"
+    backup = manifest_codec._backup_before_bytes(
+        "p1", transaction_id, "scenes/a.html", before)
+    Path(backup).unlink()
+    (root / "scenes/a.html").write_bytes(b"current-bytes")
+    _write_journal("p1", {
+        "transaction_id": transaction_id,
+        "version_id": "f" * 40,
+        "state": "PENDING",
+        "created_ns": 1,
+        "operations": [{
+            "ref": "scenes/a.html",
+            "kind": "object",
+            "cas": "0" * 64,
+            "after_sha": hashlib.sha256(b"target").hexdigest(),
+            "before_sha": hashlib.sha256(before).hexdigest(),
+            "before_exists": True,
+            "before_backup": backup,
+        }],
+    })
+    with pytest.raises(RuntimeError):
+        store.recover_interrupted()
+    assert (root / "scenes/a.html").read_bytes() == b"current-bytes"
+    assert _journal_path("p1", transaction_id).is_file()
+
+
 # ------------------------------------------------------- restore phase ordering
 
 
-def test_restore_crash_before_head_is_resumed_and_moves_head(tmp_path, monkeypatch):
+def _file_hashes(root: Path) -> dict[str, str]:
+    return {
+        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in root.rglob("*")
+        if path.is_file() and ".video-director" not in str(path)
+    }
+
+
+def _target_hashes(version: dict) -> dict[str, str]:
+    return {entry["ref"]: entry["sha256"] for entry in version["entries"]}
+
+
+def _write_pending_journal(project_id: str, store, version: dict,
+                           transaction_id: str = "restore-phase-test") -> str:
+    """Persist a complete, valid PENDING journal for a saved version."""
+    operations = []
+    for entry in version["entries"]:
+        destination = store._restore_destination(entry["ref"])
+        before = destination.read_bytes() if destination.is_file() else None
+        operations.append({
+            "ref": entry["ref"],
+            "kind": entry["kind"],
+            "cas": entry["cas"],
+            "after_sha": entry["sha256"],
+            "before_sha": hashlib.sha256(before).hexdigest() if before is not None else None,
+            "before_exists": before is not None,
+            "before_backup": manifest_codec._backup_before_bytes(
+                project_id, transaction_id, entry["ref"], before),
+        })
+    _write_journal(project_id, {
+        "transaction_id": transaction_id,
+        "version_id": version["version_id"],
+        "state": "PENDING",
+        "created_ns": 1,
+        "operations": operations,
+    })
+    return transaction_id
+
+
+def test_restore_head_failure_rolls_back_every_file(tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
     root = _make_project("p1", storage, b"clip-v1",
                          b"<html><head></head><body>scene-v1</body></html>")
     store = history.ProjectVersionStore("p1")
-    first, entry = _restorable_version(store, root)
+    first, _entry = _restorable_version(store, root)
+    before = _file_hashes(root)
+    old_head = store.head()
 
-    real_write_head = store._write_head
-    calls = 0
+    def failing_head(commit_id):
+        raise OSError("simulated HEAD update failure")
 
-    def crashing_head(commit_id):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise OSError("simulated crash before HEAD update")
-        return real_write_head(commit_id)
-
-    monkeypatch.setattr(store, "_write_head", crashing_head)
+    monkeypatch.setattr(store, "_write_head", failing_head)
     with pytest.raises(OSError):
         store.restore(first["version_id"])
-    # Files are already the complete target; only HEAD was not moved yet.
-    assert (root / "scenes/a.html").read_bytes() == _cas_bytes(entry)
-    assert store.head() != first["version_id"]
-    assert journal.list_pending("p1")
+    monkeypatch.setattr(store, "_write_head", store.__class__._write_head.__get__(store))
 
-    monkeypatch.setattr(store, "_write_head", real_write_head)
-    recovered = store.recover_interrupted()
-    assert recovered["recovered"][0]["result"] == "RESUMED"
-    assert store.head() == first["version_id"]
-    assert (root / "scenes/a.html").read_bytes() == _cas_bytes(entry)
-    assert journal.list_pending("p1") == []
+    assert _file_hashes(root) == before, "a failed HEAD update must roll back every file"
+    assert store.head() == old_head
+    assert journal.list_records("p1") == []
 
 
-def test_restore_crash_after_commit_mark_is_cleared_on_recovery(tmp_path, monkeypatch):
+def test_restore_journal_clear_failure_keeps_target_and_stays_recoverable(
+        tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
     root = _make_project("p1", storage, b"clip-v1",
                          b"<html><head></head><body>scene-v1</body></html>")
     store = history.ProjectVersionStore("p1")
-    first, entry = _restorable_version(store, root)
+    first, _entry = _restorable_version(store, root)
 
     real_clear = journal.clear
     calls = 0
@@ -1157,18 +1503,159 @@ def test_restore_crash_after_commit_mark_is_cleared_on_recovery(tmp_path, monkey
         return real_clear(project_id, transaction_id)
 
     monkeypatch.setattr(journal, "clear", crashing_clear)
-    with pytest.raises(OSError):
-        store.restore(first["version_id"])
+    report = store.restore(first["version_id"])
     monkeypatch.setattr(journal, "clear", real_clear)
 
+    # HEAD is durable: the files must stay at the target, never roll back.
+    assert report["journal_pending"] is True
+    assert _file_hashes(root) == _target_hashes(first)
+    assert store.head() == first["version_id"]
     records = journal.list_records("p1")
     assert len(records) == 1 and records[0]["state"] == "COMMITTED"
-    assert store.head() == first["version_id"]
-    assert (root / "scenes/a.html").read_bytes() == _cas_bytes(entry)
 
     recovered = store.recover_interrupted()
     assert recovered["recovered"][0]["result"] == "CLEARED_TERMINAL"
     assert journal.list_records("p1") == []
+    assert _file_hashes(root) == _target_hashes(first)
+    assert store.head() == first["version_id"]
+
+
+def test_recovery_file_write_failure_rolls_back_every_file(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene-v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+    first, _entry = _restorable_version(store, root)
+    before = _file_hashes(root)
+    old_head = store.head()
+    transaction_id = _write_pending_journal("p1", store, first)
+
+    target = next(entry for entry in first["entries"] if entry["ref"] == "scenes/a.html")
+    destination = store._restore_destination("scenes/a.html")
+    real_writer = history._write_atomic_bytes
+
+    def failing_writer(path, data):
+        # Fail only the target bytes for one destination; rollback (which writes
+        # the different before-bytes) must still succeed.
+        if Path(path) == destination and hashlib.sha256(data).hexdigest() == target["sha256"]:
+            raise OSError("simulated file write failure")
+        return real_writer(path, data)
+
+    monkeypatch.setattr(history, "_write_atomic_bytes", failing_writer)
+    outcome = store.recover_interrupted()
+    monkeypatch.setattr(history, "_write_atomic_bytes", real_writer)
+
+    assert outcome["recovered"][0]["result"] == "ROLLED_BACK"
+    assert _file_hashes(root) == before
+    assert store.head() == old_head
+    assert not _journal_path("p1", transaction_id).exists()
+
+
+def test_recovery_file_phase_failure_rolls_back_every_file(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene-v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+    first, _entry = _restorable_version(store, root)
+    before = _file_hashes(root)
+    old_head = store.head()
+    transaction_id = _write_pending_journal("p1", store, first)
+
+    # Remove the last CAS object so the file phase fails after partial writes.
+    last = first["entries"][-1]
+    history._object_path("p1", last["kind"], last["cas"]).unlink()
+
+    outcome = store.recover_interrupted()
+    assert outcome["recovered"][0]["result"] == "ROLLED_BACK"
+    assert _file_hashes(root) == before
+    assert store.head() == old_head
+    assert not _journal_path("p1", transaction_id).exists()
+
+
+def test_recovery_head_failure_rolls_back_every_file(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene-v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+    first, _entry = _restorable_version(store, root)
+    before = _file_hashes(root)
+    old_head = store.head()
+    transaction_id = _write_pending_journal("p1", store, first)
+
+    def failing_head(commit_id):
+        raise OSError("simulated HEAD update failure")
+
+    monkeypatch.setattr(store, "_write_head", failing_head)
+    outcome = store.recover_interrupted()
+
+    assert outcome["recovered"][0]["result"] == "ROLLED_BACK"
+    assert _file_hashes(root) == before
+    assert store.head() == old_head
+    assert not _journal_path("p1", transaction_id).exists()
+
+
+def test_recovery_commit_mark_failure_keeps_files_and_resumes(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene-v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+    first, _entry = _restorable_version(store, root)
+    transaction_id = _write_pending_journal("p1", store, first)
+
+    real_mark_state = journal.mark_state
+
+    def failing_committed(project_id, tid, state):
+        if state == "COMMITTED":
+            raise OSError("simulated COMMITTED write failure")
+        return real_mark_state(project_id, tid, state)
+
+    monkeypatch.setattr(journal, "mark_state", failing_committed)
+    outcome = store.recover_interrupted()
+    monkeypatch.setattr(journal, "mark_state", real_mark_state)
+
+    # HEAD was already moved; files must be the target and never rolled back.
+    assert outcome["recovered"][0]["result"] == "HEAD_COMMITTED_JOURNAL_INCOMPLETE"
+    assert _file_hashes(root) == _target_hashes(first)
+    assert store.head() == first["version_id"]
+    assert _journal_path("p1", transaction_id).is_file()
+
+    resumed = store.recover_interrupted()
+    assert resumed["recovered"][0]["result"] == "RESUMED"
+    assert not _journal_path("p1", transaction_id).exists()
+    assert _file_hashes(root) == _target_hashes(first)
+    assert store.head() == first["version_id"]
+
+
+def test_recovery_journal_clear_failure_keeps_files_and_clears_later(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene-v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+    first, _entry = _restorable_version(store, root)
+    _write_pending_journal("p1", store, first)
+
+    real_clear = journal.clear
+
+    def failing_clear(project_id, tid):
+        raise OSError("simulated journal clear failure")
+
+    monkeypatch.setattr(journal, "clear", failing_clear)
+    outcome = store.recover_interrupted()
+    monkeypatch.setattr(journal, "clear", real_clear)
+
+    assert outcome["recovered"][0]["result"] == "HEAD_COMMITTED_JOURNAL_INCOMPLETE"
+    assert _file_hashes(root) == _target_hashes(first)
+    assert store.head() == first["version_id"]
+    records = journal.list_records("p1")
+    assert len(records) == 1 and records[0]["state"] == "COMMITTED"
+
+    cleared = store.recover_interrupted()
+    assert cleared["recovered"][0]["result"] == "CLEARED_TERMINAL"
+    assert journal.list_records("p1") == []
+    assert _file_hashes(root) == _target_hashes(first)
+    assert store.head() == first["version_id"]
 
 
 def test_missing_film_restore_status_is_not_external_dependencies():

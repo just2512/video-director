@@ -2195,3 +2195,106 @@ All required default push workflows completed successfully on the same exact int
 - WINDOWS_ACCEPTANCE: PARTIAL — the required B2 tests and the focused regression ran on this
   Windows workstation; the two FFmpeg-dependent tests remain MISSING because no FFmpeg
   executable exists on this machine.
+
+## 84. 2026-12-13 B2 Project History second-review integrity batch
+
+### Task card
+
+- TASK_ID: B2-PROJECT-VERSION-HISTORY-SECOND-REVIEW
+- BASE_SHA (frozen main): `3200a1523a3ec649a1593bf5e384dac313aa295c`
+- BASE_CANDIDATE_SHA (first B2 batch): `c18edc8b0931d2f81d17ee244b949da245c54353`
+- TASK_BRANCH: `work/w3-project-history-engine-20261212`
+- OWNER: local Claude Code (single-maintainer repository, owner self-review)
+- OWNED_FILES: `video_director/project_version_store.py`,
+  `video_director/history_transaction.py`, `video_director/history_manifest.py`,
+  `tests/test_project_history.py`, this ledger entry
+- NO_TOUCH: B1 dependency closure, W6 tools/docs, CI workflows, FilmDocument
+  business interfaces, user projects/media/model configs
+- DEPENDENCIES: B1 merged at `3200a1523a3ec649a1593bf5e384dac313aa295c`
+- FINAL_CANDIDATE_SHA: exact branch head reported with this batch (later commits
+  are documentation-only)
+- CI_RUN_IDS: pending exact-SHA workflow results
+- UNRESOLVED_ITEMS: hosted exact-SHA CI; B3 remains blocked until PR #450 merges
+- NEXT_ACTION: push the candidate, run exact-SHA W3 lane / full regression /
+  Studio release gate / parallel governance, then maintainer self-review and
+  merge; W6 rebases onto the merged main afterwards
+
+### Defects corrected in this batch (remote second review)
+
+1. Recovery could roll files back after HEAD had moved. `recover_interrupted`
+   ran file materialization, HEAD update, COMMITTED marking and journal cleanup
+   inside one `try`, so a failure in the last two phases rolled the files back
+   while the ref stayed at the new version. The transaction now has three
+   explicit phases: (1) materialize and verify every file -- failure rolls
+   back; (2) validate the target commit object and move HEAD -- failure still
+   rolls back because the ref has not moved; (3) mark COMMITTED and clear the
+   journal -- once HEAD is durable a failure leaves the record for the next
+   start and never touches the files. `restore()` uses the same split and
+   reports `journal_pending=True` when terminal bookkeeping could not finish.
+2. A `.json` journal whose file name was not a valid transaction id was skipped,
+   so a damaged transaction could go unnoticed. Any unrecognized `.json` in the
+   transactions directory now raises `TransactionError` for save, restore and
+   pending queries alike; the file is retained for the owner.
+3. `before_sha` could be missing or contradictory. `before_exists=True` now
+   requires a 64-hex before digest *and* a backup path inside the current
+   transaction directory, while `before_exists=False` forbids both; the
+   rollback re-checks the backup digest against `before_sha`.
+4. A resumed v1→v2 migration trusted any existing Git object recorded in
+   `migration.json`. Every mapped entry is now re-proven: the object must be a
+   commit, its manifest must name the old version, its parent chain must match
+   the old topology's mapped parent, its tree must contain exactly the old
+   references, every tree blob must be the matching CAS pointer with matching
+   kind/digest/size, and every legacy CAS object must still verify. Unknown old
+   ids, illegal ids and structural mismatches fail closed before `format.json`
+   is switched; legacy snapshots and objects are never deleted.
+5. When `head.json` was missing and the old graph had several tips, the
+   migration silently picked one by `created_ns`. HEAD is now rebuilt only when
+   the graph has exactly one tip; multiple tips fail closed with the tip list.
+   A present-but-empty head pointer also fails instead of falling back.
+
+### Tests added (all in tests/test_project_history.py)
+
+- Recovery fault injection: file write failure, missing CAS object in the file
+  phase, HEAD update failure, HEAD updated + COMMITTED write failure, COMMITTED
+  written + journal clear failure. Each checks every destination file's SHA,
+  the HEAD ref and the journal state; the two post-HEAD cases must keep the
+  target files and become RESUMED/CLEARED_TERMINAL on the next recovery.
+- Unrecognized journal file name blocks save, restore and pending queries and is
+  retained.
+- Before-state matrix: missing/empty/invalid before digest, missing backup,
+  new-file-with-digest, new-file-with-backup; missing backup file before
+  rollback.
+- Migration mapping: foreign commit, non-commit object, parent mismatch, tree
+  missing a reference, mismatched CAS pointer, unknown legacy id, illegal
+  commit id, nonexistent commit id; every failure leaves `format.json` at v1.
+- HEAD: multiple tips without head.json fail closed, unique tip rebuilds HEAD,
+  present head without a version fails.
+
+### Local Windows acceptance (this candidate)
+
+- `python -m pytest -q --tb=short tests/test_project_history.py` → exit 0,
+  70 passed.
+- `python -m pytest -q --tb=short tests/test_film_dependency_closure.py
+  tests/test_film_external_watch_history.py tests/test_film_scene_runtime.py`
+  → exit 0, 32 passed, 2 skipped.
+- `python -m pytest -q --tb=short tests/test_film_document_contract.py`
+  → 172 passed, 1 skipped, 2 failed. The two failures are the real-FFmpeg tests
+  (`test_volume_envelope_filtergraph_executes_in_real_ffmpeg`,
+  `test_trim_edge_extension_is_bounded_by_real_media_duration`) with a
+  missing-executable error; this workstation has no `ffmpeg` on PATH and the
+  same tests fail on the untouched baseline. Recorded as MISSING environment,
+  not PASS.
+- `python -m compileall -q video_director tests` → exit 0.
+- `python -m ruff check --select F` on the three modules and the test file →
+  exit 0.
+- `git diff --check` → exit 0.
+
+### Acceptance gate status
+
+- recovery_head_consistency: PASS locally.
+- invalid_journal_fail_closed: PASS locally.
+- backup_sha_validation: PASS locally.
+- migration_mapping_validation: PASS locally.
+- ambiguous_head_rejection: PASS locally.
+- LOCAL_ACCEPTANCE: PASS (FFmpeg-dependent contract tests MISSING: no binary).
+- HOSTED_CI: pending exact-SHA runs.

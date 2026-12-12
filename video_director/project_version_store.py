@@ -352,15 +352,57 @@ class ProjectVersionStore:
     def pending_transactions(self) -> list[dict]:
         return journal.list_pending(self.project_id)
 
+    def _validate_version_commit(self, version_id: str) -> None:
+        """Require a full commit id naming an existing commit object."""
+        if not _commit_id(version_id):
+            raise HistoryError(f"journal version id is not a full commit id: {version_id}")
+        probe = git_store.run_git(
+            self.git_dir, self.work_tree, "cat-file", "-t", version_id, check=False)
+        if probe.returncode != 0:
+            raise HistoryError(f"journal version is missing: {version_id}")
+        if probe.stdout.decode("utf-8", "replace").strip() != "commit":
+            raise HistoryError(f"journal version is not a commit object: {version_id}")
+
+    def _head_ref(self) -> str | None:
+        return git_store.read_ref(self.git_dir, self.work_tree, HEAD_REF)
+
+    def _finish_transaction(self, transaction_id: str) -> bool:
+        """Mark COMMITTED and clear the journal after HEAD is durable.
+
+        Returns False when the terminal bookkeeping could not be completed.  The
+        files and HEAD are already correct at this point, so the caller must not
+        roll anything back: the journal stays PENDING/IN_PROGRESS and the next
+        recovery re-applies the same idempotent steps.
+        """
+        try:
+            journal.mark_state(self.project_id, transaction_id, "COMMITTED")
+            journal.clear(self.project_id, transaction_id)
+            return True
+        except Exception:
+            return False
+
+    def _rollback_transaction(self, transaction_id: str, record: dict) -> dict:
+        manifest_codec._rollback_journal(
+            self.project_id, record, self._restore_destination)
+        journal.mark_state(self.project_id, transaction_id, "ROLLED_BACK")
+        journal.clear(self.project_id, transaction_id)
+        return {"transaction_id": transaction_id, "result": "ROLLED_BACK"}
+
     def recover_interrupted(self) -> dict:
         """Resume or roll back a journaled restore that never finished.
 
-        A pending journal is completed in the same order a live restore uses:
-        every file written and verified, then HEAD moved, then the record marked
-        COMMITTED and removed.  A terminal record left over from a crash
-        between "committed" and "cleared" is simply removed.  A journal that
-        cannot be interpreted raises; it is never skipped, so no save or
-        restore can run on top of an unknown half-applied transaction.
+        The transaction has three explicit phases:
+
+        * materialize every file and verify its bytes -- failure rolls back;
+        * validate the target commit and move HEAD -- failure still rolls back,
+          because HEAD has not moved;
+        * mark COMMITTED and clear the journal -- once HEAD is durable a failure
+          here must never roll the files back.  The record stays for the next
+          start, which re-applies the same idempotent steps.
+
+        A terminal record left over from a crash between "committed" and
+        "cleared" is simply removed.  A journal that cannot be interpreted
+        raises; it is never skipped.
         """
         self._ensure_git()
         outcomes = []
@@ -371,29 +413,38 @@ class ProjectVersionStore:
                 outcomes.append({"transaction_id": transaction_id,
                                  "result": "CLEARED_TERMINAL"})
                 continue
+
+            version_id = str(record.get("version_id") or "")
             journal.mark_state(self.project_id, transaction_id, "IN_PROGRESS")
+
+            # Phase 1: every destination must hold exactly the recorded bytes.
             try:
                 manifest_codec._complete_journal(
                     self.project_id, record, self._restore_destination)
-                version_id = str(record.get("version_id") or "")
-                if not _commit_id(version_id):
-                    raise HistoryError("journal version id is not a commit")
-                probe = git_store.run_git(
-                    self.git_dir, self.work_tree, "cat-file", "-e", version_id,
-                    check=False)
-                if probe.returncode != 0:
-                    raise HistoryError(f"journal version is missing: {version_id}")
-                self._write_head(version_id)
-                journal.mark_state(self.project_id, transaction_id, "COMMITTED")
-                journal.clear(self.project_id, transaction_id)
-                outcomes.append({"transaction_id": transaction_id, "result": "RESUMED"})
             except Exception:
-                manifest_codec._rollback_journal(
-                    self.project_id, record, self._restore_destination)
-                journal.mark_state(self.project_id, transaction_id, "ROLLED_BACK")
-                journal.clear(self.project_id, transaction_id)
+                outcomes.append(self._rollback_transaction(transaction_id, record))
+                continue
+
+            # Phase 2: commit point.  Validate first, then move HEAD.
+            try:
+                self._validate_version_commit(version_id)
+                self._write_head(version_id)
+            except Exception:
+                # If the ref already points at the version, the restore is
+                # committed and a file rollback would contradict HEAD.
+                if self._head_ref() != version_id:
+                    outcomes.append(self._rollback_transaction(transaction_id, record))
+                else:
+                    outcomes.append({"transaction_id": transaction_id,
+                                     "result": "HEAD_COMMITTED_JOURNAL_PENDING"})
+                continue
+
+            # Phase 3: HEAD is durable; never roll files back from here.
+            if self._finish_transaction(transaction_id):
+                outcomes.append({"transaction_id": transaction_id, "result": "RESUMED"})
+            else:
                 outcomes.append({"transaction_id": transaction_id,
-                                 "result": "ROLLED_BACK"})
+                                 "result": "HEAD_COMMITTED_JOURNAL_INCOMPLETE"})
         return {"recovered": outcomes}
 
     def _restore_destination(self, ref: str) -> Path:
@@ -489,12 +540,24 @@ class ProjectVersionStore:
             journal.clear(self.project_id, transaction_id)
             raise
 
-        # HEAD moves only after every file is present and verified; the journal
-        # stays until HEAD is durable so a crash here is resumed, not lost.
-        self._write_head(version_id)
-        journal.mark_state(self.project_id, transaction_id, "COMMITTED")
-        journal.clear(self.project_id, transaction_id)
-        return manifest_codec._restore_report(version_id, manifest)
+        # Phase 2: validate the target commit, then move HEAD.  A failure here
+        # has not moved HEAD, so the whole restore may still be rolled back.
+        try:
+            self._validate_version_commit(version_id)
+            self._write_head(version_id)
+        except Exception:
+            manifest_codec._rollback_journal(
+                self.project_id, journal.read(self.project_id, transaction_id),
+                self._restore_destination)
+            journal.mark_state(self.project_id, transaction_id, "ROLLED_BACK")
+            journal.clear(self.project_id, transaction_id)
+            raise
+
+        # Phase 3: HEAD is durable.  A terminal-bookkeeping failure must not
+        # roll the files back; the journal stays and the next recovery resumes.
+        report = manifest_codec._restore_report(version_id, manifest)
+        report["journal_pending"] = not self._finish_transaction(transaction_id)
+        return report
 
 
 _40_HEX = None

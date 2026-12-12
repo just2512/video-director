@@ -175,6 +175,9 @@ def _validated_backup(project_id: str, record: dict, operation: dict) -> Path:
     backup = operation.get("before_backup")
     if not isinstance(backup, str) or not backup:
         raise RuntimeError(f"journal backup path missing: {operation['ref']}")
+    expected = operation.get("before_sha")
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise RuntimeError(f"journal before digest missing: {operation['ref']}")
     transaction_id = str(record.get("transaction_id") or "")
     if not re.fullmatch(r"[0-9a-zA-Z._-]{1,128}", transaction_id):
         raise RuntimeError("journal transaction id is invalid")
@@ -188,8 +191,7 @@ def _validated_backup(project_id: str, record: dict, operation: dict) -> Path:
         raise RuntimeError(f"journal backup path outside this transaction: {operation['ref']}")
     if not resolved.is_file() or _is_symlink(resolved):
         raise RuntimeError(f"journal backup missing: {operation['ref']}")
-    expected = operation.get("before_sha")
-    if expected is not None and _sha256_bytes(resolved.read_bytes()) != expected:
+    if _sha256_bytes(resolved.read_bytes()) != expected:
         raise RuntimeError(f"journal backup checksum mismatch: {operation['ref']}")
     return resolved
 
@@ -299,6 +301,7 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
         VERSION_REF_PREFIX,
         _history_root,
         _object_path,
+        _parse_pointer,
         _pointer_bytes,
         _project_root,
         _sha256_bytes,
@@ -312,6 +315,121 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
     work_tree = _project_root(project_id)
     if not (git_dir / "HEAD").is_file():
         git_store.init_repository(git_dir, work_tree)
+
+    def validated_entries(manifest: dict, version_id: str) -> dict[str, dict]:
+        """Validate one legacy manifest's entries against the legacy CAS.
+
+        Returns ``ref -> {kind, sha256, size_bytes, cas, source}``.  Every
+        digest, object presence, content hash and size is checked here, so the
+        same rules apply to a fresh import and to a resumed mapping's target.
+        """
+        entries = manifest.get("entries")
+        if not isinstance(entries, list):
+            raise HistoryError(f"legacy snapshot has no entry list: {version_id}")
+        validated: dict[str, dict] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise HistoryError(f"legacy snapshot entry is not an object: {version_id}")
+            ref = str(entry.get("ref") or "")
+            kind = entry.get("kind")
+            digest = str(entry.get("sha256") or "")
+            if not ref or kind not in ("object", "media"):
+                raise HistoryError(
+                    f"legacy snapshot entry has no valid ref/kind: {version_id}: {ref!r}")
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise HistoryError(
+                    f"legacy snapshot entry has an invalid digest: {version_id}: {ref}")
+            if ref in validated:
+                raise HistoryError(
+                    f"legacy snapshot repeats a reference: {version_id}: {ref}")
+            object_path = _object_path(project_id, kind, digest)
+            if not object_path.is_file() or object_path.is_symlink():
+                raise HistoryError(
+                    f"legacy CAS object missing: {version_id}: {ref}")
+            data = object_path.read_bytes()
+            if _sha256_bytes(data) != digest:
+                raise HistoryError(
+                    f"legacy CAS object failed verification: {version_id}: {ref}")
+            expected_size = entry.get("size_bytes")
+            if expected_size is not None and expected_size != len(data):
+                raise HistoryError(
+                    f"legacy CAS object size mismatch: {version_id}: {ref}")
+            validated[ref] = {
+                "ref": ref,
+                "kind": kind,
+                "sha256": digest,
+                "size_bytes": len(data),
+                "cas": digest,
+                "source": entry.get("source", "closure"),
+            }
+        return validated
+
+    def validate_resumed_commit(old_id: str, commit_id: str) -> None:
+        """Prove a journal-mapped commit really is this old version's import.
+
+        A pre-existing Git object is not evidence: the object must be a commit,
+        its manifest must name the old version, its parent chain must match the
+        old manifest's parent mapping, its tree must contain exactly the old
+        references, every tree blob must be the matching CAS pointer, and every
+        CAS object must still verify.  Anything else fails the migration closed
+        instead of switching ``format.json``.
+        """
+        old_manifest = manifests[old_id]
+        kind_probe = git_store.run_git(
+            git_dir, work_tree, "cat-file", "-t", commit_id, check=False)
+        if kind_probe.returncode != 0:
+            raise HistoryError(f"migrated commit is missing: {old_id}")
+        if kind_probe.stdout.decode("utf-8", "replace").strip() != "commit":
+            raise HistoryError(f"migration mapping target is not a commit: {old_id}")
+        migrated_manifest = _manifest_from_message(
+            git_store.commit_message(git_dir, work_tree, commit_id))
+        if migrated_manifest is None:
+            raise HistoryError(f"migrated commit has no version manifest: {old_id}")
+        if str(migrated_manifest.get("migrated_from_version") or "") != old_id:
+            raise HistoryError(
+                f"migrated commit belongs to another legacy version: {old_id}")
+
+        parent_old = old_manifest.get("parent")
+        expected_parent = mapping.get(parent_old) if parent_old else None
+        if parent_old and expected_parent is None:
+            raise HistoryError(f"legacy snapshot parent was not migrated: {old_id}")
+        actual_parents = git_store.commit_parents(git_dir, work_tree, commit_id)
+        expected_parents = [expected_parent] if expected_parent else []
+        if actual_parents != expected_parents:
+            raise HistoryError(f"migrated commit parent chain mismatch: {old_id}")
+        if (migrated_manifest.get("parent") or None) != expected_parent:
+            raise HistoryError(f"migrated commit manifest parent mismatch: {old_id}")
+
+        expected = validated_entries(old_manifest, old_id)
+        try:
+            tree_id = _require_tree(git_dir, work_tree, commit_id)
+        except RuntimeError as exc:
+            raise HistoryError(f"migrated commit tree missing: {old_id}") from exc
+        tree_files = git_store.list_tree_files(git_dir, work_tree, tree_id)
+        if set(tree_files) != set(expected):
+            raise HistoryError(f"migrated commit tree does not match its manifest: {old_id}")
+        message_entries = {
+            str(entry.get("ref") or ""): entry
+            for entry in (migrated_manifest.get("entries") or [])
+            if isinstance(entry, dict)
+        }
+        if set(message_entries) != set(expected):
+            raise HistoryError(f"migrated commit manifest entries mismatch: {old_id}")
+        for ref, entry in expected.items():
+            record = message_entries[ref]
+            if (str(record.get("cas") or "") != entry["cas"]
+                    or str(record.get("sha256") or "") != entry["sha256"]
+                    or record.get("kind") != entry["kind"]
+                    or record.get("size_bytes") != entry["size_bytes"]):
+                raise HistoryError(
+                    f"migrated commit manifest entry mismatch: {old_id}: {ref}")
+            pointer = _parse_pointer(
+                git_store.read_blob(git_dir, work_tree, tree_files[ref]))
+            if (pointer["kind"] != entry["kind"]
+                    or pointer["sha256"] != entry["sha256"]
+                    or pointer["size_bytes"] != entry["size_bytes"]):
+                raise HistoryError(
+                    f"migrated commit CAS pointer mismatch: {old_id}: {ref}")
 
     def switch_format(imported: int, mapping: dict[str, str]) -> dict:
         problems = [
@@ -376,6 +494,9 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
             raise HistoryError("legacy snapshot parent chain contains a cycle")
 
     # --- resumable import: reuse commits recorded by an interrupted attempt. --
+    # The journal is trusted only after structural validation: an unknown old
+    # version, an illegal commit id or a malformed journal fails the migration
+    # closed instead of being silently dropped or misapplied.
     migration_path = root / "migration.json"
     mapping: dict[str, str] = {}
     if migration_path.is_file():
@@ -383,12 +504,19 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
             saved = json.loads(migration_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise HistoryError(f"history migration journal unreadable: {exc}") from exc
-        if isinstance(saved, dict) and saved.get("source_format") == 1:
-            raw_mapping = saved.get("mapping")
-            if isinstance(raw_mapping, dict):
-                for old_id, commit_id in raw_mapping.items():
-                    if old_id in manifests and isinstance(commit_id, str):
-                        mapping[old_id] = commit_id
+        if not isinstance(saved, dict) or saved.get("source_format") != 1:
+            raise HistoryError("history migration journal has an unsupported format")
+        if not isinstance(saved.get("mapping"), dict):
+            raise HistoryError("history migration journal has no mapping object")
+        for old_id, commit_id in saved["mapping"].items():
+            if old_id not in manifests:
+                raise HistoryError(
+                    f"history migration journal references an unknown legacy version: {old_id}")
+            if (not isinstance(commit_id, str)
+                    or not re.fullmatch(r"[0-9a-f]{40}", commit_id)):
+                raise HistoryError(
+                    f"history migration journal has an invalid commit id: {old_id}")
+            mapping[old_id] = commit_id
 
     def save_migration_journal() -> None:
         payload = {"source_format": 1, "mapping": mapping, "updated_ns": time.time_ns()}
@@ -400,55 +528,19 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
         parent_old = manifest.get("parent")
         parent_commit = mapping.get(parent_old) if parent_old else None
         if version_id in mapping:
-            # Already committed by a previous attempt; confirm it still exists.
-            existing = mapping[version_id]
-            probe = git_store.run_git(
-                git_dir, work_tree, "cat-file", "-e", existing, check=False)
-            if probe.returncode != 0:
-                mapping.pop(version_id, None)
-            else:
-                if parent_old and parent_commit is None:
-                    raise HistoryError(
-                        f"legacy snapshot parent was not migrated: {version_id}")
-                continue
+            # Resume: prove the recorded commit really is this version's import.
+            validate_resumed_commit(version_id, mapping[version_id])
+            continue
 
+        validated = validated_entries(manifest, version_id)
         tree_entries: dict[str, str] = {}
         recorded: list[dict] = []
-        for entry in manifest.get("entries") or []:
-            if not isinstance(entry, dict):
-                raise HistoryError(f"legacy snapshot entry is not an object: {version_id}")
-            ref = str(entry.get("ref") or "")
-            kind = entry.get("kind")
-            digest = str(entry.get("sha256") or "")
-            if not ref or kind not in ("object", "media"):
-                raise HistoryError(
-                    f"legacy snapshot entry has no valid ref/kind: {version_id}: {ref!r}")
-            if not re.fullmatch(r"[0-9a-f]{64}", digest):
-                raise HistoryError(
-                    f"legacy snapshot entry has an invalid digest: {version_id}: {ref}")
-            object_path = _object_path(project_id, kind, digest)
-            if not object_path.is_file() or object_path.is_symlink():
-                raise HistoryError(
-                    f"legacy CAS object missing: {version_id}: {ref}")
-            data = object_path.read_bytes()
-            if _sha256_bytes(data) != digest:
-                raise HistoryError(
-                    f"legacy CAS object failed verification: {version_id}: {ref}")
-            expected_size = entry.get("size_bytes")
-            if expected_size is not None and expected_size != len(data):
-                raise HistoryError(
-                    f"legacy CAS object size mismatch: {version_id}: {ref}")
+        for ref, entry in validated.items():
             blob = git_store.write_blob(
-                git_dir, work_tree, _pointer_bytes(kind, digest, len(data)))
+                git_dir, work_tree,
+                _pointer_bytes(entry["kind"], entry["sha256"], entry["size_bytes"]))
             tree_entries[ref] = blob
-            recorded.append({
-                "ref": ref,
-                "kind": kind,
-                "sha256": digest,
-                "size_bytes": len(data),
-                "cas": digest,
-                "source": entry.get("source", "closure"),
-            })
+            recorded.append(entry)
 
         tree_id = git_store.build_tree(git_dir, work_tree, tree_entries)
         message_manifest = {
@@ -475,6 +567,8 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
         save_migration_journal()
 
     # --- rebuild HEAD from the old head pointer (or the unique tip). ---------
+    # A present head pointer must name a version; only a *missing* head.json may
+    # fall back to the graph, and only when that graph has exactly one tip.
     head_old: str | None = None
     head_path = root / "head.json"
     if head_path.is_file():
@@ -482,14 +576,17 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
             head_data = json.loads(head_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise HistoryError(f"legacy head unreadable: {exc}") from exc
-        if isinstance(head_data, dict):
-            head_old = str(head_data.get("version_id") or "") or None
+        if not isinstance(head_data, dict) or not head_data.get("version_id"):
+            raise HistoryError("legacy head exists but does not name a version")
+        head_old = str(head_data["version_id"])
     if head_old is None and order:
         children = {manifests[vid].get("parent") for vid in manifests}
-        tips = [vid for vid in order if vid not in children]
+        tips = sorted(vid for vid in manifests if vid not in children)
         if len(tips) != 1:
-            tips.sort(key=lambda vid: (manifests[vid].get("created_ns") or 0, vid))
-        head_old = tips[-1] if tips else None
+            raise HistoryError(
+                "legacy history has no head.json and the version graph has "
+                f"{len(tips)} tips ({', '.join(tips)}); refusing to guess HEAD")
+        head_old = tips[0]
     if head_old is not None:
         if head_old not in mapping:
             raise HistoryError(f"legacy head references an unknown version: {head_old}")

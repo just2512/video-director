@@ -93,19 +93,39 @@ def _validate_operations(operations: Any) -> list[dict[str, Any]]:
         after_sha = operation.get("after_sha")
         if not _HEX64.match(str(cas or "")) or not _HEX64.match(str(after_sha or "")):
             raise TransactionError(f"transaction operation has an invalid digest: {ref}")
-        before_sha = operation.get("before_sha")
-        if before_sha is not None and not _HEX64.match(str(before_sha)):
-            raise TransactionError(f"transaction operation has an invalid before digest: {ref}")
-        if not isinstance(operation.get("before_exists"), bool):
+        before_exists = operation.get("before_exists")
+        if not isinstance(before_exists, bool):
             raise TransactionError(f"transaction operation misses before_exists: {ref}")
+        before_sha = operation.get("before_sha")
+        before_backup = operation.get("before_backup")
+        if before_exists:
+            # An existing file must carry its exact previous digest and the
+            # backup holding those bytes; either one alone could bypass the
+            # rollback checksum.
+            if not _HEX64.match(str(before_sha or "")):
+                raise TransactionError(
+                    f"transaction operation misses a valid before digest: {ref}")
+            if not isinstance(before_backup, str) or not before_backup.strip():
+                raise TransactionError(
+                    f"transaction operation misses a backup for an existing file: {ref}")
+        else:
+            # A file that did not exist can neither have a digest nor a backup.
+            if before_sha is not None:
+                raise TransactionError(
+                    f"transaction operation declares a before digest for a new file: {ref}")
+            if before_backup not in (None, ""):
+                raise TransactionError(
+                    f"transaction operation references a backup for a new file: {ref}")
+            before_sha = None
+            before_backup = None
         validated.append({
             "ref": ref,
             "kind": kind,
             "cas": str(cas),
             "after_sha": str(after_sha),
             "before_sha": str(before_sha) if before_sha is not None else None,
-            "before_exists": operation["before_exists"],
-            "before_backup": operation.get("before_backup"),
+            "before_exists": before_exists,
+            "before_backup": before_backup if before_backup else None,
         })
     return validated
 
@@ -172,12 +192,19 @@ def read(project_id: str, transaction_id: str) -> dict[str, Any]:
 
 
 def _load_records(project_id: str) -> list[dict[str, Any]]:
-    """Read every journal record; an unreadable one fails the whole store closed."""
+    """Read every journal record; an unreadable one fails the whole store closed.
+
+    Any ``.json`` file in the transactions directory that cannot be recognized
+    as a valid journal is fatal.  Silently skipping it would let save/restore run
+    on top of a damaged transaction that is never noticed; the file is retained
+    for the owner, never deleted or renamed.
+    """
     root = _transactions_root(project_id)
     records: list[dict[str, Any]] = []
     for path in sorted(root.glob("*.json")):
         if not _SAFE_ID.match(path.stem):
-            continue
+            raise TransactionError(
+                f"transaction journal has an unrecognized file name: {path.name}")
         try:
             raw = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
