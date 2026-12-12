@@ -152,3 +152,93 @@ def test_closure_rejects_invalid_project_id(tmp_path, monkeypatch):
     (storage / "p1").mkdir(parents=True)
     with pytest.raises(Exception):
         compute_dependency_closure("../escape")
+
+
+def test_css_and_js_references_are_never_silently_dropped(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p3"
+    root.mkdir(parents=True)
+    _write(root, "film.html", b'<html><section><img src="//cdn/x.png"></section></html>')
+    _write(root, "scenes/a.html", b'<html><img src="//proto/ok.png"></html>')
+    _write(root, "css/a.css",
+           b'@import "https://cdn.example.com/a.css";\n'
+           b'@import "//cdn.example.com/proto.css";\n'
+           b'@import "../../outside.css";\n'
+           b'@import "missing.css";\n'
+           b'.a{background:url("https://cdn.example.com/bg.png")}\n'
+           b'.b{background:url("../img/present.png")}')
+    _write(root, "js/app.js",
+           b'import "../lib/present.js";'
+           b'import "../lib/missing.js";'
+           b'import "../lib/traversal.js";'
+           b'import "https://cdn.example.com/mod.js";')
+    _write(root, "scenes/page.html",
+           b'<html><script src="../js/app.js"></script>'
+           b'<link href="../css/a.css">'
+           b'<iframe src="a.html"></iframe></html>')
+    _write(root, "scenes/index.html",
+           b'<html><iframe src="page.html"></iframe>'
+           b'<img src="a.html-cover.png">'
+           b'<iframe src="../../escape.html"></iframe></html>')
+    _write(root, "lib/present.js", b"export {}")
+    _write(root, "img/present.png", b"present")
+
+    report = compute_dependency_closure("p3", seed_sources=["scenes/index.html"])
+    nodes = _nodes(report)
+
+    assert nodes["img/present.png"]["status"] == "PRESENT"
+    assert nodes["lib/present.js"]["status"] == "PRESENT"
+    assert nodes["css/a.css"]["status"] == "PRESENT"
+    assert nodes["js/app.js"]["status"] == "PRESENT"
+
+    externals = {(item["ref"], item["discovered_from"]) for item in report["external"]}
+    assert ("https://cdn.example.com/a.css", "css/a.css") in externals
+    assert ("//cdn.example.com/proto.css", "css/a.css") in externals
+    assert ("https://cdn.example.com/bg.png", "css/a.css") in externals
+    assert ("https://cdn.example.com/mod.js", "js/app.js") in externals
+    assert ("//cdn/x.png", "film.html") in externals
+    assert ("//proto/ok.png", "scenes/a.html") in externals
+
+    unresolved = {(item["ref"], item["discovered_from"]) for item in report["unresolved"]}
+    assert ("../../outside.css", "css/a.css") in unresolved
+    assert ("../../escape.html", "scenes/index.html") in unresolved
+
+    # Resolvable local paths that merely do not exist are MISSING, not UNRESOLVED.
+    assert nodes["css/missing.css"]["status"] == "MISSING"
+    assert nodes["lib/missing.js"]["status"] == "MISSING"
+    assert "css/missing.css" not in {item["ref"] for item in report["unresolved"]}
+    assert "lib/missing.js" not in {item["ref"] for item in report["unresolved"]}
+    assert "lib/traversal.js" not in {item["ref"] for item in report["unresolved"]}
+
+
+def test_closure_reports_unknown_when_file_changes_during_read(tmp_path, monkeypatch):
+    """A file mutated inside the read window must not yield a trusted snapshot."""
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p4"
+    root.mkdir(parents=True)
+    _write(root, "film.html", b'<html><section><img src="img/a.png"></section></html>')
+    target = root / "img/a.png"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"stable-bytes")
+
+    from video_director import film_dependency_closure as closure
+
+    real_snapshot = closure._snapshot
+
+    def drifting_snapshot(path):
+        snapshot = real_snapshot(path)
+        if path == target:
+            snapshot["stable"] = False
+        return snapshot
+
+    monkeypatch.setattr(closure, "_snapshot", drifting_snapshot)
+
+    report = closure.compute_dependency_closure("p4")
+    node = _nodes(report)["img/a.png"]
+
+    assert node["status"] == "UNKNOWN"
+    assert node["sha256"] is None
+    assert "CHANGED_DURING_READ" in str(node["reason"])
+    assert report["present_count"] == 1  # only film.html stayed stable

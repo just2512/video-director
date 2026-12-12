@@ -59,7 +59,7 @@ _SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 # Relative ES-module / dynamic import / import.meta.url forms only.
 _JS_IMPORT_RE = re.compile(
     r"""(?:import\s*(?:\(\s*|(?:[\w*\s{},]*?)\bfrom\s*)?|new\s+URL\s*\(\s*)"""
-    r"""(['"])(\.[^'"\r\n]+)\1""",
+    r"""(['"])([^'"\r\n]+)\1""",
     re.I,
 )
 _JSON_PATH_RE = re.compile(r'"([^"]+)"\s*:\s*"(\.[^"\r\n]+)"')
@@ -73,18 +73,22 @@ _STATUS_EXTERNAL = "EXTERNAL"
 _STATUS_INVALID = "INVALID"
 
 
-def _sha256_stream(path: Path) -> tuple[str, int, bool]:
-    """Return (sha256, size, stable) for a regular file.
+def _snapshot(path: Path) -> dict[str, Any]:
+    """Read a file exactly once and hash that same byte stream.
 
-    ``stable`` is False when the path/descriptor identity or size changed while
-    hashing, so callers never present a drifting file as a stable dependency.
+    Returns digest, size and the UTF-8 text of the *same* bytes so a caller can
+    never attribute the hash of one content version to references discovered in
+    another.  ``stable`` is False when the path/descriptor identity or size
+    changed inside the read window, or the trailing stat did not match.
     """
     digest = hashlib.sha256()
+    chunks: list[bytes] = []
+    size = 0
     with path.open("rb") as stream:
         before = os.fstat(stream.fileno())
-        size = 0
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
+            chunks.append(chunk)
             size += len(chunk)
         after = os.fstat(stream.fileno())
     current = path.stat()
@@ -94,7 +98,9 @@ def _sha256_stream(path: Path) -> tuple[str, int, bool]:
         == (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
         and size == int(after.st_size)
     )
-    return digest.hexdigest(), size, stable
+    data = b"".join(chunks)
+    del chunks
+    return {"sha256": digest.hexdigest(), "size": size, "stable": stable, "data": data}
 
 
 def _resolve_local(value: str, page_src: str) -> str | None:
@@ -114,34 +120,34 @@ def _resolve_local(value: str, page_src: str) -> str | None:
     return key or None
 
 
-def _classify_external(value: str) -> str:
+def _classify_reference(value: str, page_src: str) -> tuple[str, str]:
+    """Classify one reference into exactly one bucket.
+
+    Returns ``(relation, target)`` where relation is ``references``,
+    ``imports``, ``external`` or ``unresolved``.  A reference is never
+    discarded: external URLs are kept in EXTERNAL, everything that cannot be
+    resolved to a project-local file is kept in UNRESOLVED, and only resolvable
+    local references become closure nodes.
+    """
     raw = _html.unescape(str(value or "")).strip()
-    if not raw:
-        return _STATUS_UNRESOLVED
-    if raw.startswith(("data:", "blob:")):
-        return _STATUS_EXTERNAL
-    if raw.startswith(("//", "#")):
-        return _STATUS_UNRESOLVED
-    parts = urlsplit(raw)
-    if parts.scheme or parts.netloc:
-        return _STATUS_EXTERNAL
-    return _STATUS_UNRESOLVED
+    key = _resolve_local(raw, page_src)
+    if key:
+        return "references", key
+    if not raw or raw.startswith("//") or _SCHEME_RE.match(raw) or raw.startswith(("data:", "blob:")):
+        return "external", raw
+    return "unresolved", raw
+
+
+def _as_node(reference: tuple[str, str]) -> tuple[str, str]:
+    """Normalize ``(relation, target)`` into the report's ``(target, relation)``."""
+    relation, target = reference
+    return (target, relation)
 
 
 def _discover_html(text: str, page_src: str) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for match in _ATTR_RE.finditer(text):
-        raw = _html.unescape(match.group(3)).strip()
-        key = _resolve_local(raw, page_src)
-        if key:
-            found.append((key, "references"))
-            continue
-        if not raw or raw.startswith("#"):
-            continue
-        if _classify_external(raw) == _STATUS_EXTERNAL:
-            found.append((raw, "external"))
-        else:
-            found.append((raw, "unresolved"))
+        found.append(_as_node(_classify_reference(match.group(3), page_src)))
     for match in _STYLE_ATTR_RE.finditer(text):
         found.extend(_discover_css(_html.unescape(match.group(2)), page_src))
     for match in re.finditer(r"<style\b[^>]*>(.*?)</style\s*>", text, re.I | re.S):
@@ -152,31 +158,25 @@ def _discover_html(text: str, page_src: str) -> list[tuple[str, str]]:
 def _discover_css(text: str, page_src: str) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for match in _CSS_URL_RE.finditer(text):
-        key = _resolve_local(match.group(2), page_src)
-        if key:
-            found.append((key, "references"))
+        found.append(_as_node(_classify_reference(match.group(2), page_src)))
     for match in _CSS_IMPORT_RE.finditer(text):
-        key = _resolve_local(match.group(3), page_src)
-        if key:
-            found.append((key, "imports"))
+        reference = _classify_reference(match.group(3), page_src)
+        found.append((reference[1], "imports" if reference[0] == "references" else reference[0]))
     return found
 
 
 def _discover_js(text: str, page_src: str) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for match in _JS_IMPORT_RE.finditer(text):
-        key = _resolve_local(match.group(2), page_src)
-        if key:
-            found.append((key, "imports"))
+        reference = _classify_reference(match.group(2), page_src)
+        found.append((reference[1], "imports" if reference[0] == "references" else reference[0]))
     return found
 
 
 def _discover_json(text: str, page_src: str) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for match in _JSON_PATH_RE.finditer(text):
-        key = _resolve_local(match.group(2), page_src)
-        if key:
-            found.append((key, "references"))
+        found.append(_as_node(_classify_reference(match.group(2), page_src)))
     return found
 
 
@@ -202,15 +202,22 @@ def _is_rebuildable(key: str) -> bool:
     return any(normalized.startswith(prefix) for prefix in _REBUILDABLE_PREFIXES)
 
 
-def _film_seed_sources(project_id: str, root: Path) -> list[str]:
-    """Clip ``src`` references recorded in the film document, when parseable."""
-    film_path = root / fd.FILM_NAME
-    if not film_path.is_file():
-        return []
+def _film_seed_sources(project_id: str, root: Path, film_text: str | None = None) -> list[str]:
+    """Clip ``src`` references recorded in the film document, when parseable.
+
+    ``film_text`` must be the same snapshot bytes used for the film hash.
+    """
+    if film_text is None:
+        film_path = root / fd.FILM_NAME
+        if not film_path.is_file():
+            return []
+        try:
+            film_text = film_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return []
     try:
-        text = film_path.read_text(encoding="utf-8")
-        doc = fd.parse_film(text)
-    except (OSError, UnicodeError, fd.FilmError, ValueError):
+        doc = fd.parse_film(film_text)
+    except (fd.FilmError, ValueError):
         return []
     seeds: list[str] = []
     for track in doc.get("tracks", []) or []:
@@ -242,23 +249,31 @@ def compute_dependency_closure(
     unresolved: list[dict[str, str]] = []
     film_status = _STATUS_MISSING
     film_sha: str | None = None
+    film_text: str | None = None
 
     film_path = root / fd.FILM_NAME
     if film_path.is_file() and not film_path.is_symlink():
         film_status = _STATUS_PRESENT
         try:
-            digest, _, stable = _sha256_stream(film_path)
-            film_sha = digest if stable else None
-            if not stable:
-                film_status = _STATUS_UNKNOWN
+            snapshot = _snapshot(film_path)
         except OSError:
             film_status = _STATUS_UNKNOWN
+        else:
+            if snapshot["stable"]:
+                film_sha = snapshot["sha256"]
+                try:
+                    film_text = snapshot["data"].decode("utf-8")
+                except UnicodeDecodeError:
+                    film_text = None
+            else:
+                film_status = _STATUS_UNKNOWN
 
     queue: list[tuple[str, str, str | None]] = []
     seeds: list[str] = []
     if film_status == _STATUS_PRESENT:
         seeds.append(fd.FILM_NAME)
-    seeds.extend(_film_seed_sources(pid, root))
+    # Clip seeds come from the exact film snapshot that produced the hash.
+    seeds.extend(_film_seed_sources(pid, root, film_text))
     if seed_sources:
         seeds.extend(str(item).split("#", 1)[0].strip() for item in seed_sources)
     for item in seeds:
@@ -334,7 +349,7 @@ def compute_dependency_closure(
                 edges.append({"from": parent, "to": key, "relation": relation})
             continue
         try:
-            digest, size, stable = _sha256_stream(path)
+            snapshot = _snapshot(path)
         except OSError as exc:
             nodes[key] = {
                 "ref": key,
@@ -347,6 +362,7 @@ def compute_dependency_closure(
             if parent is not None:
                 edges.append({"from": parent, "to": key, "relation": relation})
             continue
+        digest, size, stable = snapshot["sha256"], snapshot["size"], snapshot["stable"]
         status = _STATUS_PRESENT if stable else _STATUS_UNKNOWN
         nodes[key] = {
             "ref": key,
@@ -361,10 +377,12 @@ def compute_dependency_closure(
         if stable:
             duplicate_bytes.setdefault(digest, []).append(key)
         suffix = path.suffix.lower()
-        if suffix in _DISCOVER_SUFFIXES:
+        # Only a stable snapshot may contribute dependency edges: hashing one
+        # content version and parsing another would break content addressing.
+        if suffix in _DISCOVER_SUFFIXES and stable:
             try:
-                text = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
+                text = snapshot["data"].decode("utf-8")
+            except UnicodeDecodeError:
                 nodes[key]["reason"] = "NON_UTF8_DISCOVERY_SKIPPED"
                 continue
             for child, child_relation in _discover(key, suffix, text):
