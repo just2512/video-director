@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+import pytest
+
+from video_director.film_dependency_closure import compute_dependency_closure
+
+
+def _write(root: Path, rel: str, data: bytes) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _project(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p1"
+    root.mkdir(parents=True)
+    film = (
+        b"<html><head></head><body><section>"
+        b'<iframe src="scenes/a.html"></iframe>'
+        b'<video src="media/clip.mp4"></video>'
+        b'<img src="https://cdn.example.com/x.png">'
+        b'<img src="../../secret.png">'
+        b'<script src="render/preview.js"></script>'
+        b'<link rel="x" href=".git/config">'
+        b"</section></body></html>"
+    )
+    _write(root, "film.html", film)
+    _write(
+        root,
+        "scenes/a.html",
+        b'<html><link href="../css/a.css"><script src="../js/app.js"></script>'
+        b'<img src="../img/pic.png"><img src="../img/dup.png">'
+        b'<img src="../img/missing.png"></html>',
+    )
+    _write(root, "css/a.css", b'@import "b.css"; .x{background:url("../fonts/f.woff2")}')
+    _write(root, "css/b.css", b'.y{background:url("../img/bg.png")}')
+    _write(root, "js/app.js", b'import "./util.js";')
+    _write(root, "js/util.js", b"export const x = 1;")
+    _write(root, "media/clip.mp4", b"clip-bytes")
+    _write(root, "img/pic.png", b"png-bytes")
+    _write(root, "img/dup.png", b"png-bytes")
+    _write(root, "img/bg.png", b"bg-bytes")
+    _write(root, "fonts/f.woff2", b"font-bytes")
+    _write(root, "render/preview.js", b"render")
+    _write(root, ".git/config", b"[core]")
+    return root, film
+
+
+def _nodes(report):
+    return {node["ref"]: node for node in report["nodes"]}
+
+
+def test_closure_discovers_nested_html_css_js_and_media(tmp_path, monkeypatch):
+    root, film = _project(tmp_path, monkeypatch)
+
+    report = compute_dependency_closure("p1")
+
+    assert report["film"]["status"] == "PRESENT"
+    assert report["film"]["sha256"] == _sha(film)
+
+    nodes = _nodes(report)
+    expected_present = {
+        "film.html",
+        "scenes/a.html",
+        "css/a.css",
+        "css/b.css",
+        "js/app.js",
+        "js/util.js",
+        "media/clip.mp4",
+        "img/pic.png",
+        "img/dup.png",
+        "img/bg.png",
+        "fonts/f.woff2",
+    }
+    assert {ref for ref, node in nodes.items() if node["status"] == "PRESENT"} == expected_present
+    assert nodes["scenes/a.html"]["sha256"] == _sha((root / "scenes/a.html").read_bytes())
+    assert nodes["media/clip.mp4"]["sha256"] == _sha(b"clip-bytes")
+    assert nodes["fonts/f.woff2"]["size_bytes"] == len(b"font-bytes")
+
+    assert [node["ref"] for node in report["missing"]] == ["img/missing.png"]
+    assert nodes["img/missing.png"]["status"] == "MISSING"
+
+    external_refs = {item["ref"] for item in report["external"]}
+    assert "https://cdn.example.com/x.png" in external_refs
+
+    unresolved_refs = {item["ref"] for item in report["unresolved"]}
+    assert "../../secret.png" in unresolved_refs
+    assert "../../secret.png" not in nodes
+
+    assert nodes[".git/config"]["status"] == "EXCLUDED"
+    assert nodes[".git/config"]["reason"] == "PROTECTED_PROJECT_INTERNAL_PATH"
+    assert nodes["render/preview.js"]["status"] == "EXCLUDED"
+    assert nodes["render/preview.js"]["reason"] == "REBUILDABLE_OUTPUT"
+
+    edges = {(edge["from"], edge["relation"], edge["to"]) for edge in report["edges"]}
+    assert ("film.html", "references", "scenes/a.html") in edges
+    assert ("scenes/a.html", "references", "css/a.css") in edges
+    assert ("css/a.css", "imports", "css/b.css") in edges
+    assert ("css/a.css", "references", "fonts/f.woff2") in edges
+    assert ("js/app.js", "imports", "js/util.js") in edges
+    assert ("css/b.css", "references", "img/bg.png") in edges
+
+    assert report["duplicate_content"][_sha(b"png-bytes")] == ["img/dup.png", "img/pic.png"]
+
+
+def test_closure_is_read_only_and_leaves_project_files_untouched(tmp_path, monkeypatch):
+    root, film = _project(tmp_path, monkeypatch)
+    before = {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+    compute_dependency_closure("p1")
+
+    after = {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+    assert after == before
+
+
+def test_missing_film_reports_missing_and_honours_explicit_seed(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p2"
+    root.mkdir(parents=True)
+    _write(root, "plugins/p/state.json", b'{"k": 1}')
+
+    report = compute_dependency_closure("p2", seed_sources=["plugins/p/state.json"])
+
+    assert report["film"]["status"] == "MISSING"
+    nodes = _nodes(report)
+    assert nodes["plugins/p/state.json"]["status"] == "PRESENT"
+    assert nodes["plugins/p/state.json"]["sha256"] == _sha(b'{"k": 1}')
+    assert report["present_count"] == 1
+
+
+def test_closure_rejects_invalid_project_id(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    (storage / "p1").mkdir(parents=True)
+    with pytest.raises(Exception):
+        compute_dependency_closure("../escape")
