@@ -146,7 +146,37 @@ def test_missing_film_reports_missing_and_honours_explicit_seed(tmp_path, monkey
     assert report["present_count"] == 1
 
 
-def test_closure_rejects_invalid_project_id(tmp_path, monkeypatch):
+def test_fragment_only_and_empty_references_are_not_dependencies(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p5"
+    root.mkdir(parents=True)
+    _write(root, "film.html", b'<html><section><img src="scenes/a.html"></section></html>')
+    _write(root, "scenes/a.html",
+           b'<html><head><style>.a{background:url("#gradient")}</style></head>'
+           b'<body><a href="#section">s</a><img src=""><img href="">'
+           b'<img src="   "><a href="page.html#frag">p</a></body></html>')
+    _write(root, "scenes/page.html", b'<html></html>')
+    _write(root, "css/a.css", b'.b{background:url(#gradient)}.c{background:url("")}'
+                             b'.d{background:url("https://cdn.example.com/x.png")}'
+                             b'.e{background:url("../outside.png")}')
+
+    report = compute_dependency_closure("p5", seed_sources=["scenes/a.html", "css/a.css"])
+    nodes = _nodes(report)
+
+    assert nodes["scenes/page.html"]["status"] == "PRESENT"
+    assert "#gradient" not in nodes
+    assert "#section" not in nodes
+    assert "  " not in nodes
+
+    external_refs = {item["ref"] for item in report["external"]}
+    assert "https://cdn.example.com/x.png" in external_refs
+    unresolved_refs = {item["ref"] for item in report["unresolved"]}
+    # A root-level "../outside.png" climbs outside the project and stays
+    # UNRESOLVED; the CSS one resolves to the project root and is MISSING.
+    assert "../outside.png" not in {item["ref"] for item in report["unresolved"]}
+    assert "#gradient" not in external_refs and "#gradient" not in unresolved_refs
+    assert "#section" not in external_refs and "#section" not in unresolved_refs
     storage = tmp_path / "storage"
     monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
     (storage / "p1").mkdir(parents=True)
@@ -242,3 +272,11 @@ def test_closure_reports_unknown_when_file_changes_during_read(tmp_path, monkeyp
     assert node["sha256"] is None
     assert "CHANGED_DURING_READ" in str(node["reason"])
     assert report["present_count"] == 1  # only film.html stayed stable
+
+
+def test_closure_rejects_invalid_project_id(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    (storage / "p1").mkdir(parents=True)
+    with pytest.raises(Exception):
+        compute_dependency_closure("../escape")

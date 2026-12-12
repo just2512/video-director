@@ -120,20 +120,27 @@ def _resolve_local(value: str, page_src: str) -> str | None:
     return key or None
 
 
-def _classify_reference(value: str, page_src: str) -> tuple[str, str]:
+def _classify_reference(value: str, page_src: str) -> tuple[str, str] | None:
     """Classify one reference into exactly one bucket.
 
-    Returns ``(relation, target)`` where relation is ``references``,
+    Returns ``None`` for a *non-resource* reference (fragment-only such as
+    ``#section`` or ``url(#gradient)``, and an empty value): these are neither
+    external dependencies nor unresolvable ones, so they must not create a
+    dependency node nor pollute the diagnostics.
+
+    Otherwise returns ``(relation, target)`` where relation is ``references``,
     ``imports``, ``external`` or ``unresolved``.  A reference is never
     discarded: external URLs are kept in EXTERNAL, everything that cannot be
     resolved to a project-local file is kept in UNRESOLVED, and only resolvable
     local references become closure nodes.
     """
     raw = _html.unescape(str(value or "")).strip()
+    if not raw or raw.startswith("#"):
+        return None
     key = _resolve_local(raw, page_src)
     if key:
         return "references", key
-    if not raw or raw.startswith("//") or _SCHEME_RE.match(raw) or raw.startswith(("data:", "blob:")):
+    if raw.startswith("//") or _SCHEME_RE.match(raw) or raw.startswith(("data:", "blob:")):
         return "external", raw
     return "unresolved", raw
 
@@ -147,7 +154,9 @@ def _as_node(reference: tuple[str, str]) -> tuple[str, str]:
 def _discover_html(text: str, page_src: str) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for match in _ATTR_RE.finditer(text):
-        found.append(_as_node(_classify_reference(match.group(3), page_src)))
+        reference = _classify_reference(match.group(3), page_src)
+        if reference:
+            found.append(_as_node(reference))
     for match in _STYLE_ATTR_RE.finditer(text):
         found.extend(_discover_css(_html.unescape(match.group(2)), page_src))
     for match in re.finditer(r"<style\b[^>]*>(.*?)</style\s*>", text, re.I | re.S):
@@ -158,10 +167,13 @@ def _discover_html(text: str, page_src: str) -> list[tuple[str, str]]:
 def _discover_css(text: str, page_src: str) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for match in _CSS_URL_RE.finditer(text):
-        found.append(_as_node(_classify_reference(match.group(2), page_src)))
+        reference = _classify_reference(match.group(2), page_src)
+        if reference:
+            found.append(_as_node(reference))
     for match in _CSS_IMPORT_RE.finditer(text):
         reference = _classify_reference(match.group(3), page_src)
-        found.append((reference[1], "imports" if reference[0] == "references" else reference[0]))
+        if reference:
+            found.append((reference[1], "imports" if reference[0] == "references" else reference[0]))
     return found
 
 
@@ -169,14 +181,17 @@ def _discover_js(text: str, page_src: str) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for match in _JS_IMPORT_RE.finditer(text):
         reference = _classify_reference(match.group(2), page_src)
-        found.append((reference[1], "imports" if reference[0] == "references" else reference[0]))
+        if reference:
+            found.append((reference[1], "imports" if reference[0] == "references" else reference[0]))
     return found
 
 
 def _discover_json(text: str, page_src: str) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for match in _JSON_PATH_RE.finditer(text):
-        found.append(_as_node(_classify_reference(match.group(2), page_src)))
+        reference = _classify_reference(match.group(2), page_src)
+        if reference:
+            found.append(_as_node(reference))
     return found
 
 
