@@ -1,0 +1,506 @@
+"""ProjectVersionStore: private-Git-DAG project versions for one project."""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any
+
+from video_director import film_document as fd
+from video_director import history_manifest as manifest_codec
+from video_director import history_transaction as journal
+from video_director.film_dependency_closure import compute_dependency_closure
+from video_director.project_history import (
+    HEAD_REF,
+    HistoryError,
+    _closure_status,
+    _git_dir,
+    _is_symlink,
+    _object_path,
+    _parse_pointer,
+    _pointer_bytes,
+    _project_root,
+    _read_stable,
+    _sha256_bytes,
+    _store_object,
+    _write_atomic_bytes,
+)
+from video_director import history_git_store as git_store
+
+# Every saved version is pinned under its own ref so restoring an old version
+# and saving again can never make the discarded tip unreachable.
+VERSION_REF_PREFIX = "refs/heads/version"
+
+
+class ProjectVersionStore:
+    """Immutable project versions backed by a private Git DAG."""
+
+    def __init__(self, project_id: str):
+        self.project_id = fd.validate_project_id(project_id)
+
+    @property
+    def git_dir(self) -> Path:
+        return _git_dir(self.project_id)
+
+    @property
+    def work_tree(self) -> Path:
+        return _project_root(self.project_id)
+
+    def _ensure_git(self) -> None:
+        git_dir = self.git_dir
+        if not (git_dir / "HEAD").is_file():
+            git_store.init_repository(git_dir, self.work_tree)
+
+    # ----------------------------------------------------------------- format
+
+    def ensure_format(self) -> dict:
+        return manifest_codec.migrate_format(self.project_id)
+
+    # -------------------------------------------------------------------- head
+
+    def head(self) -> str | None:
+        """Return the current version commit id; None only for a truly new store."""
+        self._ensure_git()
+        head_ref = manifest_codec._head_ref_path(self.project_id)
+        if head_ref.is_symlink():
+            raise HistoryError("history head ref is a symlink; refusing to read it")
+        commit_id, health = manifest_codec.read_head_ref(self.project_id)
+        if health == "missing":
+            return None
+        if health == "corrupt":
+            raise HistoryError(
+                "history head ref is unreadable or dangling; refusing to invent empty history"
+            )
+        return commit_id
+
+    def _write_head(self, commit_id: str) -> None:
+        git_store.update_ref(self.git_dir, self.work_tree, HEAD_REF, commit_id)
+
+    # ------------------------------------------------------------------ graph
+
+    def versions(self) -> list[dict]:
+        """All versions reachable from every ref, newest first (DAG view)."""
+        self._ensure_git()
+        refs = git_store.list_refs(self.git_dir, self.work_tree)
+        rows: dict[str, dict] = {}
+        for ref, commit_id in refs.items():
+            result = git_store.run_git(
+                self.git_dir, self.work_tree, "log", "--format=%H", commit_id, check=False
+            )
+            if result.returncode != 0:
+                continue
+            for line in result.stdout.decode("utf-8", "replace").split():
+                if line not in rows:
+                    rows[line] = {
+                        "version_id": line,
+                        "parents": git_store.commit_parents(self.git_dir, self.work_tree, line),
+                    }
+        ordered = sorted(rows.values(), key=lambda row: row["version_id"], reverse=True)
+        for row in ordered:
+            row["refs"] = [ref for ref, cid in refs.items() if cid == row["version_id"]]
+            try:
+                manifest = self.load(row["version_id"])
+            except HistoryError:
+                row["label"] = None
+                row["film_revision"] = None
+                row["entry_count"] = 0
+                row["total_bytes"] = None
+                row["closure_status"] = None
+                continue
+            row["label"] = manifest.get("label")
+            row["film_revision"] = manifest.get("film_revision")
+            row["entry_count"] = len(manifest.get("entries") or [])
+            row["total_bytes"] = manifest.get("total_bytes")
+            row["closure_status"] = manifest.get("closure_status")
+        return ordered
+
+    def parents(self, version_id: str) -> list[str]:
+        self._ensure_git()
+        if not _commit_id(version_id):
+            raise HistoryError(f"invalid version id: {version_id}")
+        return git_store.commit_parents(self.git_dir, self.work_tree, version_id)
+
+    def history(self) -> list[dict]:
+        return self.versions()
+
+    # -------------------------------------------------------------------- load
+
+    def load(self, version_id: str) -> dict:
+        self._ensure_git()
+        if not _commit_id(version_id):
+            raise HistoryError(f"invalid version id: {version_id}")
+        message = git_store.commit_message(self.git_dir, self.work_tree, version_id)
+        manifest = manifest_codec._manifest_from_message(message)
+        if manifest is None:
+            raise HistoryError(f"version manifest is unreadable: {version_id}")
+        tree_id = manifest_codec._require_tree(self.git_dir, self.work_tree, version_id)
+        tree_files = git_store.list_tree_files(self.git_dir, self.work_tree, tree_id)
+        # The manifest itself is the version's authoritative entry list; the
+        # git tree is the content pointer.  Cross-check them so neither drifts:
+        # every ref must exist in both, and every tree blob must be a CAS
+        # pointer naming exactly the manifest entry's kind, digest and size.
+        recorded = {entry["ref"]: entry for entry in manifest.get("entries", [])}
+        if set(recorded) != set(tree_files):
+            raise HistoryError(
+                f"version manifest and git tree disagree: {version_id}"
+            )
+        entries = []
+        for ref, blob_id in sorted(tree_files.items()):
+            entry = recorded[ref]
+            pointer = _parse_pointer(
+                git_store.read_blob(self.git_dir, self.work_tree, blob_id))
+            if (pointer["kind"] != entry.get("kind", "object")
+                    or pointer["sha256"] != entry.get("sha256", entry.get("cas"))
+                    or pointer["size_bytes"] != entry.get("size_bytes")):
+                raise HistoryError(
+                    f"version manifest and CAS pointer disagree: {version_id}: {ref}"
+                )
+            entries.append({
+                "ref": ref,
+                "kind": pointer["kind"],
+                "sha256": pointer["sha256"],
+                "size_bytes": pointer["size_bytes"],
+                "cas": entry.get("cas", pointer["sha256"]),
+                "source": entry.get("source", "closure"),
+            })
+        manifest = dict(manifest)
+        manifest.update({
+            "version_id": version_id,
+            "parents": git_store.commit_parents(self.git_dir, self.work_tree, version_id),
+            "entries": entries,
+        })
+        return manifest
+
+    # -------------------------------------------------------------------- save
+
+    def save(self, *, label: str | None = None) -> dict:
+        """Store the current film version as a new commit on the DAG."""
+        self.ensure_format()
+        # A save must never run over a half-applied restore.
+        self.recover_interrupted()
+        film_state = fd.read_project_film(self.project_id)
+        if not film_state["exists"]:
+            raise HistoryError("当前项目没有 film.html，不能保存工程版本")
+        film_text = film_state["text"]
+        film_revision = film_state["rev"]
+        film_digest = _sha256_bytes(film_text.encode("utf-8"))
+
+        closure = compute_dependency_closure(self.project_id)
+        closure_status = _closure_status(closure)
+
+        tree_entries: dict[str, str] = {}
+        cas_index: dict[str, dict] = {}
+        total = 0
+        for node in closure["nodes"]:
+            if node["status"] != "PRESENT":
+                continue
+            ref = node["ref"]
+            if ref == fd.FILM_NAME:
+                data = film_text.encode("utf-8")
+            else:
+                path = fd.media_path_for_src(self.project_id, ref)
+                data = _read_stable(path, ref)
+            digest = _sha256_bytes(data)
+            kind, cas_digest = _store_object(self.project_id, data)
+            # The Git tree holds a pointer, never the bytes: media stays in the
+            # CAS once, so a multi-MB asset cannot be duplicated into Git.
+            blob_id = git_store.write_blob(
+                self.git_dir, self.work_tree,
+                _pointer_bytes(kind, cas_digest, len(data)),
+            )
+            tree_entries[ref] = blob_id
+            cas_index[ref] = {
+                "kind": kind, "sha256": digest,
+                "size_bytes": len(data), "cas": cas_digest,
+            }
+            total += len(data)
+
+        if fd.FILM_NAME not in tree_entries:
+            data = film_text.encode("utf-8")
+            kind, cas_digest = _store_object(self.project_id, data)
+            blob_id = git_store.write_blob(
+                self.git_dir, self.work_tree,
+                _pointer_bytes(kind, cas_digest, len(data)),
+            )
+            tree_entries[fd.FILM_NAME] = blob_id
+            cas_index[fd.FILM_NAME] = {
+                "kind": kind, "sha256": film_digest,
+                "size_bytes": len(data), "cas": cas_digest,
+            }
+            total += len(data)
+
+        # The new commit's parent is the current head itself, so the DAG grows
+        # even when the head is a restored (non-linear) version.
+        head = self.head()
+        parents = [head] if head else []
+        tree_id = git_store.build_tree(self.git_dir, self.work_tree, tree_entries)
+        manifest = {
+            "parent": (parents[0] if parents else None),
+            "parents": parents,
+            "film_revision": film_revision,
+            "film_sha256": film_digest,
+            "label": str(label) if label else None,
+            "created_ns": time.time_ns(),
+            "entries": [
+                {
+                    "ref": ref,
+                    "kind": cas_index[ref]["kind"],
+                    "sha256": cas_index[ref]["sha256"],
+                    "size_bytes": cas_index[ref]["size_bytes"],
+                    "cas": cas_index[ref]["cas"],
+                }
+                for ref in sorted(tree_entries)
+            ],
+            "total_bytes": total,
+            "closure_status": closure_status,
+            "closure_summary": {
+                "node_count": closure["node_count"],
+                "missing": [item["ref"] for item in closure["missing"]],
+                "external": [item["ref"] for item in closure["external"]],
+                "unresolved": [item["ref"] for item in closure["unresolved"]],
+                "duplicate_content": closure["duplicate_content"],
+            },
+        }
+        message = manifest_codec._message_from_manifest(manifest)
+        commit_id = git_store.commit_tree(
+            self.git_dir, self.work_tree, tree_id, message=message, parents=parents
+        )
+        manifest["version_id"] = commit_id
+        # Pin every version under its own ref: restoring an old version and
+        # saving again must not make the discarded tip unreachable.
+        git_store.update_ref(
+            self.git_dir, self.work_tree, f"{VERSION_REF_PREFIX}/{commit_id}", commit_id
+        )
+        self._write_head(commit_id)
+        return manifest
+
+    def parents_of(self, commit_id: str | None) -> list[str]:
+        if not commit_id:
+            return []
+        try:
+            return self.parents(commit_id)
+        except HistoryError:
+            return []
+
+    # -------------------------------------------------------------------- diff
+
+    def diff(self, base_id: str, target_id: str) -> dict:
+        base = self.load(base_id)
+        target = self.load(target_id)
+        base_map = {entry["ref"]: entry for entry in base["entries"]}
+        target_map = {entry["ref"]: entry for entry in target["entries"]}
+
+        def summarize(entry_map: dict) -> dict:
+            return {ref: {"kind": item["kind"], "sha256": item["sha256"],
+                         "size_bytes": item["size_bytes"]}
+                    for ref, item in sorted(entry_map.items())}
+
+        added = sorted(set(target_map) - set(base_map))
+        removed = sorted(set(base_map) - set(target_map))
+        changed = sorted(
+            ref for ref in set(base_map) & set(target_map)
+            if (base_map[ref]["sha256"], base_map[ref]["kind"]) != (target_map[ref]["sha256"], target_map[ref]["kind"])
+        )
+        return {
+            "base_version": base_id,
+            "target_version": target_id,
+            "film_revision_changed": base["film_revision"] != target["film_revision"],
+            "base_film_revision": base["film_revision"],
+            "target_film_revision": target["film_revision"],
+            "added": added,
+            "removed": removed,
+            "changed": changed,
+            "base_entries": summarize(base_map),
+            "target_entries": summarize(target_map),
+        }
+
+    # ------------------------------------------------------------------ verify
+
+    def verify(self) -> dict:
+        """Re-hash every stored object and fsck the private Git database."""
+        problems: list[dict] = []
+        checked = 0
+        for version in self.versions():
+            try:
+                manifest = self.load(version["version_id"])
+            except HistoryError as exc:
+                problems.append({"version_id": version["version_id"], "ref": None,
+                                 "problem": str(exc)})
+                continue
+            for entry in manifest["entries"]:
+                object_path = _object_path(self.project_id, entry["kind"], entry["cas"])
+                if not object_path.is_file() or _is_symlink(object_path):
+                    problems.append({"version_id": version["version_id"], "ref": entry["ref"],
+                                     "problem": "OBJECT_MISSING"})
+                    continue
+                data = object_path.read_bytes()
+                checked += 1
+                if _sha256_bytes(data) != entry["sha256"]:
+                    problems.append({"version_id": version["version_id"], "ref": entry["ref"],
+                                     "problem": "DIGEST_MISMATCH"})
+        fsck_problems = [
+            line for line in git_store.fsck(self.git_dir, self.work_tree)
+            if "dangling" not in line and "notice:" not in line
+        ]
+        return {
+            "checked_objects": checked,
+            "problems": problems,
+            "git_problems": fsck_problems,
+        }
+
+    # ------------------------------------------------------- crash-safe restore
+
+    def pending_transactions(self) -> list[dict]:
+        return journal.list_pending(self.project_id)
+
+    def recover_interrupted(self) -> dict:
+        """Resume or roll back a journaled restore that never finished.
+
+        A pending journal is completed in the same order a live restore uses:
+        every file written and verified, then HEAD moved, then the record marked
+        COMMITTED and removed.  A terminal record left over from a crash
+        between "committed" and "cleared" is simply removed.  A journal that
+        cannot be interpreted raises; it is never skipped, so no save or
+        restore can run on top of an unknown half-applied transaction.
+        """
+        self._ensure_git()
+        outcomes = []
+        for record in journal.list_records(self.project_id):
+            transaction_id = record["transaction_id"]
+            if record["state"] in {"COMMITTED", "ROLLED_BACK"}:
+                journal.clear(self.project_id, transaction_id)
+                outcomes.append({"transaction_id": transaction_id,
+                                 "result": "CLEARED_TERMINAL"})
+                continue
+            journal.mark_state(self.project_id, transaction_id, "IN_PROGRESS")
+            try:
+                manifest_codec._complete_journal(
+                    self.project_id, record, self._restore_destination)
+                version_id = str(record.get("version_id") or "")
+                if not _commit_id(version_id):
+                    raise HistoryError("journal version id is not a commit")
+                probe = git_store.run_git(
+                    self.git_dir, self.work_tree, "cat-file", "-e", version_id,
+                    check=False)
+                if probe.returncode != 0:
+                    raise HistoryError(f"journal version is missing: {version_id}")
+                self._write_head(version_id)
+                journal.mark_state(self.project_id, transaction_id, "COMMITTED")
+                journal.clear(self.project_id, transaction_id)
+                outcomes.append({"transaction_id": transaction_id, "result": "RESUMED"})
+            except Exception:
+                manifest_codec._rollback_journal(
+                    self.project_id, record, self._restore_destination)
+                journal.mark_state(self.project_id, transaction_id, "ROLLED_BACK")
+                journal.clear(self.project_id, transaction_id)
+                outcomes.append({"transaction_id": transaction_id,
+                                 "result": "ROLLED_BACK"})
+        return {"recovered": outcomes}
+
+    def _restore_destination(self, ref: str) -> Path:
+        """Derive a safe in-project restore destination from a relative ref.
+
+        Validation is syntactic first (no backslash, no drive/UNC/URI, no
+        traversal segment), then the resolved path must stay inside *this*
+        project root.  Shared asset-library roots are intentionally not allowed
+        here: a restore only ever writes back into the project it came from.
+        """
+        try:
+            raw = journal.validate_ref(ref)
+        except journal.TransactionError as exc:
+            raise HistoryError(f"工程版本引用不是合法的项目相对路径：{ref}") from exc
+        root = _project_root(self.project_id)
+        try:
+            resolved = (root / raw).resolve()
+        except OSError as exc:
+            raise HistoryError(f"工程版本引用无法解析：{ref}") from exc
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            raise HistoryError(f"工程版本引用解析到项目之外：{ref}") from None
+        if raw != fd.FILM_NAME:
+            try:
+                fd._assert_media_path_allowed(self.project_id, resolved)
+            except fd.FilmError as exc:
+                raise HistoryError(f"工程版本引用不在允许范围内：{ref}: {exc}") from exc
+        return resolved
+
+    def restore(self, version_id: str) -> dict:
+        """Restore a version with a durable, crash-safe transaction.
+
+        Ordering is the crash-safety contract: the journal is persisted before
+        the first project byte changes, then all files are written and
+        re-verified, then HEAD moves, then the transaction is marked COMMITTED
+        and only then cleared.  A kill at any point leaves either the complete
+        target version (resumed on the next start) or the complete original
+        bytes (rolled back), never a partial file.
+        """
+        self.ensure_format()
+        self.recover_interrupted()
+        if not _commit_id(version_id):
+            raise HistoryError(f"invalid version id: {version_id}")
+        manifest = self.load(version_id)
+
+        transaction_id = journal.new_transaction_id()
+        operations: list[dict[str, Any]] = []
+        for entry in manifest["entries"]:
+            destination = self._restore_destination(entry["ref"])
+            if _is_symlink(destination):
+                raise HistoryError(f"恢复目标不是普通文件：{entry['ref']}")
+            object_path = _object_path(self.project_id, entry["kind"], entry["cas"])
+            if not object_path.is_file() or _is_symlink(object_path):
+                raise HistoryError(f"工程版本对象缺失：{entry['ref']}")
+            data = object_path.read_bytes()
+            if _sha256_bytes(data) != entry["sha256"]:
+                raise HistoryError(f"工程版本对象校验失败：{entry['ref']}")
+            before = destination.read_bytes() if destination.is_file() else None
+            operations.append({
+                "ref": entry["ref"],
+                "before_sha": _sha256_bytes(before) if before is not None else None,
+                "before_exists": before is not None,
+                "before_backup": manifest_codec._backup_before_bytes(
+                    self.project_id, transaction_id, entry["ref"], before),
+                "after_sha": entry["sha256"],
+                "cas": entry["cas"],
+                "kind": entry["kind"],
+            })
+
+        journal.begin(self.project_id, transaction_id, version_id=version_id,
+                      operations=operations)
+        try:
+            for operation in operations:
+                data = _object_path(
+                    self.project_id, operation["kind"], operation["cas"]).read_bytes()
+                if _sha256_bytes(data) != operation["after_sha"]:
+                    raise HistoryError(f"工程版本对象校验失败：{operation['ref']}")
+                _write_atomic_bytes(self._restore_destination(operation["ref"]), data)
+            # Verify the complete file set before HEAD moves: a write that
+            # silently produced different bytes must roll the whole restore
+            # back, not be committed as success.
+            for operation in operations:
+                destination = self._restore_destination(operation["ref"])
+                if (not destination.is_file()
+                        or _sha256_bytes(destination.read_bytes()) != operation["after_sha"]):
+                    raise HistoryError(f"恢复后文件校验失败：{operation['ref']}")
+        except Exception:
+            manifest_codec._rollback_journal(
+                self.project_id, journal.read(self.project_id, transaction_id),
+                self._restore_destination)
+            journal.mark_state(self.project_id, transaction_id, "ROLLED_BACK")
+            journal.clear(self.project_id, transaction_id)
+            raise
+
+        # HEAD moves only after every file is present and verified; the journal
+        # stays until HEAD is durable so a crash here is resumed, not lost.
+        self._write_head(version_id)
+        journal.mark_state(self.project_id, transaction_id, "COMMITTED")
+        journal.clear(self.project_id, transaction_id)
+        return manifest_codec._restore_report(version_id, manifest)
+
+
+_40_HEX = None
+
+
+def _commit_id(value: str) -> bool:
+    import re
+
+    return bool(re.fullmatch(r"[0-9a-f]{40}", str(value or "")))

@@ -2103,3 +2103,95 @@ All required default push workflows completed successfully on the same exact int
 - This closes the W1 thumbnail publisher path-safety task only.
 - PR #359 offline no-egress test remains an independent task and must sync the new main SHA `5a4b8478c87b4ddeb7da0032784dc310a1485358` and rerun exact-head checks before merge.
 - T1 automatic rejection calibration and cross-project generalization remain MISSING/UNKNOWN. This integration does not change those statuses.
+
+## 83. 2026-12-12 B2 Project History Engine data-integrity batch
+
+### Task card
+
+- TASK_ID: B2-Project-History-Engine
+- BASE_SHA (frozen main): `3200a1523a3ec649a1593bf5e384dac313aa295c`
+- BASE_CANDIDATE_SHA (W3 branch start): `bc7d96c62f0b14c8ede34611e6da8b0e2cc2638f`
+- TASK_BRANCH: `work/w3-project-history-engine-20261212`
+- OWNER: local Claude Code (single-maintainer repository, owner self-review)
+- OWNED_FILES: `video_director/project_history.py`, `video_director/project_version_store.py`,
+  `video_director/history_manifest.py`, `video_director/history_transaction.py`,
+  `video_director/history_git_store.py`, `tests/test_project_history.py`, this ledger entry
+- NO_TOUCH: B1 `video_director/film_dependency_closure.py` and its tests, Matcher/Planner/Provider,
+  tokenizer, production routing, evaluator, calibrator, aggregator, `.github/workflows/**`
+- SHARED_CONTRACTS: FilmDocument media path contract (`film_document._assert_media_path_allowed`)
+  and the B1 dependency-closure report shape. Both were consumed unchanged, not edited.
+- DEPENDENCIES: B1 read-only dependency closure (merged at `3200a1523a3ec649a1593bf5e384dac313aa295c`)
+- FINAL_CANDIDATE_SHA: `753d2745f70dbca67a1de27f39e17e0e29e2fb92`
+- CI_RUN_IDS: MISSING — not yet observed for this SHA
+- UNRESOLVED_ITEMS: hosted exact-SHA CI not yet run for `753d2745`; B3 remains blocked until
+  hosted regression plus Windows acceptance for this SHA are recorded
+- NEXT_ACTION: push the candidate, run exact-SHA hosted lanes, then record local Windows
+  acceptance on a real project before B3 inventory/migration work starts
+
+### Defects corrected in this batch (previously identified by remote review)
+
+1. The version's Git tree stored the media bytes themselves, so every version duplicated
+   multi-MB assets into the private object database. Each closure reference now stores a small
+   deterministic CAS pointer (`format=cas-pointer-v1`, kind, SHA-256, size); the bytes are
+   written once into the CAS and `load()` fails closed when a tree blob is not exactly the
+   pointer the manifest records.
+2. v1 to v2 migration lost media, head and parents: the old layout keeps media under
+   `history/objects/media/<sha>` (only small objects live under `history/objects/<sha>`),
+   imported commits were headless, parent edges were dropped and HEAD was never rebuilt.
+   Migration now parses each entry by kind, validates digest/size for every CAS object,
+   requires every parent to resolve (cycle and unknown-parent detection), rebuilds parent
+   chains and HEAD, persists an old-version-id to commit-id mapping in
+   `history/migration.json` so an interrupted run resumes instead of duplicating commits,
+   refuses to switch `format.json` until the object database passes fsck clean, and never
+   deletes legacy `snapshots/` or `objects/` files.
+3. The restore journal trusted an absolute destination path, so a hostile or stale journal
+   could write outside the project. Operations now store only a validated project-relative
+   reference; destinations are re-derived through the FilmDocument media contract (backslash,
+   drive letter, UNC/URI, `:` and traversal segments rejected), and a rollback backup is
+   accepted only when it lives inside the current transaction directory and its digest matches
+   the recorded before-SHA.
+4. A journal that could not be read was silently skipped, so save/restore could proceed on top
+   of an unknown half-applied transaction. Unreadable, corrupt or semantically invalid records
+   now fail closed for `save`, `restore` and `pending_transactions`, and are never deleted.
+5. Restore ordering left files and HEAD inconsistent: the journal was marked committed before
+   HEAD moved. Ordering is now journal persisted, then write every file, then verify every
+   file's bytes, then move HEAD, then COMMITTED, then clear. `recover_interrupted()` re-applies
+   that order and clears leftover terminal records; `save()` recovers a pending restore before
+   computing closures.
+6. `build_tree` reused a fixed `build.index`, so a failed build leaked stale entries into the
+   next tree, and `MISSING_FILM` was reported as `PARTIAL_EXTERNAL_DEPENDENCIES`. The index is
+   now a unique file removed in `finally`, and the restore report distinguishes MISSING_FILM.
+
+### Local Windows acceptance (this exact candidate `753d2745`)
+
+- `python -m pytest -q --tb=short tests/test_project_history.py` → exit 0, 47 passed
+  (a 3 MB real media asset, a byte-identical restore, a killed-subprocess restore asserting
+  complete-target-or-complete-original, and multi-version media+object migration all ran;
+  the previously skipped crash test now executes and passes).
+- `python -m pytest -q --tb=short tests/test_film_dependency_closure.py tests/test_film_document_contract.py tests/test_film_external_watch_history.py tests/test_film_scene_runtime.py`
+  → 204 passed, 3 skipped, 2 failed. The two failures are
+  `test_volume_envelope_filtergraph_executes_in_real_ffmpeg` and
+  `test_trim_edge_extension_is_bounded_by_real_media_duration`, both a missing-FFmpeg
+  executable error; no `ffmpeg` exists on PATH of this workstation. The same two tests fail
+  identically on the untouched W6 baseline, so they are an environment gap and not a
+  regression of this batch.
+- `python -m compileall -q video_director tests` → exit 0.
+- `python -m ruff check --select F` on the five owned modules → All checks passed.
+
+### Acceptance gate status
+
+- Git_CAS: PASS locally (pointer blobs only; for the 3 MB asset the largest Git blob is under
+  1 KiB and the CAS holds exactly one copy).
+- v1_MIGRATION: PASS locally (multi-version object+media fixture, parents, HEAD, idempotence,
+  interruption resume, missing object and unknown parent fail closed).
+- JOURNAL_SECURITY: PASS locally (absolute destination ignored, traversal rejected, foreign and
+  tampered backups refused, corrupt journal blocks save/restore and is retained).
+- HEAD_ATOMICITY: PASS locally (crash before and after the commit mark; HEAD moves only after
+  every file is verified).
+- CRASH_RECOVERY: PASS locally (killed subprocess resumes or rolls back; no partial bytes
+  survive).
+- TESTS: PASS (47 passed, exit 0).
+- HOSTED_CI: MISSING — not yet triggered for `753d2745`.
+- WINDOWS_ACCEPTANCE: PARTIAL — the required B2 tests and the focused regression ran on this
+  Windows workstation; the two FFmpeg-dependent tests remain MISSING because no FFmpeg
+  executable exists on this machine.
