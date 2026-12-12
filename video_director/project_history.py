@@ -112,6 +112,40 @@ def _is_symlink(path: Path) -> bool:
         return True
 
 
+def _write_atomic_bytes(path: Path, data: bytes) -> None:
+    """Atomically publish exact bytes with fsync; no text/codec conversion.
+
+    Film scenes are text but referenced media, fonts and LUTs are not, so the
+    restore path must never round-trip through ``str``/UTF-8: any decode could
+    fail or rewrite CRLF/LF on Windows.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        last_error: OSError | None = None
+        for attempt in range(8):
+            try:
+                os.replace(temporary, path)
+                last_error = None
+                break
+            except OSError as exc:
+                last_error = exc
+                if os.name != "nt" or attempt == 7:
+                    raise
+                time.sleep(0.02 * (2 ** attempt))
+        if last_error is not None:
+            raise last_error
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
 def _store_object(project_id: str, data: bytes) -> tuple[str, str]:
     """Write bytes into the content-addressed store; return (kind, sha256)."""
     digest = _sha256_bytes(data)
@@ -388,10 +422,33 @@ class ProjectVersionStore:
                                      "problem": "DIGEST_MISMATCH"})
         return {"checked_objects": checked, "problems": problems}
 
+    def _restore_destination(self, ref: str) -> Path:
+        """Resolve a saved reference to a safe in-project restore destination.
+
+        Rejects traversal, absolute paths and anything the FilmDocument media
+        contract refuses (cross-project, symlinked roots).  A forged manifest
+        therefore cannot write outside the project through a relative path.
+        """
+        raw = str(ref or "").strip().replace("\\", "/")
+        if not raw or raw.startswith("/") or ":" in raw:
+            raise HistoryError(f"工程版本引用不是合法的项目相对路径：{ref}")
+        if raw == fd.FILM_NAME:
+            return _project_root(self.project_id) / fd.FILM_NAME
+        try:
+            # media_path_for_src resolves and bounds the path; the file need
+            # not exist for a restore that re-creates it.
+            resolved = fd._assert_media_path_allowed(
+                self.project_id, _project_root(self.project_id) / raw
+            )
+        except fd.FilmError as exc:
+            raise HistoryError(f"工程版本引用不在允许范围内：{ref}: {exc}") from exc
+        if resolved != (_project_root(self.project_id) / raw).resolve():
+            raise HistoryError(f"工程版本引用解析到项目之外：{ref}")
+        return resolved
+
     def restore(self, version_id: str) -> dict:
         """Transactionally restore a saved version's files into the project."""
         snapshot = self.load(version_id)
-        root = _project_root(self.project_id)
 
         staged: list[tuple[Path, Path, dict]] = []
         staging = Path(tempfile.mkdtemp(prefix="restore-", dir=str(_objects_root(self.project_id))))
@@ -403,10 +460,10 @@ class ProjectVersionStore:
                 data = object_path.read_bytes()
                 if _sha256_bytes(data) != entry["sha256"]:
                     raise HistoryError(f"工程版本对象校验失败：{entry['ref']}")
-                if entry["ref"] == fd.FILM_NAME:
-                    destination = root / fd.FILM_NAME
-                else:
-                    destination = root / entry["ref"]
+                # Restore destinations are re-validated through the existing
+                # FilmDocument media-path contract: no traversal, no absolute
+                # paths, no escape outside the project and shared libraries.
+                destination = self._restore_destination(entry["ref"])
                 if _is_symlink(destination):
                     raise HistoryError(f"恢复目标不是普通文件：{entry['ref']}")
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -426,52 +483,74 @@ class ProjectVersionStore:
                 for staged_destination, destination, entry in staged:
                     if destination.is_symlink():
                         raise HistoryError(f"恢复目标不是普通文件：{entry['ref']}")
-                    fd._write_atomic(destination, staged_destination.read_text(encoding="utf-8")
-                                     if _is_text(_safe_name(entry["ref"]))
-                                     else staged_destination.read_bytes().decode("utf-8", "surrogateescape"))
+                    # Exact bytes, never a decoded string round-trip.
+                    _write_atomic_bytes(destination, staged_destination.read_bytes())
             except Exception:
                 # Roll back any project file touched in this transaction.
                 for destination, original in reversed(list(previous.items())):
                     if original is None:
                         destination.unlink(missing_ok=True)
                     else:
-                        fd._write_atomic(destination, original.decode("utf-8", "surrogateescape"))
+                        _write_atomic_bytes(destination, original)
                 raise
         finally:
             shutil.rmtree(staging, ignore_errors=True)
 
         self._write_head(version_id)
+        closure_status = snapshot.get("closure_status")
+        complete = closure_status == "COMPLETE"
+        missing = list((snapshot.get("closure_summary") or {}).get("missing") or [])
+        external = list((snapshot.get("closure_summary") or {}).get("external") or [])
+        unresolved = list((snapshot.get("closure_summary") or {}).get("unresolved") or [])
+        if complete:
+            restore_status = "COMPLETE"
+        elif missing:
+            restore_status = "PARTIAL_MISSING_ASSETS"
+        else:
+            restore_status = "PARTIAL_EXTERNAL_DEPENDENCIES"
         return {
             "version_id": version_id,
             "film_revision": snapshot["film_revision"],
             "restored_entries": len(snapshot["entries"]),
+            # A saved version whose closure was already incomplete never
+            # reports a complete restore.
+            "restore_status": restore_status,
+            "complete": complete,
+            "missing": missing,
+            "external": external,
+            "unresolved": unresolved,
         }
-
-
-def _is_text(name: str) -> bool:
-    return Path(name).suffix.lower() in {".html", ".htm", ".css", ".js", ".mjs", ".json", ".txt", ".svg", ".vtt", ".ass"}
 
 
 def _safe_name(ref: str) -> str:
     return ref.replace("\\", "/").lstrip("/").replace("/", "__")
 
 
+def _identity(metadata: os.stat_result) -> tuple[int, int, int, int]:
+    """Open-file / on-path identity tuple compared pairwise, never chained."""
+    return (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
+
+
 def _read_stable(path: Path, ref: str) -> bytes:
+    """Read bytes once; fail if the path or its content moved during the read.
+
+    ``before``/``after`` compare the *same descriptor*, ``current`` compares
+    the *path*, so a chained ``!=`` is wrong: any single mismatch must fail.
+    """
     digest = hashlib.sha256()
     chunks: list[bytes] = []
     size = 0
     with path.open("rb") as stream:
-        before = os.fstat(stream.fileno())
+        before = _identity(os.fstat(stream.fileno()))
         for chunk in iter(lambda: stream.read(1 << 20), b""):
             digest.update(chunk)
             chunks.append(chunk)
             size += len(chunk)
-        after = os.fstat(stream.fileno())
-    current = path.stat()
-    if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
-            != (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
-            or size != int(after.st_size)):
+        after = _identity(os.fstat(stream.fileno()))
+    current = _identity(path.stat())
+    if (before != after
+            or after != current
+            or size != int(path.stat().st_size)):
         raise HistoryError(f"素材在保存期间发生变化：{ref}")
     return b"".join(chunks)
 

@@ -244,3 +244,176 @@ def test_invalid_version_id_is_rejected(tmp_path, monkeypatch):
     store = ProjectVersionStore("p1")
     with pytest.raises(HistoryError):
         store.load("../../etc/passwd")
+
+
+# --- remote review: binary restore, stability, path safety, restore status ---
+
+def _project_with_media(pid: str, storage: Path, media: bytes) -> Path:
+    root = _make_project(pid, storage, media, b"<html><head></head><body>scene</body></html>")
+    return root
+
+
+def test_restore_roundtrips_arbitrary_binary_media(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    media = bytes(range(256)) * 40 + b"\x00\xff\xfe\x0d\x0aCRLF\r\n"
+    root = _project_with_media("p1", storage, media)
+    store = ProjectVersionStore("p1")
+    saved = store.save()
+
+    (root / "media/clip.mp4").write_bytes(b"replaced")
+    result = store.restore(saved["version_id"])
+
+    restored = (root / "media/clip.mp4").read_bytes()
+    assert restored == media, "media bytes must survive restore byte-for-byte"
+    entry = next(e for e in saved["entries"] if e["ref"] == "media/clip.mp4")
+    assert hashlib.sha256(restored).hexdigest() == entry["sha256"]
+    assert result["restore_status"] == "COMPLETE"
+
+
+def _film_markup(section_body: str) -> bytes:
+    return (f'<!doctype html>\n<html><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=160,height=90">'
+            f'<style>html,body{{margin:0;width:100%;height:100%}}</style></head>'
+            f'<body>{section_body}</body></html>').encode("utf-8")
+
+
+def test_restore_roundtrips_crlf_text_byte_for_byte(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = storage / "p1"
+    root.mkdir(parents=True)
+    _write(root, "film.html", _film_markup(
+        '<section id="scene" data-label="s">'
+        '<iframe id="f" src="scenes/a.html#t=0,1" at="0"></iframe></section>'))
+    scene = b"<html>\r\n<head></head>\r\n<body>x</body>\r\n</html>\r\n"
+    _write(root, "scenes/a.html", scene)
+    _write(root, "media/clip.mp4", b"zero-bytes")
+    fd.parse_film((root / fd.FILM_NAME).read_text(encoding="utf-8"))
+    store = ProjectVersionStore("p1")
+    saved = store.save()
+
+    # Remove the scene so the restore must recreate it from stored bytes.
+    (root / "scenes/a.html").unlink()
+    store.restore(saved["version_id"])
+
+    assert (root / "scenes/a.html").read_bytes() == scene
+
+
+def test_restore_rolls_back_every_file_when_a_write_fails(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-bytes")
+    store = ProjectVersionStore("p1")
+    saved = store.save()
+
+    before = {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*") if path.is_file()
+    }
+
+    from video_director import project_history as history
+
+    real_writer = history._write_atomic_bytes
+    calls = 0
+
+    def failing_writer(path, data):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("simulated mid-restore failure")
+        return real_writer(path, data)
+
+    monkeypatch.setattr(history, "_write_atomic_bytes", failing_writer)
+    with pytest.raises(OSError):
+        store.restore(saved["version_id"])
+    monkeypatch.setattr(history, "_write_atomic_bytes", real_writer)
+
+    after = {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*") if path.is_file()
+    }
+    assert after == before, "rollback must restore every touched file byte-for-byte"
+
+
+def test_restore_rejects_forged_traversal_manifest(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-bytes")
+    store = ProjectVersionStore("p1")
+    saved = store.save()
+
+    import json as _json
+    path = root / ".video-director/history/snapshots" / f"{saved['version_id']}.json"
+    forged = _json.loads(path.read_text(encoding="utf-8"))
+    forged["entries"].append({
+        "ref": "../../../../../../escaped.bin",
+        "kind": "object",
+        "sha256": hashlib.sha256(b"x").hexdigest(),
+        "size_bytes": 1,
+        "source": "closure",
+    })
+    (root / ".video-director/history/objects" / hashlib.sha256(b"x").hexdigest()).write_bytes(b"x")
+    path.write_text(_json.dumps(forged), encoding="utf-8")
+
+    with pytest.raises(HistoryError):
+        store.restore(saved["version_id"])
+
+
+def test_restore_reports_missing_dependency_status(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b'<html><head></head><body>v1'
+                         b'<iframe src="b.html#t=0,1"></iframe></body></html>')
+    store = ProjectVersionStore("p1")
+    complete = store.save()
+
+    # Save a version whose scene page points at a file that does not exist.
+    _write(root, "scenes/b.html", b"<html><head></head><body>b</body></html>")
+    complete2 = store.save()
+    result = store.restore(complete2["version_id"])
+    assert result["restore_status"] == "COMPLETE"
+
+    # Now the dependency is present but marked missing in an older version.
+    (root / "scenes/b.html").unlink()
+    degraded = store.save()
+    assert degraded["closure_status"] == "MISSING_ASSETS"
+    assert "scenes/b.html" in degraded["closure_summary"]["missing"]
+    restored = store.restore(degraded["version_id"])
+    assert restored["restore_status"] == "PARTIAL_MISSING_ASSETS"
+    assert restored["complete"] is False
+    assert "scenes/b.html" in restored["missing"]
+
+
+def test_media_object_is_stored_under_media_directory(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    media = os.urandom(600 * 1024)
+    root = _project_with_media("p1", storage, media)
+    store = ProjectVersionStore("p1")
+    saved = store.save()
+
+    entry = next(e for e in saved["entries"] if e["ref"] == "media/clip.mp4")
+    assert entry["kind"] == "media"
+    assert (root / ".video-director/history/objects/media" / entry["sha256"]).is_file()
+
+
+def test_read_stable_rejects_file_replaced_during_read(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-bytes")
+    target = root / "media/clip.mp4"
+
+    from video_director import project_history as history
+
+    real_identity = history._identity
+    calls = 0
+
+    def mutating_identity(metadata):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # In-place append: on Windows an open file cannot be replaced, so
+            # mutate it to move mtime/size inside the read window instead.
+            with target.open("ab") as stream:
+                stream.write(b"drift")
+                stream.flush()
+        return real_identity(metadata)
+
+    monkeypatch.setattr(history, "_identity", mutating_identity)
+    with pytest.raises(HistoryError):
+        ProjectVersionStore("p1").save()
