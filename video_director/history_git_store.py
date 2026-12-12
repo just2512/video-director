@@ -9,11 +9,10 @@ command is ever run from inside the project's working tree.
 """
 from __future__ import annotations
 
-import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
-from typing import Any
 
 
 class GitStoreError(RuntimeError):
@@ -97,38 +96,54 @@ def build_tree(git_dir: Path, work_tree: Path, entries: dict[str, str]) -> str:
     """Build a tree from ``relative path -> blob id``; return the tree id.
 
     Uses ``update-index`` (one invocation per path so nested paths are created
-    exactly as recorded) against a *dedicated* index file, then a single
-    ``write-tree``.  The working tree is never touched.
+    exactly as recorded) against a *private, unique* index file, then a single
+    ``write-tree``.  A fixed index path would make a failed build leak stale
+    entries into the next build, so the index is created fresh per call and
+    removed in ``finally`` even when a command fails.  The working tree is
+    never touched.
     """
     if not entries:
         return run_git(git_dir, work_tree, "hash-object", "-w", "-t", "tree",
                        stdin=b"").stdout.decode("utf-8").strip()
-    index_path = git_dir / "build.index"
-    env = dict(_git_env())
-    env["GIT_INDEX_FILE"] = os.fspath(index_path)
-    for path, blob_id in sorted(entries.items()):
-        result = subprocess.run(
-            ["git", "--git-dir", os.fspath(git_dir), "--work-tree", os.fspath(work_tree),
-             "update-index", "--add", "--cacheinfo", f"100644,{blob_id},{path}"],
+    handle, index_name = tempfile.mkstemp(prefix=".build-", suffix=".index",
+                                          dir=os.fspath(git_dir))
+    os.close(handle)
+    index_path = Path(index_name)
+    # A zero-byte file is not a valid Git index; git rejects it with "index
+    # file smaller than expected".  Remove it so update-index creates a fresh,
+    # genuinely empty index at this unique path.
+    index_path.unlink()
+    try:
+        env = dict(_git_env())
+        env["GIT_INDEX_FILE"] = index_name
+        base = ["git", "--git-dir", os.fspath(git_dir),
+                "--work-tree", os.fspath(work_tree)]
+        for path, blob_id in sorted(entries.items()):
+            result = subprocess.run(
+                [*base, "update-index", "--add", "--cacheinfo",
+                 f"100644,{blob_id},{path}"],
+                capture_output=True, env=env, cwd=os.fspath(work_tree),
+            )
+            if result.returncode != 0:
+                raise GitStoreError(
+                    "private history git failed: update-index: "
+                    + result.stderr.decode("utf-8", "replace").strip()
+                )
+        written = subprocess.run(
+            [*base, "write-tree"],
             capture_output=True, env=env, cwd=os.fspath(work_tree),
         )
-        if result.returncode != 0:
+        if written.returncode != 0:
             raise GitStoreError(
-                "private history git failed: update-index: "
-                + result.stderr.decode("utf-8", "replace").strip()
+                "private history git failed: write-tree: "
+                + written.stderr.decode("utf-8", "replace").strip()
             )
-    written = subprocess.run(
-        ["git", "--git-dir", os.fspath(git_dir), "--work-tree", os.fspath(work_tree),
-         "write-tree"],
-        capture_output=True, env=env, cwd=os.fspath(work_tree),
-    )
-    if written.returncode != 0:
-        raise GitStoreError(
-            "private history git failed: write-tree: "
-            + written.stderr.decode("utf-8", "replace").strip()
-        )
-    index_path.unlink(missing_ok=True)
-    return written.stdout.decode("utf-8").strip()
+        return written.stdout.decode("utf-8").strip()
+    finally:
+        try:
+            index_path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def commit_tree(

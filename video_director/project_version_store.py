@@ -1,7 +1,6 @@
 """ProjectVersionStore: private-Git-DAG project versions for one project."""
 from __future__ import annotations
 
-import json
 import time
 from pathlib import Path
 from typing import Any
@@ -15,9 +14,10 @@ from video_director.project_history import (
     HistoryError,
     _closure_status,
     _git_dir,
-    _history_root,
     _is_symlink,
     _object_path,
+    _parse_pointer,
+    _pointer_bytes,
     _project_root,
     _read_stable,
     _sha256_bytes,
@@ -135,7 +135,9 @@ class ProjectVersionStore:
         tree_id = manifest_codec._require_tree(self.git_dir, self.work_tree, version_id)
         tree_files = git_store.list_tree_files(self.git_dir, self.work_tree, tree_id)
         # The manifest itself is the version's authoritative entry list; the
-        # git tree is the content.  Cross-check them so neither drifts.
+        # git tree is the content pointer.  Cross-check them so neither drifts:
+        # every ref must exist in both, and every tree blob must be a CAS
+        # pointer naming exactly the manifest entry's kind, digest and size.
         recorded = {entry["ref"]: entry for entry in manifest.get("entries", [])}
         if set(recorded) != set(tree_files):
             raise HistoryError(
@@ -144,12 +146,20 @@ class ProjectVersionStore:
         entries = []
         for ref, blob_id in sorted(tree_files.items()):
             entry = recorded[ref]
+            pointer = _parse_pointer(
+                git_store.read_blob(self.git_dir, self.work_tree, blob_id))
+            if (pointer["kind"] != entry.get("kind", "object")
+                    or pointer["sha256"] != entry.get("sha256", entry.get("cas"))
+                    or pointer["size_bytes"] != entry.get("size_bytes")):
+                raise HistoryError(
+                    f"version manifest and CAS pointer disagree: {version_id}: {ref}"
+                )
             entries.append({
                 "ref": ref,
-                "kind": entry.get("kind", "object"),
-                "sha256": entry.get("sha256", blob_id),
-                "size_bytes": entry.get("size_bytes"),
-                "cas": entry.get("cas", blob_id),
+                "kind": pointer["kind"],
+                "sha256": pointer["sha256"],
+                "size_bytes": pointer["size_bytes"],
+                "cas": entry.get("cas", pointer["sha256"]),
                 "source": entry.get("source", "closure"),
             })
         manifest = dict(manifest)
@@ -165,6 +175,8 @@ class ProjectVersionStore:
     def save(self, *, label: str | None = None) -> dict:
         """Store the current film version as a new commit on the DAG."""
         self.ensure_format()
+        # A save must never run over a half-applied restore.
+        self.recover_interrupted()
         film_state = fd.read_project_film(self.project_id)
         if not film_state["exists"]:
             raise HistoryError("当前项目没有 film.html，不能保存工程版本")
@@ -189,8 +201,12 @@ class ProjectVersionStore:
                 data = _read_stable(path, ref)
             digest = _sha256_bytes(data)
             kind, cas_digest = _store_object(self.project_id, data)
-            media_path = _object_path(self.project_id, kind, cas_digest)
-            blob_id = git_store.write_blob(self.git_dir, self.work_tree, media_path.read_bytes())
+            # The Git tree holds a pointer, never the bytes: media stays in the
+            # CAS once, so a multi-MB asset cannot be duplicated into Git.
+            blob_id = git_store.write_blob(
+                self.git_dir, self.work_tree,
+                _pointer_bytes(kind, cas_digest, len(data)),
+            )
             tree_entries[ref] = blob_id
             cas_index[ref] = {
                 "kind": kind, "sha256": digest,
@@ -203,7 +219,7 @@ class ProjectVersionStore:
             kind, cas_digest = _store_object(self.project_id, data)
             blob_id = git_store.write_blob(
                 self.git_dir, self.work_tree,
-                _object_path(self.project_id, kind, cas_digest).read_bytes(),
+                _pointer_bytes(kind, cas_digest, len(data)),
             )
             tree_entries[fd.FILM_NAME] = blob_id
             cas_index[fd.FILM_NAME] = {
@@ -337,45 +353,91 @@ class ProjectVersionStore:
         return journal.list_pending(self.project_id)
 
     def recover_interrupted(self) -> dict:
-        """Resume or roll back a journaled restore that never finished."""
+        """Resume or roll back a journaled restore that never finished.
+
+        A pending journal is completed in the same order a live restore uses:
+        every file written and verified, then HEAD moved, then the record marked
+        COMMITTED and removed.  A terminal record left over from a crash
+        between "committed" and "cleared" is simply removed.  A journal that
+        cannot be interpreted raises; it is never skipped, so no save or
+        restore can run on top of an unknown half-applied transaction.
+        """
         self._ensure_git()
         outcomes = []
-        for record in self.pending_transactions():
+        for record in journal.list_records(self.project_id):
             transaction_id = record["transaction_id"]
+            if record["state"] in {"COMMITTED", "ROLLED_BACK"}:
+                journal.clear(self.project_id, transaction_id)
+                outcomes.append({"transaction_id": transaction_id,
+                                 "result": "CLEARED_TERMINAL"})
+                continue
             journal.mark_state(self.project_id, transaction_id, "IN_PROGRESS")
             try:
-                manifest_codec._complete_journal(self.project_id, record)
+                manifest_codec._complete_journal(
+                    self.project_id, record, self._restore_destination)
+                version_id = str(record.get("version_id") or "")
+                if not _commit_id(version_id):
+                    raise HistoryError("journal version id is not a commit")
+                probe = git_store.run_git(
+                    self.git_dir, self.work_tree, "cat-file", "-e", version_id,
+                    check=False)
+                if probe.returncode != 0:
+                    raise HistoryError(f"journal version is missing: {version_id}")
+                self._write_head(version_id)
                 journal.mark_state(self.project_id, transaction_id, "COMMITTED")
                 journal.clear(self.project_id, transaction_id)
                 outcomes.append({"transaction_id": transaction_id, "result": "RESUMED"})
             except Exception:
-                manifest_codec._rollback_journal(self.project_id, record)
+                manifest_codec._rollback_journal(
+                    self.project_id, record, self._restore_destination)
                 journal.mark_state(self.project_id, transaction_id, "ROLLED_BACK")
                 journal.clear(self.project_id, transaction_id)
-                outcomes.append({"transaction_id": transaction_id, "result": "ROLLED_BACK"})
+                outcomes.append({"transaction_id": transaction_id,
+                                 "result": "ROLLED_BACK"})
         return {"recovered": outcomes}
 
     def _restore_destination(self, ref: str) -> Path:
-        """Resolve a saved reference to a safe in-project restore destination."""
-        raw = str(ref or "").strip()
-        if not raw or "\\" in raw or raw.startswith("/") or ":" in raw:
-            raise HistoryError(f"工程版本引用不是合法的项目相对路径：{ref}")
-        if raw == fd.FILM_NAME:
-            return _project_root(self.project_id) / fd.FILM_NAME
+        """Derive a safe in-project restore destination from a relative ref.
+
+        Validation is syntactic first (no backslash, no drive/UNC/URI, no
+        traversal segment), then the resolved path must stay inside *this*
+        project root.  Shared asset-library roots are intentionally not allowed
+        here: a restore only ever writes back into the project it came from.
+        """
         try:
-            resolved = fd._assert_media_path_allowed(
-                self.project_id, _project_root(self.project_id) / raw
-            )
-        except fd.FilmError as exc:
-            raise HistoryError(f"工程版本引用不在允许范围内：{ref}: {exc}") from exc
-        if resolved != (_project_root(self.project_id) / raw).resolve():
-            raise HistoryError(f"工程版本引用解析到项目之外：{ref}")
+            raw = journal.validate_ref(ref)
+        except journal.TransactionError as exc:
+            raise HistoryError(f"工程版本引用不是合法的项目相对路径：{ref}") from exc
+        root = _project_root(self.project_id)
+        try:
+            resolved = (root / raw).resolve()
+        except OSError as exc:
+            raise HistoryError(f"工程版本引用无法解析：{ref}") from exc
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            raise HistoryError(f"工程版本引用解析到项目之外：{ref}") from None
+        if raw != fd.FILM_NAME:
+            try:
+                fd._assert_media_path_allowed(self.project_id, resolved)
+            except fd.FilmError as exc:
+                raise HistoryError(f"工程版本引用不在允许范围内：{ref}: {exc}") from exc
         return resolved
 
     def restore(self, version_id: str) -> dict:
-        """Restore a version with a durable, crash-safe transaction."""
+        """Restore a version with a durable, crash-safe transaction.
+
+        Ordering is the crash-safety contract: the journal is persisted before
+        the first project byte changes, then all files are written and
+        re-verified, then HEAD moves, then the transaction is marked COMMITTED
+        and only then cleared.  A kill at any point leaves either the complete
+        target version (resumed on the next start) or the complete original
+        bytes (rolled back), never a partial file.
+        """
         self.ensure_format()
         self.recover_interrupted()
+        if not _commit_id(version_id):
+            raise HistoryError(f"invalid version id: {version_id}")
         manifest = self.load(version_id)
 
         transaction_id = journal.new_transaction_id()
@@ -393,7 +455,6 @@ class ProjectVersionStore:
             before = destination.read_bytes() if destination.is_file() else None
             operations.append({
                 "ref": entry["ref"],
-                "destination": str(destination),
                 "before_sha": _sha256_bytes(before) if before is not None else None,
                 "before_exists": before is not None,
                 "before_backup": manifest_codec._backup_before_bytes(
@@ -411,17 +472,28 @@ class ProjectVersionStore:
                     self.project_id, operation["kind"], operation["cas"]).read_bytes()
                 if _sha256_bytes(data) != operation["after_sha"]:
                     raise HistoryError(f"工程版本对象校验失败：{operation['ref']}")
-                _write_atomic_bytes(Path(operation["destination"]), data)
+                _write_atomic_bytes(self._restore_destination(operation["ref"]), data)
+            # Verify the complete file set before HEAD moves: a write that
+            # silently produced different bytes must roll the whole restore
+            # back, not be committed as success.
+            for operation in operations:
+                destination = self._restore_destination(operation["ref"])
+                if (not destination.is_file()
+                        or _sha256_bytes(destination.read_bytes()) != operation["after_sha"]):
+                    raise HistoryError(f"恢复后文件校验失败：{operation['ref']}")
         except Exception:
             manifest_codec._rollback_journal(
-                self.project_id, journal.read(self.project_id, transaction_id))
+                self.project_id, journal.read(self.project_id, transaction_id),
+                self._restore_destination)
             journal.mark_state(self.project_id, transaction_id, "ROLLED_BACK")
             journal.clear(self.project_id, transaction_id)
             raise
 
+        # HEAD moves only after every file is present and verified; the journal
+        # stays until HEAD is durable so a crash here is resumed, not lost.
+        self._write_head(version_id)
         journal.mark_state(self.project_id, transaction_id, "COMMITTED")
         journal.clear(self.project_id, transaction_id)
-        self._write_head(version_id)
         return manifest_codec._restore_report(version_id, manifest)
 
 

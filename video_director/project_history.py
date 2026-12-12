@@ -36,16 +36,11 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Iterable
 
 from video_director import film_document as fd
-from video_director import history_git_store as git_store
-from video_director import history_transaction as journal
-from video_director.film_dependency_closure import compute_dependency_closure
 from video_director.project_lock import project_lock
 
 HISTORY_DIRNAME = ".video-director/history"
@@ -176,6 +171,48 @@ def _object_path(project_id: str, kind: str, digest: str) -> Path:
     return _objects_root(project_id) / digest
 
 
+# A version's Git tree never contains media bytes: every closure reference maps
+# to a small, deterministic pointer blob that names the content-addressed object
+# holding the bytes.  The pointer is content-addressed itself, so identical
+# content always produces an identical blob id and a re-save is idempotent.
+POINTER_FORMAT = "cas-pointer-v1"
+
+
+def _pointer_bytes(kind: str, digest: str, size_bytes: int) -> bytes:
+    """Serialize one CAS pointer deterministically (no whitespace, sorted keys)."""
+    if kind not in ("object", "media"):
+        raise HistoryError(f"未知的工程版本对象类型：{kind}")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(digest or "")):
+        raise HistoryError("CAS 指针的对象摘要不合法")
+    payload = {
+        "format": POINTER_FORMAT,
+        "kind": kind,
+        "sha256": str(digest),
+        "size_bytes": int(size_bytes),
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _parse_pointer(data: bytes) -> dict:
+    """Parse a CAS pointer written by :func:`_pointer_bytes`; fail closed."""
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise HistoryError(f"工程版本 Git 对象不是合法的 CAS 指针：{exc}") from exc
+    if not isinstance(payload, dict) or payload.get("format") != POINTER_FORMAT:
+        raise HistoryError("工程版本 Git 对象不是 CAS 指针")
+    kind = payload.get("kind")
+    digest = payload.get("sha256")
+    size = payload.get("size_bytes")
+    if kind not in ("object", "media"):
+        raise HistoryError("CAS 指针的对象类型不合法")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(digest or "")):
+        raise HistoryError("CAS 指针的对象摘要不合法")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise HistoryError("CAS 指针的大小不合法")
+    return {"kind": kind, "sha256": digest, "size_bytes": size}
+
+
 def _identity(metadata: os.stat_result) -> tuple[int, int, int, int]:
     return (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
 
@@ -211,29 +248,44 @@ def _closure_status(closure: dict) -> str:
 def _safe_name(ref: str) -> str:
     return ref.replace("\\", "/").lstrip("/").replace("/", "__")
 
-from video_director.project_version_store import ProjectVersionStore  # noqa: E402
+def _store(project_id: str):
+    # Imported here, not at module scope: project_version_store imports this
+    # module's helpers, so a top-level import would make the two modules
+    # unimportable in either order.
+    from video_director.project_version_store import ProjectVersionStore
+
+    return ProjectVersionStore(project_id)
+
+
+def __getattr__(name: str):
+    """Lazily re-export the store class without a circular top-level import."""
+    if name == "ProjectVersionStore":
+        from video_director.project_version_store import ProjectVersionStore
+
+        return ProjectVersionStore
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def save_project_version(project_id: str, *, label: str | None = None) -> dict:
     """Public entry: save a version under the project lock."""
     with project_lock(fd.validate_project_id(project_id)):
-        return ProjectVersionStore(project_id).save(label=label)
+        return _store(project_id).save(label=label)
 
 
 def restore_project_version(project_id: str, version_id: str) -> dict:
     """Public entry: restore a version under the project lock."""
     with project_lock(fd.validate_project_id(project_id)):
-        store = ProjectVersionStore(project_id)
+        store = _store(project_id)
         store.recover_interrupted()
         return store.restore(version_id)
 
 
 def project_versions(project_id: str) -> list[dict]:
     """Public entry: list the version DAG."""
-    return ProjectVersionStore(project_id).versions()
+    return _store(project_id).versions()
 
 
 def recover_interrupted_restore(project_id: str) -> dict:
     """Public entry: resume/roll back an interrupted restore transaction."""
     with project_lock(fd.validate_project_id(project_id)):
-        return ProjectVersionStore(project_id).recover_interrupted()
+        return _store(project_id).recover_interrupted()
