@@ -50,6 +50,11 @@ git branch --merged refs/remotes/origin/main
    git fetch origin --prune、git rev-parse refs/remotes/origin/main。
 3. 运行 tools/cleanup_merged_local_branches.ps1，清理所有能证明已合入最新
    origin/main 的本地分支；不得删除未合并分支，不得 reset/clean 用户修改。
+   「已合入」的判定有两条证据链：分支 tip 是 origin/main 的祖先（普通 merge），
+   或 GitHub 上存在 state=MERGED 且 headRefOid 等于本地 branch tip、其
+   mergeCommit 已进入 origin/main 的 PR（squash/rebase merge）。仅有
+   本地 ancestry 会漏掉 squash 合并的分支。gh 不可用或查询失败时，无法证明的
+   分支一律保留并报告，不得猜测删除。
 4. 优先检查 GitHub 上任务分支、PR、Actions 和 exact SHA。能在 GitHub/CI
    完成的工作不要转到本地。
 5. 只有确认需要 Windows、真实历史项目/素材、FFmpeg/Chromium/Edge、
@@ -123,6 +128,8 @@ python -m video_director film render --project-id PROJECT_ID --expected-revision
 - 不在仓库根目录创建 `tmp/`、`temp/`、`output-debug/` 等临时文件夹。
 - 不删除缓存、依赖目录或用户数据；不使用 `git clean` 或 `git reset --hard`。
 - 测试/构建结束后关闭本次启动的子进程，检查退出码；wrapper finally 删除本次 run temp。
+- `TEMP`/`TMP`/`TMPDIR` 在 wrapper 启动后立即指向本次 run temp（在任何可能写文件的清理动作之前设置），直到 post-run 清理完成后才恢复，因此整个 wrapper 生命周期（含清理自身）的临时文件都落在 run temp 内。
+- 上一次被强制终止（未走 finally）留下的 run temp 不会自动消失：下次启动时 wrapper 会扫描 `video-director-claude-runs/`，只在能证明记录的 wrapper PID 与 Claude 子 PID 均已退出、且进程启动时间一致时才删除该目录；元数据缺失/损坏、进程仍在运行、PID 不匹配或文件被占用时保留并报告 `ORPHAN_TEMP_RETAINED` 与原因，不得强行删除。
 - 如果进程无法结束或临时文件被占用，报告具体 PID/path 并标记 TEMP_CLEANUP=MISSING；不得假报清理完成。
 
 ## 6. 结束前强制命令

@@ -408,7 +408,9 @@ Capability Registry 是 AI 工具能力目录；Plugin Host 是插件生命周�
 
 ### 6.2 状态分类
 
-`N_total = N_native + N_migrated + N_warning + N_blocked + N_invalid + N_unknown`
+`N_total = N_native + N_migrated + N_warning + N_blocked + N_invalid + N_missing_asset + N_unknown`
+
+每个项目**恰好落入一个**终态，分类按检测顺序互斥判定：ALREADY_FILM > INVALID_SOURCE > BLOCKED > MISSING_ASSET > UNKNOWN > MIGRATED / MIGRATED_WITH_WARNINGS。即源本身无法解析或不可迁移时记为 INVALID_SOURCE / BLOCKED，不再同时计入 MISSING_ASSET；AST 与 UNKNOWN 同样不得与其他状态并存。缺失素材与冲突叠加时，取首次命中的更严重状态，并在该项目记录中列出全部附带问题。
 
 - ALREADY_FILM：原生 FilmDocument。
 - MIGRATED：迁移成功且无未处理语义警告。
