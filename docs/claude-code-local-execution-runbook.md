@@ -51,10 +51,11 @@ git branch --merged refs/remotes/origin/main
 3. 运行 tools/cleanup_merged_local_branches.ps1，清理所有能证明已合入最新
    origin/main 的本地分支；不得删除未合并分支，不得 reset/clean 用户修改。
    「已合入」的判定有两条证据链：分支 tip 是 origin/main 的祖先（普通 merge），
-   或 GitHub 上存在 state=MERGED 且 headRefOid 等于本地 branch tip、其
-   mergeCommit 已进入 origin/main 的 PR（squash/rebase merge）。仅有
-   本地 ancestry 会漏掉 squash 合并的分支。gh 不可用或查询失败时，无法证明的
-   分支一律保留并报告，不得猜测删除。
+   或 GitHub 上存在 state=MERGED 且 headRefOid 等于本地 branch tip（或本地 tip
+   是其祖先）的 PR，其 mergeCommit 已进入 origin/main（squash/rebase merge）。
+   仅有本地 ancestry 会漏掉 squash 合并的分支；PR 索引必须完整分页读取，不能用
+   固定条数截断。gh 不可用、查询失败、PR 已关闭未合并、或合并后本地又新增
+   commit 时，无法证明的分支一律保留并报告，不得猜测删除。
 4. 优先检查 GitHub 上任务分支、PR、Actions 和 exact SHA。能在 GitHub/CI
    完成的工作不要转到本地。
 5. 只有确认需要 Windows、真实历史项目/素材、FFmpeg/Chromium/Edge、

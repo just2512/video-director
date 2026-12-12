@@ -99,8 +99,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\cleanup_merged_local_branc
 规则：
 
 1. 先 fetch，使用最新 `refs/remotes/origin/main` 判断是否 merged，不能用过期本地 main 猜测。
-2. 只删除可证明其 HEAD 是 `origin/main` 祖先的本地分支。
-3. 删除前如果该分支正被某 worktree checkout，先核对该 worktree 无 tracked/untracked 修改，再将该 worktree detach 到同一 commit；不改动文件内容。
+2. 只有以下两条证据链之一成立才可删除：① 分支 tip 是 `refs/remotes/origin/main` 的祖先（普通 merge）；② GitHub 上存在 state=MERGED 的 PR，其 `headRefOid` 等于本地 branch tip 或本地 tip 是该 head 的祖先（squash/rebase merge），且该 PR 的 merge commit 已包含在最新 `origin/main` 中。GitHub 查询必须完整分页，不能用固定条数截断索引；查询失败、PR 已关闭未合并、或本地在合并后又新增 commit 时，一律保留。
+3. 删除前如果该分支正被某 worktree checkout，先核对该 worktree 无 tracked/untracked 修改且未被 `git worktree lock` 锁定，再将该 worktree detach 到同一 commit；不改动文件内容。锁定 worktree 的 branch 永远保留，并报告 lock reason。
 4. 当前 worktree 有未提交修改时，不得 reset、stash、clean、覆盖或强行切换；该当前分支只可保留并明确报告，不能为了清理而丢失用户修改。
 5. 未合并、无法确认、含未提交修改、受锁定或无法核验的分支必须保留；不能用 `-D` 绕过祖先校验。
 6. 禁止使用 `git clean -fdx`、`git reset --hard`、批量删除所有分支或删除不在 `origin/main` 历史中的分支。
@@ -117,7 +117,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\cleanup_merged_local_branc
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\Invoke-ClaudeCodeRun.ps1
 ```
 
-该 wrapper 为本次 Claude Code 会话创建唯一 OS Temp 子目录，并将 `TEMP/TMP/TMPDIR` 指向该目录；退出时在 finally 中恢复环境变量、执行一次分支清理并删除本次目录。
+该 wrapper 为本次 Claude Code 会话创建唯一 OS Temp 子目录，并将 `TEMP/TMP/TMPDIR` 指向该目录；退出时在 finally 中执行一次分支清理并删除本次目录，只有这两步都完成后才恢复环境变量。因此 wrapper 自身（含 post-run 清理）产生的临时文件也落在本次 run temp 内。
 
 - 运行产生的临时日志、patch、诊断导出、临时构建副本必须写入本次 run temp。
 - 需要长期保留的证据只保留脱敏摘要和必要 CI 链接；临时原始文件在报告完成后清除。

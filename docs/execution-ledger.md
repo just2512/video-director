@@ -2103,3 +2103,99 @@ All required default push workflows completed successfully on the same exact int
 - This closes the W1 thumbnail publisher path-safety task only.
 - PR #359 offline no-egress test remains an independent task and must sync the new main SHA `5a4b8478c87b4ddeb7da0032784dc310a1485358` and rerun exact-head checks before merge.
 - T1 automatic rejection calibration and cross-project generalization remain MISSING/UNKNOWN. This integration does not change those statuses.
+
+## 83. 2026-12-12 W6 local-execution tool hardening batch
+
+### Task card
+
+- TASK_ID: W6-Local-Execution-Tools
+- BASE_SHA (frozen main): `3200a1523a3ec649a1593bf5e384dac313aa295c`
+- BASE_CANDIDATE_SHA (W6 branch start): `212a49aa05619eb6ddaa3f64f15293bda3da25dc`
+- TASK_BRANCH: `work/w6-openfilm-capability-plan-20261212`
+- OWNER: local Claude Code (single-maintainer repository, owner self-review)
+- OWNED_FILES: `tools/Invoke-ClaudeCodeRun.ps1`, `tools/ClaudeRunTemp.ps1`,
+  `tools/cleanup_merged_local_branches.ps1`, `tools/tests/Test-CleanupTools.ps1`,
+  `tests/test_cleanup_tools_windows.py`, this ledger entry, and the two execution
+  contract docs amended to match the enforced behaviour
+- NO_TOUCH: product modules, `.github/workflows/**`, B1/B2 engine files
+- SHARED_CONTRACTS: contract §8 (branch cleanup gate), §9 (run-temp gate)
+- DEPENDENCIES: none
+- FINAL_CANDIDATE_SHA: exact branch head reported with this batch; code and test content at
+  `fdb963453bae5ae7e41e92837b23168b7792d720` (later commits are documentation-only)
+- CI_RUN_IDS: MISSING — not yet observed for the final SHA
+- UNRESOLVED_ITEMS: hosted exact-SHA CI for the final SHA; a real `-Apply` cleanup
+  report is required on the maintainer machine after this batch
+- NEXT_ACTION: push, run exact-SHA hosted lanes, run the real `-Apply` cleanup and
+  record retained branches with reasons
+
+### Defects corrected in this batch (previously identified by remote review)
+
+1. Orphan run-temp safety inferred one process from the other: when the wrapper
+   PID was gone the Claude child PID was never checked, and the wrapper time was
+   read from a field name the writer did not produce (`started_at` vs
+   `wrapper_started_at`). The wrapper PID, the Claude child PID and any observed
+   descendant PIDs are now validated independently, each against its own real
+   `Process.StartTime`. A live wrapper, a live child or a live descendant blocks
+   deletion; metadata with no start time is never assumed dead.
+2. PowerShell 7 `ConvertFrom-Json` returns an ISO-8601 timestamp as `[datetime]`.
+   The reader coerced that back with `[string]`, which reformats it in the local
+   culture and drops the UTC marker; the subsequent local-time parse shifted the
+   comparison by the machine's UTC offset, so a live process could be judged gone
+   and its run temp deleted. Start times are now normalized through a helper that
+   accepts `[datetime]`, `[datetimeoffset]` and strings without losing the zone.
+3. `TEMP`/`TMP`/`TMPDIR` were restored *before* the post-run branch cleanup and
+   the run-temp removal, so cleanup work could write outside the run directory.
+   They now stay on the run directory through both steps and are restored only
+   afterwards.
+4. The merged-PR proof stopped at 300 records (`gh pr list --limit 300`). This
+   repository has 325 merged PRs, so the tail was invisible. The query now uses
+   `gh api --paginate` with a server-side projection to the few needed fields
+   (the full PR bodies are multi-MB and corrupt PowerShell string handling); any
+   page failure fails the whole proof instead of returning a partial index.
+5. The proof only matched a local branch tip exactly against `headRefOid`. A tip
+   that is an ancestor of a merged PR head is equally merged. The ancestor set is
+   now computed with two batched `rev-list` calls over eligible heads rather than
+   per-PR `git` invocations, and the proof still requires the PR merge commit to
+   be inside the fetched base. Closed-unmerged PRs, extra local commits after the
+   merge, and an unavailable `gh` remain fail-closed.
+6. Worktree safety ignored the `locked <reason>` form, and the current worktree
+   was moved away even when locked. Lock reasons are parsed and reported; a
+   locked worktree is never detached and its branch is retained, and a dirty or
+   locked current worktree retains its branch explicitly.
+7. The run-temp safety rules were untestable because the helpers lived inside the
+   script that launches Claude Code. They now live in `tools/ClaudeRunTemp.ps1`
+   and are exercised by fixtures without launching the agent.
+
+### Fixture tests (local Windows, exact tool content)
+
+`pwsh -NoProfile -ExecutionPolicy Bypass -File tools/tests/Test-CleanupTools.ps1`
+→ exit 0, 42 checks, 0 failures. Covered:
+
+- normal merge, squash merge, ancestor-of-merged-PR-head, detached worktree and a
+  clean current branch are deleted;
+- a 314-record PR fixture proves the >300 pagination path (the pagination-proof
+  branch sits past the old 300-record truncation);
+- unmerged, closed-unmerged, post-merge local commits, dirty worktree and locked
+  worktree are retained, with the lock reason `owner-pinned` reported;
+- dead PID, live PID with exact start time, PID reuse, missing start time;
+- orphan sweep: missing/malformed metadata retained, dead identities removed,
+  live wrapper retained, dead-wrapper + live-child retained, reused PID removed,
+  file-locked directory retained;
+- wrapper end-to-end with a stub launcher: the child sees TEMP=TMP=TMPDIR inside
+  `video-director-claude-runs`, a pre-existing orphan is swept, the run directory
+  is removed, `TEMP_CLEANUP=PASS` is reported, and branch cleanup ran twice.
+
+`python -m pytest -q --tb=short tests/test_cleanup_tools_windows.py` → exit 0,
+1 passed (the module skips on non-Windows hosts or without `pwsh`).
+
+### Acceptance gate status
+
+- ORPHAN_PROCESS_SAFETY: PASS locally (all process-identity fixtures above).
+- TEMP_LIFECYCLE: PASS locally (end-to-end wrapper run; env restored last).
+- MERGED_BRANCH_PROOF: PASS locally (pagination beyond 300, ancestor-of-PR-head,
+  closed-unmerged/new-commits/gh-unavailable fail-closed fixtures).
+- WORKTREE_LOCKS: PASS locally (locked reason parsed, locked/dirty retained,
+  detached worktree supported).
+- WINDOWS_SMOKE_TEST: PASS locally (42 checks, exit 0).
+- HOSTED_CI: MISSING — not yet triggered for the final SHA.
+- REAL_APPLY_CLEANUP: pending; to be recorded with deleted/retained lists.
