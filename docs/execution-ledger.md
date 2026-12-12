@@ -2198,4 +2198,13 @@ All required default push workflows completed successfully on the same exact int
   detached worktree supported).
 - WINDOWS_SMOKE_TEST: PASS locally (42 checks, exit 0).
 - HOSTED_CI: MISSING — not yet triggered for the final SHA.
-- REAL_APPLY_CLEANUP: pending; to be recorded with deleted/retained lists.
+- REAL_APPLY_CLEANUP: PASS on `3200a1523a3ec649a1593bf5e384dac313aa295c`, exit 0.
+  325 merged PRs read (full pagination), 63 provably merged local branches deleted,
+  24 retained (excluding `main`): 19 are not provably merged (unmerged,
+  closed-unmerged, or unavailable proof; this includes the two CI branches and the
+  unmerged B2 and W6 branches this session is using), and 5 squash-merged branches
+  are attached to linked worktrees with uncommitted changes and are retained by the
+  dirty-worktree rule.  `git branch --merged refs/remotes/origin/main` now lists
+  only `main` plus those 5 dirty-worktree branches; 25 local branches remain and
+  every retained reason is explicit.  No worktree file content changed; the B1
+  worktree was detached at its own commit when its merged branch was deleted.
