@@ -1,0 +1,178 @@
+# Claude Code 本地执行 Runbook
+
+**用途：** 仅当 [执行约束](video-director-capability-enhancement-contract.md) 判定需要 Windows、本机真实项目/媒体或本地构建验收时使用。
+**默认策略：** 先通过 GitHub 查询和 GitHub-hosted CI 推进。无需本机事实时，不启动本地 Claude Code。
+
+## 1. 每次启动的唯一命令
+
+在 Windows PowerShell 中进入仓库根目录，执行：
+
+```powershell
+Set-Location "D:\path\to\video-director"
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\Invoke-ClaudeCodeRun.ps1
+```
+
+不要直接使用裸 `claude` 启动本项目任务。wrapper 在启动前后执行已合并本地分支清理，并为本次会话隔离临时目录。把仓库真实路径替换成维护者电脑上的 checkout 路径；不得将该私人路径写入 Git。
+
+## 2. 本地预检命令
+
+如果需要手动诊断，依次执行：
+
+```powershell
+git rev-parse --show-toplevel
+git status --short --branch
+git rev-parse HEAD
+git fetch origin --prune
+git rev-parse refs/remotes/origin/main
+git branch --merged refs/remotes/origin/main
+git worktree list --porcelain
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\cleanup_merged_local_branches.ps1 -Remote origin -BaseRef refs/remotes/origin/main -Apply
+git branch --merged refs/remotes/origin/main
+```
+
+- dirty paths 必须先列明，不得覆盖或清理。
+- 先完成安全的已合并分支清理，再分配本地任务。
+- 如果当前分支已经合入 main 且 worktree clean，清理脚本可安全切换到 main 并删除该本地分支。
+- 如果当前分支尚未合入，必须保留；不能为了让列表为空而强制删除。
+- 如果当前分支已合入但仍有未提交修改，必须保留并报告，先保存/提交用户有价值的改动，再清理。
+
+## 3. Claude Code 首轮提示词
+
+在 wrapper 打开的 Claude Code 会话里，粘贴：
+
+```text
+本次任务必须遵循仓库规约，不要先写代码或创建分支。
+
+1. 先读 AGENTS.md、CLAUDE.md、docs/parallel-execution-protocol.md、
+   docs/video-director-capability-enhancement-contract.md、
+   docs/video-director-capability-enhancement-plan.md 和本 Runbook。
+2. 运行 git status --short --branch、git rev-parse HEAD、
+   git fetch origin --prune、git rev-parse refs/remotes/origin/main。
+3. 运行 tools/cleanup_merged_local_branches.ps1，清理所有能证明已合入最新
+   origin/main 的本地分支；不得删除未合并分支，不得 reset/clean 用户修改。
+4. 优先检查 GitHub 上任务分支、PR、Actions 和 exact SHA。能在 GitHub/CI
+   完成的工作不要转到本地。
+5. 只有确认需要 Windows、真实历史项目/素材、FFmpeg/Chromium/Edge、
+   NTFS 文件锁或本地构建时，才执行本地命令。
+6. 本次所有临时产物写入当前 VIDEO_DIRECTOR_RUN_TEMP；结束时必须清理。
+7. 不增加本方案之外的功能；不修改私人素材、模型权重、密钥或模型配置。
+8. 结束时按 contract 第 11 节格式汇报，并再次执行本地合并分支清理。
+```
+
+## 4. 允许的本地执行类型
+
+### A. Windows 路径、锁、原子写入
+
+只运行与所修改模块直接相关的测试。优先从任务卡/CI 失败中提取具体 test node，不做无目的全量测试。
+
+```powershell
+python -m pytest -q --tb=short tests/test_storage_durability.py
+python -m pytest -q --tb=short tests/test_project_storage_path.py
+python -m pytest -q --tb=short tests/test_asset_catalog_windows_process.py
+```
+
+只运行与任务实际涉及的测试文件；上面的命令是已有相关测试示例，不代表每个任务都要全跑。
+
+### B. FilmDocument / Edit / Screening 本地验收
+
+使用真实项目时必须先读取该项目的 film.status/当前 revision；项目 ID、媒体内容和绝对路径不得提交到 Git。
+
+```powershell
+python -m video_director film status --project-id PROJECT_ID
+python -m video_director film validate --project-id PROJECT_ID
+python -m video_director film look --project-id PROJECT_ID --revision CURRENT_REVISION
+```
+
+只有需要最终成片/真实编码验收时才执行 render，并且 revision 必须取自紧邻的 status：
+
+```powershell
+python -m video_director film render --project-id PROJECT_ID --expected-revision CURRENT_REVISION
+```
+
+必须核对 contact sheet、MP4、QC、rendered_revision 和 current_revision_match；不能只报告命令 exit code。
+
+### C. 历史项目全量盘点 / 迁移
+
+实施方案中的扫描器和批量迁移器属于后续开发交付。在对应工具文件正式合入 main 前，不得捏造 CLI，也不得通过临时脚本猜测历史项目数量。
+
+当 `tools/audit_film_project_migrations.py` 合入后，按该工具的 `--help` 和任务卡执行只读扫描；扫描结果与 JSON 报告写入 `$env:VIDEO_DIRECTOR_RUN_TEMP`。严禁将真实项目目录、媒体、旁白、人工标签或原始 Composition JSON 上传 GitHub。
+
+当批量迁移命令合入后，先执行 dry-run；先核验 source SHA、film.html authority、资产闭包和单项目锁；只有任务卡授权且预览通过才执行写入。一次只验证一份真实样本，除非任务卡明确要求全量迁移。
+
+### D. Project History / Asset Graph
+
+本机验收至少覆盖：项目目录移动、路径含空格/Unicode、文件被替换、素材丢失、历史版本 restore、恢复中断和项目根目录已有个人 `.git` 的隔离。
+
+只输出相对路径、文件大小、SHA-256、错误码和状态；不要输出视频帧、私人文件名清单或绝对路径。
+
+### E. Color / LUT
+
+首阶段只按任务卡测试 SDR Rec.709。用仓库 fixture 和受控本机样本验证：
+- LUT 文件合法性、内容 SHA 和输入范围；
+- Preview/Screening 和 FFmpeg 输出使用相同 grade revision；
+- 选定帧像素差异及色域/范围异常；
+- Grade 文件与 FilmDocument 的同事务 Undo/Redo。
+
+不要使用未经核准的用户 LUT/私人媒体制作公开 fixture。
+
+## 5. 临时文件和进程规则
+
+- 当前会话临时根目录由 wrapper 设置为 `$env:VIDEO_DIRECTOR_RUN_TEMP`。
+- 浏览器截图、contact sheet、诊断 JSON、临时 MP4、patch、测试导出和日志默认写入该目录。
+- 只有被明确要求作为交付物或必须进入 Git 的脱敏结果才能移动到仓库指定目录。
+- 不在仓库根目录创建 `tmp/`、`temp/`、`output-debug/` 等临时文件夹。
+- 不删除缓存、依赖目录或用户数据；不使用 `git clean` 或 `git reset --hard`。
+- 测试/构建结束后关闭本次启动的子进程，检查退出码；wrapper finally 删除本次 run temp。
+- 如果进程无法结束或临时文件被占用，报告具体 PID/path 并标记 TEMP_CLEANUP=MISSING；不得假报清理完成。
+
+## 6. 结束前强制命令
+
+```powershell
+git status --short --branch
+git fetch origin --prune
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\cleanup_merged_local_branches.ps1 -Remote origin -BaseRef refs/remotes/origin/main -Apply
+git branch --merged refs/remotes/origin/main
+git worktree list --porcelain
+```
+
+wrapper 正常退出后会执行同样的清理并删除当前 run temp。Claude Code 必须核对 wrapper 输出；清理脚本失败、临时目录仍存在、或仍有可删除的已合并本地分支时，不得宣称本次运行全部完成。
+
+## 7. 固定回复格式
+
+不要输出流水账。只按以下结构汇报：
+
+```text
+TASK_ID:
+BASE_SHA:
+LOCAL_HEAD_BEFORE:
+LOCAL_HEAD_AFTER:
+LOCAL_BRANCH_BEFORE:
+LOCAL_BRANCH_AFTER:
+DIRTY_PATHS_BEFORE:
+LOCAL_COMMANDS:
+TESTS:
+  command:
+  exit_code:
+  tested_sha:
+  result:
+REAL_DATA:
+  accessed: YES|NO
+  project_count:
+  summary_path:
+  raw_data_uploaded: NO
+BRANCH_CLEANUP:
+  exit_code:
+  cleaned_branches:
+  retained_branches:
+  retained_reasons:
+TEMP_CLEANUP:
+  run_temp:
+  removed:
+  remaining:
+LOCAL_ACCEPTANCE: PASS|FAIL|MISSING|NOT_APPLICABLE
+EVIDENCE:
+UNRESOLVED:
+NEXT_ACTION:
+```
+
+每个 PASS 必须包含 exact SHA、命令、exit code 和可核验结果。未运行写 MISSING/NOT_APPLICABLE，不得猜测。

@@ -300,3 +300,31 @@ The `Parallel governance` check must first complete on a PR so GitHub can offer 
 - Agent instruction files guide compliant local and remote agents; they cannot technically prevent a person or an agent that ignores repository instructions from editing files.
 - The governance workflow validates PR metadata and task acceptance fields; it does not replace the maintainer's diff review, product tests, local Windows acceptance, or the required GitHub branch rule.
 - If branch protection is unavailable or disabled, keep the governance check visible and treat any merge that bypasses the stated review/gates as a policy violation.
+
+## 12. Mandatory per-session local branch and temporary-file cleanup
+
+For every Claude Code repository session, the local owner must use `tools/Invoke-ClaudeCodeRun.ps1` (see [Claude Code Local Execution Runbook](claude-code-local-execution-runbook.md)). A bare `claude` invocation is not the repository workflow.
+
+### Before Claude Code starts
+
+1. Run `git fetch origin --prune`.
+2. Run `tools/cleanup_merged_local_branches.ps1 -Remote origin -BaseRef refs/remotes/origin/main -Apply`.
+3. Verify the current branch, HEAD and dirty paths. Only branches whose commit is an ancestor of the fetched `origin/main` may be removed.
+4. Preserve dirty or unmerged branches. Do not reset, stash, clean, or delete user changes to force a clean branch list.
+
+### When Claude Code exits
+
+1. Repeat fetch/prune and merged-local-branch cleanup.
+2. Verify the remaining local branches with `git branch --merged refs/remotes/origin/main`.
+3. The run wrapper must remove the unique temporary directory created for that session in a `finally` block and restore the caller's TEMP/TMP environment variables.
+4. Report deleted branches, branches retained with reasons, run-temp path, cleanup exit code and any remaining files.
+
+### Safety and interpretation
+
+- The cleanup script removes only branches proven reachable from the latest fetched `origin/main`; it never deletes an unmerged branch.
+- If a merged branch is currently checked out in a dirty worktree, preserve the worktree and report the branch as retained until its changes are safely saved. This is a safety exception, not a PASS.
+- Linked worktrees are detached at their exact existing commit only after their working tree is proven clean; the cleanup does not remove user files or ignored caches.
+- `git worktree prune` may prune stale administrative records only; it must not remove active worktree directories.
+- `git clean -fdx`, `git reset --hard`, force-removing worktrees, and broad deletion under TEMP are forbidden.
+- A cleanup failure or leftover run-temp directory must be reported as MISSING; do not claim the session was fully cleaned.
+- This rule applies to every task, not just the current OpenFilm enhancement plan.
