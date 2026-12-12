@@ -429,8 +429,8 @@ class ProjectVersionStore:
         contract refuses (cross-project, symlinked roots).  A forged manifest
         therefore cannot write outside the project through a relative path.
         """
-        raw = str(ref or "").strip().replace("\\", "/")
-        if not raw or raw.startswith("/") or ":" in raw:
+        raw = str(ref or "").strip()
+        if not raw or "\\" in raw or raw.startswith("/") or ":" in raw:
             raise HistoryError(f"工程版本引用不是合法的项目相对路径：{ref}")
         if raw == fd.FILM_NAME:
             return _project_root(self.project_id) / fd.FILM_NAME
