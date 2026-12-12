@@ -1,0 +1,52 @@
+"""Windows-only fixtures for the W6 local-execution PowerShell tools.
+
+The PowerShell script under ``tools/tests/Test-CleanupTools.ps1`` builds throwaway
+git repositories and process fixtures and asserts:
+
+* normal, squash and rebase-style merges are proven and deleted;
+* a branch tip that is an ancestor of a merged PR head is proven and deleted;
+* a merged-PR index larger than 300 entries is fully read (pagination);
+* a closed-unmerged PR, new local commits after a merge, a dirty linked
+  worktree and a locked linked worktree are retained with explicit reasons;
+* the run-temp orphan sweep checks wrapper and Claude child independently,
+  detects PID reuse, and retains malformed or file-locked directories;
+* the wrapper keeps TEMP/TMP/TMPDIR on the run directory through post-run
+  cleanup and removes the run directory afterwards.
+
+These checks need real Windows process and file-lock semantics, so the module is
+skipped on non-Windows hosts and when ``pwsh`` is unavailable.
+"""
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+TOOL_TEST = REPO_ROOT / "tools" / "tests" / "Test-CleanupTools.ps1"
+
+pytestmark = pytest.mark.skipif(
+    sys.platform != "win32" or shutil.which("pwsh") is None,
+    reason="PowerShell cleanup/run-temp fixtures require Windows and pwsh",
+)
+
+
+def test_cleanup_and_run_temp_tool_fixtures(tmp_path):
+    result = subprocess.run(
+        [shutil.which("pwsh"), "-NoProfile", "-ExecutionPolicy", "Bypass",
+         "-File", str(TOOL_TEST)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=1200,
+    )
+    combined = result.stdout + result.stderr
+    assert result.returncode == 0, combined
+    assert "FAIL_COUNT=0" in result.stdout, combined
+    assert "pagination_beyond_300_proven" in result.stdout, combined
+    assert "orphan_with_dead_wrapper_and_live_child_retained" in result.stdout, combined
+    assert "temp_tmp_tmpdir_agree" in result.stdout, combined

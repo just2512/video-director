@@ -409,3 +409,9 @@ Owner PASS on each latest branch SHA is mandatory before integration. Integrate 
 - Classifier: `BLOCKED_ENDPOINT`. The actual Film AI streaming test was SKIPPED; therefore token ordering, approval safety and application-level live integration remain NOT ACCEPTED / NOT TESTED. No JUnit artifact was generated because the test did not start.
 - Stop live retries after these two attempts. The NVIDIA key was present; do not misclassify this as missing credentials or as a product regression. Resume only after endpoint availability is independently established and a fresh explicit live-call authorization is given.
 - No new product feature/test batch is opened. Existing delivery scope and default CI closure remain intact. External evidence still outstanding: representative user-production-media performance `MISSING` and local model-config preservation `UNKNOWN` (local-only; CI must not inspect credentials/configuration).
+
+## OpenFilm professional-capability enhancement plan (2026-12-12)
+
+The new six-domain target (Edit, Screening, Color, Project History, Asset Graph, Plugin Host) and full FilmDocument migration scope are defined in [video-director-capability-enhancement-plan.md](video-director-capability-enhancement-plan.md). The mandatory scope, authority, GitHub-first, exact-SHA, cleanup and local Claude rules are in [video-director-capability-enhancement-contract.md](video-director-capability-enhancement-contract.md).
+
+These are logical work areas, not six permanent branches. Map implementation to existing lanes: Edit/Screening UI to W2 (and W7 only for shared-shell integration); project history, dependency closure, asset graph, migration and rendering semantics to W3; plugin host CI/manifest checks to W6 and shared Studio mounting to W7. Create only short-lived branches with exclusive file ownership and an exact current-main baseline. No W9+ lane or long-lived branch is introduced.

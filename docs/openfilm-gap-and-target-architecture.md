@@ -2,9 +2,11 @@
 
 ## 结论
 
-**执行治理以 `docs/execution-ledger.md` 与 `docs/parallel-workstreams.md` 为准：独立任务从冻结的 main SHA 创建短生命周期分支，按文件所有权并行开发和执行 hosted scoped CI，完成后由协调者直接、串行集成到 main；不使用 PR/人工审核交接。**
+**执行治理以 `docs/parallel-execution-protocol.md` 为准：每个写入任务先冻结最新 `origin/main` 的 40 位 SHA，创建短生命周期 `work/wN-*` 分支，同一文件同一时间只有一个写入 owner；通过 PR 集成到 `main`，并满足精确 SHA 的 hosted CI 与本机 Windows 验收。**
 
-目标不是把 OpenFilm 的代码逐文件复制进来，而是吸收它的**工程契约**：可读的影片文件、稳定 ID、文件系统作为 agent 与 Studio 的连接层、可验证的时间函数、按 ID 操作、确定性预览/导出。Video Director 已经有 FilmDocument、`film.html`、场景 `frame(t)` 契约、版本化操作、undo/redo、外部文件 watcher、AI 提案预览/确认和渲染验收，不能再另建一套平行影片模型。
+（2026-12-12 更正）本节早前记录的「完成后由协调者直接、串行集成到 main；不使用 PR/人工审核交接」与现行 PR-only 规约冲突，已按现行规约更正；旧记录保留仅为历史留痕。本轮同时确认执行角色划分：本地 Claude Code 负责连续阅读、实现、构建、测试与修复；远端（GitHub / CI / 维护者审核）只在完整交付批次结束时做代码、架构、差异与 CI 审核，不逐小步骤轮询或等待本地。
+
+实施策略已于 2026-12-12 更新：本项目是维护者个人本机使用，允许按需直接移植和复用 OpenFilm 的成熟 Edit、Screening、Color、History、Dependency Closure 和 Plugin 模块；不再把“只吸收思想、不复制代码”作为限制。仍然必须做依赖适配、FilmDocument/revision 对接、Windows/Renderer 验收，并且不得建立第二条影片事实源。完整六领域设计和复用文件清单以 [Video Director Capability Enhancement Plan](video-director-capability-enhancement-plan.md) 为准。
 
 最重要的剩余差距不是缺少共同工作壳，而是旧 CompositionIR 导演动作与 FilmDocument 操作之间仍有明确能力边界，并且需要扩大真实用户路径回归：核心导演规划/素材/预览/时间线/Inspector/AI 提案/导出已进入同一 Studio；未映射为 FilmDocument 操作的旧动作仍只能作为只读参考或转成 revision 绑定提案；FilmDocument 是唯一最终时间线，React/FilmStore 已拥有多轨时间线显示、选择、波形/音量曲线、右键菜单、吸附/跨轨提示，以及 move/trim/roll/slide/slip 与音量包络的类型化 ID-only 手势上下文；React 路径的 `gestureDomRefs` 为空，DOM 引用只留给原生 fallback。共享适配器仍负责剪辑数学、FilmOperation 组合与 revision 检查；外部 revision 在包络手势期间到达时拒绝旧预览、保留外部文件并重载的真实 Chromium 回归已补齐。2026-10-28 的显式真实模型烟测 [Actions 40637515525](https://github.com/just2512/video-director/actions/runs/40637515525) 已通过真实 token 流门禁；同一旧提交的完整回归仍失败，不能把这个单项 PASS 扩大为整套回归 PASS。`frame(t)` 的确定性范围仍小于任意网页；系统也不提供多人 CRDT 协作或同一模型会话中的 token 级 steering。
 
