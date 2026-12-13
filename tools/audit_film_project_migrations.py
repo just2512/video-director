@@ -783,28 +783,12 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
     elif composition_data is not None:
         record["asset_reference_count"] = _asset_id_reference_count(composition_data)
 
-    if (legacy_history_state == "UNKNOWN" or composition_revision_log_state == "UNKNOWN"
-            or composition_revision_state == "UNKNOWN"
-            or project_history_transactions["state"] in {"UNKNOWN", "UNSAFE"}
-            or version_backup_state == "UNKNOWN" or migration_directory_state in {"UNKNOWN", "UNSAFE"}):
-        record.update({"inventory_state": "HISTORICAL_ARTIFACT_READ_UNKNOWN",
-                       "terminal_status": "UNKNOWN", "reason_code": "HISTORICAL_ARTIFACT_READ_UNVERIFIED"})
-        return record
     if record["film_state"] == "INVALID" or record["composition_state"] == "INVALID":
         record.update({"source_format": "INVALID", "inventory_state": "INVALID_SOURCE",
                        "terminal_status": "INVALID_SOURCE", "reason_code": "SOURCE_PARSE_FAILED"})
         return record
-    if (film["state"] in {"UNKNOWN", "UNSAFE_PATH"} or
-            composition["state"] in {"UNKNOWN", "UNSAFE_PATH"} or
-            composition_revision_state in {"UNKNOWN", "INVALID"}):
-        record.update({"inventory_state": "SOURCE_READ_UNKNOWN",
-                       "terminal_status": "UNKNOWN", "reason_code": "SOURCE_READ_UNVERIFIED"})
-        return record
 
-    if film_transaction_state == "UNKNOWN":
-        record.update({"inventory_state": "FILM_TRANSACTION_UNKNOWN",
-                       "terminal_status": "UNKNOWN", "reason_code": "FILM_TRANSACTION_UNVERIFIED"})
-        return record
+    # Known BLOCKED conditions take precedence over uncertain secondary records.
     if film_transaction_state == "PENDING" or project_history_transactions["pending_count"] > 0:
         record.update({"inventory_state": "PENDING_PROJECT_TRANSACTION",
                        "terminal_status": "BLOCKED", "reason_code": "PROJECT_TRANSACTION_PENDING"})
@@ -829,6 +813,62 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
         record["migration_record_state"] = "ABSENT"
     else:
         record["migration_record_state"] = migration["state"]
+
+    # Structural conflicts and invalid migration evidence are BLOCKED, not UNKNOWN.
+    if (record["film_state"] == "VALID" and migration["state"] == "REGULAR"
+            and migration_result and migration_result["state"] == "INVALID"):
+        record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "MIGRATION_RECORD_INVALID",
+                       "terminal_status": "BLOCKED",
+                       "reason_code": migration_result.get("code", "MIGRATION_RECORD_INVALID")})
+        return record
+    if (record["film_state"] == "VALID" and migration["state"] == "ABSENT"
+            and record["composition_state"] == "VALID"):
+        record.update({"source_format": "BOTH", "inventory_state": "FILM_COMPOSITION_CONFLICT",
+                       "terminal_status": "BLOCKED", "reason_code": "DUAL_SOURCE_WITHOUT_MIGRATION_PROOF"})
+        return record
+    if (record["film_state"] == "VALID" and migration["state"] == "ABSENT"
+            and source_snapshot["state"] not in {"ABSENT", "UNKNOWN", "UNSAFE_PATH"}):
+        record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "INCOMPLETE_MIGRATION_ARTIFACTS",
+                       "terminal_status": "BLOCKED", "reason_code": "SOURCE_ARCHIVE_WITHOUT_MIGRATION_RECORD"})
+        return record
+    if (film["state"] == "ABSENT"
+            and (migration["state"] == "REGULAR" or source_snapshot["state"] == "REGULAR")):
+        record.update({"source_format": "MIGRATION_ARTIFACTS_ONLY",
+                       "inventory_state": "INCOMPLETE_MIGRATION_TRANSACTION",
+                       "terminal_status": "BLOCKED", "reason_code": "MIGRATION_ARTIFACTS_WITHOUT_FILM"})
+        return record
+    if graphic_plan["state"] == "REGULAR":
+        record.update({"source_format": "GRAPHIC_PLAN",
+                       "inventory_state": "LEGACY_GRAPHIC_PLAN",
+                       "terminal_status": "BLOCKED", "reason_code": "GRAPHIC_PLAN_ADAPTER_NOT_IN_THIS_BATCH"})
+        return record
+
+    # Only after known blockers have been ruled out may incomplete observations be UNKNOWN.
+    if (legacy_history_state == "UNKNOWN" or composition_revision_log_state == "UNKNOWN"
+            or composition_revision_state in {"UNKNOWN", "INVALID"}
+            or project_history_transactions["state"] in {"UNKNOWN", "UNSAFE"}
+            or version_backup_state == "UNKNOWN" or migration_directory_state in {"UNKNOWN", "UNSAFE"}):
+        record.update({"inventory_state": "HISTORICAL_ARTIFACT_READ_UNKNOWN",
+                       "terminal_status": "UNKNOWN", "reason_code": "HISTORICAL_ARTIFACT_READ_UNVERIFIED"})
+        return record
+    if film_transaction_state == "UNKNOWN":
+        record.update({"inventory_state": "FILM_TRANSACTION_UNKNOWN",
+                       "terminal_status": "UNKNOWN", "reason_code": "FILM_TRANSACTION_UNVERIFIED"})
+        return record
+    if (film["state"] in {"UNKNOWN", "UNSAFE_PATH"} or
+            composition["state"] in {"UNKNOWN", "UNSAFE_PATH"}):
+        record.update({"inventory_state": "SOURCE_READ_UNKNOWN",
+                       "terminal_status": "UNKNOWN", "reason_code": "SOURCE_READ_UNVERIFIED"})
+        return record
+    if record["film_state"] == "VALID" and migration["state"] not in {"ABSENT", "REGULAR"}:
+        record.update({"inventory_state": "MIGRATION_RECORD_UNKNOWN",
+                       "terminal_status": "UNKNOWN", "reason_code": "MIGRATION_RECORD_UNREADABLE"})
+        return record
+    if (record["film_state"] == "VALID" and migration["state"] == "ABSENT"
+            and source_snapshot["state"] in {"UNKNOWN", "UNSAFE_PATH"}):
+        record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "MIGRATION_ARCHIVE_UNKNOWN",
+                       "terminal_status": "UNKNOWN", "reason_code": "MIGRATION_ARCHIVE_READ_UNVERIFIED"})
+        return record
 
     if record["film_state"] == "VALID":
         if migration["state"] not in {"ABSENT", "REGULAR"}:
