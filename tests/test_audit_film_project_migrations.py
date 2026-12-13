@@ -558,6 +558,75 @@ def test_migrated_project_with_missing_asset_gets_missing_asset_terminal_state(t
     assert item["terminal_status"] == "MISSING_ASSET"
 
 
+def test_migrated_cross_project_dependency_is_blocked_by_b1_closure(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-migrated-cross-project",))
+    project = root / "web-migrated-cross-project"
+    plans = project / "plans"
+    plans.mkdir(parents=True)
+    source = _composition_bytes()
+    (plans / "composition.json").write_bytes(source)
+    (plans / "composition_version.json").write_text(
+        json.dumps({"version": 4}), encoding="utf-8"
+    )
+    (project / "assets").mkdir()
+    (project / "migration").mkdir()
+    (project / "migration" / "source-composition.json").write_bytes(source)
+
+    other = root / "web-secret-other"
+    (other / "assets").mkdir(parents=True)
+    (other / "assets" / "private.mp4").write_bytes(b"private-other-project-media")
+    film_src = "../web-secret-other/assets/private.mp4#t=0,1"
+    film_text = _film_bytes(film_src).decode("utf-8")
+    (project / "film.html").write_text(film_text, encoding="utf-8")
+    from video_director.film_document import revision_of
+
+    source_sha = hashlib.sha256(source).hexdigest()
+    marker_data = {
+        "format": "video-director-film-migration/1",
+        "source_composition_version": 4,
+        "selected_variant_id": None,
+        "warnings": [],
+        "document_revision": revision_of(film_text),
+        "source_snapshot_path": "migration/source-composition.json",
+        "source_snapshot_sha256": source_sha,
+        "source_archive": {"path": "migration/source-composition.json",
+                           "sha256": source_sha, "status": "written"},
+    }
+    (project / "film-migration.json").write_text(
+        json.dumps(marker_data), encoding="utf-8"
+    )
+
+    result, payload = _run(root)
+
+    item = _project(payload, "web-migrated-cross-project")
+    assert result.returncode == 0
+    assert item["unresolved_asset_count"] >= 1
+    assert item["asset_closure_state"] == "UNRESOLVED"
+    assert item["terminal_status"] == "BLOCKED"
+    assert item["reason_code"] == "ASSET_DEPENDENCY_UNRESOLVED"
+    # The report must not expose the sibling project or its media filename.
+    assert "web-secret-other" not in result.stdout
+    assert "private.mp4" not in result.stdout
+
+
+def test_database_inventory_does_not_read_or_emit_user_content_columns(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-content-private",))
+    with sqlite3.connect(root / "composer.db") as connection:
+        connection.execute(
+            "UPDATE projects SET params_json=? WHERE project_id=?",
+            ('{"script":"private-user-script-marker"}', "web-content-private"),
+        )
+    _make_composition_project(root, "web-content-private")
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    assert _project(payload, "web-content-private")["db_record_present"] is True
+    assert "private-user-script-marker" not in result.stdout
+
+
 def test_project_directory_symlink_is_counted_unknown_without_following_target(tmp_path):
     root = tmp_path / "composer"
     _create_db(root)
