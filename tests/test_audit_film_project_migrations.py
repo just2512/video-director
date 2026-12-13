@@ -694,6 +694,30 @@ def test_project_directory_symlink_is_counted_unknown_without_following_target(t
     assert item["film_state"] == "UNKNOWN"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS junction acceptance")
+def test_windows_ntfs_junction_project_directory_is_counted_unknown_without_following_target(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root)
+    outside = tmp_path / "outside-project"
+    _make_native_film_project(outside, "outside-project")
+    junction = root / "linked-project-01"
+    result = subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(outside / "outside-project")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"junction creation failed: {result.stdout} {result.stderr}"
+
+    audit, payload = _run(root)
+
+    item = _project(payload, "linked-project-01")
+    assert audit.returncode == 0
+    assert item["directory_state"] == "UNSAFE"
+    assert item["terminal_status"] == "UNKNOWN"
+    assert item["film_state"] == "UNKNOWN"
+
+
 def test_missing_storage_root_is_not_created_or_reported_as_empty(tmp_path):
     root = tmp_path / "not-created"
 
