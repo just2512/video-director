@@ -53,6 +53,33 @@ def _default_storage_root() -> Path:
     return Path(__file__).resolve().parents[1] / "storage" / "composer"
 
 
+def _is_reparse_point(info: os.stat_result) -> bool:
+    mask = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    attributes = int(getattr(info, "st_file_attributes", 0) or 0)
+    return stat.S_ISLNK(info.st_mode) or bool(attributes & mask)
+
+
+def _safe_project_root(storage_root: Path, project_id: str) -> str:
+    path = storage_root / project_id
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "MISSING"
+    except OSError:
+        return "UNKNOWN"
+    if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
+        return "UNSAFE"
+    try:
+        resolved = path.resolve(strict=True)
+        expected_parent = storage_root.resolve(strict=True)
+    except OSError:
+        return "UNKNOWN"
+    if (os.path.normcase(str(resolved.parent)) != os.path.normcase(str(expected_parent))
+            or os.path.normcase(resolved.name) != os.path.normcase(project_id)):
+        return "UNSAFE"
+    return "READY"
+
+
 def _identity(info: os.stat_result) -> tuple[int, int, int, int]:
     return (int(info.st_dev), int(info.st_ino), int(info.st_size), int(info.st_mtime_ns))
 
@@ -72,10 +99,13 @@ def _read_snapshot(root: Path, relative: str) -> dict[str, Any]:
         return {"state": "UNSAFE_PATH", "code": "INVALID_RELATIVE_PATH"}
     current = root
     try:
+        root_info = root.lstat()
+        if _is_reparse_point(root_info) or not stat.S_ISDIR(root_info.st_mode):
+            return {"state": "UNSAFE_PATH", "code": "UNSAFE_PROJECT_ROOT"}
         for part in parts[:-1]:
             current = current / part
             info = current.lstat()
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
                 return {"state": "UNSAFE_PATH", "code": "UNSAFE_PARENT"}
         path = current / parts[-1]
         before_path = path.lstat()
@@ -84,7 +114,7 @@ def _read_snapshot(root: Path, relative: str) -> dict[str, Any]:
     except OSError:
         return {"state": "UNKNOWN", "code": "STAT_FAILED"}
 
-    if stat.S_ISLNK(before_path.st_mode) or not stat.S_ISREG(before_path.st_mode):
+    if _is_reparse_point(before_path) or not stat.S_ISREG(before_path.st_mode):
         return {"state": "UNSAFE_PATH", "code": "NOT_REGULAR_FILE"}
     if int(before_path.st_size) > MAX_SOURCE_BYTES:
         return {"state": "UNKNOWN", "code": "SOURCE_SIZE_LIMIT"}
@@ -112,7 +142,7 @@ def _read_snapshot(root: Path, relative: str) -> dict[str, Any]:
             chunks.append(chunk)
         after_fd = os.fstat(descriptor)
         after_path = path.lstat()
-        if (stat.S_ISLNK(after_path.st_mode)
+        if (_is_reparse_point(after_path)
                 or _identity(before_fd) != _identity(after_fd)
                 or _identity(after_fd) != _identity(after_path)
                 or size != int(after_fd.st_size)):
@@ -216,7 +246,7 @@ def _is_project_signature(path: Path) -> bool:
                 break
             except OSError:
                 return True
-            if stat.S_ISLNK(info.st_mode):
+            if _is_reparse_point(info):
                 return True
         if safe:
             return True
@@ -663,6 +693,13 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
         return record
 
     project_root = storage_root / project_id
+    project_root_state = _safe_project_root(storage_root, project_id)
+    if project_root_state != "READY":
+        record.update({"directory_state": project_root_state,
+                       "inventory_state": "PROJECT_ROOT_UNSAFE_OR_UNAVAILABLE",
+                       "terminal_status": "UNKNOWN",
+                       "reason_code": "PROJECT_ROOT_UNVERIFIED"})
+        return record
     film = _read_snapshot(project_root, "film.html")
     composition = _read_snapshot(project_root, "plans/composition.json")
     graphic_plan = _read_snapshot(project_root, "plans/graphic_plan.json")
