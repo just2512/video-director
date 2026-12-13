@@ -1,7 +1,7 @@
 /* File-backed Studio UI. Each edit commits by stable clip ID and authoritative film revision. */
 (function () {
   'use strict';
-  var S = {open:false, projectId:'', rev:'', runtimeRev:'', runtimeReady:false, runtimeDocument:null, runtimeCommand:'', seekGeneration:0, data:null, migration:null, selectedId:'', selectedIds:[], selectionAnchor:'', skipNextClipClick:false, proposal:null, previewProposalActive:false, events:null, broken:false, waveformPending:Object.create(null), envelopeMode:false, slideMode:false, slipMode:false, playhead:0, duration:10, pxPerSec:36, busy:false, pendingTransaction:null, rendering:false, drag:null, envelopeDrag:null, pendingExternalRevision:'', loadGeneration:0, initializingRequests:Object.create(null), poll:null, messages:[], aiController:null, aiRequestId:'', aiRequestGeneration:0, aiActiveMessage:'', aiPendingSteer:'', aiStreamText:'', aiLiveMessageIndex:-1, snapEnabled:true, assetMode:'clips', libraryAssets:[], directorNodes:[], insertMode:false, overwriteMode:false, clipClipboard:null, elementInspect:false, selectedElement:null, bannerDismissed:false};
+  var S = {open:false, projectId:'', rev:'', runtimeRev:'', runtimeReady:false, runtimeDocument:null, runtimeCommand:'', seekGeneration:0, data:null, migration:null, selectedId:'', selectedIds:[], selectionAnchor:'', skipNextClipClick:false, proposal:null, previewProposalActive:false, events:null, broken:false, waveformPending:Object.create(null), envelopeMode:false, slideMode:false, slipMode:false, playhead:0, duration:10, pxPerSec:36, busy:false, pendingTransaction:null, rendering:false, drag:null, envelopeDrag:null, pendingExternalRevision:'', loadGeneration:0, initializingRequests:Object.create(null), poll:null, messages:[], aiController:null, aiRequestId:'', aiRequestGeneration:0, aiActiveMessage:'', aiPendingSteer:'', aiStreamText:'', aiLiveMessageIndex:-1, snapEnabled:true, assetMode:'clips', libraryAssets:[], directorNodes:[], insertMode:false, overwriteMode:false, clipClipboard:null, elementInspect:false, selectedElement:null, bannerDismissed:false, filmStrip:null, filmStripGeneration:0, monitorZoom:1, monitorPanX:0, monitorPanY:0};
   var gestureDomRefs = null;
   var envelopeDomCanvas = null;
   var skipClipClickGeneration = 0;
@@ -559,6 +559,7 @@
     if(ph){ph.textContent='选择项目并初始化影片文档';ph.style.display='';}
     clearFilmProposalTimelinePreview();
     S.runtimeRev='';S.runtimeCommand='';S.previewProposalActive=false;setPlaybackState(false);
+    S.monitorZoom=1;S.monitorPanX=0;S.monitorPanY=0;updateMonitorZoomLabel();clearFilmStrip();
     S.elementInspect=false;S.selectedElement=null;
     renderElementInspector(null);
     var selection=$('fs-element-selection');if(selection)selection.hidden=true;
@@ -590,6 +591,7 @@
     if(S.runtimeRev!==runtimeRevision){
       frame.contentWindow.postMessage({type:'film-runtime:load',data:runtimeData,rev:runtimeRevision},window.location.origin);
       S.runtimeRev=runtimeRevision;
+      S.monitorZoom=1;S.monitorPanX=0;S.monitorPanY=0;updateMonitorZoomLabel();
     }
     var command=S.runtimeCommand||'seek';
     if(command==='play')frame.contentWindow.postMessage({type:'film-runtime:play'},window.location.origin);
@@ -618,6 +620,7 @@
       }
     }catch(_){}
   }
+  monitorViewControls();updateMonitorZoomLabel();
   function previewCurrent() {
     if(!S.data||!S.data.exists){
       if(migrationPreviewPayload()){syncRuntime();return;}
@@ -625,6 +628,199 @@
     }
     syncRuntime();
   }
+  function filmStripContainer(){
+    var pane=document.querySelector('.fs-monitor-pane');
+    if(!pane)return null;
+    var el=$('fs-filmstrip');
+    if(el)return el;
+    el=document.createElement('section');
+    el.id='fs-filmstrip';el.className='fs-filmstrip';el.setAttribute('aria-label','FilmStrip 审看联系表');
+    var anchor=$('fs-static-scrub-row')||$('fs-react-scrub-row')||$('fs-monitor-stage');
+    if(anchor&&anchor.parentNode===pane)pane.insertBefore(el,anchor.nextSibling);
+    else pane.appendChild(el);
+    return el;
+  }
+  function filmStripState(){
+    if(!S.filmStrip)S.filmStrip={generation:0,status:'idle',projectId:'',rev:'',data:null,error:'',code:''};
+    return S.filmStrip;
+  }
+  function clearFilmStrip(){
+    S.filmStripGeneration=Math.max(0,num(S.filmStripGeneration,0))+1;
+    S.filmStrip={generation:S.filmStripGeneration,status:'idle',projectId:'',rev:'',data:null,error:'',code:''};
+    var el=$('fs-filmstrip');if(el)el.innerHTML='';
+  }
+  function filmStripIsStale(state){
+    return !state||state.projectId!==S.projectId||state.rev!==S.rev;
+  }
+  function filmStripClipLabel(clip){
+    return String(clip.clip_id||'')+' · '+String(clip.track_id||'')+' · '+String(clip.tag||'');
+  }
+  function filmStripActivate(frame,stale){
+    var state=filmStripState();
+    if(stale||state.status!=='ready'||filmStripIsStale(state))return;
+    if(!S.data||!S.data.exists)return;
+    var active=(frame.active_clips||[]).filter(function(clip){return clip&&clip.clip_id;});
+    var time=Math.max(0,num(frame.time,0));
+    // A single unambiguous visual target may be selected; overlapping clips
+    // must only move the playhead instead of guessing one clip.
+    if(active.length===1&&typeof window.filmStudioSelectClip==='function'){
+      window.filmStudioSelectClip(active[0].clip_id);
+    }
+    if(typeof window.filmStudioSeek==='function')window.filmStudioSeek(time);
+  }
+  function renderFilmStrip(){
+    var el=filmStripContainer();if(!el)return;
+    var state=filmStripState();
+    el.innerHTML='';
+    var head=document.createElement('div');head.className='fs-filmstrip-head';
+    var title=document.createElement('strong');title.textContent='FilmStrip';
+    var meta=document.createElement('span');meta.className='fs-filmstrip-meta';
+    head.appendChild(title);head.appendChild(meta);el.appendChild(head);
+    if(state.status==='idle'){
+      meta.textContent=S.data&&S.data.exists?'等待审看联系表…':'当前没有可审看的影片画面';
+      return;
+    }
+    if(state.status==='loading'){
+      meta.textContent='正在生成审看联系表…首次生成需要逐帧采样';
+      return;
+    }
+    if(state.status==='error'){
+      meta.textContent='联系表不可用：'+(state.error||state.code||'未知错误');
+      return;
+    }
+    var data=state.data||{};
+    var frames=Array.isArray(data.frames)?data.frames:[];
+    var stale=filmStripIsStale(state);
+    var sampled=Array.isArray(data.sampled_clip_ids)?data.sampled_clip_ids.length:0;
+    var unsampled=Array.isArray(data.unsampled_clip_ids)?data.unsampled_clip_ids.length:0;
+    var bits=['已采样 '+sampled+' 个 clip'];
+    if(unsampled)bits.push('未采样 '+unsampled+' 个（未检查）');
+    if(stale)bits.push('影片 revision 已变化：旧联系表已过期，跳转已禁用');
+    meta.textContent=bits.join('；');
+    if(!frames.length){
+      var empty=document.createElement('div');empty.className='fs-empty';
+      empty.textContent='没有可显示的审看画面。';el.appendChild(empty);return;
+    }
+    var sheet=data.sheet||{};
+    var columns=Math.max(1,num(sheet.columns,1)),rows=Math.max(1,num(sheet.rows,1));
+    var grid=document.createElement('div');grid.className='fs-filmstrip-grid';
+    grid.style.gridTemplateColumns='repeat('+columns+',minmax(0,1fr))';
+    frames.forEach(function(frame){
+      var tile=document.createElement('button');
+      tile.type='button';tile.className='fs-filmstrip-tile';tile.disabled=stale;
+      var index=num(frame.index,0),column=index%columns,row=Math.floor(index/columns);
+      if(data.image_url){
+        var url=String(data.image_url).replace(/["\\]/g,'\\$&');
+        tile.style.backgroundImage='url("'+url+'")';
+        tile.style.backgroundSize=(columns*100)+'% '+(rows*100)+'%';
+        tile.style.backgroundPosition=(columns>1?(column/(columns-1))*100:0)+'% '+
+          (rows>1?(row/(rows-1))*100:0)+'%';
+      }
+      var time=document.createElement('span');time.className='fs-filmstrip-time';
+      time.textContent=fmtTime(num(frame.time,0));
+      var active=Array.isArray(frame.active_clips)?frame.active_clips:[];
+      var clipsLabel=document.createElement('span');clipsLabel.className='fs-filmstrip-clips';
+      clipsLabel.textContent=active.length?active.map(filmStripClipLabel).join('；'):'无活动画面 clip';
+      tile.appendChild(time);tile.appendChild(clipsLabel);
+      if(Math.abs(num(frame.time,0)-S.playhead)<0.001)tile.classList.add('fs-filmstrip-current');
+      tile.setAttribute('aria-label','跳到 '+fmtTime(num(frame.time,0))+'；'+
+        (active.length?active.map(filmStripClipLabel).join('；'):'无活动画面 clip'));
+      tile.addEventListener('click',function(){filmStripActivate(frame,stale);});
+      grid.appendChild(tile);
+    });
+    el.appendChild(grid);
+  }
+  async function loadFilmStrip(){
+    var projectId=S.projectId,rev=S.rev;
+    var generation=++S.filmStripGeneration;
+    S.filmStrip={generation:generation,status:'loading',projectId:projectId,rev:rev,data:null,error:'',code:''};
+    renderFilmStrip();
+    try{
+      var response=await fetch('/api/editor/film/look',{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({project_id:projectId,expected_revision:rev,max_samples:24})
+      });
+      var payload=await response.json().catch(function(){return {};});
+      if(generation!==S.filmStripGeneration||projectId!==S.projectId||rev!==S.rev)return;
+      if(!response.ok||payload.ok!==true){
+        S.filmStrip={generation:generation,status:'error',projectId:projectId,rev:rev,data:null,
+          error:String(payload.error||('HTTP '+response.status)),code:String(payload.code||'')};
+        renderFilmStrip();return;
+      }
+      S.filmStrip={generation:generation,status:'ready',projectId:projectId,rev:rev,data:payload,error:'',code:''};
+      renderFilmStrip();
+    }catch(error){
+      if(generation!==S.filmStripGeneration||projectId!==S.projectId||rev!==S.rev)return;
+      S.filmStrip={generation:generation,status:'error',projectId:projectId,rev:rev,data:null,
+        error:String(error&&error.message||error),code:'LOOK_FETCH_FAILED'};
+      renderFilmStrip();
+    }
+  }
+  function scheduleFilmStrip(){
+    var el=filmStripContainer();if(!el)return;
+    if(!S.open||!S.data||!S.data.exists||!S.projectId||!S.rev){clearFilmStrip();return;}
+    var state=filmStripState();
+    if(state.projectId===S.projectId&&state.rev===S.rev&&state.status!=='idle'){
+      renderFilmStrip();return;
+    }
+    loadFilmStrip();
+  }
+  function monitorViewControls(){
+    var pane=document.querySelector('.fs-monitor-pane');if(!pane)return null;
+    var box=$('fs-monitor-view');
+    if(box)return box;
+    box=document.createElement('div');
+    box.id='fs-monitor-view';box.className='fs-monitor-view';
+    box.setAttribute('role','group');box.setAttribute('aria-label','节目监视器缩放与平移');
+    function addButton(label,action,title){
+      var button=document.createElement('button');
+      button.type='button';button.className='fs-btn';button.textContent=label;button.title=title;
+      button.setAttribute('data-monitor-view',action);
+      button.addEventListener('click',function(){
+        if(action==='out')window.filmStudioMonitorZoom(-1);
+        else if(action==='in')window.filmStudioMonitorZoom(1);
+        else window.filmStudioMonitorReset();
+      });
+      box.appendChild(button);
+    }
+    addButton('−','out','缩小监视器画面');
+    var label=document.createElement('span');label.id='fs-monitor-zoom-label';label.textContent='100%';
+    box.appendChild(label);
+    addButton('+','in','放大监视器画面');
+    addButton('复位','reset','复位监视器缩放与平移');
+    var stage=$('fs-monitor-stage');
+    if(stage&&stage.parentNode===pane)pane.insertBefore(box,stage.nextSibling);
+    else pane.insertBefore(box,$('fs-react-scrub-row')||null);
+    return box;
+  }
+  function monitorPostView(message){
+    var frame=$('fs-preview-composition');
+    if(!frame||!frame.contentWindow)return;
+    try{
+      frame.contentWindow.postMessage(Object.assign({type:'film-runtime:view'},message||{}),
+        window.location.origin);
+    }catch(_){}
+  }
+  function updateMonitorZoomLabel(){
+    var label=$('fs-monitor-zoom-label');
+    if(label)label.textContent=Math.round(num(S.monitorZoom,1)*100)+'%';
+  }
+  window.filmStudioMonitorZoom=function(direction){
+    var current=num(S.monitorZoom,1);
+    S.monitorZoom=Math.max(0.5,Math.min(4,Math.round((current+0.25*num(direction,0))*100)/100));
+    updateMonitorZoomLabel();monitorPostView({zoom:S.monitorZoom});
+  };
+  window.filmStudioMonitorReset=function(){
+    S.monitorZoom=1;S.monitorPanX=0;S.monitorPanY=0;
+    updateMonitorZoomLabel();monitorPostView({reset:true});
+  };
+  window.filmStudioMonitorPan=function(panX,panY){
+    S.monitorPanX=num(panX,0);S.monitorPanY=num(panY,0);
+    monitorPostView({panX:S.monitorPanX,panY:S.monitorPanY});
+  };
+  window.filmStudioFilmStripState=function(){return filmStripState();};
+  window.filmStudioFilmStripReload=function(){loadFilmStrip();};
+  window.filmStudioSelectionState=function(){return {selectedId:S.selectedId,selectedIds:(S.selectedIds||[]).slice()};};
   function setPlayheadVisual() {
     var range=$('fs-playhead'),reactScrub=$('fs-react-scrub-row');
     var reactOwnsScrub=!!(range&&reactScrub&&reactScrub.contains(range)&&reactScrub.style.display!=='none');
@@ -2156,7 +2352,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
     if(!findClip(S.selectedId)){var first=clips().filter(function(c){return c.tag!=='audio';})[0];S.selectedId=first?first.id:'';}
     if(S.selectedIds.indexOf(S.selectedId)<0&&S.selectedId)S.selectedIds.push(S.selectedId);
     if(!S.selectedIds.length&&S.selectedId)S.selectedIds=[S.selectedId];
-    renderAssets();renderTimeline();renderInspector();setPlayheadVisual();previewCurrent();
+    renderAssets();renderTimeline();renderInspector();setPlayheadVisual();previewCurrent();scheduleFilmStrip();
     var migrationWarnings=S.data.migration&&S.data.migration.warnings||[];
     var filmWarnings=S.data.warnings||[];
     if(S.bannerDismissed){/* 用户已关闭本横幅：同项目内不重弹，直到新 showStatus 消息 */}
@@ -2245,6 +2441,8 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
       S.proposal=null;S.previewProposalActive=false;S.broken=false;setPlaybackState(false);
     }
     S.projectId=nextId;
+    clearFilmStrip();
+    S.monitorZoom=1;S.monitorPanX=0;S.monitorPanY=0;updateMonitorZoomLabel();
     // The project transition intentionally clears aiDirectorModel. Re-render the
     // empty, new-project chat immediately so the React portal is not left unmounted
     // while the authoritative film.html request is in flight.
@@ -3429,6 +3627,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
       resetInspectorDraft();
     }
     S.open=false;if(S.poll){clearInterval(S.poll);S.poll=null;}
+    clearFilmStrip();
     // The React timeline menu is portaled to document.body, outside the hidden Studio panel.
     // Tear down the timeline surface so no menu or pointer-gesture state survives close.
     var timelineBridge=window.filmStudioReactTimeline;
@@ -3749,6 +3948,10 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
         renderElementSelection(S.selectedElement);syncElementInspectorFields(S.selectedElement);
         window.filmStudioSaveSelectedElement();
       }
+    }else if(message.type==='film-runtime:view-state'){
+      S.monitorZoom=Math.max(0.5,Math.min(4,num(message.zoom,1)));
+      S.monitorPanX=num(message.panX,0);S.monitorPanY=num(message.panY,0);
+      updateMonitorZoomLabel();
     }else if(message.type==='film-runtime:time'||message.type==='film-runtime:ended'||message.type==='film-runtime:paused'){
       var responseSeekId=Number(message.seekId);
       // Runtime replies can arrive after a newer keyboard/pointer seek. Never let
