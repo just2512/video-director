@@ -1,0 +1,353 @@
+"""Versioned project review state stored outside film.html and assets/manifest.json."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import stat
+from pathlib import Path
+from typing import Any
+
+from video_director import config
+from video_director import film_document as fd
+from video_director.project_lock import project_lock
+
+REVIEW_STATE_SCHEMA = "video-director-review-state/1"
+REVIEW_STATE_REF = ".video-director/reviews/review-state.json"
+REVIEWS_REL = ".video-director/reviews"
+REVIEW_STATE_NAME = "review-state.json"
+ITEM_TYPES = {"annotation", "comment", "question"}
+GEOMETRY_KINDS = {"rect", "point", "freehand"}
+MAX_ITEMS = 500
+MAX_TEXT = 4000
+MAX_FREEHAND_POINTS = 1000
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+_GEOMETRY_EPSILON = 1e-6
+
+
+class ReviewStateError(RuntimeError):
+    def __init__(self, code: str, message: str):
+        self.code = code
+        super().__init__(message)
+
+
+def _is_reparse_stat(info: os.stat_result) -> bool:
+    mask = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(info.st_mode) or bool(
+        int(getattr(info, "st_file_attributes", 0) or 0) & mask
+    )
+
+
+def _assert_real_directory(path: Path, root: Path) -> None:
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise ReviewStateError("REVIEW_PATH_UNSAFE", f"审看路径不可验证：{exc}") from exc
+    if _is_reparse_stat(info) or not stat.S_ISDIR(info.st_mode):
+        raise ReviewStateError(
+            "REVIEW_PATH_UNSAFE", "审看路径包含符号链接、junction 或非普通目录。")
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise ReviewStateError("REVIEW_PATH_UNSAFE", f"审看路径不可解析：{exc}") from exc
+    if os.path.normcase(str(resolved)) != os.path.normcase(str(path)):
+        raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看路径发生重定向。")
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看路径逃逸当前项目。") from exc
+
+
+def _validated_project_root(project_id: str) -> Path:
+    pid = fd.validate_project_id(project_id)
+    raw_storage = Path(config.composer_storage_root())
+    _assert_real_directory(raw_storage, raw_storage)
+    raw_project = raw_storage / pid
+    try:
+        info = raw_project.lstat()
+    except OSError as exc:
+        raise ReviewStateError("REVIEW_PATH_UNSAFE", f"项目根目录不可验证：{exc}") from exc
+    if _is_reparse_stat(info) or not stat.S_ISDIR(info.st_mode):
+        raise ReviewStateError(
+            "REVIEW_PATH_UNSAFE", "项目根目录是符号链接、junction 或其他重解析点。")
+    try:
+        resolved_storage = raw_storage.resolve(strict=True)
+        resolved = raw_project.resolve(strict=True)
+    except OSError as exc:
+        raise ReviewStateError("REVIEW_PATH_UNSAFE", f"项目根目录不可解析：{exc}") from exc
+    if os.path.normcase(str(resolved.parent)) != os.path.normcase(str(resolved_storage)):
+        raise ReviewStateError("REVIEW_PATH_UNSAFE", "项目根目录不在当前 storage root 内。")
+    if resolved.name.casefold() != pid.casefold():
+        raise ReviewStateError("REVIEW_PATH_UNSAFE", "项目根目录解析到另一个项目。")
+    expected = fd._project_root(pid)
+    if os.path.normcase(str(expected)) != os.path.normcase(str(resolved)):
+        raise ReviewStateError("REVIEW_PATH_UNSAFE", "项目根目录归属不一致。")
+    return resolved
+
+
+def _reviews_dir(project_id: str, *, create: bool) -> Path | None:
+    root = _validated_project_root(project_id)
+    current = root
+    for part in (".video-director", "reviews"):
+        current = current / part
+        try:
+            current.lstat()
+        except FileNotFoundError:
+            if not create:
+                return None
+            try:
+                current.mkdir()
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise ReviewStateError(
+                    "REVIEW_PATH_UNSAFE", f"审看目录创建失败：{exc}") from exc
+        except OSError as exc:
+            raise ReviewStateError("REVIEW_PATH_UNSAFE", f"审看目录不可验证：{exc}") from exc
+        _assert_real_directory(current, root)
+    return current
+
+
+def review_state_path(project_id: str, *, create: bool = False) -> Path | None:
+    reviews = _reviews_dir(project_id, create=create)
+    if reviews is None:
+        return None
+    path = reviews / REVIEW_STATE_NAME
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    except OSError as exc:
+        raise ReviewStateError("REVIEW_STATE_UNSAFE", f"审看状态不可验证：{exc}") from exc
+    if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
+        raise ReviewStateError("REVIEW_STATE_UNSAFE", "审看状态不是普通文件。")
+    return path
+
+
+def _number(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ReviewStateError("INVALID_REVIEW_STATE", f"{label} 必须是数字")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ReviewStateError("INVALID_REVIEW_STATE", f"{label} 必须是有限数字")
+    return round(result, 6)
+
+
+def _normalized(value: Any, label: str) -> float:
+    result = _number(value, label)
+    if result < 0 or result > 1:
+        raise ReviewStateError("INVALID_REVIEW_STATE", f"{label} 必须在 0–1 之间")
+    return result
+
+
+def _validate_geometry(value: Any) -> dict:
+    if not isinstance(value, dict):
+        raise ReviewStateError("INVALID_REVIEW_STATE", "geometry 必须是对象")
+    kind = value.get("kind")
+    if kind not in GEOMETRY_KINDS:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "geometry.kind 不合法")
+    if kind == "rect":
+        expected = {"kind", "x", "y", "width", "height"}
+        if set(value) != expected:
+            raise ReviewStateError("INVALID_REVIEW_STATE", "rect 字段集合不合法")
+        x = _normalized(value["x"], "geometry.x")
+        y = _normalized(value["y"], "geometry.y")
+        width = _normalized(value["width"], "geometry.width")
+        height = _normalized(value["height"], "geometry.height")
+        if width <= 0 or height <= 0:
+            raise ReviewStateError("INVALID_REVIEW_STATE", "rect 尺寸必须大于 0")
+        if x + width > 1 + _GEOMETRY_EPSILON or y + height > 1 + _GEOMETRY_EPSILON:
+            raise ReviewStateError("INVALID_REVIEW_STATE", "rect 超出归一化画布")
+        return {"kind": "rect", "x": x, "y": y, "width": width, "height": height}
+    if kind == "point":
+        if set(value) != {"kind", "x", "y"}:
+            raise ReviewStateError("INVALID_REVIEW_STATE", "point 字段集合不合法")
+        return {"kind": "point", "x": _normalized(value["x"], "geometry.x"),
+                "y": _normalized(value["y"], "geometry.y")}
+    if set(value) != {"kind", "points"}:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "freehand 字段集合不合法")
+    points = value["points"]
+    if not isinstance(points, list) or not 1 <= len(points) <= MAX_FREEHAND_POINTS:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "freehand points 数量不合法")
+    normalized = []
+    for index, point in enumerate(points):
+        if not isinstance(point, list) or len(point) != 2:
+            raise ReviewStateError(
+                "INVALID_REVIEW_STATE", f"freehand point {index} 必须是 [x,y]")
+        normalized.append([
+            _normalized(point[0], f"geometry.points[{index}].x"),
+            _normalized(point[1], f"geometry.points[{index}].y"),
+        ])
+    return {"kind": "freehand", "points": normalized}
+
+
+def _validate_screenshot(reviews: Path, value: Any) -> dict:
+    if not isinstance(value, dict) or set(value) != {"path", "sha256"}:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "screenshot 字段集合不合法")
+    raw_path = value.get("path")
+    digest = value.get("sha256")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ReviewStateError("INVALID_REVIEW_STATE", "screenshot.path 缺失")
+    if raw_path != raw_path.strip() or "\\" in raw_path or ":" in raw_path:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "screenshot.path 语法不合法")
+    if raw_path.startswith("/") or any(
+            part in ("", ".", "..") for part in raw_path.split("/")):
+        raise ReviewStateError("INVALID_REVIEW_STATE", "screenshot.path 必须是审看目录内的相对路径")
+    if not isinstance(digest, str) or not _SHA_RE.fullmatch(digest):
+        raise ReviewStateError("INVALID_REVIEW_STATE", "screenshot.sha256 不合法")
+    candidate = reviews / raw_path
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise ReviewStateError("INVALID_REVIEW_STATE", f"截图文件不存在：{exc}") from exc
+    try:
+        resolved.relative_to(reviews)
+    except ValueError as exc:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "截图路径逃逸审看目录") from exc
+    try:
+        info = resolved.lstat()
+    except OSError as exc:
+        raise ReviewStateError("INVALID_REVIEW_STATE", f"截图不可验证：{exc}") from exc
+    if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
+        raise ReviewStateError("INVALID_REVIEW_STATE", "截图不是普通文件")
+    actual = hashlib.sha256(resolved.read_bytes()).hexdigest()
+    if actual != digest:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "截图 SHA-256 不匹配")
+    return {"path": raw_path, "sha256": digest}
+
+
+def _validate_item(reviews: Path, item: Any, seen_ids: set[str]) -> dict:
+    if not isinstance(item, dict):
+        raise ReviewStateError("INVALID_REVIEW_STATE", "review item 必须是对象")
+    allowed = {"id", "type", "film_revision", "clip_id", "time", "time_range",
+               "geometry", "text", "screenshot", "resource_snapshot"}
+    unknown = set(item) - allowed
+    if unknown:
+        raise ReviewStateError(
+            "INVALID_REVIEW_STATE", f"review item 含未知字段：{','.join(sorted(unknown))}")
+    item_id = item.get("id")
+    if not isinstance(item_id, str) or not _ID_RE.fullmatch(item_id):
+        raise ReviewStateError("INVALID_REVIEW_STATE", "review item id 不合法")
+    if item_id in seen_ids:
+        raise ReviewStateError("INVALID_REVIEW_STATE", f"review item id 重复：{item_id}")
+    seen_ids.add(item_id)
+    item_type = item.get("type")
+    if item_type not in ITEM_TYPES:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "review item type 不合法")
+    film_revision = item.get("film_revision")
+    if not isinstance(film_revision, str) or not film_revision.strip():
+        raise ReviewStateError("INVALID_REVIEW_STATE", "film_revision 不能为空")
+    record: dict[str, Any] = {
+        "id": item_id, "type": item_type, "film_revision": film_revision.strip(),
+    }
+    if "clip_id" in item:
+        clip_id = item["clip_id"]
+        if not isinstance(clip_id, str) or not clip_id.strip():
+            raise ReviewStateError("INVALID_REVIEW_STATE", "clip_id 不能为空")
+        record["clip_id"] = clip_id.strip()
+    if "time" not in item:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "review item 缺少 time")
+    record["time"] = _number(item["time"], "time")
+    if record["time"] < 0:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "time 不能小于 0")
+    if "time_range" in item:
+        value = item["time_range"]
+        if (not isinstance(value, list) or len(value) != 2):
+            raise ReviewStateError("INVALID_REVIEW_STATE", "time_range 必须是 [start,end]")
+        start = _number(value[0], "time_range.start")
+        end = _number(value[1], "time_range.end")
+        if start < 0 or end <= start:
+            raise ReviewStateError("INVALID_REVIEW_STATE", "time_range 不合法")
+        record["time_range"] = [start, end]
+    if "geometry" in item:
+        record["geometry"] = _validate_geometry(item["geometry"])
+    if "text" in item:
+        text = item["text"]
+        if not isinstance(text, str) or len(text) > MAX_TEXT:
+            raise ReviewStateError("INVALID_REVIEW_STATE", "text 不合法")
+        record["text"] = text.strip()
+    elif item_type in {"comment", "question"}:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "comment/question 必须包含 text")
+    if "screenshot" in item:
+        record["screenshot"] = _validate_screenshot(reviews, item["screenshot"])
+    if "resource_snapshot" in item:
+        snapshot = item["resource_snapshot"]
+        if not isinstance(snapshot, dict):
+            raise ReviewStateError("INVALID_REVIEW_STATE", "resource_snapshot 必须是对象")
+        record["resource_snapshot"] = snapshot
+    return record
+
+
+def validate_review_state(project_id: str, state: Any) -> dict:
+    reviews = _reviews_dir(project_id, create=False)
+    if reviews is None:
+        raise ReviewStateError("REVIEW_STATE_UNSAFE", "审看目录不存在")
+    if not isinstance(state, dict) or set(state) != {"schema", "items"}:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "审看状态顶层结构不合法")
+    if state.get("schema") != REVIEW_STATE_SCHEMA:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "审看状态 schema 不匹配")
+    items = state.get("items")
+    if not isinstance(items, list) or len(items) > MAX_ITEMS:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "items 列表不合法")
+    seen: set[str] = set()
+    normalized = [_validate_item(reviews, item, seen) for item in items]
+    return {"schema": REVIEW_STATE_SCHEMA, "items": normalized}
+
+
+def _load_review_state_unlocked(pid: str) -> dict:
+    path = review_state_path(pid, create=False)
+    if path is None or not path.exists():
+        return {"schema": REVIEW_STATE_SCHEMA, "items": []}
+    try:
+        info = path.lstat()
+        if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
+            raise ReviewStateError("REVIEW_STATE_UNSAFE", "审看状态不是普通文件")
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ReviewStateError("INVALID_REVIEW_STATE", f"审看状态无法读取：{exc}") from exc
+    return validate_review_state(pid, payload)
+
+
+def read_review_state(project_id: str) -> dict:
+    pid = fd.validate_project_id(project_id)
+    with project_lock(pid):
+        return _load_review_state_unlocked(pid)
+
+
+def save_review_state(project_id: str, state: dict) -> dict:
+    pid = fd.validate_project_id(project_id)
+    with project_lock(pid):
+        path = review_state_path(pid, create=True)
+        if path is None:
+            raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看目录不可用")
+        normalized = validate_review_state(pid, state)
+        from video_director.project_history import _write_atomic_bytes
+        _write_atomic_bytes(
+            path,
+            json.dumps(normalized, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8"),
+        )
+        return normalized
+
+
+def review_state_dependencies(project_id: str) -> tuple[bool, list[str], str | None]:
+    """Return (exists, project-relative screenshot refs, error code)."""
+    pid = fd.validate_project_id(project_id)
+    try:
+        path = review_state_path(pid, create=False)
+    except ReviewStateError as exc:
+        return True, [], exc.code
+    if path is None or not path.exists():
+        return False, [], None
+    try:
+        state = _load_review_state_unlocked(pid)
+    except ReviewStateError as exc:
+        return True, [], exc.code
+    refs: list[str] = []
+    for item in state["items"]:
+        screenshot = item.get("screenshot")
+        if screenshot:
+            refs.append(f"{REVIEWS_REL}/{screenshot['path']}")
+    return True, list(dict.fromkeys(refs)), None
