@@ -37,7 +37,9 @@ def _composition_bytes() -> bytes:
                     "fps": 30, "duration": 1.0},
         "scenes": [
             {"id": "scene-1", "start": 0.0, "duration": 1.0,
-             "text": "private fixture narration", "layers": []}
+             "text": "private fixture narration",
+             "layers": [{"type": "image", "asset_id": "fixture-asset",
+                         "start": 0.0, "duration": 1.0}]}
         ],
         "audio": [],
         "watermarks": [],
@@ -267,7 +269,10 @@ def test_migration_archive_must_match_current_persisted_composition_json(tmp_pat
     plans.mkdir(parents=True)
     source = _composition_bytes()
     changed = json.loads(source.decode("utf-8"))
-    changed["project"]["duration"] = 2.0
+    # Change a valid persisted field while keeping the single-scene timeline
+    # duration consistent; otherwise this fixture tests INVALID_SOURCE rather
+    # than source-archive mismatch.
+    changed["project"]["width"] = 720
     (plans / "composition.json").write_text(json.dumps(changed), encoding="utf-8")
     (plans / "composition_version.json").write_text(json.dumps({"version": 4}), encoding="utf-8")
     (project / "film.html").write_bytes(_film_bytes())
@@ -492,7 +497,10 @@ def test_malformed_project_history_operation_is_unknown_not_valid(tmp_path):
     assert result.returncode == 0
     assert item["project_history_transaction_state"] == "UNKNOWN"
     assert item["project_history_unknown_transaction_count"] == 1
-    assert item["terminal_status"] == "UNKNOWN"
+    # Plan §6.2 defines mutually exclusive terminal precedence:
+    # ALREADY_FILM outranks UNKNOWN. The transaction's uncertainty remains
+    # visible in its own substate and does not change native FilmDocument status.
+    assert item["terminal_status"] == "ALREADY_FILM"
 
 
 def test_migration_temporary_artifacts_are_reported_without_cleanup(tmp_path):
@@ -655,6 +663,58 @@ def test_invalid_database_project_id_is_redacted_from_report(tmp_path):
     assert item["terminal_status"] == "BLOCKED"
     assert item["reason_code"] == "INVALID_PROJECT_ID"
     assert "C:\\\\Users\\\\Private\\\\ProjectMedia" not in result.stdout
+
+
+def test_null_database_project_id_is_counted_as_redacted_invalid_record(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root)
+    # SQLite rowid tables permit NULL in a non-INTEGER PRIMARY KEY unless
+    # explicitly declared NOT NULL. A census must not silently drop that row.
+    with sqlite3.connect(root / "composer.db") as connection:
+        connection.execute("INSERT INTO projects(project_id) VALUES (NULL)")
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    assert payload["database_record_count"] == 1
+    assert payload["project_count"] == 1
+    item = payload["projects"][0]
+    assert item["project_id"] is None
+    assert item["db_record_present"] is True
+    assert item["terminal_status"] == "BLOCKED"
+    assert item["reason_code"] == "INVALID_PROJECT_ID"
+    assert "invalid-db-project-row" not in result.stdout
+
+
+def test_reserved_directory_names_are_case_insensitive(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root)
+    # On Windows this aliases the real shared asset-library directory.
+    (root / "Assets").mkdir()
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    assert payload["project_count"] == 0
+
+
+def test_hidden_signature_directory_is_not_silently_omitted(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root)
+    hidden = root / ".legacy-project"
+    plans = hidden / "plans"
+    plans.mkdir(parents=True)
+    (plans / "composition.json").write_bytes(_composition_bytes())
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    assert payload["project_count"] == 1
+    item = payload["projects"][0]
+    assert item["project_id"] is None
+    assert item["directory_state"] == "INVALID_ID"
+    assert item["terminal_status"] == "BLOCKED"
+    assert item["reason_code"] == "INVALID_PROJECT_ID"
 
 
 def test_database_inventory_does_not_read_or_emit_user_content_columns(tmp_path):

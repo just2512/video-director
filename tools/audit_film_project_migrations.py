@@ -215,11 +215,17 @@ def _read_database(storage_root: Path) -> tuple[dict[str, dict[str, Any]], str, 
         # prompt, params_json or other user-content columns into memory.
         query = 'SELECT "project_id" FROM projects'
         rows: dict[str, dict[str, Any]] = {}
-        for record in connection.execute(query):
-            project_id = str(record["project_id"] or "")
-            if not project_id:
-                continue
-            rows[project_id] = {"project_id": project_id}
+        for row_number, record in enumerate(connection.execute(query), start=1):
+            raw_project_id = record["project_id"]
+            if isinstance(raw_project_id, str) and PROJECT_ID_RE.fullmatch(raw_project_id):
+                rows[raw_project_id] = {"project_id": raw_project_id}
+            else:
+                # Keep every database row in the census without exposing an
+                # invalid/null identifier or treating it as a storage path.
+                # The NUL-prefixed internal key cannot collide with a disk name
+                # and is rejected before any filesystem access in _inspect_project.
+                opaque_key = f"\x00invalid-db-project-row-{row_number}"
+                rows[opaque_key] = {"project_id": None, "invalid_project_id": True}
         return rows, "READY", None
     except sqlite3.Error:
         return {}, "UNKNOWN", "DATABASE_READ_FAILED"
@@ -266,7 +272,7 @@ def _scan_directories(storage_root: Path) -> tuple[dict[str, str], str | None]:
         with os.scandir(storage_root) as entries:
             for entry in entries:
                 name = entry.name
-                if name in RESERVED_ROOT_NAMES or name.startswith("."):
+                if name.casefold() in RESERVED_ROOT_NAMES:
                     continue
                 try:
                     info = entry.stat(follow_symlinks=False)
@@ -274,8 +280,10 @@ def _scan_directories(storage_root: Path) -> tuple[dict[str, str], str | None]:
                     directories[name] = "UNKNOWN"
                     continue
                 if _is_reparse_point(info):
-                    if PROJECT_ID_RE.fullmatch(name) or _is_project_signature(Path(entry.path)):
-                        directories[name] = "UNSAFE"
+                    # Never probe children of a reparse point: even lstat on
+                    # "link/child" traverses the link's target. Retain it as an
+                    # opaque candidate for manual classification instead.
+                    directories[name] = "UNSAFE"
                     continue
                 if not stat.S_ISDIR(info.st_mode):
                     continue
@@ -332,22 +340,22 @@ def _inspect_asset_dependency_closure(
     storage_root: Path, project_id: str, expected_film_sha256: str
 ) -> dict[str, Any]:
     """Reuse B1's read-only dependency graph and require the same FilmDocument snapshot."""
-    prior_root = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT")
-    os.environ["VIDEO_DIRECTOR_STORAGE_ROOT"] = str(storage_root)
     try:
+        # config.composer_storage_root() normally mkdirs its target. The
+        # inventory must stay read-only even if the storage root disappears
+        # between preflight and dependency closure, so bind the existing,
+        # already-validated root for this call instead of using the creator.
+        from unittest.mock import patch
+        from video_director import config
         from video_director.film_dependency_closure import compute_dependency_closure
-        closure = compute_dependency_closure(project_id)
+        with patch.object(config, "composer_storage_root", return_value=storage_root):
+            closure = compute_dependency_closure(project_id)
     except Exception:
         return {
             "state": "UNKNOWN", "node_count": 0, "missing_count": 0,
             "unresolved_count": 0, "external_count": 0,
             "invalid_count": 0, "unknown_count": 1,
         }
-    finally:
-        if prior_root is None:
-            os.environ.pop("VIDEO_DIRECTOR_STORAGE_ROOT", None)
-        else:
-            os.environ["VIDEO_DIRECTOR_STORAGE_ROOT"] = prior_root
     film = closure.get("film") if isinstance(closure, dict) else None
     if (not isinstance(film, dict) or film.get("status") != "PRESENT"
             or film.get("sha256") != expected_film_sha256):
