@@ -19,10 +19,13 @@ from __future__ import annotations
 
 import hashlib
 import html as _html
+import json
 import os
 import re
+import stat
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from video_director import film_document as fd
@@ -60,7 +63,7 @@ _SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 _JS_IMPORT_RE = re.compile(
     r"""(?:import\s*(?:\(\s*|(?:[\w*\s{},]*?)\bfrom\s*)?|new\s+URL\s*\(\s*)"""
     r"""(['"])([^'"\r\n]+)\1""",
-    re.I,
+    re.IGNORECASE,
 )
 _JSON_PATH_RE = re.compile(r'"([^"]+)"\s*:\s*"(\.[^"\r\n]+)"')
 
@@ -71,6 +74,142 @@ _STATUS_UNRESOLVED = "UNRESOLVED"
 _STATUS_UNKNOWN = "UNKNOWN"
 _STATUS_EXTERNAL = "EXTERNAL"
 _STATUS_INVALID = "INVALID"
+
+# The project's existing asset manifest is an explicit dependency root.  Only
+# its documented ``file`` field is a resource reference; no other field is
+# guessed and no project-wide directory scan is performed.
+MANIFEST_REF = "assets/manifest.json"
+
+
+def _is_reparse_point(info: os.stat_result) -> bool:
+    mask = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(info.st_mode) or bool(
+        int(getattr(info, "st_file_attributes", 0) or 0) & mask
+    )
+
+
+def _manifest_state(root: Path) -> tuple[str, str | None]:
+    """Return PRESENT, ABSENT or INVALID for the project asset manifest.
+
+    A symlinked/reparse/non-regular manifest or assets directory is not a
+    trustworthy reference record; it is reported INVALID instead of followed.
+    """
+    assets = root / "assets"
+    try:
+        assets_info = assets.lstat()
+    except FileNotFoundError:
+        return "ABSENT", None
+    except OSError:
+        return "INVALID", "MANIFEST_ASSETS_DIRECTORY_UNREADABLE"
+    if _is_reparse_point(assets_info) or not stat.S_ISDIR(assets_info.st_mode):
+        return "INVALID", "MANIFEST_ASSETS_DIRECTORY_UNSAFE"
+    manifest = assets / "manifest.json"
+    try:
+        manifest_info = manifest.lstat()
+    except FileNotFoundError:
+        return "ABSENT", None
+    except OSError:
+        return "INVALID", "MANIFEST_NOT_READABLE"
+    if _is_reparse_point(manifest_info) or not stat.S_ISREG(manifest_info.st_mode):
+        return "INVALID", "MANIFEST_NOT_REGULAR"
+    return "PRESENT", None
+
+
+def _contained_relative(root: Path, path: Path) -> str | None:
+    """Project-relative posix key, or None when the path escapes the project."""
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        if os.name == "nt":
+            root_text = str(root).casefold()
+            path_text = str(path).casefold()
+            if path_text == root_text:
+                return ""
+            prefix = root_text + os.sep
+            if path_text.startswith(prefix):
+                raw = str(path)[len(str(root)) + 1:]
+                return raw.replace("\\", "/")
+        return None
+
+
+def _manifest_declared_references(
+    root: Path, data: bytes
+) -> tuple[list[str], list[dict[str, str]], list[dict[str, str]], str | None]:
+    """Read only the documented ``file`` field from the asset manifest.
+
+    Project-local files become closure refs; absolute paths outside the
+    project (for example the shared asset library) are EXTERNAL and are never
+    copied into the project CAS.  Traversal or path-swap escapes are
+    UNRESOLVED.  The manifest itself is hashed by the caller.
+    """
+    try:
+        entries = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return [], [], [], "MANIFEST_JSON_INVALID"
+    if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+        return [], [], [], "MANIFEST_STRUCTURE_INVALID"
+    refs: list[str] = []
+    externals: list[dict[str, str]] = []
+    unresolved: list[dict[str, str]] = []
+    for entry in entries:
+        value = entry.get("file")
+        if not isinstance(value, str) or not value.strip():
+            continue
+        raw = value.strip()
+        candidate = Path(raw)
+        if not candidate.is_absolute() and (
+                raw.startswith(("//", "data:", "blob:")) or _SCHEME_RE.match(raw)):
+            externals.append({"ref": raw, "discovered_from": MANIFEST_REF})
+            continue
+        if candidate.is_absolute():
+            lexical = Path(os.path.abspath(raw))
+            if _contained_relative(root, lexical) is None:
+                # Absolute path outside this project: an external reference,
+                # not bytes this history store may copy or restore.
+                externals.append({"ref": raw, "discovered_from": MANIFEST_REF})
+                continue
+            try:
+                resolved = candidate.resolve(strict=False)
+            except OSError:
+                unresolved.append({
+                    "ref": raw, "discovered_from": MANIFEST_REF,
+                    "reason": "MANIFEST_PATH_UNRESOLVABLE",
+                })
+                continue
+            key = _contained_relative(root, resolved)
+            if not key:
+                unresolved.append({
+                    "ref": raw, "discovered_from": MANIFEST_REF,
+                    "reason": "MANIFEST_PATH_ESCAPES_PROJECT",
+                })
+                continue
+        else:
+            normalized = raw.replace("\\", "/")
+            lexical = Path(os.path.normpath(str(root / normalized)))
+            if _contained_relative(root, lexical) is None:
+                unresolved.append({
+                    "ref": raw, "discovered_from": MANIFEST_REF,
+                    "reason": "MANIFEST_PATH_ESCAPES_PROJECT",
+                })
+                continue
+            try:
+                resolved = lexical.resolve(strict=False)
+            except OSError:
+                unresolved.append({
+                    "ref": raw, "discovered_from": MANIFEST_REF,
+                    "reason": "MANIFEST_PATH_UNRESOLVABLE",
+                })
+                continue
+            key = _contained_relative(root, resolved)
+            if not key:
+                unresolved.append({
+                    "ref": raw, "discovered_from": MANIFEST_REF,
+                    "reason": "MANIFEST_PATH_ESCAPES_PROJECT",
+                })
+                continue
+        if key and key not in refs:
+            refs.append(key)
+    return refs, externals, unresolved, None
 
 
 def _snapshot(path: Path) -> dict[str, Any]:
@@ -140,7 +279,7 @@ def _classify_reference(value: str, page_src: str) -> tuple[str, str] | None:
     key = _resolve_local(raw, page_src)
     if key:
         return "references", key
-    if raw.startswith("//") or _SCHEME_RE.match(raw) or raw.startswith(("data:", "blob:")):
+    if raw.startswith(("//", "data:", "blob:")) or _SCHEME_RE.match(raw):
         return "external", raw
     return "unresolved", raw
 
@@ -159,7 +298,7 @@ def _discover_html(text: str, page_src: str) -> list[tuple[str, str]]:
             found.append(_as_node(reference))
     for match in _STYLE_ATTR_RE.finditer(text):
         found.extend(_discover_css(_html.unescape(match.group(2)), page_src))
-    for match in re.finditer(r"<style\b[^>]*>(.*?)</style\s*>", text, re.I | re.S):
+    for match in re.finditer(r"<style\b[^>]*>(.*?)</style\s*>", text, re.IGNORECASE | re.DOTALL):
         found.extend(_discover_css(match.group(1), page_src))
     return found
 
@@ -296,6 +435,19 @@ def compute_dependency_closure(
         if key:
             queue.append((key, "seed", None))
 
+    manifest_state, manifest_reason = _manifest_state(root)
+    if manifest_state == "PRESENT":
+        queue.append((MANIFEST_REF, "seed", None))
+    elif manifest_state == "INVALID":
+        nodes[MANIFEST_REF] = {
+            "ref": MANIFEST_REF,
+            "kind": "invalid",
+            "status": _STATUS_INVALID,
+            "size_bytes": None,
+            "sha256": None,
+            "reason": manifest_reason or "MANIFEST_NOT_REGULAR",
+        }
+
     duplicate_bytes: dict[str, list[str]] = {}
 
     while queue:
@@ -391,6 +543,26 @@ def compute_dependency_closure(
             edges.append({"from": parent, "to": key, "relation": relation})
         if stable:
             duplicate_bytes.setdefault(digest, []).append(key)
+        if key == MANIFEST_REF:
+            if not stable:
+                continue
+            manifest_refs, manifest_externals, manifest_unresolved, manifest_error = (
+                _manifest_declared_references(root, snapshot["data"])
+            )
+            if manifest_error:
+                nodes[key]["status"] = _STATUS_INVALID
+                nodes[key]["reason"] = manifest_error
+                continue
+            externals.extend(manifest_externals)
+            unresolved.extend(manifest_unresolved)
+            for child in manifest_refs:
+                if child == key:
+                    continue
+                if child not in nodes:
+                    queue.append((child, "manifest", key))
+                else:
+                    edges.append({"from": key, "to": child, "relation": "manifest"})
+            continue
         suffix = path.suffix.lower()
         # Only a stable snapshot may contribute dependency edges: hashing one
         # content version and parsing another would break content addressing.

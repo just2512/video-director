@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -113,7 +116,7 @@ def test_closure_discovers_nested_html_css_js_and_media(tmp_path, monkeypatch):
 
 
 def test_closure_is_read_only_and_leaves_project_files_untouched(tmp_path, monkeypatch):
-    root, film = _project(tmp_path, monkeypatch)
+    root, _film = _project(tmp_path, monkeypatch)
     before = {
         str(path.relative_to(root)): path.read_bytes()
         for path in root.rglob("*")
@@ -180,7 +183,7 @@ def test_fragment_only_and_empty_references_are_not_dependencies(tmp_path, monke
     storage = tmp_path / "storage"
     monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
     (storage / "p1").mkdir(parents=True)
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError):
         compute_dependency_closure("../escape")
 
 
@@ -278,5 +281,172 @@ def test_closure_rejects_invalid_project_id(tmp_path, monkeypatch):
     storage = tmp_path / "storage"
     monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
     (storage / "p1").mkdir(parents=True)
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError):
         compute_dependency_closure("../escape")
+
+
+def _manifest(root: Path, entries: list[dict]) -> None:
+    _write(root, "assets/manifest.json",
+           json.dumps(entries, ensure_ascii=False).encode("utf-8"))
+
+
+def _manifest_project(tmp_path, monkeypatch, pid: str = "p6") -> Path:
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / pid
+    root.mkdir(parents=True)
+    _write(root, "film.html", b"<html><body><section>scene</section></body></html>")
+    return root
+
+
+def test_manifest_is_explicit_root_and_declares_only_its_file_field(tmp_path, monkeypatch):
+    root = _manifest_project(tmp_path, monkeypatch)
+    _write(root, "input/videos/a.mp4", b"a-bytes")
+    _write(root, "assets/local.mp4", b"local-bytes")
+    absolute_inside = root / "input/videos/b.mp4"
+    _write(root, "input/videos/b.mp4", b"b-bytes")
+    _manifest(root, [
+        {"id": "a", "file": "input/videos/a.mp4"},
+        {"id": "b", "file": str(absolute_inside)},
+        {"id": "empty", "file": ""},
+        {"id": "missing", "file": "input/videos/missing.mp4"},
+    ])
+    # Another JSON in assets/ must not be scanned for guessed fields.
+    _write(root, "assets/unrelated.json",
+           b'{"file": "input/videos/should-not-be-scanned.mp4"}')
+
+    report = compute_dependency_closure("p6")
+    nodes = _nodes(report)
+
+    manifest_bytes = (root / "assets/manifest.json").read_bytes()
+    assert nodes["assets/manifest.json"]["status"] == "PRESENT"
+    assert nodes["assets/manifest.json"]["sha256"] == _sha(manifest_bytes)
+    for ref in ("input/videos/a.mp4", "input/videos/b.mp4"):
+        assert nodes[ref]["status"] == "PRESENT"
+    # A project file that the manifest does not declare is not discovered by
+    # directory scanning.
+    assert "assets/local.mp4" not in nodes
+    assert nodes["input/videos/missing.mp4"]["status"] == "MISSING"
+    assert "input/videos/should-not-be-scanned.mp4" not in nodes
+
+    edges = {(edge["from"], edge["relation"], edge["to"]) for edge in report["edges"]}
+    assert ("assets/manifest.json", "manifest", "input/videos/a.mp4") in edges
+    assert ("assets/manifest.json", "manifest", "input/videos/b.mp4") in edges
+
+
+def test_manifest_absolute_external_reference_is_external_not_read_or_copied(tmp_path, monkeypatch):
+    root = _manifest_project(tmp_path, monkeypatch, "p7")
+    library = tmp_path / "library"
+    library.mkdir()
+    external = library / "lib.mp4"
+    external.write_bytes(b"external-library-bytes")
+    _manifest(root, [{"id": "lib", "file": str(external)}])
+
+    report = compute_dependency_closure("p7")
+
+    assert {item["ref"] for item in report["external"]} == {str(external)}
+    assert all(node["ref"] != str(external) for node in report["nodes"])
+    assert report["present_count"] == 2  # film.html + assets/manifest.json
+
+
+def test_absent_manifest_adds_no_node_no_missing_and_no_directory(tmp_path, monkeypatch):
+    root = _manifest_project(tmp_path, monkeypatch, "p8")
+
+    report = compute_dependency_closure("p8")
+
+    assert "assets/manifest.json" not in _nodes(report)
+    assert report["missing"] == []
+    assert not (root / "assets").exists()
+
+
+@pytest.mark.parametrize(("setup", "reason"), [
+    ("assets_file", "MANIFEST_ASSETS_DIRECTORY_UNSAFE"),
+    ("manifest_dir", "MANIFEST_NOT_REGULAR"),
+])
+def test_unsafe_manifest_paths_fail_closed(tmp_path, monkeypatch, setup, reason):
+    root = _manifest_project(tmp_path, monkeypatch, "p9")
+    if setup == "assets_file":
+        (root / "assets").write_bytes(b"not-a-directory")
+    else:
+        (root / "assets" / "manifest.json").mkdir(parents=True)
+
+    report = compute_dependency_closure("p9")
+    node = _nodes(report)["assets/manifest.json"]
+
+    assert node["status"] == "INVALID"
+    assert node["reason"] == reason
+
+
+def _make_directory_link(link: Path, target: Path) -> bool:
+    if os.name == "nt":
+        result = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True, text=True, check=False,
+        )
+        return result.returncode == 0
+    try:
+        link.symlink_to(target, target_is_directory=True)
+        return True
+    except OSError:
+        return False
+
+
+def test_reparse_manifest_directory_is_not_followed(tmp_path, monkeypatch):
+    root = _manifest_project(tmp_path, monkeypatch, "p12")
+    external = tmp_path / "external-assets"
+    external.mkdir()
+    (external / "manifest.json").write_text(
+        json.dumps([{"file": "input/videos/should-not-be-read.mp4"}]),
+        encoding="utf-8",
+    )
+    assets = root / "assets"
+    if not _make_directory_link(assets, external):
+        pytest.skip("directory links are unavailable on this runner")
+
+    report = compute_dependency_closure("p12")
+    node = _nodes(report)["assets/manifest.json"]
+
+    assert node["status"] == "INVALID"
+    assert node["reason"] == "MANIFEST_ASSETS_DIRECTORY_UNSAFE"
+    assert "input/videos/should-not-be-read.mp4" not in _nodes(report)
+
+
+@pytest.mark.parametrize(("payload", "reason"), [
+    (b"{not-json", "MANIFEST_JSON_INVALID"),
+    (b'{"not": "a list"}', "MANIFEST_STRUCTURE_INVALID"),
+])
+def test_invalid_manifest_content_is_not_a_complete_source(
+    tmp_path, monkeypatch, payload, reason
+):
+    root = _manifest_project(tmp_path, monkeypatch, "p10")
+    _write(root, "assets/manifest.json", payload)
+
+    report = compute_dependency_closure("p10")
+    node = _nodes(report)["assets/manifest.json"]
+
+    assert node["status"] == "INVALID"
+    assert node["reason"] == reason
+
+
+def test_manifest_changed_during_read_is_unknown(tmp_path, monkeypatch):
+    root = _manifest_project(tmp_path, monkeypatch, "p11")
+    _manifest(root, [])
+
+    from video_director import film_dependency_closure as closure
+
+    real_snapshot = closure._snapshot
+
+    def drifting_snapshot(path):
+        snapshot = real_snapshot(path)
+        if path.name == "manifest.json":
+            snapshot["stable"] = False
+        return snapshot
+
+    monkeypatch.setattr(closure, "_snapshot", drifting_snapshot)
+
+    report = compute_dependency_closure("p11")
+    node = _nodes(report)["assets/manifest.json"]
+
+    assert node["status"] == "UNKNOWN"
+    assert node["sha256"] is None
+    assert node["reason"] == "CHANGED_DURING_READ"

@@ -16,6 +16,7 @@ def migrate_format(project_id: str) -> dict:
     "no history yet".  A v1 layout is migrated to the Git DAG in place while
     keeping the legacy snapshots directory untouched.
     """
+    from video_director import history_git_store as git_store
     from video_director.project_history import (
         FORMAT_VERSION,
         HistoryError,
@@ -24,7 +25,6 @@ def migrate_format(project_id: str) -> dict:
         _history_root,
         _write_atomic_bytes,
     )
-    from video_director import history_git_store as git_store
 
     path = _format_path(project_id)
     if path.is_symlink():
@@ -153,7 +153,10 @@ def _backup_before_bytes(project_id: str, transaction_id: str, ref: str,
     if data is None:
         return None
     from video_director.project_history import (
-        _history_root, _is_symlink, _sha256_bytes, _write_atomic_bytes,
+        _history_root,
+        _is_symlink,
+        _sha256_bytes,
+        _write_atomic_bytes,
     )
 
     if not re.fullmatch(r"[0-9a-zA-Z._-]{1,128}", str(transaction_id or "")):
@@ -204,7 +207,9 @@ def _complete_journal(project_id: str, record: dict,
     relative reference; the journal's own path data is never trusted.
     """
     from video_director.project_history import (
-        _object_path, _sha256_bytes, _write_atomic_bytes,
+        _object_path,
+        _sha256_bytes,
+        _write_atomic_bytes,
     )
 
     for operation in record.get("operations", []):
@@ -241,13 +246,20 @@ def _rollback_journal(project_id: str, record: dict,
 
 
 def _restore_report(version_id: str, manifest: dict) -> dict:
-    """A restore never claims completeness the closure never had."""
+    """A restore never claims completeness the closure never had.
+
+    UNKNOWN, INVALID and UNRESOLVED nodes are reported separately from
+    EXTERNAL references: none of them may be presented as a complete or an
+    externally-satisfied restore.
+    """
     closure_status = manifest.get("closure_status")
     complete = closure_status == "COMPLETE"
     summary = manifest.get("closure_summary") or {}
     missing = list(summary.get("missing") or [])
     external = list(summary.get("external") or [])
     unresolved = list(summary.get("unresolved") or [])
+    invalid = list(summary.get("invalid") or [])
+    unknown = list(summary.get("unknown") or [])
     if complete:
         restore_status = "COMPLETE"
     elif closure_status == "MISSING_FILM":
@@ -256,6 +268,12 @@ def _restore_report(version_id: str, manifest: dict) -> dict:
         restore_status = "MISSING_FILM"
     elif missing or closure_status == "MISSING_ASSETS":
         restore_status = "PARTIAL_MISSING_ASSETS"
+    elif invalid or closure_status == "INVALID_ASSETS":
+        restore_status = "PARTIAL_INVALID_ASSETS"
+    elif unknown or closure_status == "UNKNOWN_ASSETS":
+        restore_status = "PARTIAL_UNKNOWN_ASSETS"
+    elif unresolved:
+        restore_status = "PARTIAL_UNRESOLVED_DEPENDENCIES"
     else:
         restore_status = "PARTIAL_EXTERNAL_DEPENDENCIES"
     return {
@@ -267,6 +285,8 @@ def _restore_report(version_id: str, manifest: dict) -> dict:
         "missing": missing,
         "external": external,
         "unresolved": unresolved,
+        "invalid": invalid,
+        "unknown": unknown,
     }
 
 
@@ -294,11 +314,14 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
       partially written DAG can never be declared migrated;
     * the legacy ``snapshots/`` and ``objects/`` files are never deleted.
     """
+    from video_director import history_git_store as git_store
     from video_director.project_history import (
         FORMAT_VERSION as _FORMAT_VERSION,
+    )
+    from video_director.project_history import (
         HEAD_REF,
-        HistoryError,
         VERSION_REF_PREFIX,
+        HistoryError,
         _history_root,
         _object_path,
         _parse_pointer,
@@ -307,7 +330,6 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
         _sha256_bytes,
         _write_atomic_bytes,
     )
-    from video_director import history_git_store as git_store
 
     root = _history_root(project_id)
     snapshots = root / "snapshots"

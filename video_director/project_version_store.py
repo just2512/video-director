@@ -186,6 +186,9 @@ class ProjectVersionStore:
 
         closure = compute_dependency_closure(self.project_id)
         closure_status = _closure_status(closure)
+        if (closure["film"]["sha256"]
+                and closure["film"]["sha256"] != film_digest):
+            raise HistoryError("film.html 在闭包计算与保存之间发生变化，请重试")
 
         tree_entries: dict[str, str] = {}
         cas_index: dict[str, dict] = {}
@@ -200,6 +203,9 @@ class ProjectVersionStore:
                 path = fd.media_path_for_src(self.project_id, ref)
                 data = _read_stable(path, ref)
             digest = _sha256_bytes(data)
+            expected_digest = node.get("sha256")
+            if expected_digest and digest != expected_digest:
+                raise HistoryError(f"素材在闭包计算与保存之间发生变化：{ref}")
             kind, cas_digest = _store_object(self.project_id, data)
             # The Git tree holds a pointer, never the bytes: media stays in the
             # CAS once, so a multi-MB asset cannot be duplicated into Git.
@@ -257,6 +263,14 @@ class ProjectVersionStore:
                 "missing": [item["ref"] for item in closure["missing"]],
                 "external": [item["ref"] for item in closure["external"]],
                 "unresolved": [item["ref"] for item in closure["unresolved"]],
+                "invalid": [
+                    {"ref": node["ref"], "reason": node.get("reason")}
+                    for node in closure["nodes"] if node["status"] == "INVALID"
+                ],
+                "unknown": [
+                    {"ref": node["ref"], "reason": node.get("reason")}
+                    for node in closure["nodes"] if node["status"] == "UNKNOWN"
+                ],
                 "duplicate_content": closure["duplicate_content"],
             },
         }

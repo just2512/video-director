@@ -57,6 +57,9 @@ MEDIA_THRESHOLD_BYTES = 512 * 1024
 _VERSION_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{8}$")
 
 _STATUS_PRESENT = "PRESENT"
+_STATUS_MISSING = "MISSING"
+_STATUS_UNKNOWN = "UNKNOWN"
+_STATUS_INVALID = "INVALID"
 
 
 class HistoryError(RuntimeError):
@@ -236,10 +239,21 @@ def _read_stable(path: Path, ref: str) -> bytes:
 
 
 def _closure_status(closure: dict) -> str:
+    """Summarize the closure without ever promoting a degraded node to COMPLETE.
+
+    MISSING, UNKNOWN and INVALID nodes are not verified local content.  They
+    keep their own non-complete status so a restore can distinguish an absent
+    asset from an unreadable/untrusted one and from an external reference.
+    """
     if closure["film"]["status"] != _STATUS_PRESENT:
         return "MISSING_FILM"
-    if closure["missing"]:
+    statuses = {str(node.get("status")) for node in closure.get("nodes") or []}
+    if closure["missing"] or _STATUS_MISSING in statuses:
         return "MISSING_ASSETS"
+    if _STATUS_INVALID in statuses:
+        return "INVALID_ASSETS"
+    if _STATUS_UNKNOWN in statuses:
+        return "UNKNOWN_ASSETS"
     if closure["unresolved"] or closure["external"]:
         return "COMPLETE_WITH_EXTERNALS"
     return "COMPLETE"
