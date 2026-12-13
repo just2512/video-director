@@ -265,16 +265,24 @@ jobs:
             tests/test_film_unmatched_replacement_browser.py
             tests/test_studio_build_contract.py
           )
-          for count in 1 2 3 4; do
-            subset=("${files[@]:0:$count}")
-            echo "::group::W6 cumulative ${count}: ${subset[*]}"
+          run_subset() {
+            label="$1"
+            shift
+            echo "::group::W6 ${label}: $*"
             env -u VD_LLM_API_KEY -u VD_LLM_BASE_URL -u VD_LLM_MODEL \
               -u VD_LLM_LIVE_STREAM_TEST -u VIDEO_DIRECTOR_STORAGE_ROOT \
               -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
-              timeout --signal=TERM --kill-after=10s 8m python -m pytest -q --tb=short \
-                "${subset[@]}"
-            echo "W6_EXIT_CUMULATIVE_${count}=$?"
+              timeout --signal=TERM --kill-after=10s 8m python -m pytest -q --tb=short "$@"
+            echo "W6_EXIT_${label}=$?"
             echo "::endgroup::"
+          }
+          run_subset FILE3_ONLY tests/test_film_unmatched_replacement_browser.py
+          run_subset FILE2_ONLY tests/test_film_runtime_unmatched_preview.py
+          run_subset FILE2_FILE3 tests/test_film_runtime_unmatched_preview.py tests/test_film_unmatched_replacement_browser.py
+          run_subset FILE1_FILE3 tests/test_film_studio_react_timeline_toolbar.py tests/test_film_unmatched_replacement_browser.py
+          for count in 1 2 3 4; do
+            subset=("${files[@]:0:$count}")
+            run_subset "CUMULATIVE_${count}" "${subset[@]}"
           done
       - name: Retain Studio release-gate diagnostics
         if: always()
