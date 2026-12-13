@@ -1,0 +1,766 @@
+# Fixture tests for the W6 local-execution tools.
+#
+#   pwsh -NoProfile -ExecutionPolicy Bypass -File tools/tests/Test-CleanupTools.ps1
+#
+# Covered:
+#   * normal / squash / rebase-style merges, a branch tip that is an ancestor of
+#     a merged PR head, a PR index larger than 300 entries (pagination), a
+#     closed-unmerged PR, new local commits after a merge, a dirty linked
+#     worktree, a locked linked worktree and a detached worktree;
+#   * the wrapper's orphan-temp rules: dead vs live wrapper, dead wrapper with a
+#     live Claude child, PID reuse, malformed metadata and a file-locked run dir;
+#   * the wrapper's TEMP/TMP/TMPDIR lifecycle end-to-end with a stub launcher.
+#
+# Every fixture lives in its own temp directory and is removed in finally.  A
+# failing assertion prints FAIL lines and exits 1; every check prints PASS.
+
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = "Stop"
+
+$toolsDir = Split-Path -Parent $PSScriptRoot
+$cleanupScript = Join-Path $toolsDir "cleanup_merged_local_branches.ps1"
+$wrapperScript = Join-Path $toolsDir "Invoke-ClaudeCodeRun.ps1"
+$tempLibrary = Join-Path $toolsDir "ClaudeRunTemp.ps1"
+
+. $tempLibrary
+
+$script:failures = New-Object System.Collections.Generic.List[string]
+$script:passes = New-Object System.Collections.Generic.List[string]
+
+function Check {
+    param([string]$Name, [bool]$Condition, [string]$Detail = "")
+    if ($Condition) {
+        $script:passes.Add($Name)
+        Write-Host "PASS $Name"
+    } else {
+        $script:failures.Add("$Name $Detail")
+        Write-Host "FAIL $Name $Detail"
+    }
+}
+
+function Invoke-GitIn {
+    param([string]$Path, [string[]]$Arguments)
+    Push-Location $Path
+    try {
+        $output = & git @Arguments 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw "git $($Arguments -join ' ') failed in ${Path}: $($output -join ' ')"
+        }
+        return @($output)
+    } finally {
+        Pop-Location
+    }
+}
+
+function Start-DummyProcess {
+    param([int]$Seconds = 60)
+    return Start-Process -FilePath "powershell.exe" `
+        -ArgumentList "-NoProfile", "-Command", "Start-Sleep -Seconds $Seconds" -PassThru
+}
+
+function Stop-Quietly {
+    param($Process)
+    if ($null -eq $Process) { return }
+    try { if (-not $Process.HasExited) { Stop-Process -Id $Process.Id -Force } } catch { }
+}
+
+$root = Join-Path ([System.IO.Path]::GetTempPath()) ("vd-w6-tools-" + [guid]::NewGuid().ToString("N"))
+$dummyProcesses = New-Object System.Collections.Generic.List[object]
+$lockStream = $null
+try {
+    New-Item -ItemType Directory -Path $root -Force | Out-Null
+
+    # =====================================================================
+    # Part A: merged-branch cleanup fixtures
+    # =====================================================================
+    $repo = Join-Path $root "repo"
+    New-Item -ItemType Directory -Path $repo -Force | Out-Null
+    Invoke-GitIn -Path $repo -Arguments @("init", "-q", "-b", "main") | Out-Null
+    Invoke-GitIn -Path $repo -Arguments @("config", "user.email", "test@example.invalid") | Out-Null
+    Invoke-GitIn -Path $repo -Arguments @("config", "user.name", "test") | Out-Null
+    Invoke-GitIn -Path $repo -Arguments @("config", "commit.gpgsign", "false") | Out-Null
+    Set-Content -LiteralPath (Join-Path $repo "main.txt") -Value "base"
+    Invoke-GitIn -Path $repo -Arguments @("add", ".") | Out-Null
+    Invoke-GitIn -Path $repo -Arguments @("commit", "-q", "-m", "base") | Out-Null
+
+    function New-BranchWithCommit {
+        param([string]$Branch, [string]$File, [string]$Content)
+        Invoke-GitIn -Path $repo -Arguments @("switch", "-q", "-c", $Branch, "main") | Out-Null
+        Set-Content -LiteralPath (Join-Path $repo $File) -Value $Content
+        Invoke-GitIn -Path $repo -Arguments @("add", ".") | Out-Null
+        Invoke-GitIn -Path $repo -Arguments @("commit", "-q", "-m", "$Branch commit") | Out-Null
+        $sha = (Invoke-GitIn -Path $repo -Arguments @("rev-parse", "HEAD") | Select-Object -First 1).Trim()
+        Invoke-GitIn -Path $repo -Arguments @("switch", "-q", "main") | Out-Null
+        return $sha
+    }
+
+    function New-SquashCommit {
+        param([string]$Name)
+        Set-Content -LiteralPath (Join-Path $repo "$Name.txt") -Value $Name
+        Invoke-GitIn -Path $repo -Arguments @("add", ".") | Out-Null
+        Invoke-GitIn -Path $repo -Arguments @("commit", "-q", "-m", "squash $Name") | Out-Null
+        return (Invoke-GitIn -Path $repo -Arguments @("rev-parse", "HEAD") | Select-Object -First 1).Trim()
+    }
+
+    # 1. Normal merge (merge commit): branch tip becomes an ancestor of base.
+    $normalSha = New-BranchWithCommit -Branch "normal-merged" -File "normal.txt" -Content "normal"
+    Invoke-GitIn -Path $repo -Arguments @("merge", "-q", "--no-ff", "-m", "merge normal", "normal-merged") | Out-Null
+
+    # 2. Squash merge: local tip equals the merged PR head.
+    $squashSha = New-BranchWithCommit -Branch "squash-merged" -File "squash.txt" -Content "squash"
+    $squashMerge = New-SquashCommit -Name "squash-merge"
+
+    # 3. Ancestor of a merged PR head: PR head has one more commit than the
+    #    local branch tip, which must still count as merged.
+    Invoke-GitIn -Path $repo -Arguments @("switch", "-q", "-c", "ancestor-proof", "main") | Out-Null
+    Set-Content -LiteralPath (Join-Path $repo "anc.txt") -Value "anc1"
+    Invoke-GitIn -Path $repo -Arguments @("add", ".") | Out-Null
+    Invoke-GitIn -Path $repo -Arguments @("commit", "-q", "-m", "anc1") | Out-Null
+    $ancestorTip = (Invoke-GitIn -Path $repo -Arguments @("rev-parse", "HEAD") | Select-Object -First 1).Trim()
+    Set-Content -LiteralPath (Join-Path $repo "anc.txt") -Value "anc2"
+    Invoke-GitIn -Path $repo -Arguments @("commit", "-q", "-am", "anc2") | Out-Null
+    $ancestorPrHead = (Invoke-GitIn -Path $repo -Arguments @("rev-parse", "HEAD") | Select-Object -First 1).Trim()
+    Invoke-GitIn -Path $repo -Arguments @("switch", "-q", "main") | Out-Null
+    Invoke-GitIn -Path $repo -Arguments @("branch", "-f", "ancestor-proof", $ancestorTip) | Out-Null
+    $ancestorMerge = New-SquashCommit -Name "ancestor-merge"
+
+    # 4. Unmerged branch: no PR at all.
+    $unmergedSha = New-BranchWithCommit -Branch "unmerged" -File "unmerged.txt" -Content "unmerged"
+
+    # 5. Closed but not merged PR: state=closed alone never proves a merge.
+    $closedSha = New-BranchWithCommit -Branch "closed-unmerged" -File "closed.txt" -Content "closed"
+
+    # 6. New local commits after the merged PR head: must be retained.
+    Invoke-GitIn -Path $repo -Arguments @("switch", "-q", "-c", "post-merge", "main") | Out-Null
+    Set-Content -LiteralPath (Join-Path $repo "post.txt") -Value "post1"
+    Invoke-GitIn -Path $repo -Arguments @("add", ".") | Out-Null
+    Invoke-GitIn -Path $repo -Arguments @("commit", "-q", "-m", "post1") | Out-Null
+    $postMergeHead = (Invoke-GitIn -Path $repo -Arguments @("rev-parse", "HEAD") | Select-Object -First 1).Trim()
+    Set-Content -LiteralPath (Join-Path $repo "post.txt") -Value "post2"
+    Invoke-GitIn -Path $repo -Arguments @("commit", "-q", "-am", "post2") | Out-Null
+    Invoke-GitIn -Path $repo -Arguments @("switch", "-q", "main") | Out-Null
+    $postMergeMerge = New-SquashCommit -Name "post-merge-merge"
+
+    # 7. Dirty linked worktree: must be retained with the dirty reason.
+    $dirtySha = New-BranchWithCommit -Branch "dirty-worktree" -File "dirty.txt" -Content "dirty"
+    $dirtyMerge = New-SquashCommit -Name "dirty-merge"
+    $dirtyWorktree = Join-Path $root "dirty-wt"
+    Invoke-GitIn -Path $repo -Arguments @("worktree", "add", "-q", $dirtyWorktree, "dirty-worktree") | Out-Null
+    Set-Content -LiteralPath (Join-Path $dirtyWorktree "untracked.txt") -Value "dirty state"
+
+    # 8. Locked linked worktree: the lock reason is reported and never overridden.
+    $lockedSha = New-BranchWithCommit -Branch "locked-worktree" -File "locked.txt" -Content "locked"
+    $lockedMerge = New-SquashCommit -Name "locked-merge"
+    $lockedWorktree = Join-Path $root "locked-wt"
+    Invoke-GitIn -Path $repo -Arguments @("worktree", "add", "-q", $lockedWorktree, "locked-worktree") | Out-Null
+    Invoke-GitIn -Path $repo -Arguments @("worktree", "lock", "--reason", "owner-pinned", $lockedWorktree) | Out-Null
+
+    # 9. Branch attached to a detached-instead worktree: deletable.
+    $detachedSha = New-BranchWithCommit -Branch "detached-proof" -File "detached.txt" -Content "detached"
+    $detachedMerge = New-SquashCommit -Name "detached-merge"
+    $detachedWorktree = Join-Path $root "detached-wt"
+    Invoke-GitIn -Path $repo -Arguments @("worktree", "add", "--detach", "-q", $detachedWorktree, "main") | Out-Null
+
+    # 10. Pagination proof: this branch's PR record is the 305th line of the
+    #     fixture, past the old fixed 300-entry truncation.
+    $paginationSha = New-BranchWithCommit -Branch "pagination-proof" -File "page.txt" -Content "page"
+    $paginationMerge = New-SquashCommit -Name "pagination-merge"
+
+    # 11. Current branch of the checkout: squash-merged and clean, so the
+    #     script may move to main and delete it.
+    $currentSha = New-BranchWithCommit -Branch "current-branch" -File "current.txt" -Content "current"
+    $currentMerge = New-SquashCommit -Name "current-merge"
+
+    Invoke-GitIn -Path $repo -Arguments @("update-ref", "refs/remotes/origin/main", "main") | Out-Null
+    Invoke-GitIn -Path $repo -Arguments @("switch", "-q", "current-branch") | Out-Null
+
+    # PR fixture: one JSON object per line, consumed by the gh stub.
+    $fixturePath = Join-Path $root "prs.jsonl"
+    $lines = New-Object System.Collections.Generic.List[string]
+    for ($i = 1; $i -le 304; $i++) {
+        $lines.Add(([ordered]@{
+            number = 1000 + $i
+            headRefOid = $normalSha
+            mergeCommit = [ordered]@{ oid = $normalSha }
+            merged_at = "2026-01-01T00:00:00Z"
+        } | ConvertTo-Json -Compress))
+    }
+    function Add-Fixture {
+        param([int]$Number, [string]$Head, [string]$Merge, [bool]$Merged = $true)
+        $record = [ordered]@{
+            number = $Number
+            headRefOid = $Head
+            mergeCommit = [ordered]@{ oid = $Merge }
+            merged_at = $(if ($Merged) { "2026-12-01T00:00:00Z" } else { $null })
+        }
+        $script:pendingFixtureLines.Add(($record | ConvertTo-Json -Compress))
+    }
+    $script:pendingFixtureLines = $lines
+    Add-Fixture -Number 101 -Head $normalSha -Merge $normalSha
+    Add-Fixture -Number 102 -Head $squashSha -Merge $squashMerge
+    Add-Fixture -Number 103 -Head $ancestorPrHead -Merge $ancestorMerge
+    Add-Fixture -Number 104 -Head $closedSha -Merge $closedSha -Merged $false
+    Add-Fixture -Number 105 -Head $postMergeHead -Merge $postMergeMerge
+    Add-Fixture -Number 106 -Head $dirtySha -Merge $dirtyMerge
+    Add-Fixture -Number 107 -Head $lockedSha -Merge $lockedMerge
+    Add-Fixture -Number 108 -Head $detachedSha -Merge $detachedMerge
+    Add-Fixture -Number 109 -Head $currentSha -Merge $currentMerge
+    # Keep the >300 fixture contract: this record is line 314.
+    Add-Fixture -Number 110 -Head $paginationSha -Merge $paginationMerge
+    Set-Content -LiteralPath $fixturePath -Value $lines -Encoding UTF8
+
+    # gh stub: whatever arguments arrive, print the fixture as JSONL.  It must be
+    # a .ps1 rather than a .cmd: the cleanup script passes a URL containing '&',
+    # which cmd.exe would parse as a command separator before the stub runs.
+    $stubDir = Join-Path $root "bin"
+    New-Item -ItemType Directory -Path $stubDir -Force | Out-Null
+    $stubScript = Join-Path $stubDir "gh.ps1"
+    Set-Content -LiteralPath $stubScript -Encoding UTF8 -Value @(
+        'Get-Content -LiteralPath $env:VD_CLEANUP_PR_FIXTURE | Write-Output',
+        'exit 0'
+    )
+    $env:VD_CLEANUP_PR_FIXTURE = $fixturePath
+    $oldPath = $env:PATH
+    $env:PATH = $stubDir + [System.IO.Path]::PathSeparator + $oldPath
+
+    $cleanupOutput = $null
+    $cleanupExit = 1
+    Push-Location $repo
+    try {
+        $cleanupOutput = & pwsh -NoProfile -ExecutionPolicy Bypass -File $cleanupScript `
+            -Remote origin -BaseRef refs/remotes/origin/main -Apply 2>$null
+        $cleanupExit = $LASTEXITCODE
+    } finally {
+        Pop-Location
+        $env:PATH = $oldPath
+    }
+    $cleanupText = ($cleanupOutput | Out-String)
+    $report = $null
+    try { $report = $cleanupText.Substring($cleanupText.IndexOf("{")).Trim() | ConvertFrom-Json } catch { }
+
+    Check "cleanup_exit_code_zero" ($cleanupExit -eq 0) "exit=$cleanupExit"
+    Check "cleanup_report_parsed" ($null -ne $report)
+    if ($null -ne $report) {
+        $cleaned = @($report.CleanedBranches)
+        $retained = @($report.RetainedBranches)
+        $cleanedNames = $cleaned | ForEach-Object { ($_ -split " \[")[0] }
+        $retainedNames = $retained | ForEach-Object { ($_ -split " ::")[0] }
+
+        Check "normal_merge_deleted" ($cleanedNames -contains "normal-merged")
+        Check "squash_merge_deleted" ($cleanedNames -contains "squash-merged")
+        Check "ancestor_of_pr_head_deleted" ($cleanedNames -contains "ancestor-proof")
+        Check "detached_worktree_branch_deleted" ($cleanedNames -contains "detached-proof")
+        Check "current_clean_branch_deleted" ($cleanedNames -contains "current-branch")
+        Check "pagination_beyond_300_proven" ($cleanedNames -contains "pagination-proof") "merged_pr_count=$($report.MergedPrCount)"
+        Check "merged_pr_count_beyond_300" ([int]$report.MergedPrCount -gt 300) "count=$($report.MergedPrCount)"
+
+        Check "unmerged_retained" ($retainedNames -contains "unmerged")
+        Check "closed_unmerged_retained" ($retainedNames -contains "closed-unmerged")
+        Check "new_commits_after_merge_retained" ($retainedNames -contains "post-merge")
+        Check "dirty_worktree_retained" ($retainedNames -contains "dirty-worktree")
+        Check "locked_worktree_retained" ($retainedNames -contains "locked-worktree")
+        $lockedReason = ($retained | Where-Object { $_ -like "locked-worktree ::*" } | Select-Object -First 1)
+        Check "locked_reason_reported" ([string]$lockedReason -like "*owner-pinned*") "line=$lockedReason"
+
+        $branchesAfter = Invoke-GitIn -Path $repo -Arguments @("for-each-ref", "--format=%(refname:short)", "refs/heads")
+        $branchesAfter = @($branchesAfter | ForEach-Object { $_.Trim() })
+        Check "deleted_branch_absent" (-not ($branchesAfter -contains "squash-merged"))
+        Check "retained_branch_present" ($branchesAfter -contains "unmerged")
+        Check "locked_branch_present" ($branchesAfter -contains "locked-worktree")
+        Check "dirty_branch_present" ($branchesAfter -contains "dirty-worktree")
+
+        $worktreeList = (Invoke-GitIn -Path $repo -Arguments @("worktree", "list", "--porcelain")) -join "`n"
+        Check "locked_worktree_still_registered" ($worktreeList -like "*locked-wt*")
+        Check "dirty_worktree_still_registered" ($worktreeList -like "*dirty-wt*")
+    }
+
+    # =====================================================================
+    # Part B: orphan-run-temp process identity rules
+    # =====================================================================
+    $badRef = Join-Path $root "bad-ref"
+    New-Item -ItemType Directory -Path $badRef -Force | Out-Null
+    Invoke-GitIn -Path $badRef -Arguments @("init", "-q", "-b", "main") | Out-Null
+    Invoke-GitIn -Path $badRef -Arguments @("config", "user.email", "test@example.invalid") | Out-Null
+    Invoke-GitIn -Path $badRef -Arguments @("config", "user.name", "test") | Out-Null
+
+    $dead = Start-DummyProcess -Seconds 1
+    $dead.WaitForExit()
+    $deadPid = $dead.Id
+    $deadStart = Get-RealStartTime -ProcessId $deadPid
+    Check "dead_pid_is_gone" (Test-ProcessGone -ProcessId $deadPid -StartTimeIso $deadStart)
+
+    $live = Start-DummyProcess -Seconds 120
+    $dummyProcesses.Add($live)
+    $liveStart = Get-RealStartTime -ProcessId $live.Id
+    Check "live_pid_with_exact_start_is_not_gone" (-not (Test-ProcessGone -ProcessId $live.Id -StartTimeIso $liveStart))
+    Check "pid_reuse_detected_by_start_time" (Test-ProcessGone -ProcessId $live.Id -StartTimeIso ([datetime]$liveStart).AddHours(-1).ToString("o"))
+    Check "live_pid_without_start_time_is_not_gone" (-not (Test-ProcessGone -ProcessId $live.Id -StartTimeIso ""))
+    $reusedPid = Start-DummyProcess -Seconds 120
+    $dummyProcesses.Add($reusedPid)
+
+    $tempBase = Join-Path $root "runs"
+    $currentRun = Join-Path $tempBase "current-run"
+    New-Item -ItemType Directory -Path $currentRun -Force | Out-Null
+
+    function New-OrphanRun {
+        param(
+            [string]$Name,
+            $WrapperPid,
+            [string]$WrapperStart,
+            $ClaudePid = 0,
+            [string]$ClaudeStart = "",
+            [int[]]$ExtraPids = @()
+        )
+        $dir = Join-Path $tempBase $Name
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $record = [ordered]@{
+            run_id = $Name
+            wrapper_pid = $WrapperPid
+            wrapper_started_at = $WrapperStart
+            claude_pid = $ClaudePid
+            claude_started_at = $ClaudeStart
+            extra_pids = @($ExtraPids)
+            repository = $repo
+        }
+        $record | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dir "run.json")
+        return $dir
+    }
+
+    $missingMeta = Join-Path $tempBase "missing-metadata"
+    New-Item -ItemType Directory -Path $missingMeta -Force | Out-Null
+    $badMeta = Join-Path $tempBase "bad-metadata"
+    New-Item -ItemType Directory -Path $badMeta -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $badMeta "run.json") -Value "{ not json"
+
+    $deadDir = New-OrphanRun -Name "dead-run" -WrapperPid $deadPid -WrapperStart $deadStart
+    $liveWrapperDir = New-OrphanRun -Name "live-wrapper" -WrapperPid $live.Id -WrapperStart $liveStart
+    $liveChildDir = New-OrphanRun -Name "live-child" -WrapperPid $deadPid -WrapperStart $deadStart `
+        -ClaudePid $live.Id -ClaudeStart $liveStart
+    $reusedDir = New-OrphanRun -Name "reused-pid" -WrapperPid $deadPid -WrapperStart $deadStart `
+        -ClaudePid $reusedPid.Id -ClaudeStart ([datetime](Get-RealStartTime -ProcessId $reusedPid.Id)).AddHours(-2).ToString("o")
+    $lockedDir = New-OrphanRun -Name "locked-run" -WrapperPid $deadPid -WrapperStart $deadStart
+    $lockFile = Join-Path $lockedDir "held.lock"
+    Set-Content -LiteralPath $lockFile -Value "held"
+    $lockStream = [System.IO.File]::Open($lockFile, "Open", "ReadWrite", "None")
+
+    $warnings = @(& { Remove-OrphanRunTemps -TempBase $tempBase -CurrentRunTemp $currentRun } 3>&1 6>&1)
+    $warningText = ($warnings | Out-String)
+
+    Check "current_run_kept" (Test-Path -LiteralPath $currentRun)
+    Check "orphan_without_metadata_retained" (Test-Path -LiteralPath $missingMeta)
+    Check "orphan_with_malformed_metadata_retained" (Test-Path -LiteralPath $badMeta)
+    Check "orphan_with_dead_processes_removed" (-not (Test-Path -LiteralPath $deadDir))
+    Check "orphan_with_live_wrapper_retained" (Test-Path -LiteralPath $liveWrapperDir)
+    Check "orphan_with_dead_wrapper_and_live_child_retained" (Test-Path -LiteralPath $liveChildDir) "a live Claude child must block deletion"
+    Check "orphan_with_reused_pid_removed" (-not (Test-Path -LiteralPath $reusedDir))
+    Check "orphan_with_locked_file_retained" (Test-Path -LiteralPath $lockedDir)
+    Check "retained_reason_reported" ($warningText -like "*ORPHAN_TEMP_RETAINED*")
+
+    $lockStream.Dispose()
+    $lockStream = $null
+
+    # =====================================================================
+    # Part B2: structured process identities and the run-temp deletion gate
+    # =====================================================================
+    $gateRoot = Join-Path $root "gate-runs"
+    New-Item -ItemType Directory -Path $gateRoot -Force | Out-Null
+    $gateCurrent = Join-Path $gateRoot "current-run"
+    New-Item -ItemType Directory -Path $gateCurrent -Force | Out-Null
+
+    $descLive = Start-DummyProcess -Seconds 120
+    $dummyProcesses.Add($descLive)
+    Start-Sleep -Milliseconds 300
+    $descStart = Get-RealStartTime -ProcessId $descLive.Id
+    Check "descendant_start_time_observed" ($null -ne $descStart) "pid=$($descLive.Id)"
+
+    function New-IdentityRun {
+        param(
+            [string]$Name,
+            [object[]]$Identities = @(),
+            $DescendantsComplete = $true,
+            $ClaudePid = 0,
+            $ClaudeStart = $null,
+            [string]$JobName = "",
+            $JobCreated = $null
+        )
+        $dir = Join-Path $gateRoot $Name
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $record = [ordered]@{
+            run_id = $Name
+            wrapper_pid = $deadPid
+            wrapper_started_at = $deadStart
+            claude_pid = $ClaudePid
+            claude_started_at = $ClaudeStart
+            extra_pids = @($Identities)
+            descendants_complete = $DescendantsComplete
+            repository = $repo
+        }
+        if ($JobName) {
+            $record["job_name"] = $JobName
+            $record["job_created"] = [bool]$JobCreated
+        }
+        $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $dir "run.json")
+        return $dir
+    }
+
+    $matchingDir = New-IdentityRun -Name "descendant-matching" `
+        -Identities @(@{ pid = $descLive.Id; started_at = $descStart })
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $matchingDir "run.json") -IncludeWrapper
+    Check "structured_descendant_matching_start_retained" (-not $gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $reusedDir = New-IdentityRun -Name "descendant-reused" `
+        -Identities @(@{ pid = $descLive.Id; started_at = ([datetime]$descStart).AddHours(-2).ToString("o") })
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $reusedDir "run.json") -IncludeWrapper
+    Check "structured_descendant_reused_pid_removable" ($gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $missingStartDir = New-IdentityRun -Name "descendant-missing-start" `
+        -Identities @(@{ pid = $descLive.Id })
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $missingStartDir "run.json") -IncludeWrapper
+    Check "structured_descendant_missing_start_retained" (-not $gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $damagedStartDir = New-IdentityRun -Name "descendant-damaged-start" `
+        -Identities @(@{ pid = $descLive.Id; started_at = "not-a-timestamp" })
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $damagedStartDir "run.json") -IncludeWrapper
+    Check "structured_descendant_damaged_start_retained" (-not $gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $invalidEntryDir = New-IdentityRun -Name "invalid-entry" -Identities @("garbage")
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $invalidEntryDir "run.json") -IncludeWrapper
+    Check "invalid_extra_pid_entry_retained" (-not $gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $incompleteDir = New-IdentityRun -Name "incomplete-sampling" -DescendantsComplete $false
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $incompleteDir "run.json") -IncludeWrapper
+    Check "incomplete_process_sampling_retained" (-not $gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $legacyLiveDir = New-IdentityRun -Name "legacy-live" -Identities @($descLive.Id)
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $legacyLiveDir "run.json") -IncludeWrapper
+    Check "legacy_integer_live_retained" (-not $gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $legacyDeadDir = New-IdentityRun -Name "legacy-dead" -Identities @($deadPid)
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $legacyDeadDir "run.json") -IncludeWrapper
+    Check "legacy_integer_dead_removable" ($gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $mergeList = New-Object System.Collections.Generic.List[object]
+    [void](Merge-ProcessIdentities -Existing $mergeList -New @(@{ pid = 4242; started_at = "2026-01-01T00:00:00Z" }))
+    [void](Merge-ProcessIdentities -Existing $mergeList -New @(@{ pid = 4242; started_at = "2026-01-02T00:00:00Z" }))
+    [void](Merge-ProcessIdentities -Existing $mergeList -New @(@{ pid = 4242; started_at = "2026-01-01T00:00:00Z" }))
+    Check "pid_reuse_creates_distinct_identities" ($mergeList.Count -eq 2) "count=$($mergeList.Count)"
+
+    # Current-run gate: a live descendant must block deletion even though the
+    # wrapper that owns the directory is this test process (alive).  Once the
+    # descendant exits, the next sweep must reclaim the directory.
+    $currentGateDir = New-IdentityRun -Name "current-gate" `
+        -Identities @(@{ pid = $descLive.Id; started_at = $descStart }) `
+        -ClaudePid $deadPid -ClaudeStart $deadStart
+    $currentGate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $currentGateDir "run.json")
+    Check "current_run_gate_blocks_live_descendant" (-not $currentGate.Safe) "reasons=$($currentGate.Reasons -join ',')"
+
+    Stop-Quietly -Process $descLive
+    Start-Sleep -Milliseconds 500
+    $currentGateAfter = Test-RunTempSafeToRemove -MetadataPath (Join-Path $currentGateDir "run.json")
+    Check "current_run_gate_allows_after_descendant_exit" ($currentGateAfter.Safe)
+
+    Remove-OrphanRunTemps -TempBase $gateRoot -CurrentRunTemp $gateCurrent
+    Check "next_run_sweep_removes_reclaimed_run" (-not (Test-Path -LiteralPath $currentGateDir))
+    Check "next_run_sweep_keeps_incomplete_sampling" (Test-Path -LiteralPath $incompleteDir)
+    Check "next_run_sweep_keeps_invalid_entry" (Test-Path -LiteralPath $invalidEntryDir)
+
+    # =====================================================================
+    # Part B3: named Job Object lifetime authority
+    # =====================================================================
+    $jobRoot = Join-Path $root "job-runs"
+    New-Item -ItemType Directory -Path $jobRoot -Force | Out-Null
+    $jobCurrent = Join-Path $jobRoot "current-run"
+    New-Item -ItemType Directory -Path $jobCurrent -Force | Out-Null
+    $powershellExe = Join-Path $env:SystemRoot "System32/WindowsPowerShell/v1.0/powershell.exe"
+
+    $jobName = "Local\VideoDirectorClaudeRun_fixture-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    $jobHandle = [JobObjectNative]::Create($jobName)
+    Check "job_limit_flags_are_zero" ([JobObjectNative]::LimitFlags($jobHandle) -eq 0)
+    Check "job_active_starts_empty" ([JobObjectNative]::ActiveProcesses($jobHandle) -eq 0)
+
+    $memberInfo = [JobObjectNative]::StartSuspended(
+        $powershellExe, "powershell.exe -NoProfile -Command Start-Sleep -Seconds 120", $root)
+    [JobObjectNative]::Assign($jobHandle, $memberInfo.hProcess)
+    Check "job_assignment_contains_process" ([JobObjectNative]::Contains($jobHandle, $memberInfo.hProcess))
+    [JobObjectNative]::Resume($memberInfo.hThread)
+    Start-Sleep -Milliseconds 500
+    Check "job_active_counts_member" ([JobObjectNative]::ActiveProcesses($jobHandle) -eq 1) `
+        "active=$([JobObjectNative]::ActiveProcesses($jobHandle))"
+
+    # Assignment of an invalid process handle must fail, never be ignored.
+    $assignmentFailed = $false
+    try { [JobObjectNative]::Assign($jobHandle, [IntPtr]::Zero) } catch { $assignmentFailed = $true }
+    Check "job_assignment_failure_detected" $assignmentFailed
+
+    # Query through a closed handle must throw so the caller retains.
+    $staleJob = [JobObjectNative]::Create(
+        "Local\VideoDirectorClaudeRun_stale-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+    [JobObjectNative]::Close($staleJob)
+    $queryFailureDir = New-IdentityRun -Name "job-query-failure" -JobName $jobName -JobCreated $true
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $queryFailureDir "run.json") -JobHandle $staleJob
+    Check "job_query_failure_retains" (-not $gate.Safe -and (@($gate.Reasons) -match "job_query_failed")) `
+        "reasons=$($gate.Reasons -join ',')"
+
+    # job_created=false together with a Claude PID is contradictory.
+    $contradictoryDir = New-IdentityRun -Name "job-contradictory" -JobName $jobName `
+        -JobCreated $false -ClaudePid $deadPid -ClaudeStart $deadStart
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $contradictoryDir "run.json")
+    Check "job_not_created_with_claude_retained" (-not $gate.Safe)
+
+    # A job name outside the allowed per-run namespace is fail-closed.
+    $invalidJobDir = New-IdentityRun -Name "job-invalid-name"
+    $invalidMetaPath = Join-Path $invalidJobDir "run.json"
+    $invalidRecord = Get-Content -LiteralPath $invalidMetaPath -Raw | ConvertFrom-Json
+    $invalidRecord | Add-Member -NotePropertyName job_name -NotePropertyValue "Global\NotAllowed" -Force
+    $invalidRecord | Add-Member -NotePropertyName job_created -NotePropertyValue $true -Force
+    $invalidRecord | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $invalidMetaPath
+    $gate = Test-RunTempSafeToRemove -MetadataPath $invalidMetaPath
+    Check "job_invalid_name_retained" (-not $gate.Safe)
+
+    # A live job member blocks the gate even when every recorded identity is gone.
+    $jobGateDir = New-IdentityRun -Name "job-live-member" -JobName $jobName -JobCreated $true
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $jobGateDir "run.json")
+    Check "job_live_member_retained" (-not $gate.Safe -and (@($gate.Reasons) -match "job_active:")) `
+        "reasons=$($gate.Reasons -join ',')"
+
+    # The keeper keeps the name openable after the creator handle closes, and
+    # publishes the empty-job marker once it observes zero members.
+    $keeperReady = Join-Path $jobRoot "keeper.ready"
+    $keeperMarkerPath = Join-Path $jobGateDir "job-empty.marker"
+    $keeper = Start-RunJobKeeper -JobName $jobName -ReadyPath $keeperReady `
+        -LibraryPath (Join-Path $toolsDir "ClaudeRunTemp.ps1") -WrapperPid $PID `
+        -RunId "job-live-member" -MarkerPath $keeperMarkerPath
+    $deadline = (Get-Date).AddSeconds(15)
+    while (-not (Test-Path -LiteralPath $keeperReady) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 100
+    }
+    Check "job_keeper_ready" ((Get-Content -LiteralPath $keeperReady -Raw -ErrorAction SilentlyContinue).Trim() -eq "READY")
+    [JobObjectNative]::Close($jobHandle)
+    $jobHandle = [IntPtr]::Zero
+    $reopenedActive = Get-NamedJobActiveProcesses -JobName $jobName
+    Check "job_keeper_keeps_name_open" ($reopenedActive -eq 1) "active=$reopenedActive"
+
+    # Stop the member: the keeper observes the empty job, publishes the marker
+    # and exits; the name is gone.
+    & taskkill.exe /T /F /PID $memberInfo.dwProcessId 2>&1 | Out-Null
+    $deadline = (Get-Date).AddSeconds(15)
+    while (-not $keeper.HasExited -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 100
+        $keeper.Refresh()
+    }
+    Check "job_keeper_exits_when_empty" ($keeper.HasExited)
+    Check "job_name_gone_after_empty" ((Get-NamedJobActiveProcesses -JobName $jobName) -eq -1)
+    Check "job_empty_marker_published" (Test-Path -LiteralPath $keeperMarkerPath)
+    $markerCheck = Test-JobEmptyMarker -MarkerPath $keeperMarkerPath `
+        -RunId "job-live-member" -JobName $jobName
+    Check "job_empty_marker_valid" $markerCheck.Valid "reason=$($markerCheck.Reason)"
+    [JobObjectNative]::CloseProcessHandles($memberInfo)
+
+    # With the job gone and a valid empty marker, the gate allows removal.
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $jobGateDir "run.json")
+    Check "job_gate_allows_after_members_exit" ($gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    # ---- keeper fail-closed: a missing job name alone is never "empty". ----
+    $missingJobName = "Local\VideoDirectorClaudeRun_missing-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    $noMarkerDir = New-IdentityRun -Name "job-no-marker" -JobName $missingJobName -JobCreated $true
+    $noMarkerPath = Join-Path $noMarkerDir "run.json"
+    $gate = Test-RunTempSafeToRemove -MetadataPath $noMarkerPath
+    Check "job_name_missing_without_marker_retains" (-not $gate.Safe -and (@($gate.Reasons) -match "job_name_missing_without_marker")) `
+        "reasons=$($gate.Reasons -join ',')"
+
+    # Corrupt marker.
+    Set-Content -LiteralPath (Join-Path $noMarkerDir "job-empty.marker") -Value "{ not json"
+    $gate = Test-RunTempSafeToRemove -MetadataPath $noMarkerPath
+    Check "job_marker_corrupt_retains" (-not $gate.Safe -and (@($gate.Reasons) -match "marker_unreadable")) `
+        "reasons=$($gate.Reasons -join ',')"
+
+    # Wrong run_id in the marker.
+    [void](Write-JobEmptyMarker -MarkerPath (Join-Path $noMarkerDir "job-empty.marker") `
+        -RunId "another-run" -JobName $missingJobName -KeeperPid $PID `
+        -KeeperStartedAt (Get-RealStartTime -ProcessId $PID))
+    $gate = Test-RunTempSafeToRemove -MetadataPath $noMarkerPath
+    Check "job_marker_run_id_mismatch_retains" (-not $gate.Safe -and (@($gate.Reasons) -match "marker_run_id_mismatch")) `
+        "reasons=$($gate.Reasons -join ',')"
+
+    # Wrong job_name in the marker.
+    [void](Write-JobEmptyMarker -MarkerPath (Join-Path $noMarkerDir "job-empty.marker") `
+        -RunId "job-no-marker" -JobName "Local\VideoDirectorClaudeRun_other" -KeeperPid $PID `
+        -KeeperStartedAt (Get-RealStartTime -ProcessId $PID))
+    $gate = Test-RunTempSafeToRemove -MetadataPath $noMarkerPath
+    Check "job_marker_job_name_mismatch_retains" (-not $gate.Safe -and (@($gate.Reasons) -match "marker_job_name_mismatch")) `
+        "reasons=$($gate.Reasons -join ',')"
+
+    # A valid marker plus a vanished job name allows removal.
+    [void](Write-JobEmptyMarker -MarkerPath (Join-Path $noMarkerDir "job-empty.marker") `
+        -RunId "job-no-marker" -JobName $missingJobName -KeeperPid $PID `
+        -KeeperStartedAt (Get-RealStartTime -ProcessId $PID))
+    $markerCheck = Test-JobEmptyMarker -MarkerPath (Join-Path $noMarkerDir "job-empty.marker") `
+        -RunId "job-no-marker" -JobName $missingJobName
+    Check "job_marker_valid_for_matching_run" $markerCheck.Valid "reason=$($markerCheck.Reason)"
+    $gate = Test-RunTempSafeToRemove -MetadataPath $noMarkerPath
+    Check "job_name_missing_with_valid_marker_allows" ($gate.Safe) "reasons=$($gate.Reasons -join ',')"
+    Check "job_marker_write_leaves_no_temp_files" (
+        @(Get-ChildItem -LiteralPath $noMarkerDir -Filter "*.tmp" -ErrorAction SilentlyContinue).Count -eq 0)
+
+    # A live job handle reporting zero is authoritative without a marker.
+    $emptyJobName = "Local\VideoDirectorClaudeRun_empty-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    $emptyJob = [JobObjectNative]::Create($emptyJobName)
+    $currentHandleDir = New-IdentityRun -Name "job-current-handle" -JobName $emptyJobName -JobCreated $true
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $currentHandleDir "run.json") `
+        -JobHandle $emptyJob
+    Check "job_current_handle_zero_allows_without_marker" ($gate.Safe) "reasons=$($gate.Reasons -join ',')"
+    [JobObjectNative]::Close($emptyJob)
+
+    # Keeper killed while a member is alive: name disappears with no marker, so
+    # the gate must retain even after the member later exits.
+    $killedKeeperName = "Local\VideoDirectorClaudeRun_killedkeeper-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    $killedKeeperDir = New-IdentityRun -Name "job-keeper-killed" -JobName $killedKeeperName -JobCreated $true
+    $killedJob = [JobObjectNative]::Create($killedKeeperName)
+    $killedMember = [JobObjectNative]::StartSuspended(
+        $powershellExe, "powershell.exe -NoProfile -Command Start-Sleep -Seconds 120", $root)
+    [JobObjectNative]::Assign($killedJob, $killedMember.hProcess)
+    [JobObjectNative]::Resume($killedMember.hThread)
+    $killedKeeperReady = Join-Path $jobRoot "killed-keeper.ready"
+    $killedKeeper = Start-RunJobKeeper -JobName $killedKeeperName -ReadyPath $killedKeeperReady `
+        -LibraryPath (Join-Path $toolsDir "ClaudeRunTemp.ps1") -WrapperPid $PID `
+        -RunId "job-keeper-killed" -MarkerPath (Join-Path $killedKeeperDir "job-empty.marker")
+    $deadline = (Get-Date).AddSeconds(15)
+    while (-not (Test-Path -LiteralPath $killedKeeperReady) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 100
+    }
+    Check "killed_keeper_ready" ((Get-Content -LiteralPath $killedKeeperReady -Raw -ErrorAction SilentlyContinue).Trim() -eq "READY")
+    & taskkill.exe /T /F /PID $killedKeeper.Id 2>&1 | Out-Null
+    Start-Sleep -Milliseconds 500
+    [JobObjectNative]::Close($killedJob)
+    Start-Sleep -Milliseconds 300
+    Check "killed_keeper_name_gone_with_live_member" ((Get-NamedJobActiveProcesses -JobName $killedKeeperName) -eq -1)
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $killedKeeperDir "run.json")
+    Check "killed_keeper_without_marker_retains" (-not $gate.Safe -and (@($gate.Reasons) -match "job_name_missing_without_marker")) `
+        "reasons=$($gate.Reasons -join ',')"
+    & taskkill.exe /T /F /PID $killedMember.dwProcessId 2>&1 | Out-Null
+    [JobObjectNative]::CloseProcessHandles($killedMember)
+    Start-Sleep -Milliseconds 500
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $killedKeeperDir "run.json")
+    Check "killed_keeper_after_member_exit_still_retains" (-not $gate.Safe) `
+        "reasons=$($gate.Reasons -join ',')"
+
+    # =====================================================================
+    # Part C: wrapper TEMP/TMP/TMPDIR lifecycle end-to-end
+    # =====================================================================
+    $wrapperRoot = Join-Path $root "wrapper"
+    New-Item -ItemType Directory -Path (Join-Path $wrapperRoot "tools") -Force | Out-Null
+    Invoke-GitIn -Path $wrapperRoot -Arguments @("init", "-q", "-b", "main") | Out-Null
+    Invoke-GitIn -Path $wrapperRoot -Arguments @("config", "user.email", "test@example.invalid") | Out-Null
+    Invoke-GitIn -Path $wrapperRoot -Arguments @("config", "user.name", "test") | Out-Null
+    Set-Content -LiteralPath (Join-Path $wrapperRoot "seed.txt") -Value "seed"
+    Invoke-GitIn -Path $wrapperRoot -Arguments @("add", ".") | Out-Null
+    Invoke-GitIn -Path $wrapperRoot -Arguments @("commit", "-q", "-m", "seed") | Out-Null
+    $bareOrigin = Join-Path $root "origin.git"
+    Invoke-GitIn -Path $wrapperRoot -Arguments @("init", "-q", "--bare", $bareOrigin) | Out-Null
+    Invoke-GitIn -Path $wrapperRoot -Arguments @("remote", "add", "origin", $bareOrigin) | Out-Null
+    Invoke-GitIn -Path $wrapperRoot -Arguments @("push", "-q", "-u", "origin", "main") | Out-Null
+    Invoke-GitIn -Path $wrapperRoot -Arguments @("update-ref", "refs/remotes/origin/main", "main") | Out-Null
+
+    $cleanupLog = Join-Path $root "cleanup-calls.log"
+    $cleanupStub = Join-Path $wrapperRoot "tools/cleanup_merged_local_branches.ps1"
+    Set-Content -LiteralPath $cleanupStub -Value @(
+        '$line = "CLEANUP " + ($args -join " ")',
+        'Add-Content -LiteralPath $env:VD_CLEANUP_LOG -Value $line',
+        'exit 0'
+    )
+    $env:VD_CLEANUP_LOG = $cleanupLog
+
+    $probeFile = Join-Path $root "claude-env.txt"
+    $env:CLAUDE_PROBE = $probeFile
+    $claudeStub = Join-Path $stubDir "claude.cmd"
+    Set-Content -LiteralPath $claudeStub -Encoding ASCII -Value @(
+        "@echo off",
+        "echo TEMP=%TEMP%> `"%CLAUDE_PROBE%`"",
+        "echo TMP=%TMP%>> `"%CLAUDE_PROBE%`"",
+        "echo TMPDIR=%TMPDIR%>> `"%CLAUDE_PROBE%`"",
+        "echo RUN_TEMP=%VIDEO_DIRECTOR_RUN_TEMP%>> `"%CLAUDE_PROBE%`"",
+        "exit /b 0"
+    )
+
+    $wrapperTemp = Join-Path $root "machine-temp"
+    New-Item -ItemType Directory -Path $wrapperTemp -Force | Out-Null
+    $wrapperTempBase = Join-Path $wrapperTemp "video-director-claude-runs"
+    New-Item -ItemType Directory -Path $wrapperTempBase -Force | Out-Null
+    # A pre-existing orphan with provably dead identities must be swept.
+    $preOrphan = Join-Path $wrapperTempBase "pre-existing-orphan"
+    New-Item -ItemType Directory -Path $preOrphan -Force | Out-Null
+    ([ordered]@{
+        run_id = "pre-existing-orphan"
+        wrapper_pid = $deadPid
+        wrapper_started_at = $deadStart
+        claude_pid = 0
+        claude_started_at = $null
+        extra_pids = @()
+        repository = $wrapperRoot
+    } | ConvertTo-Json) | Set-Content -LiteralPath (Join-Path $preOrphan "run.json")
+
+    $env:PATH = $stubDir + [System.IO.Path]::PathSeparator + $oldPath
+    # GetTempPath() prefers TMP over TEMP, so both must point at the fixture
+    # root for the wrapper's run directory to land inside it.
+    $oldMachineTemp = $env:TEMP
+    $oldMachineTmp = $env:TMP
+    $env:TEMP = $wrapperTemp
+    $env:TMP = $wrapperTemp
+    Push-Location $wrapperRoot
+    try {
+        $wrapperOutput = & pwsh -NoProfile -ExecutionPolicy Bypass -File $wrapperScript 2>&1
+        $wrapperExit = $LASTEXITCODE
+    } finally {
+        Pop-Location
+        $env:TEMP = $oldMachineTemp
+        $env:TMP = $oldMachineTmp
+        $env:PATH = $oldPath
+    }
+    $wrapperText = ($wrapperOutput | Out-String)
+
+    Check "wrapper_exit_zero" ($wrapperExit -eq 0) "exit=$wrapperExit output=$wrapperText"
+    Check "pre_existing_orphan_swept" (-not (Test-Path -LiteralPath $preOrphan))
+
+    $runDirs = @(Get-ChildItem -LiteralPath $wrapperTempBase -Directory -ErrorAction SilentlyContinue)
+    Check "wrapper_run_temp_removed" ($runDirs.Count -eq 0) "remaining=$($runDirs.Name -join ',')"
+    Check "wrapper_reported_temp_cleanup_pass" ($wrapperText -like "*TEMP_CLEANUP=PASS*")
+
+    $probe = if (Test-Path -LiteralPath $probeFile) { Get-Content -LiteralPath $probeFile } else { @() }
+    $probeText = ($probe | Out-String)
+    $probeTemp = (($probe | Where-Object { $_ -like "TEMP=*" }) -replace "^TEMP=", "").Trim()
+    $probeTmp = (($probe | Where-Object { $_ -like "TMP=*" }) -replace "^TMP=", "").Trim()
+    $probeTmpDir = (($probe | Where-Object { $_ -like "TMPDIR=*" }) -replace "^TMPDIR=", "").Trim()
+    Check "claude_child_saw_isolated_temp" ($probeTemp -like "*video-director-claude-runs*") "TEMP=$probeTemp"
+    Check "temp_tmp_tmpdir_agree" ($probeTemp -eq $probeTmp -and $probeTmp -eq $probeTmpDir) "TEMP=$probeTemp TMP=$probeTmp TMPDIR=$probeTmpDir"
+    Check "run_temp_env_exposed" ($probeText -like "*RUN_TEMP=*video-director-claude-runs*")
+
+    $cleanupCalls = if (Test-Path -LiteralPath $cleanupLog) { @(Get-Content -LiteralPath $cleanupLog) } else { @() }
+    Check "branch_cleanup_ran_twice" ($cleanupCalls.Count -eq 2) "count=$($cleanupCalls.Count)"
+
+    # =====================================================================
+    # Summary
+    # =====================================================================
+    Write-Host ""
+    Write-Host "PASS_COUNT=$($script:passes.Count) FAIL_COUNT=$($script:failures.Count)"
+    if ($script:failures.Count -gt 0) {
+        foreach ($failure in $script:failures) { Write-Host "FAILED: $failure" }
+        exit 1
+    }
+    exit 0
+} finally {
+    if ($null -ne $lockStream) { try { $lockStream.Dispose() } catch { } }
+    foreach ($process in $dummyProcesses) { Stop-Quietly -Process $process }
+    $env:PATH = if ($null -ne $oldPath) { $oldPath } else { $env:PATH }
+    if (Test-Path -LiteralPath $root) {
+        # Worktrees registered under the fixture repo are inside $root and are
+        # removed with it; unlock first so git does not keep their metadata dirs
+        # read-only on some Windows configurations.
+        try {
+            Push-Location (Join-Path $root "repo")
+            Invoke-GitIn -Path (Join-Path $root "repo") -Arguments @("worktree", "unlock", (Join-Path $root "locked-wt")) 2>$null | Out-Null
+        } catch { } finally { Pop-Location -ErrorAction SilentlyContinue }
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

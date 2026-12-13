@@ -28,3 +28,14 @@ Required behavior for every agent and developer:
 10. During active work, Claude Code must monitor local state and remote GitHub PR/Actions state as two concurrent lanes. Start one `/loop 5m /parallel-watch` using `.claude/skills/parallel-watch/SKILL.md`, advance the next unblocked action while another lane waits, and update the shared task record on state changes. Do not wait for repeated user prompts or create duplicate scheduled jobs.
 
 For code changes, reviewers, and remote coding agents: if the required task card or ownership boundary is missing, stop implementation and return the missing fields instead of guessing.
+
+## Personal project enhancement scope and mandatory cleanup
+
+For the OpenFilm capability enhancement work, read these in order before implementation:
+1. `docs/video-director-capability-enhancement-plan.md`
+2. `docs/video-director-capability-enhancement-contract.md`
+3. `docs/claude-code-local-execution-runbook.md`
+
+The project is for the maintainer's personal local use. Do not add sharing, accounts, cloud collaboration, community/marketplace, commercial multi-tenant, or unrelated features. Existing FilmDocument is the only timeline authority. Reuse existing Video Director capabilities before adding code; direct reuse/porting of suitable OpenFilm modules is allowed when adapted to this repository's contracts.
+
+**Every Claude Code session must start and finish through** `tools/Invoke-ClaudeCodeRun.ps1`. It performs fetch/prune, safely removes local branches proven merged into the latest `origin/main`, isolates this run's temporary directory, and repeats cleanup after Claude exits. Do not invoke bare `claude` for repository work. Never use `git clean -fdx`, `git reset --hard`, or delete unmerged branches. If dirty user changes prevent safe deletion, preserve them and report the exact blocker.

@@ -118,3 +118,11 @@ IMAGEIO_FFMPEG_EXE / FFPROBE_EXE    ffmpeg/ffprobe 二进制路径（不设则�
 COMPOSER_VISION_API_KEY ...         视觉 LLM 增强（不设不影响使用）
 HF_HOME                             模型缓存目录
 ```
+## 专业影片工程能力增强
+
+本项目当前的 OpenFilm 六领域增强目标、现有能力复用边界、历史 FilmDocument 全量迁移、实施批次与验收门禁见：
+- [实施方案](docs/video-director-capability-enhancement-plan.md)
+- [执行约束](docs/video-director-capability-enhancement-contract.md)
+- [Claude Code 本地执行 Runbook](docs/claude-code-local-execution-runbook.md)
+
+每次 Claude Code 本地会话必须使用 `tools/Invoke-ClaudeCodeRun.ps1`；不得留下已合并本地分支或本次运行临时文件。

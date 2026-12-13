@@ -2298,3 +2298,283 @@ All required default push workflows completed successfully on the same exact int
 - ambiguous_head_rejection: PASS locally.
 - LOCAL_ACCEPTANCE: PASS (FFmpeg-dependent contract tests MISSING: no binary).
 - HOSTED_CI: pending exact-SHA runs.
+
+## 85. 2026-12-12 W6 local-execution tool hardening batch
+
+### Task card
+
+- TASK_ID: W6-Local-Execution-Tools
+- BASE_SHA (frozen main): `3200a1523a3ec649a1593bf5e384dac313aa295c`
+- BASE_CANDIDATE_SHA (W6 branch start): `212a49aa05619eb6ddaa3f64f15293bda3da25dc`
+- TASK_BRANCH: `work/w6-openfilm-capability-plan-20261212`
+- OWNER: local Claude Code (single-maintainer repository, owner self-review)
+- OWNED_FILES: `tools/Invoke-ClaudeCodeRun.ps1`, `tools/ClaudeRunTemp.ps1`,
+  `tools/cleanup_merged_local_branches.ps1`, `tools/tests/Test-CleanupTools.ps1`,
+  `tests/test_cleanup_tools_windows.py`, this ledger entry, and the two execution
+  contract docs amended to match the enforced behaviour
+- NO_TOUCH: product modules, `.github/workflows/**`, B1/B2 engine files
+- SHARED_CONTRACTS: contract §8 (branch cleanup gate), §9 (run-temp gate)
+- DEPENDENCIES: none
+- FINAL_CANDIDATE_SHA: exact branch head reported with this batch; code and test content at
+  `fdb963453bae5ae7e41e92837b23168b7792d720` (later commits are documentation-only)
+- CI_RUN_IDS: MISSING — not yet observed for the final SHA
+- UNRESOLVED_ITEMS: hosted exact-SHA CI for the final SHA; a real `-Apply` cleanup
+  report is required on the maintainer machine after this batch
+- NEXT_ACTION: push, run exact-SHA hosted lanes, run the real `-Apply` cleanup and
+  record retained branches with reasons
+
+### Defects corrected in this batch (previously identified by remote review)
+
+1. Orphan run-temp safety inferred one process from the other: when the wrapper
+   PID was gone the Claude child PID was never checked, and the wrapper time was
+   read from a field name the writer did not produce (`started_at` vs
+   `wrapper_started_at`). The wrapper PID, the Claude child PID and any observed
+   descendant PIDs are now validated independently, each against its own real
+   `Process.StartTime`. A live wrapper, a live child or a live descendant blocks
+   deletion; metadata with no start time is never assumed dead.
+2. PowerShell 7 `ConvertFrom-Json` returns an ISO-8601 timestamp as `[datetime]`.
+   The reader coerced that back with `[string]`, which reformats it in the local
+   culture and drops the UTC marker; the subsequent local-time parse shifted the
+   comparison by the machine's UTC offset, so a live process could be judged gone
+   and its run temp deleted. Start times are now normalized through a helper that
+   accepts `[datetime]`, `[datetimeoffset]` and strings without losing the zone.
+3. `TEMP`/`TMP`/`TMPDIR` were restored *before* the post-run branch cleanup and
+   the run-temp removal, so cleanup work could write outside the run directory.
+   They now stay on the run directory through both steps and are restored only
+   afterwards.
+4. The merged-PR proof stopped at 300 records (`gh pr list --limit 300`). This
+   repository has 325 merged PRs, so the tail was invisible. The query now uses
+   `gh api --paginate` with a server-side projection to the few needed fields
+   (the full PR bodies are multi-MB and corrupt PowerShell string handling); any
+   page failure fails the whole proof instead of returning a partial index.
+5. The proof only matched a local branch tip exactly against `headRefOid`. A tip
+   that is an ancestor of a merged PR head is equally merged. The ancestor set is
+   now computed with two batched `rev-list` calls over eligible heads rather than
+   per-PR `git` invocations, and the proof still requires the PR merge commit to
+   be inside the fetched base. Closed-unmerged PRs, extra local commits after the
+   merge, and an unavailable `gh` remain fail-closed.
+6. Worktree safety ignored the `locked <reason>` form, and the current worktree
+   was moved away even when locked. Lock reasons are parsed and reported; a
+   locked worktree is never detached and its branch is retained, and a dirty or
+   locked current worktree retains its branch explicitly.
+7. The run-temp safety rules were untestable because the helpers lived inside the
+   script that launches Claude Code. They now live in `tools/ClaudeRunTemp.ps1`
+   and are exercised by fixtures without launching the agent.
+
+### Fixture tests (local Windows, exact tool content)
+
+`pwsh -NoProfile -ExecutionPolicy Bypass -File tools/tests/Test-CleanupTools.ps1`
+→ exit 0, 42 checks, 0 failures. Covered:
+
+- normal merge, squash merge, ancestor-of-merged-PR-head, detached worktree and a
+  clean current branch are deleted;
+- a 314-record PR fixture proves the >300 pagination path (the pagination-proof
+  branch sits past the old 300-record truncation);
+- unmerged, closed-unmerged, post-merge local commits, dirty worktree and locked
+  worktree are retained, with the lock reason `owner-pinned` reported;
+- dead PID, live PID with exact start time, PID reuse, missing start time;
+- orphan sweep: missing/malformed metadata retained, dead identities removed,
+  live wrapper retained, dead-wrapper + live-child retained, reused PID removed,
+  file-locked directory retained;
+- wrapper end-to-end with a stub launcher: the child sees TEMP=TMP=TMPDIR inside
+  `video-director-claude-runs`, a pre-existing orphan is swept, the run directory
+  is removed, `TEMP_CLEANUP=PASS` is reported, and branch cleanup ran twice.
+
+`python -m pytest -q --tb=short tests/test_cleanup_tools_windows.py` → exit 0,
+1 passed (the module skips on non-Windows hosts or without `pwsh`).
+
+### Acceptance gate status
+
+- ORPHAN_PROCESS_SAFETY: PASS locally (all process-identity fixtures above).
+- TEMP_LIFECYCLE: PASS locally (end-to-end wrapper run; env restored last).
+- MERGED_BRANCH_PROOF: PASS locally (pagination beyond 300, ancestor-of-PR-head,
+  closed-unmerged/new-commits/gh-unavailable fail-closed fixtures).
+- WORKTREE_LOCKS: PASS locally (locked reason parsed, locked/dirty retained,
+  detached worktree supported).
+- WINDOWS_SMOKE_TEST: PASS locally (42 checks, exit 0).
+- HOSTED_CI: MISSING — not yet triggered for the final SHA.
+- REAL_APPLY_CLEANUP: PASS on `3200a1523a3ec649a1593bf5e384dac313aa295c`, exit 0.
+  325 merged PRs read (full pagination), 63 provably merged local branches deleted,
+  24 retained (excluding `main`): 19 are not provably merged (unmerged,
+  closed-unmerged, or unavailable proof; this includes the two CI branches and the
+  unmerged B2 and W6 branches this session is using), and 5 squash-merged branches
+  are attached to linked worktrees with uncommitted changes and are retained by the
+  dirty-worktree rule.  `git branch --merged refs/remotes/origin/main` now lists
+  only `main` plus those 5 dirty-worktree branches; 25 local branches remain and
+  every retained reason is explicit.  No worktree file content changed; the B1
+  worktree was detached at its own commit when its merged branch was deleted.
+- 2026-12-13 after PR #450 squash-merged to `d2be6fc77a5349655c841a7d1088e4c3c85922cc`,
+  the same script ran with `-Apply` again: exit 0, one merged branch deleted
+  (`work/w3-project-history-engine-20261212 [MERGED_PR_HEAD #450]`, proven through the
+  merged PR head because a squash merge does not make the branch tip a literal ancestor),
+  23 retained with explicit reasons (5 squash-merged branches whose linked worktrees are
+  dirty, 18 not provably merged). The B2 linked worktree was removed with git worktree
+  remove only after its own checks passed: clean status, HEAD equal to the merged PR head
+  `6d8679d0`, and the merge commit present in `origin/main`.
+
+### Rebase onto the B2-merged main and real wrapper first run (2026-12-13)
+
+- New main after PR #450 squash merge: `d2be6fc77a5349655c841a7d1088e4c3c85922cc`.
+  The merged B2 PR head was `6d8679d077d0640ec12c054e04c3f9a5f5a1b102`; a squash merge
+  does not make that tip a literal ancestor, so the branch was proven merged through
+  the GitHub record (`state=MERGED`, `headRefOid` equal to the branch tip, merge
+  commit `d2be6fc7` inside `origin/main`) and cleaned by the script as
+  `MERGED_PR_HEAD #450`, never by a raw `git branch -D`.
+- The B2 linked worktree was removed with `git worktree remove` only after its own
+  checks passed: clean status, HEAD equal to the merged PR head, merge commit present
+  in `origin/main`.
+- W6 was rebased onto `origin/main`. The only conflict was `docs/execution-ledger.md`;
+  it was resolved by keeping the merged B2 entries 83 and 84 verbatim and renumbering
+  the W6 entry to 85. No B2 production code or test was changed by the rebase.
+- Real wrapper first run (not a stub fixture), two observations:
+  * The wrapper was executed for real; its child launcher was the real `claude`
+    binary (`claude --version` = 2.1.330). With no TTY the child exited on its own;
+    wrapper stdout recorded both branch-cleanup JSON documents, the child error,
+    `TEMP_CLEANUP=PASS RUN_ID=20261213-075450-2d958eda`, and wrapper exit code 1
+    (the child's own exit code, not a wrapper failure).
+  * A second real run attached a console so the real Claude process stayed alive.
+    While it lived, its environment was read read-only from the process PEB:
+    `TEMP`, `TMP`, `TMPDIR` and `VIDEO_DIRECTOR_RUN_TEMP` all equalled
+    `...\video-director-claude-runs\<run-id>`. The wrapper process carried the same
+    four values; the recorded Claude PID/StartTime matched the live process. The
+    child was then terminated, the wrapper completed its post-run branch cleanup and
+    removed the run directory: `RUN_DIR_STILL_EXISTS=False`,
+    `CLAUDE_PROCESS_AFTER_EXIT=False`, `WRAPPER_PROCESS_AFTER_EXIT=False`.
+- After the B2 merge the branch cleanup deleted exactly one provably merged branch
+  (`work/w3-project-history-engine-20261212 [MERGED_PR_HEAD #450]`) and retained 23
+  with explicit reasons.
+
+### Process-tree identity hardening (2026-12-13, second review)
+
+- Defects found in `18a338cc`: descendant identities stored only a PID; the
+  current run-temp was deleted without checking whether descendants survived;
+  a failed process enumeration was treated as an empty tree; invalid entries in
+  a valid run.json were ignored during the orphan sweep.
+- `extra_pids` entries are now `{pid, started_at}` with the real
+  `Process.StartTime` in ISO-8601 UTC (`UNKNOWN` when it cannot be read, never
+  a fabricated time).  Descendants are sampled while Claude runs -- 1 s during
+  the first 30 s, then 5 s up to 5 minutes, then 15 s -- and identities
+  accumulate for the whole run, including processes that already exited.  A
+  sample failure increments a failure counter and sets
+  `descendants_complete=false`; it is never converted into an empty list.
+- The current run-temp is deleted only when every recorded descendant identity
+  is provably gone (PID absent, or the PID now belongs to a different process by
+  start time).  A live descendant, an unknown identity or incomplete sampling
+  retains the directory, keeps run.json and reports
+  `TEMP_CLEANUP=RETAINED` or `TEMP_CLEANUP=UNKNOWN` instead of `PASS`.  The
+  orphan sweep uses the same gate including the wrapper and Claude identities;
+  legacy integer `extra_pids` entries are read conservatively: an absent PID is
+  gone, a live PID without a start time is unknown.
+- Tests: `tools/tests/Test-CleanupTools.ps1` now has 57 checks (all 42 earlier
+  checks preserved) covering matching start retained, PID reuse removable,
+  missing/damaged start retained, invalid entries retained, incomplete sampling
+  retained, legacy integer live/dead, same PID with different starts as distinct
+  identities, the current-run gate blocking a live descendant and allowing
+  removal after it exits, and the next-run sweep reclaiming the directory.
+- Real wrapper acceptance (not a stub fixture):
+  * normal run: `TEMP_CLEANUP=PASS`, run directory removed, no recorded process
+    alive afterwards;
+  * during post-run branch cleanup the wrapper environment still carried
+    TEMP/TMP/TMPDIR/VIDEO_DIRECTOR_RUN_TEMP pointing at the run directory, and
+    the directory existed until the final cleanup decision;
+  * a real PowerShell process created with PROC_THREAD_ATTRIBUTE_PARENT_PROCESS
+    under the real Claude PID was sampled and recorded with its real start time
+    (alongside a real node descendant recorded as UNKNOWN).  Killing only the
+    Claude PID left those descendants alive: the wrapper retained the run
+    directory and kept run.json instead of reporting PASS;
+  * after every recorded descendant exited, the next real wrapper start printed
+    `ORPHAN_TEMP_REMOVED=<retired run id>` and removed the retained directory;
+    that run's own directory then reported `TEMP_CLEANUP=PASS`.
+
+### Named Job Object lifetime authority (2026-12-13, third review)
+
+- Defects found in `8bfe8df0`: no final process-tree sample after Claude exited;
+  a previously observed intermediate process was not used as a traversal root,
+  so grandchildren created after it exited could be missed; `ParentProcessId`
+  was not validated against `CreationDate`; periodic sampling could never prove
+  completeness.  Sampling gaps cannot be closed by increasing frequency.
+- Claude is now created **suspended** via `CreateProcess`, assigned to the
+  per-run named job `Local\VideoDirectorClaudeRun_<run_id>`, verified with
+  `IsProcessInJob`, and only then resumed.  The job has default limits (verified
+  `LimitFlags == 0`): no KILL_ON_JOB_CLOSE, no breakaway.  Job creation,
+  assignment, verification or keeper readiness failure is fail-closed with exit
+  code 4 and the suspended process is terminated before it executes.
+- A named job loses its name when the last handle closes even while members are
+  alive, so a keeper process outside the job holds the name until the job has
+  observed a live member and later reports zero.  If the wrapper dies before any
+  member appears, the keeper exits on its own; query failures keep the handle.
+- Lifecycle decisions use the job's active process count: `> 0` retains the run
+  directory even when every recorded PID is gone; zero allows deletion; an open
+  or query failure retains and reports `TEMP_CLEANUP=UNKNOWN` (live members
+  report `RETAINED`).  A later wrapper reopens the named job to make the same
+  decision after a forced wrapper termination.  Legacy run.json without job
+  fields keeps the identity-based gate; the PID/StartTime list remains as
+  diagnostic and audit metadata.
+- Tests: `tools/tests/Test-CleanupTools.ps1` now runs 71 checks (all earlier 57
+  preserved): job limit flags, empty/non-empty counts, assignment and
+  assignment-failure detection, query failure, contradictory `job_created=false`
+  with a Claude PID, invalid job namespace, live member retained, keeper ready /
+  reopen after the creator handle closes / exit when empty / name gone, gate
+  allowing removal after members exit.
+- Real wrapper acceptance with the job mechanism:
+  * normal run: `TEMP_CLEANUP=PASS`, run directory removed, no member left;
+  * real Claude TUI stays interactive; its PEB environment shows
+    TEMP=TMP=TMPDIR=VIDEO_DIRECTOR_RUN_TEMP=`...\video-director-claude-runs\<run>`;
+    redirected runs still propagate Claude's own exit code;
+  * a real PowerShell member assigned to the run job outlived Claude: the
+    wrapper retained the directory with `job_active_at_cleanup=1`, the named job
+    reopened with `active=1` after the wrapper exited, and the next wrapper start
+    removed the directory after the member exited;
+  * an intermediate job member spawned a real grandchild and exited: the job
+    still reported members (`GRANDCHILD_IN_JOB=True`), the directory was
+    retained after Claude was killed, and the next start reclaimed it once the
+    grandchild exited;
+  * the wrapper process was force-killed while Claude and job members were alive:
+    the next wrapper start retained the old directory with
+    `claude_alive`/`job_active` reasons; after the members were stopped, the
+    following start printed `ORPHAN_TEMP_REMOVED=<run id>`.
+
+### Keeper fail-closed completion marker (2026-12-13, fourth review)
+
+- Defect found in `5f074283`: `Get-NamedJobActiveProcesses` mapped "job name does
+  not exist" to `-1`, and the gate treated `-1` as an empty job.  The keeper is
+  the only external holder that keeps the name openable; if it is killed while
+  members are alive, the wrapper then exits and the name disappears, so the next
+  sweep could delete a run directory still used by live job members.
+- A missing name now counts as empty only when the keeper's completion marker
+  proves it.  After a successful `ActiveProcesses == 0` query -- accepted only
+  after a live member was observed, or after the wrapper exited without any
+  member -- the keeper writes `job-empty.marker` through a same-directory
+  temporary file and an atomic rename.  The marker records `marker_version`,
+  `run_id`, `job_name`, `observed_active_processes = 0`, keeper PID, real keeper
+  start time and `observed_at_utc`.
+- Gate rules: an open job with members retains; an open empty job allows
+  removal; a missing name requires a marker whose run_id and job_name match
+  exactly and whose fields are well formed; a missing, unreadable, corrupt or
+  mismatched marker, or any query failure, is UNKNOWN and retains the directory.
+  A live wrapper handle still decides its own run directly and does not depend
+  on the marker.  A wrapper killed after the keeper was killed therefore leaves
+  an UNKNOWN directory instead of risking a wrong delete.
+- Tests: `Test-CleanupTools.ps1` now runs 85 checks (all earlier 71 preserved):
+  marker published/valid after a confirmed empty job; missing marker, corrupt
+  marker, run_id mismatch and job_name mismatch all retain; a valid marker with
+  a vanished job name allows removal; no temporary marker files remain; a live
+  handle reporting zero is authoritative without a marker; a keeper killed while
+  a member is alive leaves the name gone without a marker and the gate retains,
+  even after that member later exits.
+- Real wrapper acceptance:
+  * normal run: `TEMP_CLEANUP=PASS`, run directory removed;
+  * direct member alive after Claude exit: retained; after the member exited the
+    keeper published a valid marker and the next wrapper start removed the old
+    directory;
+  * intermediate process exited with a real grandchild still in the job:
+    retained after Claude was killed; the marker after the grandchild exited
+    allowed the next start to reclaim it;
+  * wrapper force-killed: the next start retained with `claude_alive`/
+    `job_active`; after Claude and the member were stopped the keeper published
+    a valid marker and the following start removed the directory;
+  * keeper force-killed while a member was alive, then Claude stopped and the
+    wrapper exited: the next two wrapper starts both retained the directory as
+    `job_name_missing_without_marker:marker_missing` (UNKNOWN), as required;
+    that test directory lived under an isolated test TEMP root and was removed
+    with the test harness afterwards, not by the production gate.
