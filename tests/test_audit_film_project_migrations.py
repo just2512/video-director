@@ -136,18 +136,29 @@ def test_native_film_document_is_classified_only_after_parse_and_asset_check(tmp
     assert item["missing_asset_count"] == 0
 
 
-def test_native_film_keeps_already_film_terminal_state_and_reports_missing_assets(tmp_path):
+def test_native_film_keeps_already_film_and_b1_closure_finds_nested_css_assets(tmp_path):
     root = tmp_path / "composer"
     _create_db(root, ("web-native-missing-asset",))
-    _make_native_film_project(root, "web-native-missing-asset", "assets/missing.png#t=0,1")
+    project = _make_native_film_project(root, "web-native-missing-asset", "assets/missing.png#t=0,1")
+    film_path = project / "film.html"
+    html = film_path.read_text(encoding="utf-8")
+    film_path.write_text(
+        html.replace("</head>", '<link rel="stylesheet" href="assets/theme.css"></head>'),
+        encoding="utf-8",
+    )
+    (project / "assets" / "theme.css").write_text(
+        '.hero { background-image: url("missing-background.png"); }', encoding="utf-8"
+    )
 
     result, payload = _run(root)
 
     assert result.returncode == 0
     item = _project(payload, "web-native-missing-asset")
-    assert item["missing_asset_count"] == 1
+    assert item["missing_asset_count"] == 2
+    assert item["asset_closure_state"] == "VALID"
+    assert item["asset_closure_node_count"] >= 3
     # The plan's exclusive-state precedence keeps a native FilmDocument
-    # ALREADY_FILM; the missing dependency remains a visible per-project issue.
+    # ALREADY_FILM; missing dependencies remain visible in the issue counters.
     assert item["terminal_status"] == "ALREADY_FILM"
 
 
@@ -545,6 +556,26 @@ def test_migrated_project_with_missing_asset_gets_missing_asset_terminal_state(t
     assert result.returncode == 0
     assert item["missing_asset_count"] == 1
     assert item["terminal_status"] == "MISSING_ASSET"
+
+
+def test_project_directory_symlink_is_counted_unknown_without_following_target(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root)
+    outside = tmp_path / "outside-project"
+    _make_native_film_project(outside, "outside-project")
+    link = root / "linked-project-01"
+    try:
+        link.symlink_to(outside / "outside-project", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks are unavailable on this runner")
+
+    result, payload = _run(root)
+
+    item = _project(payload, "linked-project-01")
+    assert result.returncode == 0
+    assert item["directory_state"] == "UNSAFE"
+    assert item["terminal_status"] == "UNKNOWN"
+    assert item["film_state"] == "UNKNOWN"
 
 
 def test_missing_storage_root_is_not_created_or_reported_as_empty(tmp_path):
