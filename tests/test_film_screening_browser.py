@@ -8,8 +8,11 @@ import threading
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import quote
+from urllib.request import Request, urlopen
 
+import pytest
 from PIL import Image, ImageDraw
 from playwright.sync_api import sync_playwright
 
@@ -37,6 +40,16 @@ FILM_OVERLAP = '''<!doctype html>
 <video id="v1" src="media/a.mp4#t=0,4" at="0"
  style="left:0px;top:0px;width:160px;height:90px"></video>
 </section>
+<section id="image-track" data-label="image">
+<img id="i1" src="img/p.png#t=0,4" at="0"
+ style="left:0px;top:0px;width:160px;height:90px">
+</section>
+</body></html>'''
+
+FILM_IMAGE = '''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=160,height=90">
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#111}</style></head>
+<body>
 <section id="image-track" data-label="image">
 <img id="i1" src="img/p.png#t=0,4" at="0"
  style="left:0px;top:0px;width:160px;height:90px">
@@ -352,3 +365,41 @@ def test_monitor_zoom_pan_reset_keep_film_document_unchanged(tmp_path, monkeypat
         page.evaluate("document.exitFullscreen()")
         page.wait_for_function("() => !document.fullscreenElement", timeout=5000)
         assert page.locator("#fs-monitor-zoom-label").inner_text() == "100%"
+
+
+def test_filmstrip_uses_real_look_api_when_available(tmp_path, monkeypatch):
+    with _studio(tmp_path, monkeypatch, {"strip-real": FILM_IMAGE}, None) as (page, storage, port):
+        project = storage / "strip-real"
+        image = Image.new("RGB", (160, 90), (40, 80, 120))
+        image.save(project / "img" / "p.png", format="PNG")
+        revision = fd.read_project_film("strip-real")["rev"]
+        request = Request(
+            f"http://127.0.0.1:{port}/api/editor/film/look",
+            data=json.dumps({
+                "project_id": "strip-real",
+                "expected_revision": revision,
+                "max_samples": 24,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=120) as response:
+                status = response.status
+                payload = json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            if exc.code == 404:
+                pytest.skip("W3 look API is not present on this base (PR #454 open)")
+            raise
+        assert status == 200 and payload["ok"] is True
+        assert payload["revision"] == revision
+        assert payload["sheet"]["count"] == 1
+
+        _open_studio(page, port, "strip-real")
+        tile = page.locator("#fs-filmstrip .fs-filmstrip-tile").first
+        tile.wait_for(state="visible", timeout=60000)
+        assert "i1" in tile.inner_text()
+        tile.click()
+        page.wait_for_function(
+            "() => document.querySelector('#fs-monitor-time').textContent.includes('00:02')"
+        )
