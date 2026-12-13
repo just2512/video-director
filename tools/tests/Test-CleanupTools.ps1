@@ -381,7 +381,9 @@ try {
             [object[]]$Identities = @(),
             $DescendantsComplete = $true,
             $ClaudePid = 0,
-            $ClaudeStart = $null
+            $ClaudeStart = $null,
+            [string]$JobName = "",
+            $JobCreated = $null
         )
         $dir = Join-Path $gateRoot $Name
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -394,6 +396,10 @@ try {
             extra_pids = @($Identities)
             descendants_complete = $DescendantsComplete
             repository = $repo
+        }
+        if ($JobName) {
+            $record["job_name"] = $JobName
+            $record["job_created"] = [bool]$JobCreated
         }
         $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $dir "run.json")
         return $dir
@@ -459,6 +465,91 @@ try {
     Check "next_run_sweep_removes_reclaimed_run" (-not (Test-Path -LiteralPath $currentGateDir))
     Check "next_run_sweep_keeps_incomplete_sampling" (Test-Path -LiteralPath $incompleteDir)
     Check "next_run_sweep_keeps_invalid_entry" (Test-Path -LiteralPath $invalidEntryDir)
+
+    # =====================================================================
+    # Part B3: named Job Object lifetime authority
+    # =====================================================================
+    $jobRoot = Join-Path $root "job-runs"
+    New-Item -ItemType Directory -Path $jobRoot -Force | Out-Null
+    $jobCurrent = Join-Path $jobRoot "current-run"
+    New-Item -ItemType Directory -Path $jobCurrent -Force | Out-Null
+    $powershellExe = Join-Path $env:SystemRoot "System32/WindowsPowerShell/v1.0/powershell.exe"
+
+    $jobName = "Local\VideoDirectorClaudeRun_fixture-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    $jobHandle = [JobObjectNative]::Create($jobName)
+    Check "job_limit_flags_are_zero" ([JobObjectNative]::LimitFlags($jobHandle) -eq 0)
+    Check "job_active_starts_empty" ([JobObjectNative]::ActiveProcesses($jobHandle) -eq 0)
+
+    $memberInfo = [JobObjectNative]::StartSuspended(
+        $powershellExe, "powershell.exe -NoProfile -Command Start-Sleep -Seconds 120", $root)
+    [JobObjectNative]::Assign($jobHandle, $memberInfo.hProcess)
+    Check "job_assignment_contains_process" ([JobObjectNative]::Contains($jobHandle, $memberInfo.hProcess))
+    [JobObjectNative]::Resume($memberInfo.hThread)
+    Start-Sleep -Milliseconds 500
+    Check "job_active_counts_member" ([JobObjectNative]::ActiveProcesses($jobHandle) -eq 1) `
+        "active=$([JobObjectNative]::ActiveProcesses($jobHandle))"
+
+    # Assignment of an invalid process handle must fail, never be ignored.
+    $assignmentFailed = $false
+    try { [JobObjectNative]::Assign($jobHandle, [IntPtr]::Zero) } catch { $assignmentFailed = $true }
+    Check "job_assignment_failure_detected" $assignmentFailed
+
+    # Query through a closed handle must throw so the caller retains.
+    $staleJob = [JobObjectNative]::Create(
+        "Local\VideoDirectorClaudeRun_stale-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+    [JobObjectNative]::Close($staleJob)
+    $queryFailureDir = New-IdentityRun -Name "job-query-failure" -JobName $jobName -JobCreated $true
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $queryFailureDir "run.json") -JobHandle $staleJob
+    Check "job_query_failure_retains" (-not $gate.Safe -and (@($gate.Reasons) -match "job_query_failed")) `
+        "reasons=$($gate.Reasons -join ',')"
+
+    # job_created=false together with a Claude PID is contradictory.
+    $contradictoryDir = New-IdentityRun -Name "job-contradictory" -JobName $jobName `
+        -JobCreated $false -ClaudePid $deadPid -ClaudeStart $deadStart
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $contradictoryDir "run.json")
+    Check "job_not_created_with_claude_retained" (-not $gate.Safe)
+
+    # A job name outside the allowed per-run namespace is fail-closed.
+    $invalidJobDir = New-IdentityRun -Name "job-invalid-name"
+    $invalidMetaPath = Join-Path $invalidJobDir "run.json"
+    $invalidRecord = Get-Content -LiteralPath $invalidMetaPath -Raw | ConvertFrom-Json
+    $invalidRecord | Add-Member -NotePropertyName job_name -NotePropertyValue "Global\NotAllowed" -Force
+    $invalidRecord | Add-Member -NotePropertyName job_created -NotePropertyValue $true -Force
+    $invalidRecord | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $invalidMetaPath
+    $gate = Test-RunTempSafeToRemove -MetadataPath $invalidMetaPath
+    Check "job_invalid_name_retained" (-not $gate.Safe)
+
+    # A live job member blocks the gate even when every recorded identity is gone.
+    $jobGateDir = New-IdentityRun -Name "job-live-member" -JobName $jobName -JobCreated $true
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $jobGateDir "run.json")
+    Check "job_live_member_retained" (-not $gate.Safe -and (@($gate.Reasons) -match "job_active:")) `
+        "reasons=$($gate.Reasons -join ',')"
+
+    # The keeper keeps the name openable after the creator handle closes.
+    $keeperReady = Join-Path $jobRoot "keeper.ready"
+    $keeper = Start-RunJobKeeper -JobName $jobName -ReadyPath $keeperReady `
+        -LibraryPath (Join-Path $toolsDir "ClaudeRunTemp.ps1") -WrapperPid $PID
+    $deadline = (Get-Date).AddSeconds(15)
+    while (-not (Test-Path -LiteralPath $keeperReady) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 100
+    }
+    Check "job_keeper_ready" ((Get-Content -LiteralPath $keeperReady -Raw -ErrorAction SilentlyContinue).Trim() -eq "READY")
+    [JobObjectNative]::Close($jobHandle)
+    $jobHandle = [IntPtr]::Zero
+    $reopenedActive = Get-NamedJobActiveProcesses -JobName $jobName
+    Check "job_keeper_keeps_name_open" ($reopenedActive -eq 1) "active=$reopenedActive"
+
+    # Stop the member: the keeper observes the empty job and exits; the name is gone.
+    & taskkill.exe /T /F /PID $memberInfo.dwProcessId 2>&1 | Out-Null
+    Start-Sleep -Seconds 2
+    $keeper.Refresh()
+    Check "job_keeper_exits_when_empty" ($keeper.HasExited)
+    Check "job_name_gone_after_empty" ((Get-NamedJobActiveProcesses -JobName $jobName) -eq -1)
+    [JobObjectNative]::CloseProcessHandles($memberInfo)
+
+    # With the job gone and identities dead, the gate allows removal.
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $jobGateDir "run.json")
+    Check "job_gate_allows_after_members_exit" ($gate.Safe) "reasons=$($gate.Reasons -join ',')"
 
     # =====================================================================
     # Part C: wrapper TEMP/TMP/TMPDIR lifecycle end-to-end

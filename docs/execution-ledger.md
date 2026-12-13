@@ -2485,3 +2485,51 @@ All required default push workflows completed successfully on the same exact int
   * after every recorded descendant exited, the next real wrapper start printed
     `ORPHAN_TEMP_REMOVED=<retired run id>` and removed the retained directory;
     that run's own directory then reported `TEMP_CLEANUP=PASS`.
+
+### Named Job Object lifetime authority (2026-12-13, third review)
+
+- Defects found in `8bfe8df0`: no final process-tree sample after Claude exited;
+  a previously observed intermediate process was not used as a traversal root,
+  so grandchildren created after it exited could be missed; `ParentProcessId`
+  was not validated against `CreationDate`; periodic sampling could never prove
+  completeness.  Sampling gaps cannot be closed by increasing frequency.
+- Claude is now created **suspended** via `CreateProcess`, assigned to the
+  per-run named job `Local\VideoDirectorClaudeRun_<run_id>`, verified with
+  `IsProcessInJob`, and only then resumed.  The job has default limits (verified
+  `LimitFlags == 0`): no KILL_ON_JOB_CLOSE, no breakaway.  Job creation,
+  assignment, verification or keeper readiness failure is fail-closed with exit
+  code 4 and the suspended process is terminated before it executes.
+- A named job loses its name when the last handle closes even while members are
+  alive, so a keeper process outside the job holds the name until the job has
+  observed a live member and later reports zero.  If the wrapper dies before any
+  member appears, the keeper exits on its own; query failures keep the handle.
+- Lifecycle decisions use the job's active process count: `> 0` retains the run
+  directory even when every recorded PID is gone; zero allows deletion; an open
+  or query failure retains and reports `TEMP_CLEANUP=UNKNOWN` (live members
+  report `RETAINED`).  A later wrapper reopens the named job to make the same
+  decision after a forced wrapper termination.  Legacy run.json without job
+  fields keeps the identity-based gate; the PID/StartTime list remains as
+  diagnostic and audit metadata.
+- Tests: `tools/tests/Test-CleanupTools.ps1` now runs 71 checks (all earlier 57
+  preserved): job limit flags, empty/non-empty counts, assignment and
+  assignment-failure detection, query failure, contradictory `job_created=false`
+  with a Claude PID, invalid job namespace, live member retained, keeper ready /
+  reopen after the creator handle closes / exit when empty / name gone, gate
+  allowing removal after members exit.
+- Real wrapper acceptance with the job mechanism:
+  * normal run: `TEMP_CLEANUP=PASS`, run directory removed, no member left;
+  * real Claude TUI stays interactive; its PEB environment shows
+    TEMP=TMP=TMPDIR=VIDEO_DIRECTOR_RUN_TEMP=`...\video-director-claude-runs\<run>`;
+    redirected runs still propagate Claude's own exit code;
+  * a real PowerShell member assigned to the run job outlived Claude: the
+    wrapper retained the directory with `job_active_at_cleanup=1`, the named job
+    reopened with `active=1` after the wrapper exited, and the next wrapper start
+    removed the directory after the member exited;
+  * an intermediate job member spawned a real grandchild and exited: the job
+    still reported members (`GRANDCHILD_IN_JOB=True`), the directory was
+    retained after Claude was killed, and the next start reclaimed it once the
+    grandchild exited;
+  * the wrapper process was force-killed while Claude and job members were alive:
+    the next wrapper start retained the old directory with
+    `claude_alive`/`job_active` reasons; after the members were stopped, the
+    following start printed `ORPHAN_TEMP_REMOVED=<run id>`.

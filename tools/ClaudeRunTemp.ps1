@@ -1,14 +1,232 @@
 # Helpers for the Claude Code run-temp lifecycle, dot-sourced by
 # tools/Invoke-ClaudeCodeRun.ps1.
 #
-# These functions are kept in a separate file so the process-tree identity and
-# run-temp safety rules can be exercised by tools/tests/Test-CleanupTools.ps1
-# without launching Claude Code.
-#
-# Identity rule: a process identity is (PID, real Process.StartTime).  A PID
-# alone is never treated as an identity: after PID reuse the old identity is
-# provably gone, and a live PID with an unreadable/absent start time proves
-# nothing and must retain the directory.
+# Process lifetime authority: a named Windows Job Object created per run.
+# Claude is created suspended, assigned to the job, verified, and only then
+# resumed.  Windows keeps membership in the kernel, so children and
+# grandchildren are counted regardless of parent exit or sampling gaps.  The
+# legacy (PID, Process.StartTime) identity list remains as diagnostic and audit
+# metadata and as the backward-compatible gate for run directories written
+# before named jobs existed.
+
+if (-not ("JobObjectNative" -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class JobObjectNative
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFO
+    {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_INFORMATION
+    {
+        public IntPtr hProcess, hThread;
+        public int dwProcessId, dwThreadId;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr OpenJobObject(uint access, bool inherit, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info,
+        int length, out int returnLength);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool TerminateProcess(IntPtr process, uint exitCode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint ResumeThread(IntPtr thread);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetStdHandle(int which);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateProcess(string application, string commandLine,
+        IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, uint flags,
+        IntPtr environment, string currentDirectory, ref STARTUPINFO startupInfo,
+        out PROCESS_INFORMATION processInformation);
+
+    const uint CREATE_SUSPENDED = 0x00000004;
+    const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+    const int STARTF_USESTDHANDLES = 0x00000100;
+    const uint JOB_OBJECT_QUERY = 0x0004;
+    const uint JOB_OBJECT_ASSIGN_PROCESS = 0x0001;
+    const int JobObjectBasicAccountingInformation = 1;
+    const int JobObjectExtendedLimitInformation = 9;
+
+    public static IntPtr Create(string name)
+    {
+        IntPtr handle = CreateJobObject(IntPtr.Zero, name);
+        if (handle == IntPtr.Zero)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateJobObject failed");
+        return handle;
+    }
+
+    public static IntPtr Open(string name)
+    {
+        IntPtr handle = OpenJobObject(JOB_OBJECT_QUERY | JOB_OBJECT_ASSIGN_PROCESS, false, name);
+        if (handle == IntPtr.Zero)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "OpenJobObject failed");
+        return handle;
+    }
+
+    public static void Close(IntPtr handle)
+    {
+        if (handle != IntPtr.Zero) CloseHandle(handle);
+    }
+
+    public static void Assign(IntPtr job, IntPtr process)
+    {
+        if (!AssignProcessToJobObject(job, process))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "AssignProcessToJobObject failed");
+    }
+
+    public static bool Contains(IntPtr job, IntPtr process)
+    {
+        bool result;
+        if (!IsProcessInJob(process, job, out result))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "IsProcessInJob failed");
+        return result;
+    }
+
+    public static int ActiveProcesses(IntPtr job)
+    {
+        IntPtr buffer = Marshal.AllocHGlobal(48);
+        try
+        {
+            for (int i = 0; i < 48; i++) Marshal.WriteByte(buffer, i, 0);
+            int returned;
+            if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
+                                           buffer, 48, out returned))
+                throw new Win32Exception(Marshal.GetLastWin32Error(),
+                    "QueryInformationJobObject(accounting) failed");
+            // TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime,
+            // ThisPeriodTotalKernelTime (4 x 8 bytes), TotalPageFaultCount,
+            // TotalProcesses, ActiveProcesses, TotalTerminatedProcesses.
+            return Marshal.ReadInt32(buffer, 40);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    public static int[] ProcessIds(IntPtr job)
+    {
+        const int JobObjectBasicProcessIdList = 3;
+        int size = 8 + 1024 * IntPtr.Size;
+        IntPtr buffer = Marshal.AllocHGlobal(size);
+        try
+        {
+            int returned;
+            if (!QueryInformationJobObject(job, JobObjectBasicProcessIdList,
+                                           buffer, size, out returned))
+                throw new Win32Exception(Marshal.GetLastWin32Error(),
+                    "QueryInformationJobObject(process list) failed");
+            int count = Marshal.ReadInt32(buffer, 4);
+            int[] ids = new int[count];
+            for (int i = 0; i < count; i++)
+            {
+                ids[i] = (int)(long)Marshal.ReadIntPtr(buffer, 8 + i * IntPtr.Size);
+            }
+            return ids;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    public static int LimitFlags(IntPtr job)
+    {
+        IntPtr buffer = Marshal.AllocHGlobal(144);
+        try
+        {
+            for (int i = 0; i < 144; i++) Marshal.WriteByte(buffer, i, 0);
+            int returned;
+            if (!QueryInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                           buffer, 144, out returned))
+                throw new Win32Exception(Marshal.GetLastWin32Error(),
+                    "QueryInformationJobObject(limits) failed");
+            // JOBOBJECT_BASIC_LIMIT_INFORMATION.LimitFlags is at offset 16 on x64.
+            return Marshal.ReadInt32(buffer, 16);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// Create the process suspended, inheriting console/std handles.  The caller
+    /// must assign it to a job and then resume it.
+    public static PROCESS_INFORMATION StartSuspended(string application, string commandLine,
+                                                     string currentDirectory)
+    {
+        STARTUPINFO startup = new STARTUPINFO();
+        startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+        IntPtr stdin = GetStdHandle(-10);
+        IntPtr stdout = GetStdHandle(-11);
+        IntPtr stderr = GetStdHandle(-12);
+        if (stdin != IntPtr.Zero && stdout != IntPtr.Zero && stderr != IntPtr.Zero)
+        {
+            startup.dwFlags = STARTF_USESTDHANDLES;
+            startup.hStdInput = stdin;
+            startup.hStdOutput = stdout;
+            startup.hStdError = stderr;
+        }
+        PROCESS_INFORMATION info;
+        if (!CreateProcess(application, commandLine, IntPtr.Zero, IntPtr.Zero, true,
+                           CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, IntPtr.Zero,
+                           currentDirectory, ref startup, out info))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcess failed");
+        return info;
+    }
+
+    public static void Resume(IntPtr thread)
+    {
+        uint previous = ResumeThread(thread);
+        if (previous == 0xFFFFFFFF)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "ResumeThread failed");
+    }
+
+    public static void Terminate(IntPtr process, uint exitCode)
+    {
+        TerminateProcess(process, exitCode);
+    }
+
+    /// True while the process is still running (WAIT_TIMEOUT); false once signalled.
+    public static bool IsRunning(IntPtr processHandle)
+    {
+        uint result = WaitForSingleObject(processHandle, 0);
+        return result == 258; // WAIT_TIMEOUT
+    }
+
+    public static uint ExitCode(IntPtr processHandle)
+    {
+        uint code;
+        if (!GetExitCodeProcess(processHandle, out code))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "GetExitCodeProcess failed");
+        return code;
+    }
+
+    public static void CloseProcessHandles(PROCESS_INFORMATION info)
+    {
+        if (info.hProcess != IntPtr.Zero) CloseHandle(info.hProcess);
+        if (info.hThread != IntPtr.Zero) CloseHandle(info.hThread);
+    }
+}
+'@
+}
 
 function ConvertTo-UtcTime {
     <#
@@ -29,9 +247,7 @@ function ConvertTo-UtcTime {
 function Get-RealStartTime {
     <#
     Return the recorded real start time of a process as an ISO-8601 UTC string,
-    or $null when the process no longer exists or exposes no start time.  A
-    never-started and an exited process both produce $null; a run directory that
-    carries $null cannot be proven dead by start time and is therefore retained.
+    or $null when the process no longer exists or exposes no start time.
     #>
     param([int]$ProcessId)
     if ($ProcessId -le 0) { return $null }
@@ -47,43 +263,28 @@ function Get-RealStartTime {
 function Get-ProcessIdentityState {
     <#
     Classify one recorded identity:
-      gone    -- the PID is absent, or a different process now owns the PID
-                 (start time differs beyond the 2 s format tolerance);
+      gone    -- PID absent, or a different process now owns the PID;
       alive   -- the same process is still running;
-      unknown -- the PID is live but the recorded identity is missing, damaged
-                 or cannot be read, so "gone" cannot be proven.
+      unknown -- identity missing/damaged/unreadable, "gone" cannot be proven.
     #>
     param([int]$ProcessId, $StartedAt)
     if ($ProcessId -le 0) { return "invalid" }
     $process = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
     if ($null -eq $process) { return "gone" }
     $recorded = $null
-    try {
-        $recorded = ConvertTo-UtcTime -Value $StartedAt
-    } catch {
-        return "unknown"
-    }
+    try { $recorded = ConvertTo-UtcTime -Value $StartedAt } catch { return "unknown" }
     if ($null -eq $recorded) { return "unknown" }
-    try {
-        $actual = $process.StartTime.ToUniversalTime()
-    } catch {
-        return "unknown"
-    }
+    try { $actual = $process.StartTime.ToUniversalTime() } catch { return "unknown" }
     if ([math]::Abs(($actual - $recorded).TotalSeconds) -gt 2) { return "gone" }
     return "alive"
 }
 
 function Test-ProcessGone {
-    <# Backwards-compatible predicate used by older call sites and fixtures. #>
     param([int]$ProcessId, $StartTimeIso)
     return ((Get-ProcessIdentityState -ProcessId $ProcessId -StartedAt $StartTimeIso) -eq "gone")
 }
 
 function Get-ProcessSnapshot {
-    <#
-    One snapshot of the process table (PID, parent PID, creation time).  A query
-    failure throws; it must never be converted into an empty process list.
-    #>
     $rows = @(Get-CimInstance Win32_Process -ErrorAction Stop |
         Select-Object ProcessId, ParentProcessId, CreationDate)
     return , $rows
@@ -99,11 +300,8 @@ function New-ProcessIdentity {
 
 function Get-DescendantIdentities {
     <#
-    Every observable descendant of RootPid in one snapshot, as identities with
-    real start times.  Descendants of exited intermediate processes can be
-    reparented by Windows, so a single snapshot only proves the descendants
-    reachable through the recorded parent links at that moment; the wrapper
-    samples repeatedly and accumulates identities.
+    Every observable descendant of RootPid in one snapshot.  Diagnostic only:
+    process lifetime is decided by the named job, not by this snapshot.
     #>
     param([int]$RootPid, [object[]]$Snapshot)
     $children = @{}
@@ -138,15 +336,8 @@ function Get-DescendantIdentities {
 }
 
 function Merge-ProcessIdentities {
-    <#
-    Accumulate identities for a whole run.  Same PID with a different start time
-    is a different identity (PID reuse); duplicates of the same (pid, start) are
-    ignored.  Returns the number of newly added identities.
-    #>
     param($Existing, [object[]]$New)
     $keySet = @{}
-    # Enumerate the generic list directly: wrapping it in @() hits a PowerShell
-    # overload-resolution bug ("Argument types do not match") on List[object].
     if ($null -ne $Existing) {
         foreach ($identity in $Existing) {
             $keySet[([string]$identity.pid + "|" + [string]$identity.started_at)] = $true
@@ -167,13 +358,11 @@ function Merge-ProcessIdentities {
 
 function ConvertFrom-RunMetadata {
     <#
-    Parse run.json into wrapper/claude identities plus the descendant identity
-    list.  Returns Valid=False (with reasons) for anything that cannot be
-    interpreted; callers must retain the directory in that case.
+    Parse run.json into wrapper/claude identities, descendant identities, and
+    job metadata.  Valid=False means the directory must be retained.
 
-    Compatibility: the legacy ``extra_pids`` form is an array of integers.  A
-    legacy entry can only prove "the PID is absent"; a live PID with no recorded
-    start time is treated as an unknown identity.
+    Compatibility: the legacy extra_pids form is an array of integers.  Legacy
+    metadata has no job fields; its gate remains the identity list.
     #>
     param([string]$MetadataPath)
     $result = @{
@@ -183,6 +372,8 @@ function ConvertFrom-RunMetadata {
         Claude = $null
         Descendants = New-Object System.Collections.Generic.List[object]
         DescendantsComplete = $true
+        JobName = $null
+        JobCreated = $false
     }
     if (-not (Test-Path -LiteralPath $MetadataPath)) {
         $result.Reasons.Add("metadata_missing")
@@ -221,6 +412,22 @@ function ConvertFrom-RunMetadata {
     }
     if ($claudeId -gt 0) {
         $result.Claude = @{ pid = $claudeId; started_at = $record.claude_started_at }
+    }
+
+    if ($record.PSObject.Properties.Name -contains "job_name") {
+        $jobName = $record.job_name
+        if ($jobName -isnot [string] -or
+            -not $jobName.StartsWith("Local\VideoDirectorClaudeRun_", [System.StringComparison]::Ordinal)) {
+            $result.Reasons.Add("metadata_invalid:job_name")
+            return $result
+        }
+        if ($record.PSObject.Properties.Name -notcontains "job_created" -or
+            $record.job_created -isnot [bool]) {
+            $result.Reasons.Add("metadata_invalid:job_created")
+            return $result
+        }
+        $result.JobName = $jobName
+        $result.JobCreated = [bool]$record.job_created
     }
 
     if ($record.PSObject.Properties.Name -contains "descendants_complete") {
@@ -266,9 +473,6 @@ function ConvertFrom-RunMetadata {
                         $startedAt -isnot [string] -and
                         $startedAt -isnot [datetime] -and
                         $startedAt -isnot [datetimeoffset]) {
-                        # PowerShell 7's ConvertFrom-Json turns ISO timestamps
-                        # into [datetime]; both shapes are valid, everything
-                        # else is a damaged identity.
                         $result.Reasons.Add("metadata_invalid:extra_started_at")
                         return $result
                     }
@@ -282,26 +486,129 @@ function ConvertFrom-RunMetadata {
     return $result
 }
 
+function Get-NamedJobActiveProcesses {
+    <#
+    Open a named job and return its active process count.  Returns -1 when the
+    job no longer exists (safe: no members and no open handles).  Any other open
+    or query failure throws, so callers retain the directory.
+    #>
+    param([string]$JobName)
+    try {
+        $handle = [JobObjectNative]::Open($JobName)
+    } catch [System.ComponentModel.Win32Exception] {
+        $code = $_.Exception.NativeErrorCode
+        if ($code -eq 2 -or $code -eq 3) { return -1 }
+        throw
+    }
+    try {
+        return [JobObjectNative]::ActiveProcesses($handle)
+    } finally {
+        [JobObjectNative]::Close($handle)
+    }
+}
+
+function Get-NamedJobProcessIds {
+    <# Diagnostic/test helper: PIDs of the live members of a named job. #>
+    param([string]$JobName)
+    try {
+        $handle = [JobObjectNative]::Open($JobName)
+    } catch [System.ComponentModel.Win32Exception] {
+        $code = $_.Exception.NativeErrorCode
+        if ($code -eq 2 -or $code -eq 3) { return @() }
+        throw
+    }
+    try {
+        return @([JobObjectNative]::ProcessIds($handle))
+    } finally {
+        [JobObjectNative]::Close($handle)
+    }
+}
+
+function Wait-RunJobEmpty {
+    <#
+    Keeper process body: hold a handle to the run's named job so the name stays
+    openable while member processes are alive (a named job loses its name when
+    the last handle closes even if members remain).
+
+    The job starts empty before Claude is launched, so an empty count may only
+    end the keeper after it has observed at least one live member.  If the
+    wrapper dies before any member ever appears, the job is provably empty and
+    the keeper exits.  Query failures keep the handle (the job must stay
+    recoverable); they are never treated as "empty".
+    #>
+    param([string]$JobName, [string]$ReadyPath, [int]$WrapperPid)
+    try {
+        $handle = [JobObjectNative]::Open($JobName)
+    } catch {
+        try { Set-Content -LiteralPath $ReadyPath -Value ("FAILED:" + $_.Exception.Message) } catch { }
+        exit 1
+    }
+    try {
+        Set-Content -LiteralPath $ReadyPath -Value "READY"
+        $seenMember = $false
+        while ($true) {
+            $active = $null
+            try { $active = [JobObjectNative]::ActiveProcesses($handle) } catch { $active = $null }
+            if ($null -ne $active) {
+                if ($active -gt 0) { $seenMember = $true }
+                elseif ($seenMember) { break }
+            }
+            if (-not $seenMember -and
+                $null -eq (Get-Process -Id $WrapperPid -ErrorAction SilentlyContinue)) {
+                # Wrapper died before any member appeared: the job is empty.
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        }
+    } finally {
+        [JobObjectNative]::Close($handle)
+    }
+}
+
+function Start-RunJobKeeper {
+    <#
+    Launch the keeper as an independent process outside the run job.  It opens
+    the named job while the wrapper's own handle is still open, then keeps the
+    name alive until every member exits.  The caller waits for the READY file
+    before starting Claude; a missing/failed keeper is fail-closed at the caller.
+    #>
+    param([string]$JobName, [string]$ReadyPath, [string]$LibraryPath, [int]$WrapperPid)
+    $env:VD_JOB_KEEPER_NAME = $JobName
+    $env:VD_JOB_KEEPER_READY = $ReadyPath
+    $env:VD_JOB_KEEPER_WRAPPER = [string]$WrapperPid
+    try {
+        $process = Start-Process -FilePath "pwsh" -ArgumentList @(
+            "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+            "& { . '$LibraryPath'; Wait-RunJobEmpty -JobName `$env:VD_JOB_KEEPER_NAME -ReadyPath `$env:VD_JOB_KEEPER_READY -WrapperPid ([int]`$env:VD_JOB_KEEPER_WRAPPER) }"
+        ) -WindowStyle Hidden -PassThru
+    } finally {
+        Remove-Item Env:\VD_JOB_KEEPER_NAME -ErrorAction SilentlyContinue
+        Remove-Item Env:\VD_JOB_KEEPER_READY -ErrorAction SilentlyContinue
+        Remove-Item Env:\VD_JOB_KEEPER_WRAPPER -ErrorAction SilentlyContinue
+    }
+    return $process
+}
+
 function Test-RunTempSafeToRemove {
     <#
-    Decide whether a run directory may be removed.  Safe only when every
-    recorded identity is provably gone, descendant sampling was complete, and
-    (for the orphan sweep) the wrapper itself is gone too.
+    Decide whether a run directory may be removed.
 
-    -IncludeWrapper: check the recorded wrapper identity as well.  The current
-    run's own finally block must not pass this switch: its wrapper is alive by
-    definition.
+    When the metadata names a job (new format), the job's active process count
+    is the lifetime authority; an existing job with members, an unknown job
+    state or a created=false-with-Claude record all retain the directory.
+    Legacy metadata (no job fields) falls back to the identity rules.
+
+    -IncludeWrapper: check the recorded wrapper identity (orphan sweep only; the
+    current run's own wrapper is alive by definition).
+    -JobHandle: query this live handle instead of reopening the named job.
     #>
-    param([string]$MetadataPath, [switch]$IncludeWrapper)
+    param([string]$MetadataPath, [switch]$IncludeWrapper, $JobHandle = $null)
 
     $reasons = New-Object System.Collections.Generic.List[string]
     $parsed = ConvertFrom-RunMetadata -MetadataPath $MetadataPath
     if (-not $parsed.Valid) {
         foreach ($reason in $parsed.Reasons) { $reasons.Add($reason) }
         return @{ Safe = $false; Reasons = $reasons.ToArray() }
-    }
-    if (-not $parsed.DescendantsComplete) {
-        $reasons.Add("incomplete_process_sampling")
     }
     if ($IncludeWrapper -and $null -ne $parsed.Wrapper) {
         $state = Get-ProcessIdentityState -ProcessId $parsed.Wrapper.pid -StartedAt $parsed.Wrapper.started_at
@@ -321,16 +628,47 @@ function Test-RunTempSafeToRemove {
         elseif ($state -eq "unknown") { $reasons.Add("descendant_unknown:" + $identity.pid) }
         elseif ($state -eq "invalid") { $reasons.Add("descendant_invalid:" + $identity.pid) }
     }
+
+    if ($null -ne $parsed.JobName) {
+        if (-not $parsed.JobCreated) {
+            # Job creation failed before any Claude process could run.  A
+            # directory with a recorded Claude PID in this state is contradictory.
+            if ($null -ne $parsed.Claude) {
+                $reasons.Add("job_not_created_with_claude")
+            }
+        } else {
+            $active = $null
+            try {
+                if ($null -ne $JobHandle -and [IntPtr]$JobHandle -ne [IntPtr]::Zero) {
+                    $active = [JobObjectNative]::ActiveProcesses([IntPtr]$JobHandle)
+                } else {
+                    $active = Get-NamedJobActiveProcesses -JobName $parsed.JobName
+                }
+            } catch {
+                $reasons.Add("job_query_failed:" + $_.Exception.Message)
+                $active = $null
+            }
+            if ($null -ne $active) {
+                if ($active -lt 0) {
+                    # The job object is gone: it had no members and no handles.
+                    $active = 0
+                }
+                if ($active -gt 0) { $reasons.Add("job_active:" + $active) }
+            }
+        }
+    } elseif (-not $parsed.DescendantsComplete) {
+        # Legacy metadata has no job authority; incomplete sampling must retain.
+        $reasons.Add("incomplete_process_sampling")
+    }
     return @{ Safe = ($reasons.Count -eq 0); Reasons = $reasons.ToArray() }
 }
 
 function Remove-OrphanRunTemps {
     <#
-    Sweep previous runs' temp directories.  A directory is removed only when
-    every recorded process identity (wrapper, Claude child and observed
-    descendants) is provably gone and descendant sampling was complete.
-    Metadata-damaged, unverifiable and file-locked directories are retained and
-    reported, never force-deleted.
+    Sweep previous runs' temp directories.  A directory is removed only when the
+    recorded wrapper is gone and either its named job is gone/empty (new format)
+    or every recorded identity is provably gone (legacy format).
+    Metadata-damaged, unverifiable and file-locked directories are retained.
     #>
     param([string]$TempBase, [string]$CurrentRunTemp)
     if (-not (Test-Path -LiteralPath $TempBase)) { return }

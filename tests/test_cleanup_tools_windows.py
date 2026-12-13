@@ -54,4 +54,11 @@ def test_cleanup_and_run_temp_tool_fixtures(tmp_path):
     assert "incomplete_process_sampling_retained" in result.stdout, combined
     assert "current_run_gate_blocks_live_descendant" in result.stdout, combined
     assert "next_run_sweep_removes_reclaimed_run" in result.stdout, combined
+    assert "job_limit_flags_are_zero" in result.stdout, combined
+    assert "job_assignment_contains_process" in result.stdout, combined
+    assert "job_assignment_failure_detected" in result.stdout, combined
+    assert "job_query_failure_retains" in result.stdout, combined
+    assert "job_keeper_keeps_name_open" in result.stdout, combined
+    assert "job_live_member_retained" in result.stdout, combined
+    assert "job_gate_allows_after_members_exit" in result.stdout, combined
     assert "temp_tmp_tmpdir_agree" in result.stdout, combined

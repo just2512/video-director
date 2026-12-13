@@ -5,29 +5,26 @@ param()
 .SYNOPSIS
 Runs Claude Code inside an isolated temp directory and guarantees cleanup.
 
-Guarantees enforced by this wrapper:
+Process lifetime is decided by a named Windows Job Object created for this run:
 
-1.  TEMP/TMP/TMPDIR point at the run directory *before* any cleanup work runs, so
-    nothing this wrapper, git or the branch cleanup script creates escapes the
-    run temp, and they stay isolated for the whole wrapper lifetime -- including
-    the post-run cleanup itself.  They are restored only after the post-run
-    cleanup and the run-temp removal decision have both finished.
-2.  run.json records the wrapper identity, the Claude child identity and every
-    observed descendant identity as (PID, real Process.StartTime).  A PID alone
-    is never an identity.  Descendants are sampled repeatedly while Claude runs
-    so processes started later in the session still have a chance to be recorded.
-3.  The current run directory is deleted only when every recorded descendant is
-    provably gone (absent, or the PID now belongs to a different process); a live
-    descendant, an unreadable identity or an incomplete process sample retains
-    the directory and records TEMP_CLEANUP=RETAINED/UNKNOWN instead of PASS.
-4.  Orphaned run directories from previous runs follow the same identity rules;
-    a legacy integer ``extra_pids`` entry is trusted only for "PID is absent".
-    Metadata-damaged, unverifiable and file-locked directories are retained and
-    reported, never force-deleted.
-5.  Branch cleanup and temp removal run in finally, so a crash or a killed
-    wrapper still cleans up.
+1.  One job ``Local\VideoDirectorClaudeRun_<run_id>`` is created per run with
+    default limits: no KILL_ON_JOB_CLOSE and no breakaway.  Claude is created
+    *suspended*, assigned to the job, verified with IsProcessInJob, and only
+    then resumed -- there is no window in which an untracked Claude runs.
+2.  Windows keeps job membership in the kernel, so direct children, grandchildren
+    and children whose intermediate parent already exited are all counted.  The
+    wrapper asks the job for its live process count after Claude exits; a job
+    with active members retains the run directory even when every recorded PID
+    is gone, and a later wrapper reopens the named job to make the same decision
+    after a forced wrapper termination.
+3.  TEMP/TMP/TMPDIR point at the run directory before any work that writes and
+    are restored only after post-run branch cleanup and the run-temp decision.
+4.  The legacy (PID, real Process.StartTime) identity list and periodic process
+    sampling remain as diagnostic/audit metadata and as the backward-compatible
+    gate for run directories written before named jobs existed.  They are never
+    treated as proof of process-tree completeness when a job exists.
 
-The orphan-safety helpers live in tools/ClaudeRunTemp.ps1 so they can be tested
+The helpers live in tools/ClaudeRunTemp.ps1 so they can be fixture-tested
 without launching Claude Code.
 #>
 $ErrorActionPreference = "Stop"
@@ -39,6 +36,7 @@ $repoRoot = [System.IO.Path]::GetFullPath($repoRoot.Trim())
 . (Join-Path $PSScriptRoot "ClaudeRunTemp.ps1")
 
 $runId = (Get-Date -Format "yyyyMMdd-HHmmss") + "-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+$jobName = "Local\VideoDirectorClaudeRun_" + $runId
 $tempBase = Join-Path ([System.IO.Path]::GetTempPath()) "video-director-claude-runs"
 $runTemp = Join-Path $tempBase $runId
 
@@ -51,15 +49,20 @@ $oldPipeline = $env:VIDEO_DIRECTOR_RUN_PIPELINE
 
 New-Item -ItemType Directory -Path $runTemp -Force | Out-Null
 
+$jobHandle = [IntPtr]::Zero
+$jobCreated = $false
+$jobActiveAtCleanup = $null
+$processInfo = $null
+$claudePid = 0
+$claudeExit = 0
+$descendantIdentities = New-Object System.Collections.Generic.List[object]
+$descendantsComplete = $true
+$sampleFailures = 0
+$lastMetadataWrite = Get-Date
+
 function Write-RunMetadata {
-    param(
-        [int]$ClaudePid,
-        [object[]]$Identities = @(),
-        [bool]$DescendantsComplete = $true,
-        [int]$SampleFailures = 0
-    )
     $extra = @()
-    foreach ($identity in @($Identities)) {
+    foreach ($identity in $descendantIdentities) {
         if ($null -eq $identity) { continue }
         $extra += [ordered]@{
             pid = [int]$identity.pid
@@ -70,18 +73,20 @@ function Write-RunMetadata {
         run_id = $runId
         wrapper_pid = $PID
         wrapper_started_at = (Get-RealStartTime -ProcessId $PID)
-        claude_pid = $ClaudePid
-        claude_started_at = $(if ($ClaudePid -gt 0) { Get-RealStartTime -ProcessId $ClaudePid } else { $null })
+        claude_pid = $claudePid
+        claude_started_at = $(if ($claudePid -gt 0) { Get-RealStartTime -ProcessId $claudePid } else { $null })
+        job_name = $jobName
+        job_created = [bool]$jobCreated
+        job_active_at_cleanup = $jobActiveAtCleanup
         extra_pids = $extra
-        descendants_complete = $DescendantsComplete
-        descendant_sample_failures = $SampleFailures
+        descendants_complete = $descendantsComplete
+        descendant_sample_failures = $sampleFailures
         repository = $repoRoot
     }
     $payload | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runTemp "run.json") -Encoding UTF8
 }
 
 $cleanupScript = Join-Path $repoRoot "tools/cleanup_merged_local_branches.ps1"
-$claudeExit = 0
 
 # Isolate temp before anything writes, including the orphan sweep below.  The
 # previous values are kept in variables only; the environment is restored in
@@ -104,14 +109,8 @@ function Invoke-BranchCleanup {
     }
 }
 
-$claudeProcess = $null
-$descendantIdentities = New-Object System.Collections.Generic.List[object]
-$descendantsComplete = $true
-$sampleFailures = 0
-$lastMetadataWrite = Get-Date
-
 function Take-ProcessSample {
-    <# Returns $true when the snapshot query succeeded. #>
+    <# Diagnostic sampling only; the job is the lifetime authority. #>
     param([int]$RootPid)
     $snapshot = $null
     try {
@@ -124,17 +123,10 @@ function Take-ProcessSample {
     return $true
 }
 
-function Write-CurrentMetadata {
-    Write-RunMetadata -ClaudePid $claudeProcess.Id `
-        -Identities $descendantIdentities.ToArray() `
-        -DescendantsComplete $descendantsComplete `
-        -SampleFailures $sampleFailures
-    $script:lastMetadataWrite = Get-Date
-}
-
 try {
     Write-Host "RUN_ID=$runId"
     Write-Host "RUN_TEMP=$runTemp"
+    Write-Host "JOB_NAME=$jobName"
     Write-Host "REPO=$repoRoot"
 
     Remove-OrphanRunTemps -TempBase $tempBase -CurrentRunTemp $runTemp
@@ -142,33 +134,96 @@ try {
     # Required pre-run cleanup. A dirty current branch is preserved by the cleanup script.
     Invoke-BranchCleanup -Phase "pre"
 
-    Write-RunMetadata -ClaudePid 0
-    Write-Host "Starting Claude Code. TEMP/TMP/TMPDIR are isolated to the run directory."
+    # The job must exist before Claude: creation, launch, assignment and
+    # verification all happen before the first instruction of Claude runs.
+    try {
+        $jobHandle = [JobObjectNative]::Create($jobName)
+        $jobCreated = $true
+    } catch {
+        $jobCreated = $false
+        $jobHandle = [IntPtr]::Zero
+        Write-RunMetadata
+        Write-Error ("JOB_CREATE_FAILED: " + $_.Exception.Message)
+        $claudeExit = 4
+        throw
+    }
+    if ([JobObjectNative]::LimitFlags($jobHandle) -ne 0) {
+        Write-Error "JOB_LIMIT_FLAGS_UNEXPECTED: the job must not kill-on-close or allow breakaway"
+        $claudeExit = 4
+        throw
+    }
+    Write-RunMetadata
 
-    # Start Claude as a child process so its identity can be journalled and a
-    # later run can prove this run's temp directory is safe to remove.
-    $claudeProcess = Start-Process -FilePath "claude" -PassThru -NoNewWindow -WorkingDirectory $repoRoot
-    # The recorded time is the process's own start time, never the wall clock of
-    # this wrapper: PID reuse is only detectable against the real start time.
-    if (-not (Take-ProcessSample -RootPid $claudeProcess.Id)) {
+    # A named job loses its name when the last handle closes, even if members
+    # are still alive (a killed wrapper would otherwise make the run
+    # unrecoverable).  The keeper is an independent process outside the job that
+    # holds the name until every member has exited.
+    $keeperReadyPath = Join-Path $runTemp "keeper.ready"
+    $keeperProcess = Start-RunJobKeeper -JobName $jobName -ReadyPath $keeperReadyPath `
+        -LibraryPath (Join-Path $PSScriptRoot "ClaudeRunTemp.ps1") -WrapperPid $PID
+    $keeperDeadline = (Get-Date).AddSeconds(15)
+    $keeperState = ""
+    while ((Get-Date) -lt $keeperDeadline) {
+        if (Test-Path -LiteralPath $keeperReadyPath) {
+            $keeperState = [string](Get-Content -LiteralPath $keeperReadyPath -Raw -ErrorAction SilentlyContinue)
+            if ($keeperState) { break }
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    if ($keeperState.Trim() -ne "READY") {
+        Write-Error ("JOB_KEEPER_FAILED: " + $keeperState.Trim())
+        $claudeExit = 4
+        throw
+    }
+
+    $claudeCommand = Get-Command claude -CommandType Application -ErrorAction Stop |
+        Select-Object -First 1
+    if ($null -eq $claudeCommand) { throw "claude executable was not found on PATH" }
+    $application = $claudeCommand.Source
+    $commandLine = "`"$application`""
+    if ($application -match '\.(cmd|bat)$') {
+        $commandLine = "$env:ComSpec /d /s /c `"`"$application`"`""
+        $application = $env:ComSpec
+    }
+
+    $processInfo = [JobObjectNative]::StartSuspended($application, $commandLine, $repoRoot)
+    try {
+        [JobObjectNative]::Assign($jobHandle, $processInfo.hProcess)
+        if (-not [JobObjectNative]::Contains($jobHandle, $processInfo.hProcess)) {
+            throw "process is not a member of the run job after assignment"
+        }
+        [JobObjectNative]::Resume($processInfo.hThread)
+    } catch {
+        # Never let an untracked Claude run: terminate the suspended process
+        # before it executes a single instruction.
+        try { [JobObjectNative]::Terminate($processInfo.hProcess, 1) } catch { }
+        [JobObjectNative]::CloseProcessHandles($processInfo)
+        $processInfo = $null
+        Write-RunMetadata
+        Write-Error ("JOB_ASSIGN_FAILED: " + $_.Exception.Message)
+        $claudeExit = 4
+        throw
+    }
+    $claudePid = $processInfo.dwProcessId
+    Write-RunMetadata
+    Write-Host "Starting Claude Code inside $jobName. TEMP/TMP/TMPDIR are isolated to the run directory."
+
+    if (-not (Take-ProcessSample -RootPid $claudePid)) {
         $sampleFailures++
         $descendantsComplete = $false
     }
-    Write-CurrentMetadata
+    Write-RunMetadata
 
-    # Bounded, low-frequency sampling while Claude runs: frequent at startup,
-    # then progressively gentler for long sessions.  Each sample observes the
-    # process table once; identities accumulate for the whole run, including
-    # processes that have already exited.  Exit detection stays at 250 ms so the
-    # wrapper does not linger after Claude finishes.
+    # Bounded, low-frequency diagnostic sampling while Claude runs.  Lifecycle
+    # decisions do not depend on it: job membership is maintained by Windows.
     $sampleStarted = Get-Date
     $nextSampleAt = (Get-Date).AddSeconds(1)
-    while (-not $claudeProcess.HasExited) {
+    while ([JobObjectNative]::IsRunning($processInfo.hProcess)) {
         Start-Sleep -Milliseconds 250
         if ((Get-Date) -lt $nextSampleAt) { continue }
         $before = $descendantIdentities.Count
         $beforeFailures = $sampleFailures
-        if (-not (Take-ProcessSample -RootPid $claudeProcess.Id)) {
+        if (-not (Take-ProcessSample -RootPid $claudePid)) {
             $sampleFailures++
             $descendantsComplete = $false
         }
@@ -177,32 +232,30 @@ try {
         $nextSampleAt = (Get-Date).AddSeconds($intervalSeconds)
         if ($descendantIdentities.Count -ne $before -or $sampleFailures -ne $beforeFailures -or
             ((Get-Date) - $lastMetadataWrite).TotalSeconds -ge 30) {
-            Write-CurrentMetadata
+            Write-RunMetadata
+            $lastMetadataWrite = Get-Date
         }
     }
-    $claudeExit = $claudeProcess.ExitCode
-    Write-CurrentMetadata
+    $claudeExit = [int][JobObjectNative]::ExitCode($processInfo.hProcess)
+    Write-RunMetadata
 } catch {
     Write-Error $_
     if ($claudeExit -eq 0) { $claudeExit = 1 }
 } finally {
-    if ($null -ne $claudeProcess -and -not $claudeProcess.HasExited) {
-        # Kill the tree of the process this wrapper started.  Individually
-        # tracked descendant PIDs are *not* killed here: a PID may already have
-        # been reused by an unrelated process, and the directory gate below
-        # decides retention from recorded identities instead.
+    if ($null -ne $processInfo -and [JobObjectNative]::IsRunning($processInfo.hProcess)) {
+        # Kill the process this wrapper created; job membership (not per-PID
+        # taskkill) covers anything it spawned.
         try {
-            & taskkill.exe /T /F /PID $claudeProcess.Id 2>$null | Out-Null
+            & taskkill.exe /T /F /PID $claudePid 2>$null | Out-Null
         } catch { }
-        try {
-            if (-not $claudeProcess.WaitForExit(5000)) { $claudeProcess.Kill() }
-        } catch { }
+        $deadline = (Get-Date).AddSeconds(5)
+        while ([JobObjectNative]::IsRunning($processInfo.hProcess) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 100
+        }
     }
 
-    # Post-run cleanup is mandatory even when Claude exits with an error, and it
-    # runs while temp still points at the run directory so that everything any
-    # cleanup step writes (git locks, worktree metadata, reports) stays inside
-    # this run temp.
+    # Post-run cleanup is mandatory even when Claude exits with an error.  It
+    # runs while temp still points at the run directory.
     try {
         Invoke-BranchCleanup -Phase "post"
     } catch {
@@ -211,7 +264,22 @@ try {
     }
 
     if (Test-Path -LiteralPath $runTemp) {
-        $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $runTemp "run.json")
+        # Record the authoritative job state before the decision so the run.json
+        # that survives a retention explains it.
+        if ($jobCreated -and $jobHandle -ne [IntPtr]::Zero) {
+            try {
+                $jobActiveAtCleanup = [JobObjectNative]::ActiveProcesses($jobHandle)
+            } catch {
+                $jobActiveAtCleanup = $null
+            }
+        }
+        Write-RunMetadata
+
+        $gateArguments = @{ MetadataPath = (Join-Path $runTemp "run.json") }
+        if ($jobCreated -and $jobHandle -ne [IntPtr]::Zero) {
+            $gateArguments.JobHandle = $jobHandle
+        }
+        $gate = Test-RunTempSafeToRemove @gateArguments
         if ($gate.Safe) {
             try {
                 Remove-Item -LiteralPath $runTemp -Recurse -Force -ErrorAction Stop
@@ -221,15 +289,21 @@ try {
                 if ($claudeExit -eq 0) { $claudeExit = 3 }
             }
         } else {
-            $state = if (@($gate.Reasons) -match "^(descendant|claude)_alive:") { "RETAINED" } else { "UNKNOWN" }
+            $state = if (@($gate.Reasons) -match "^(descendant|claude)_alive:|^job_active:") { "RETAINED" } else { "UNKNOWN" }
             Write-Warning ("TEMP_CLEANUP=" + $state + " PATH=$runTemp REASONS=" + (@($gate.Reasons) -join ","))
             if ($claudeExit -eq 0) { $claudeExit = 3 }
         }
     }
 
-    # Restored only after every cleanup step above has finished, so the wrapper
-    # itself never leaves temp artifacts in the machine-wide temp directory.  A
-    # retained directory keeps its run.json for the next orphan sweep.
+    if ($null -ne $processInfo) {
+        try { [JobObjectNative]::CloseProcessHandles($processInfo) } catch { }
+    }
+    if ($jobCreated -and $jobHandle -ne [IntPtr]::Zero) {
+        try { [JobObjectNative]::Close($jobHandle) } catch { }
+    }
+
+    # Restored only after every cleanup step above has finished.  A retained
+    # directory keeps run.json for the next orphan sweep / job reopen.
     $env:TEMP = $oldTemp
     $env:TMP = $oldTmp
     $env:TMPDIR = $oldTmpDir
