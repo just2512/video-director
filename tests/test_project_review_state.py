@@ -270,6 +270,55 @@ def test_screenshot_intermediate_directory_link_is_rejected(tmp_path, monkeypatc
     assert (real_dir / "real.png").is_file()
 
 
+def test_screenshot_directory_replaced_during_read_fails_closed(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage)
+    reviews = project / ".video-director" / "reviews"
+    real_dir = reviews / "screenshots"
+    real_dir.mkdir(parents=True)
+    real = real_dir / "real.png"
+    real.write_bytes(b"screenshot-original")
+    other_dir = reviews / "other"
+    other_dir.mkdir()
+    other = other_dir / "real.png"
+    other.write_bytes(b"screenshot-replacement")
+    original_sha = _sha_file(real)
+    replacement_sha = _sha_file(other)
+    state = {
+        "schema": review_state.REVIEW_STATE_SCHEMA,
+        "items": [dict(_annotation(), screenshot={
+            "path": "screenshots/real.png", "sha256": original_sha})],
+    }
+    (project / review_state.REVIEW_STATE_REF).write_text(
+        json.dumps(state), encoding="utf-8")
+    aside = reviews / "screenshots.aside"
+    swapped = {"done": False}
+    real_open = os.open
+
+    def racing_open(path, flags, *args, **kwargs):
+        if not swapped["done"] and os.path.normcase(str(path)) == os.path.normcase(str(real)):
+            swapped["done"] = True
+            os.rename(real_dir, aside)
+            os.rename(other_dir, real_dir)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(review_state.os, "open", racing_open)
+    try:
+        with pytest.raises(review_state.ReviewStateError) as raised:
+            review_state.read_review_state("p1")
+        assert swapped["done"] is True
+        assert raised.value.code == "INVALID_REVIEW_STATE"
+    finally:
+        if swapped["done"]:
+            if real_dir.exists():
+                os.rename(real_dir, other_dir)
+            if aside.exists():
+                os.rename(aside, real_dir)
+
+    assert _sha_file(real_dir / "real.png") == original_sha
+    assert _sha_file(other_dir / "real.png") == replacement_sha
+
+
 def test_reparse_reviews_directory_is_rejected(tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
     project = _project(storage, "cache-owner")
