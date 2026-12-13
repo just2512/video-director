@@ -273,6 +273,101 @@ def test_invalid_migration_marker_is_blocked_instead_of_assumed_native_film(tmp_
     assert item["terminal_status"] == "BLOCKED"
 
 
+def test_pending_film_document_transaction_is_reported_blocked_without_recovery(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-film-transaction",))
+    project = _make_native_film_project(root, "web-film-transaction")
+    from video_director.film_document import revision_of
+
+    film_text = (project / "film.html").read_bytes().decode("utf-8")
+    journal = {
+        "version": 1,
+        "project_id": "web-film-transaction",
+        "film_text": film_text,
+        "history": {"past": [], "future": []},
+        "before_rev": "0" * 16,
+        "after_rev": revision_of(film_text),
+    }
+    journal_path = project / ".film-transaction.json"
+    journal_path.write_text(json.dumps(journal), encoding="utf-8")
+    before = journal_path.read_bytes()
+
+    result, payload = _run(root)
+
+    item = _project(payload, "web-film-transaction")
+    assert result.returncode == 0
+    assert item["film_transaction_state"] == "PENDING"
+    assert item["terminal_status"] == "BLOCKED"
+    assert journal_path.read_bytes() == before
+
+
+def test_pending_project_history_restore_transaction_is_reported_blocked(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-history-transaction",))
+    project = _make_native_film_project(root, "web-history-transaction")
+    transactions = project / ".video-director" / "history" / "transactions"
+    transactions.mkdir(parents=True)
+    transaction = {
+        "transaction_id": "restore-fixture-001",
+        "version_id": "a" * 40,
+        "state": "PENDING",
+        "operations": [],
+    }
+    (transactions / "restore-fixture-001.json").write_text(
+        json.dumps(transaction), encoding="utf-8"
+    )
+
+    result, payload = _run(root)
+
+    item = _project(payload, "web-history-transaction")
+    assert result.returncode == 0
+    assert item["project_history_transaction_state"] == "PENDING"
+    assert item["project_history_pending_transaction_count"] == 1
+    assert item["terminal_status"] == "BLOCKED"
+
+
+def test_migration_temporary_artifacts_are_reported_without_cleanup(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-migration-temp",))
+    project = _make_composition_project(root, "web-migration-temp")
+    migration_dir = project / "migration"
+    migration_dir.mkdir()
+    temp_file = migration_dir / "source-composition.json.pending"
+    temp_file.write_text("partial fixture", encoding="utf-8")
+    before = temp_file.read_bytes()
+
+    result, payload = _run(root)
+
+    item = _project(payload, "web-migration-temp")
+    assert result.returncode == 0
+    assert item["migration_temp_file_count"] == 1
+    assert item["terminal_status"] == "BLOCKED"
+    assert temp_file.read_bytes() == before
+
+
+def test_legacy_history_revision_log_and_backup_directories_are_counted(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-history-inventory",))
+    project = _make_native_film_project(root, "web-history-inventory")
+    (project / ".film-history.json").write_text(
+        json.dumps({"past": [{"before": "x"}], "future": []}), encoding="utf-8"
+    )
+    plans = project / "plans"
+    plans.mkdir()
+    (plans / "revisions.jsonl").write_text('{"version":1}\n{"version":2}\n', encoding="utf-8")
+    (project / "versions").mkdir()
+    (project / "migration-backup").mkdir()
+
+    result, payload = _run(root)
+
+    item = _project(payload, "web-history-inventory")
+    assert result.returncode == 0
+    assert item["legacy_film_history_entry_count"] == 1
+    assert item["composition_revision_entry_count"] == 2
+    assert item["old_version_directory_count"] == 1
+    assert item["backup_directory_count"] == 1
+
+
 def test_missing_storage_root_is_not_created_or_reported_as_empty(tmp_path):
     root = tmp_path / "not-created"
 
