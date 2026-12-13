@@ -483,18 +483,15 @@ def _inspect_project_history_transactions(project_root: Path) -> dict[str, int |
                     unknown += 1
                     continue
                 try:
-                    record = json.loads(snapshot["data"].decode("utf-8"))
-                    transaction_id = record.get("transaction_id") if isinstance(record, dict) else None
-                    state = record.get("state") if isinstance(record, dict) else None
-                    if (not isinstance(record, dict)
-                            or transaction_id != name[:-5]
-                            or state not in {"PENDING", "IN_PROGRESS", "COMMITTED", "ROLLED_BACK"}
-                            or not isinstance(record.get("version_id"), str)
-                            or not isinstance(record.get("operations"), list)):
+                    from video_director.history_transaction import _validate_record
+                    record = _validate_record(json.loads(snapshot["data"].decode("utf-8")))
+                    if record["transaction_id"] != name[:-5]:
                         unknown += 1
-                    elif state in {"PENDING", "IN_PROGRESS"}:
+                    elif record["state"] in {"PENDING", "IN_PROGRESS"}:
                         pending += 1
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                except Exception:
+                    # The existing B2 pure validator rejects malformed refs,
+                    # digest mismatches and unsafe paths without touching disk.
                     unknown += 1
     except OSError:
         return {"state": "UNKNOWN", "count": count, "pending_count": pending,
