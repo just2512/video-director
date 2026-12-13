@@ -650,7 +650,7 @@ def _inspect_migration_record(
 def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any] | None,
                      directory_state: str, database_known: bool) -> dict[str, Any]:
     record: dict[str, Any] = {
-        "project_id": project_id,
+        "project_id": project_id if PROJECT_ID_RE.fullmatch(project_id) else None,
         "project_path_token": hashlib.sha256(
             ("video-director-project-path-v1:" + project_id.casefold()).encode("utf-8")
         ).hexdigest()[:16],
