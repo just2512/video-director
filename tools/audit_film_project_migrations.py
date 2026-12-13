@@ -468,7 +468,7 @@ def _inspect_project_history_transactions(project_root: Path) -> dict[str, int |
             return {"state": "ABSENT", "count": 0, "pending_count": 0, "unknown_count": 0}
         except OSError:
             return {"state": "UNKNOWN", "count": 0, "pending_count": 0, "unknown_count": 1}
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
             return {"state": "UNSAFE", "count": 0, "pending_count": 0, "unknown_count": 1}
     count = pending = unknown = 0
     try:
@@ -517,7 +517,7 @@ def _count_legacy_version_and_backup_directories(project_root: Path) -> tuple[in
                 if name not in version_names and name not in backup_names:
                     continue
                 info = entry.stat(follow_symlinks=False)
-                if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
                     return versions, backups, "UNKNOWN"
                 if name in version_names:
                     versions += 1
@@ -536,7 +536,7 @@ def _count_migration_directory_temps(project_root: Path) -> tuple[int, str]:
         return 0, "ABSENT"
     except OSError:
         return 0, "UNKNOWN"
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+    if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
         return 0, "UNSAFE"
     temporary_count = 0
     try:
