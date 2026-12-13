@@ -550,7 +550,34 @@ def _count_migration_directory_temps(project_root: Path) -> tuple[int, str]:
     return temporary_count, "VALID"
 
 
-def _inspect_migration_record(project_root: Path, film_revision: str) -> dict[str, Any]:
+def _inspect_composition_revision(
+    project_root: Path, revision_log_state: str, revision_log_count: int
+) -> tuple[str, int | None]:
+    """Calculate the same effective legacy revision used by editor._read_legacy_composition_version."""
+    if revision_log_state == "UNKNOWN":
+        return "UNKNOWN", None
+    revision_floor = revision_log_count + 1
+    version = _read_snapshot(project_root, "plans/composition_version.json")
+    if version["state"] == "ABSENT":
+        return "VALID", revision_floor
+    if version["state"] != "REGULAR":
+        return "UNKNOWN", None
+    try:
+        payload = json.loads(version["data"].decode("utf-8"))
+        value = payload.get("version") if isinstance(payload, dict) else None
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return "INVALID", None
+        return "VALID", max(revision_floor, value)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "INVALID", None
+
+
+def _inspect_migration_record(
+    project_root: Path,
+    film_revision: str,
+    composition_data: dict[str, Any] | None,
+    composition_revision: int | None,
+) -> dict[str, Any]:
     record = _read_snapshot(project_root, "film-migration.json")
     if record["state"] == "ABSENT":
         return {"state": "ABSENT", "warnings_count": 0, "source_snapshot_verified": False}
@@ -577,12 +604,31 @@ def _inspect_migration_record(project_root: Path, film_revision: str) -> dict[st
     if snapshot_path != "migration/source-composition.json" or not isinstance(snapshot_sha, str):
         return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_REFERENCE_INVALID",
                 "warnings_count": len(warnings), "source_snapshot_verified": False}
+    source_version = payload.get("source_composition_version")
+    if (not isinstance(source_version, int) or isinstance(source_version, bool)
+            or source_version < 0):
+        return {"state": "INVALID", "code": "MIGRATION_SOURCE_VERSION_INVALID",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    if composition_data is None or composition_revision is None:
+        return {"state": "INVALID", "code": "MIGRATION_SOURCE_COMPOSITION_MISSING",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    if source_version != composition_revision:
+        return {"state": "INVALID", "code": "MIGRATION_SOURCE_VERSION_MISMATCH",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
     snapshot = _read_snapshot(project_root, snapshot_path)
     if snapshot["state"] != "REGULAR":
         return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_MISSING_OR_UNREADABLE",
                 "warnings_count": len(warnings), "source_snapshot_verified": False}
     if snapshot["sha256"] != snapshot_sha:
         return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_HASH_MISMATCH",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    try:
+        archived_composition = json.loads(snapshot["data"].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_INVALID_JSON",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    if not isinstance(archived_composition, dict) or archived_composition != composition_data:
+        return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_CONTENT_MISMATCH",
                 "warnings_count": len(warnings), "source_snapshot_verified": False}
     archive = payload.get("source_archive")
     if not isinstance(archive, dict) or archive.get("status") != "written":
@@ -595,7 +641,9 @@ def _inspect_migration_record(project_root: Path, film_revision: str) -> dict[st
         "state": "VALID",
         "warnings_count": len(warnings),
         "source_snapshot_verified": True,
-        "source_composition_version": payload.get("source_composition_version"),
+        "source_composition_version": source_version,
+        "source_composition_revision_matches": True,
+        "source_composition_content_matches": True,
         "selected_variant_present": payload.get("selected_variant_id") is not None,
     }
 
@@ -696,17 +744,17 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
             CompositionIR.model_validate(composition_data)
             record["composition_state"] = "VALID"
             record["composition_sha256"] = composition["sha256"]
-            version = _read_snapshot(project_root, "plans/composition_version.json")
-            if version["state"] == "REGULAR":
-                version_payload = json.loads(version["data"].decode("utf-8"))
-                value = version_payload.get("version") if isinstance(version_payload, dict) else None
-                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-                    record["composition_revision"] = value
         except Exception:
             record["composition_state"] = "INVALID"
             record["composition_sha256"] = composition["sha256"]
     else:
         record["composition_state"] = composition["state"]
+
+    composition_revision_state, composition_revision = _inspect_composition_revision(
+        project_root, composition_revision_log_state, composition_revision_entries
+    )
+    record["composition_revision_state"] = composition_revision_state
+    record["composition_revision"] = composition_revision
 
     if record["film_state"] == "VALID":
         film_refs = _film_asset_references(film_doc or {})
@@ -718,6 +766,7 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
         record["asset_reference_count"] = _asset_id_reference_count(composition_data)
 
     if (legacy_history_state == "UNKNOWN" or composition_revision_log_state == "UNKNOWN"
+            or composition_revision_state == "UNKNOWN"
             or project_history_transactions["state"] in {"UNKNOWN", "UNSAFE"}
             or version_backup_state == "UNKNOWN" or migration_directory_state in {"UNKNOWN", "UNSAFE"}):
         record.update({"inventory_state": "HISTORICAL_ARTIFACT_READ_UNKNOWN",
@@ -728,7 +777,8 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
                        "terminal_status": "INVALID_SOURCE", "reason_code": "SOURCE_PARSE_FAILED"})
         return record
     if (film["state"] in {"UNKNOWN", "UNSAFE_PATH"} or
-            composition["state"] in {"UNKNOWN", "UNSAFE_PATH"}):
+            composition["state"] in {"UNKNOWN", "UNSAFE_PATH"} or
+            composition_revision_state == "UNKNOWN"):
         record.update({"inventory_state": "SOURCE_READ_UNKNOWN",
                        "terminal_status": "UNKNOWN", "reason_code": "SOURCE_READ_UNVERIFIED"})
         return record
@@ -751,7 +801,9 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
         if record["film_state"] != "VALID":
             migration_result = {"state": "INVALID", "code": "MIGRATION_RECORD_WITHOUT_VALID_FILM"}
         else:
-            migration_result = _inspect_migration_record(project_root, str(record["film_revision"]))
+            migration_result = _inspect_migration_record(
+                project_root, str(record["film_revision"]), composition_data, composition_revision
+            )
         record["migration_record_state"] = migration_result["state"]
         record["source_archive_verified"] = bool(migration_result.get("source_snapshot_verified"))
         record["warning_count"] = int(migration_result.get("warnings_count") or 0)
