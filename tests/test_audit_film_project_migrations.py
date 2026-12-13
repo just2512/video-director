@@ -136,7 +136,7 @@ def test_native_film_document_is_classified_only_after_parse_and_asset_check(tmp
     assert item["missing_asset_count"] == 0
 
 
-def test_native_film_with_missing_local_asset_is_not_reported_already_film(tmp_path):
+def test_native_film_keeps_already_film_terminal_state_and_reports_missing_assets(tmp_path):
     root = tmp_path / "composer"
     _create_db(root, ("web-native-missing-asset",))
     _make_native_film_project(root, "web-native-missing-asset", "assets/missing.png#t=0,1")
@@ -146,7 +146,9 @@ def test_native_film_with_missing_local_asset_is_not_reported_already_film(tmp_p
     assert result.returncode == 0
     item = _project(payload, "web-native-missing-asset")
     assert item["missing_asset_count"] == 1
-    assert item["terminal_status"] == "MISSING_ASSET"
+    # The plan's exclusive-state precedence keeps a native FilmDocument
+    # ALREADY_FILM; the missing dependency remains a visible per-project issue.
+    assert item["terminal_status"] == "ALREADY_FILM"
 
 
 @pytest.mark.parametrize(
@@ -162,12 +164,17 @@ def test_migration_status_requires_matching_document_revision_and_source_archive
     root = tmp_path / "composer"
     _create_db(root, ("web-migrated-01",))
     project = root / "web-migrated-01"
-    project.mkdir()
+    (project / "plans").mkdir(parents=True)
+    project_source = _composition_bytes()
+    (project / "plans" / "composition.json").write_bytes(project_source)
+    (project / "plans" / "composition_version.json").write_text(
+        json.dumps({"version": 4}), encoding="utf-8"
+    )
     (project / "film.html").write_bytes(_film_bytes())
     (project / "assets").mkdir()
     (project / "assets" / "present.png").write_bytes(b"fixture-image")
     (project / "migration").mkdir()
-    source = _composition_bytes()
+    source = project_source
     (project / "migration" / "source-composition.json").write_bytes(source)
     from video_director.film_document import revision_of
 
@@ -198,6 +205,124 @@ def test_migration_status_requires_matching_document_revision_and_source_archive
     assert item["terminal_status"] == expected
     assert item["source_archive_verified"] is True
     assert item["warning_count"] == len(warnings)
+
+
+def test_migration_marker_with_stale_composition_revision_is_blocked(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-migrated-stale-version",))
+    project = root / "web-migrated-stale-version"
+    plans = project / "plans"
+    plans.mkdir(parents=True)
+    source = _composition_bytes()
+    (plans / "composition.json").write_bytes(source)
+    (plans / "composition_version.json").write_text(
+        json.dumps({"version": 5}), encoding="utf-8"
+    )
+    (project / "film.html").write_bytes(_film_bytes())
+    (project / "assets").mkdir()
+    (project / "assets" / "present.png").write_bytes(b"fixture-image")
+    (project / "migration").mkdir()
+    (project / "migration" / "source-composition.json").write_bytes(source)
+    from video_director.film_document import revision_of
+
+    film_text = (project / "film.html").read_bytes().decode("utf-8")
+    source_sha = hashlib.sha256(source).hexdigest()
+    marker = {
+        "format": "video-director-film-migration/1",
+        "source_composition_version": 4,
+        "selected_variant_id": None,
+        "warnings": [],
+        "document_revision": revision_of(film_text),
+        "source_snapshot_path": "migration/source-composition.json",
+        "source_snapshot_sha256": source_sha,
+        "source_archive": {"path": "migration/source-composition.json",
+                           "sha256": source_sha, "status": "written"},
+    }
+    (project / "film-migration.json").write_text(json.dumps(marker), encoding="utf-8")
+
+    result, payload = _run(root)
+
+    item = _project(payload, "web-migrated-stale-version")
+    assert result.returncode == 0
+    assert item["terminal_status"] == "BLOCKED"
+    assert item["reason_code"] == "MIGRATION_SOURCE_VERSION_MISMATCH"
+
+
+def test_migration_archive_must_match_current_persisted_composition_json(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-migrated-stale-source",))
+    project = root / "web-migrated-stale-source"
+    plans = project / "plans"
+    plans.mkdir(parents=True)
+    source = _composition_bytes()
+    changed = json.loads(source.decode("utf-8"))
+    changed["project"]["duration"] = 2.0
+    (plans / "composition.json").write_text(json.dumps(changed), encoding="utf-8")
+    (plans / "composition_version.json").write_text(json.dumps({"version": 4}), encoding="utf-8")
+    (project / "film.html").write_bytes(_film_bytes())
+    (project / "assets").mkdir()
+    (project / "assets" / "present.png").write_bytes(b"fixture-image")
+    (project / "migration").mkdir()
+    (project / "migration" / "source-composition.json").write_bytes(source)
+    from video_director.film_document import revision_of
+
+    film_text = (project / "film.html").read_bytes().decode("utf-8")
+    source_sha = hashlib.sha256(source).hexdigest()
+    marker = {
+        "format": "video-director-film-migration/1",
+        "source_composition_version": 4,
+        "selected_variant_id": None,
+        "warnings": [],
+        "document_revision": revision_of(film_text),
+        "source_snapshot_path": "migration/source-composition.json",
+        "source_snapshot_sha256": source_sha,
+        "source_archive": {"path": "migration/source-composition.json",
+                           "sha256": source_sha, "status": "written"},
+    }
+    (project / "film-migration.json").write_text(json.dumps(marker), encoding="utf-8")
+
+    result, payload = _run(root)
+
+    item = _project(payload, "web-migrated-stale-source")
+    assert result.returncode == 0
+    assert item["terminal_status"] == "BLOCKED"
+    assert item["reason_code"] == "MIGRATION_SOURCE_ARCHIVE_CONTENT_MISMATCH"
+
+
+def test_migration_marker_without_current_composition_source_is_blocked(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-migrated-no-source",))
+    project = root / "web-migrated-no-source"
+    project.mkdir()
+    (project / "film.html").write_bytes(_film_bytes())
+    (project / "assets").mkdir()
+    (project / "assets" / "present.png").write_bytes(b"fixture-image")
+    (project / "migration").mkdir()
+    source = _composition_bytes()
+    (project / "migration" / "source-composition.json").write_bytes(source)
+    from video_director.film_document import revision_of
+
+    film_text = (project / "film.html").read_bytes().decode("utf-8")
+    source_sha = hashlib.sha256(source).hexdigest()
+    marker = {
+        "format": "video-director-film-migration/1",
+        "source_composition_version": 4,
+        "selected_variant_id": None,
+        "warnings": [],
+        "document_revision": revision_of(film_text),
+        "source_snapshot_path": "migration/source-composition.json",
+        "source_snapshot_sha256": source_sha,
+        "source_archive": {"path": "migration/source-composition.json",
+                           "sha256": source_sha, "status": "written"},
+    }
+    (project / "film-migration.json").write_text(json.dumps(marker), encoding="utf-8")
+
+    result, payload = _run(root)
+
+    item = _project(payload, "web-migrated-no-source")
+    assert result.returncode == 0
+    assert item["terminal_status"] == "BLOCKED"
+    assert item["reason_code"] == "MIGRATION_SOURCE_COMPOSITION_MISSING"
 
 
 def test_film_and_composition_without_migration_proof_is_blocked(tmp_path):
