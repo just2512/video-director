@@ -71,7 +71,8 @@ def _make_sheet(path: Path, columns: int, rows: int) -> None:
     image.save(path, format="PNG")
 
 
-def _look_payload(storage: Path, project_id: str, revision: str, frames: list[dict]) -> dict:
+def _look_payload(storage: Path, project_id: str, revision: str, frames: list[dict],
+                  unsampled: list[str] | None = None) -> dict:
     columns = min(3, max(1, len(frames)))
     rows = max(1, math.ceil(len(frames) / columns))
     sheet_path = storage / project_id / ".film" / "cache" / "look" / f"contact-{revision}.png"
@@ -92,7 +93,7 @@ def _look_payload(storage: Path, project_id: str, revision: str, frames: list[di
             for index, frame in enumerate(frames)
         ],
         "sampled_clip_ids": [clip["clip_id"] for frame in frames for clip in frame.get("active_clips", [])],
-        "unsampled_clip_ids": [],
+        "unsampled_clip_ids": list(unsampled or []),
         "determinism_status": "PASS",
         "resource_snapshot": {},
     }
@@ -169,7 +170,8 @@ def _respond_ok(storage: Path, state: dict):
         frames = state["frames"]
         if callable(frames):
             frames = frames(project_id, revision)
-        payload = _look_payload(storage, project_id, revision, frames)
+        payload = _look_payload(storage, project_id, revision, frames,
+                                unsampled=state.get("unsampled"))
         route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
     return respond
 
@@ -215,7 +217,7 @@ def test_filmstrip_shows_all_overlapping_clips_without_guessing(tmp_path, monkey
             {"clip_id": "v1", "track_id": "video-track", "tag": "video"},
             {"clip_id": "i1", "track_id": "image-track", "tag": "img"},
         ],
-    }]}
+    }], "unsampled": ["extra-clip"]}
     with _studio(tmp_path, monkeypatch, {"strip-overlap": FILM_OVERLAP}, None) as (page, storage, port):
         page.route("**/api/editor/film/look", _respond_ok(storage, state))
         _open_studio(page, port, "strip-overlap")
@@ -223,6 +225,9 @@ def test_filmstrip_shows_all_overlapping_clips_without_guessing(tmp_path, monkey
         tile.wait_for(state="visible")
         text = tile.inner_text()
         assert "v1" in text and "i1" in text
+        meta = page.locator("#fs-filmstrip .fs-filmstrip-meta").inner_text()
+        assert "中点未单独采样" in meta
+        assert "未检查" not in meta
         before = page.evaluate("window.filmStudioSelectionState()")
         tile.click()
         page.wait_for_function(

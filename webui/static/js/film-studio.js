@@ -693,8 +693,8 @@
     var stale=filmStripIsStale(state);
     var sampled=Array.isArray(data.sampled_clip_ids)?data.sampled_clip_ids.length:0;
     var unsampled=Array.isArray(data.unsampled_clip_ids)?data.unsampled_clip_ids.length:0;
-    var bits=['已采样 '+sampled+' 个 clip'];
-    if(unsampled)bits.push('未采样 '+unsampled+' 个（未检查）');
+    var bits=['已采样 '+sampled+' 个 clip 的中点'];
+    if(unsampled)bits.push(unsampled+' 个 clip 的中点未单独采样');
     if(stale)bits.push('影片 revision 已变化：旧联系表已过期，跳转已禁用');
     meta.textContent=bits.join('；');
     if(!frames.length){
