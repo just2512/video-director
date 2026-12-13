@@ -172,7 +172,7 @@ def _storage_root_state(root: Path) -> tuple[Path | None, str]:
         return None, "MISSING"
     except OSError:
         return None, "UNKNOWN"
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+    if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
         return None, "UNSAFE"
     try:
         resolved = root.resolve(strict=True)
@@ -190,7 +190,7 @@ def _read_database(storage_root: Path) -> tuple[dict[str, dict[str, Any]], str, 
         return {}, "MISSING", "DATABASE_MISSING"
     except OSError:
         return {}, "UNKNOWN", "DATABASE_STAT_FAILED"
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+    if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
         return {}, "UNSAFE", "DATABASE_NOT_REGULAR"
 
     connection = None
@@ -253,7 +253,7 @@ def _is_project_signature(path: Path) -> bool:
     try:
         plans = path / "plans"
         info = plans.lstat()
-        if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        if stat.S_ISDIR(info.st_mode) and not _is_reparse_point(info):
             return True
     except FileNotFoundError:
         pass
@@ -275,7 +275,7 @@ def _scan_directories(storage_root: Path) -> tuple[dict[str, str], str | None]:
                 except OSError:
                     directories[name] = "UNKNOWN"
                     continue
-                if stat.S_ISLNK(info.st_mode):
+                if _is_reparse_point(info):
                     if PROJECT_ID_RE.fullmatch(name) or _is_project_signature(Path(entry.path)):
                         directories[name] = "UNSAFE"
                     continue
