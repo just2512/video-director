@@ -778,7 +778,7 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
         return record
     if (film["state"] in {"UNKNOWN", "UNSAFE_PATH"} or
             composition["state"] in {"UNKNOWN", "UNSAFE_PATH"} or
-            composition_revision_state == "UNKNOWN"):
+            composition_revision_state in {"UNKNOWN", "INVALID"}):
         record.update({"inventory_state": "SOURCE_READ_UNKNOWN",
                        "terminal_status": "UNKNOWN", "reason_code": "SOURCE_READ_UNVERIFIED"})
         return record
@@ -813,24 +813,27 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
         record["migration_record_state"] = migration["state"]
 
     if record["film_state"] == "VALID":
-        if record["missing_asset_count"] > 0:
-            record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "FILM_HAS_MISSING_ASSETS",
-                           "terminal_status": "MISSING_ASSET", "reason_code": "FILM_LOCAL_ASSET_MISSING"})
-            return record
-        if migration_result and migration_result["state"] == "VALID":
-            record["source_format"] = "MIGRATED_COMPOSITION"
-            if record["warning_count"] > 0:
-                record.update({"inventory_state": "MIGRATED_WITH_WARNINGS",
-                               "terminal_status": "MIGRATED_WITH_WARNINGS"})
-            else:
-                record.update({"inventory_state": "MIGRATED",
-                               "terminal_status": "MIGRATED"})
-            return record
         if migration["state"] not in {"ABSENT", "REGULAR"}:
             record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "MIGRATION_RECORD_UNKNOWN",
                            "terminal_status": "UNKNOWN", "reason_code": "MIGRATION_RECORD_UNREADABLE"})
             return record
         if migration["state"] == "REGULAR":
+            if migration_result and migration_result["state"] == "VALID":
+                if record["missing_asset_count"] > 0:
+                    record.update({"source_format": "MIGRATED_COMPOSITION",
+                                   "inventory_state": "MIGRATED_FILM_HAS_MISSING_ASSETS",
+                                   "terminal_status": "MISSING_ASSET",
+                                   "reason_code": "FILM_LOCAL_ASSET_MISSING"})
+                    return record
+                if record["warning_count"] > 0:
+                    record.update({"source_format": "MIGRATED_COMPOSITION",
+                                   "inventory_state": "MIGRATED_WITH_WARNINGS",
+                                   "terminal_status": "MIGRATED_WITH_WARNINGS"})
+                else:
+                    record.update({"source_format": "MIGRATED_COMPOSITION",
+                                   "inventory_state": "MIGRATED",
+                                   "terminal_status": "MIGRATED"})
+                return record
             record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "MIGRATION_RECORD_INVALID",
                            "terminal_status": "BLOCKED",
                            "reason_code": (migration_result or {}).get("code", "MIGRATION_RECORD_INVALID")})
@@ -838,6 +841,10 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
         if record["composition_state"] == "VALID":
             record.update({"source_format": "BOTH", "inventory_state": "FILM_COMPOSITION_CONFLICT",
                            "terminal_status": "BLOCKED", "reason_code": "DUAL_SOURCE_WITHOUT_MIGRATION_PROOF"})
+            return record
+        if source_snapshot["state"] in {"UNKNOWN", "UNSAFE_PATH"}:
+            record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "MIGRATION_ARCHIVE_UNKNOWN",
+                           "terminal_status": "UNKNOWN", "reason_code": "MIGRATION_ARCHIVE_READ_UNVERIFIED"})
             return record
         if source_snapshot["state"] != "ABSENT":
             record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "INCOMPLETE_MIGRATION_ARTIFACTS",
