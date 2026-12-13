@@ -299,12 +299,17 @@ def validate_review_state(project_id: str, state: Any) -> dict:
 
 def _load_review_state_unlocked(pid: str) -> dict:
     path = review_state_path(pid, create=False)
-    if path is None or not path.exists():
+    if path is None:
         return {"schema": REVIEW_STATE_SCHEMA, "items": []}
     try:
         info = path.lstat()
-        if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
-            raise ReviewStateError("REVIEW_STATE_UNSAFE", "审看状态不是普通文件")
+    except FileNotFoundError:
+        return {"schema": REVIEW_STATE_SCHEMA, "items": []}
+    except OSError as exc:
+        raise ReviewStateError("REVIEW_STATE_UNSAFE", f"审看状态不可验证：{exc}") from exc
+    if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
+        raise ReviewStateError("REVIEW_STATE_UNSAFE", "审看状态不是普通文件")
+    try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ReviewStateError("INVALID_REVIEW_STATE", f"审看状态无法读取：{exc}") from exc
@@ -313,13 +318,18 @@ def _load_review_state_unlocked(pid: str) -> dict:
 
 def read_review_state(project_id: str) -> dict:
     pid = fd.validate_project_id(project_id)
+    # Reject a junction/reparse project root before project_lock resolves it.
+    _validated_project_root(pid)
     with project_lock(pid):
+        _validated_project_root(pid)
         return _load_review_state_unlocked(pid)
 
 
 def save_review_state(project_id: str, state: dict) -> dict:
     pid = fd.validate_project_id(project_id)
+    _validated_project_root(pid)
     with project_lock(pid):
+        _validated_project_root(pid)
         path = review_state_path(pid, create=True)
         if path is None:
             raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看目录不可用")
@@ -339,8 +349,16 @@ def review_state_dependencies(project_id: str) -> tuple[bool, list[str], str | N
         path = review_state_path(pid, create=False)
     except ReviewStateError as exc:
         return True, [], exc.code
-    if path is None or not path.exists():
+    if path is None:
         return False, [], None
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False, [], None
+    except OSError:
+        return True, [], "REVIEW_STATE_UNSAFE"
+    if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
+        return True, [], "REVIEW_STATE_UNSAFE"
     try:
         state = _load_review_state_unlocked(pid)
     except ReviewStateError as exc:

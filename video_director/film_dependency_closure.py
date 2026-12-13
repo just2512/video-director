@@ -450,7 +450,7 @@ def compute_dependency_closure(
             "reason": manifest_reason or "MANIFEST_NOT_REGULAR",
         }
 
-    review_exists, review_screenshots, review_error = (
+    review_exists, _review_screenshots, review_error = (
         review_state.review_state_dependencies(pid)
     )
     if review_error:
@@ -583,7 +583,7 @@ def compute_dependency_closure(
         if key == REVIEW_STATE_REF:
             if not stable:
                 continue
-            exists, screenshots, review_parse_error = (
+            _exists, screenshots, review_parse_error = (
                 review_state.review_state_dependencies(pid)
             )
             if review_parse_error:
