@@ -319,6 +319,79 @@ def test_screenshot_directory_replaced_during_read_fails_closed(tmp_path, monkey
     assert _sha_file(other_dir / "real.png") == replacement_sha
 
 
+def test_screenshot_directory_replaced_after_open_fails_postread_chain(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage)
+    reviews = project / ".video-director" / "reviews"
+    real_dir = reviews / "screenshots"
+    real_dir.mkdir(parents=True)
+    real = real_dir / "real.png"
+    real.write_bytes(b"screenshot-original")
+    other_dir = reviews / "other"
+    other_dir.mkdir()
+    other = other_dir / "real.png"
+    other.write_bytes(b"screenshot-replacement")
+    original_sha = _sha_file(real)
+    replacement_sha = _sha_file(other)
+    state = {
+        "schema": review_state.REVIEW_STATE_SCHEMA,
+        "items": [dict(_annotation(), screenshot={
+            "path": "screenshots/real.png", "sha256": original_sha})],
+    }
+    (project / review_state.REVIEW_STATE_REF).write_text(
+        json.dumps(state), encoding="utf-8")
+    aside = reviews / "screenshots.aside"
+    swapped = {"done": False}
+    read = {"payload": None}
+    real_fdopen = os.fdopen
+
+    class RacingReader:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._handle.close()
+            # Windows blocks renaming a directory that contains an open handle,
+            # so swap after the successful read and close but before the
+            # post-read chain revalidation runs.
+            if read["payload"] is not None and not swapped["done"]:
+                swapped["done"] = True
+                os.rename(real_dir, aside)
+                os.rename(other_dir, real_dir)
+            return False
+
+        def read(self, *args):
+            read["payload"] = self._handle.read(*args)
+            return read["payload"]
+
+    def racing_fdopen(descriptor, *args, **kwargs):
+        handle = real_fdopen(descriptor, *args, **kwargs)
+        mode = args[0] if args else kwargs.get("mode", "")
+        if mode != "rb":
+            return handle
+        return RacingReader(handle)
+
+    monkeypatch.setattr(review_state.os, "fdopen", racing_fdopen)
+    try:
+        with pytest.raises(review_state.ReviewStateError) as raised:
+            review_state.read_review_state("p1")
+        assert raised.value.code == "INVALID_REVIEW_STATE"
+        assert swapped["done"] is True
+        assert read["payload"] == b"screenshot-original"
+    finally:
+        if swapped["done"]:
+            if real_dir.exists():
+                os.rename(real_dir, other_dir)
+            if aside.exists():
+                os.rename(aside, real_dir)
+
+    assert _sha_file(real_dir / "real.png") == original_sha
+    assert _sha_file(other_dir / "real.png") == replacement_sha
+
+
 def test_reparse_reviews_directory_is_rejected(tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
     project = _project(storage, "cache-owner")
