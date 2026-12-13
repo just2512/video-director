@@ -100,7 +100,8 @@ def test_empty_review_state_does_not_create_files_or_directories(tmp_path, monke
 
 def test_save_and_read_normalize_coordinates_and_keep_ids(tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
-    _project(storage)
+    project = _project(storage)
+    film_sha = _sha_file(project / "film.html")
 
     saved = review_state.save_review_state("p1", {
         "schema": review_state.REVIEW_STATE_SCHEMA,
@@ -114,6 +115,8 @@ def test_save_and_read_normalize_coordinates_and_keep_ids(tmp_path, monkeypatch)
     assert review_state.read_review_state("p1") == saved
     path = storage / "p1" / review_state.REVIEW_STATE_REF
     assert path.is_file()
+    assert _sha_file(storage / "p1" / "film.html") == film_sha
+    assert not (storage / "p1" / "assets" / "manifest.json").exists()
 
 
 @pytest.mark.parametrize("mutate", [
@@ -209,6 +212,23 @@ def test_reparse_reviews_directory_is_rejected(tmp_path, monkeypatch):
     with pytest.raises(review_state.ReviewStateError):
         review_state.save_review_state("cache-owner", {
             "schema": review_state.REVIEW_STATE_SCHEMA, "items": []})
+
+
+def test_project_root_junction_is_rejected(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    target = _project(storage, "review-target")
+    alias = storage / "review-alias"
+    if not _make_directory_link(alias, target):
+        pytest.skip("directory links are unavailable on this runner")
+    if os.name == "nt":
+        info = alias.lstat()
+        assert int(getattr(info, "st_file_attributes", 0)) & 0x400
+
+    with pytest.raises(review_state.ReviewStateError) as raised:
+        review_state.read_review_state("review-alias")
+
+    assert raised.value.code == "REVIEW_PATH_UNSAFE"
+    assert not (target / ".video-director" / "reviews").exists()
 
 
 def test_revision_change_keeps_old_items_without_migration(tmp_path, monkeypatch):
