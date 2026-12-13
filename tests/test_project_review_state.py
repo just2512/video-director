@@ -85,6 +85,26 @@ def _make_directory_link(link: Path, target: Path) -> bool:
         return False
 
 
+def _make_file_link(link: Path, target: Path) -> bool:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        try:
+            link.symlink_to(target)
+            return True
+        except OSError:
+            pass
+        result = subprocess.run(
+            ["cmd", "/c", "mklink", str(link), str(target)],
+            capture_output=True, text=True, check=False,
+        )
+        return result.returncode == 0
+    try:
+        link.symlink_to(target)
+        return True
+    except OSError:
+        return False
+
+
 def test_empty_review_state_does_not_create_files_or_directories(tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
     project = _project(storage)
@@ -189,6 +209,65 @@ def test_screenshot_sha_and_path_are_validated(tmp_path, monkeypatch):
                 "schema": review_state.REVIEW_STATE_SCHEMA,
                 "items": [dict(_annotation(), screenshot=bad)],
             })
+
+
+def test_screenshot_file_symlink_is_rejected_on_save_and_read(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage)
+    reviews = project / ".video-director" / "reviews" / "screenshots"
+    reviews.mkdir(parents=True)
+    real = reviews / "real.png"
+    real.write_bytes(b"screenshot-real")
+    alias = reviews / "alias.png"
+    if not _make_file_link(alias, real):
+        pytest.skip("file symlinks need Developer Mode or SeCreateSymbolicLinkPrivilege on Windows")
+    before = real.read_bytes()
+    state = {
+        "schema": review_state.REVIEW_STATE_SCHEMA,
+        "items": [dict(_annotation(), screenshot={
+            "path": "screenshots/alias.png", "sha256": _sha_file(real)})],
+    }
+
+    with pytest.raises(review_state.ReviewStateError):
+        review_state.save_review_state("p1", state)
+
+    (project / review_state.REVIEW_STATE_REF).write_text(
+        json.dumps(state), encoding="utf-8")
+    with pytest.raises(review_state.ReviewStateError):
+        review_state.read_review_state("p1")
+
+    assert real.read_bytes() == before
+    assert alias.exists() and alias.is_symlink()
+
+
+def test_screenshot_intermediate_directory_link_is_rejected(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage)
+    reviews = project / ".video-director" / "reviews"
+    real_dir = reviews / "screenshots"
+    real_dir.mkdir(parents=True)
+    real = real_dir / "real.png"
+    real.write_bytes(b"screenshot-in-directory")
+    link = reviews / "aliasdir"
+    if not _make_directory_link(link, real_dir):
+        pytest.skip("directory links are unavailable on this runner")
+    before = real.read_bytes()
+    state = {
+        "schema": review_state.REVIEW_STATE_SCHEMA,
+        "items": [dict(_annotation(), screenshot={
+            "path": "aliasdir/real.png", "sha256": _sha_file(real)})],
+    }
+
+    with pytest.raises(review_state.ReviewStateError):
+        review_state.save_review_state("p1", state)
+
+    (project / review_state.REVIEW_STATE_REF).write_text(
+        json.dumps(state), encoding="utf-8")
+    with pytest.raises(review_state.ReviewStateError):
+        review_state.read_review_state("p1")
+
+    assert real.read_bytes() == before
+    assert (real_dir / "real.png").is_file()
 
 
 def test_reparse_reviews_directory_is_rejected(tmp_path, monkeypatch):

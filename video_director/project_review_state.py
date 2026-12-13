@@ -184,6 +184,30 @@ def _validate_geometry(value: Any) -> dict:
     return {"kind": "freehand", "points": normalized}
 
 
+def _screenshot_path(reviews: Path, raw_path: str) -> tuple[Path, os.stat_result]:
+    """Walk the raw relative path without following any path component."""
+    parts = raw_path.split("/")
+    current = reviews
+    for part in parts[:-1]:
+        current = current / part
+        try:
+            info = current.lstat()
+        except OSError as exc:
+            raise ReviewStateError(
+                "INVALID_REVIEW_STATE", f"截图中间路径不可验证：{exc}") from exc
+        if _is_reparse_stat(info) or not stat.S_ISDIR(info.st_mode):
+            raise ReviewStateError(
+                "INVALID_REVIEW_STATE", "截图中间路径包含重解析点或非普通目录")
+    final = current / parts[-1]
+    try:
+        info = final.lstat()
+    except OSError as exc:
+        raise ReviewStateError("INVALID_REVIEW_STATE", f"截图文件不存在：{exc}") from exc
+    if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
+        raise ReviewStateError("INVALID_REVIEW_STATE", "截图不是普通文件")
+    return final, info
+
+
 def _validate_screenshot(reviews: Path, value: Any) -> dict:
     if not isinstance(value, dict) or set(value) != {"path", "sha256"}:
         raise ReviewStateError("INVALID_REVIEW_STATE", "screenshot 字段集合不合法")
@@ -198,22 +222,27 @@ def _validate_screenshot(reviews: Path, value: Any) -> dict:
         raise ReviewStateError("INVALID_REVIEW_STATE", "screenshot.path 必须是审看目录内的相对路径")
     if not isinstance(digest, str) or not _SHA_RE.fullmatch(digest):
         raise ReviewStateError("INVALID_REVIEW_STATE", "screenshot.sha256 不合法")
-    candidate = reviews / raw_path
+    candidate, before = _screenshot_path(reviews, raw_path)
     try:
+        root_resolved = reviews.resolve(strict=True)
         resolved = candidate.resolve(strict=True)
     except OSError as exc:
         raise ReviewStateError("INVALID_REVIEW_STATE", f"截图文件不存在：{exc}") from exc
     try:
-        resolved.relative_to(reviews)
+        resolved.relative_to(root_resolved)
     except ValueError as exc:
         raise ReviewStateError("INVALID_REVIEW_STATE", "截图路径逃逸审看目录") from exc
+    if os.path.normcase(str(resolved)) != os.path.normcase(str(candidate)):
+        raise ReviewStateError("INVALID_REVIEW_STATE", "截图路径发生重定向")
     try:
-        info = resolved.lstat()
+        payload = candidate.read_bytes()
     except OSError as exc:
-        raise ReviewStateError("INVALID_REVIEW_STATE", f"截图不可验证：{exc}") from exc
-    if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
-        raise ReviewStateError("INVALID_REVIEW_STATE", "截图不是普通文件")
-    actual = hashlib.sha256(resolved.read_bytes()).hexdigest()
+        raise ReviewStateError("INVALID_REVIEW_STATE", f"截图不可读取：{exc}") from exc
+    _, after = _screenshot_path(reviews, raw_path)
+    if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != (
+            before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns):
+        raise ReviewStateError("INVALID_REVIEW_STATE", "截图文件在读取期间发生变化")
+    actual = hashlib.sha256(payload).hexdigest()
     if actual != digest:
         raise ReviewStateError("INVALID_REVIEW_STATE", "截图 SHA-256 不匹配")
     return {"path": raw_path, "sha256": digest}
