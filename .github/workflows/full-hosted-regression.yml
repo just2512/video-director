@@ -297,7 +297,10 @@ jobs:
             -u VD_LLM_LIVE_STREAM_TEST -u VIDEO_DIRECTOR_STORAGE_ROOT \
             -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
             timeout --signal=TERM --kill-after=10s 10m \
-            gdb -batch -ex "set pagination off" -ex run -ex "thread apply all bt 25" \
+            gdb -batch -ex "set pagination off" -ex "set print thread-events off" \
+              -ex "handle SIGPIPE nostop noprint pass" \
+              -ex "handle SIGCHLD nostop noprint pass" \
+              -ex run -ex "thread apply all bt 25" \
               --args python -m pytest -q --tb=short \
               tests/test_film_unmatched_replacement_browser.py
           echo "W6_GDB_EXIT=$?"
