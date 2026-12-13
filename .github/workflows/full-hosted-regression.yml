@@ -284,6 +284,23 @@ jobs:
             subset=("${files[@]:0:$count}")
             run_subset "CUMULATIVE_${count}" "${subset[@]}"
           done
+      - name: W6 gdb native backtrace for FILE3 teardown
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          if ! command -v gdb >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq gdb
+          fi
+          env -u VD_LLM_API_KEY -u VD_LLM_BASE_URL -u VD_LLM_MODEL \
+            -u VD_LLM_LIVE_STREAM_TEST -u VIDEO_DIRECTOR_STORAGE_ROOT \
+            -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
+            timeout --signal=TERM --kill-after=10s 10m \
+            gdb -batch -ex "set pagination off" -ex run -ex "thread apply all bt 25" \
+              --args python -m pytest -q --tb=short \
+              tests/test_film_unmatched_replacement_browser.py
+          echo "W6_GDB_EXIT=$?"
       - name: Retain Studio release-gate diagnostics
         if: always()
         uses: actions/upload-artifact@v7
