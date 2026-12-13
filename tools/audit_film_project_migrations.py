@@ -3,8 +3,10 @@
 
 This command is an inventory tool only. It never initializes SQLite, creates
 storage directories, acquires project locks, migrates a project, or writes into
-a project directory. JSON is printed to stdout unless --output is explicitly
-set to a file below VIDEO_DIRECTOR_RUN_TEMP.
+a project directory. The database is read from a stable DB+WAL snapshot copied
+into VIDEO_DIRECTOR_RUN_TEMP; the source database is never opened. JSON is
+printed to stdout unless --output is explicitly set to a file below
+VIDEO_DIRECTOR_RUN_TEMP.
 """
 from __future__ import annotations
 
@@ -12,12 +14,14 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
 import re
+import shutil
 import sqlite3
 import stat
 import sys
-from datetime import datetime, timezone
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +48,8 @@ ALLOWED_TERMINAL_STATES = {
     "ALREADY_FILM", "MIGRATED", "MIGRATED_WITH_WARNINGS",
     "BLOCKED", "INVALID_SOURCE", "MISSING_ASSET", "UNKNOWN",
 }
+SNAPSHOT_RETRY_LIMIT = 3
+SNAPSHOT_DIR_PREFIX = "composer-db-snapshot-"
 
 
 def _default_storage_root() -> Path:
@@ -181,8 +187,96 @@ def _storage_root_state(root: Path) -> tuple[Path | None, str]:
     return resolved, "READY"
 
 
+def _snapshot_root() -> tuple[Path | None, str | None]:
+    """Return the validated run-temp root; never fall back to a global temp."""
+    value = os.environ.get("VIDEO_DIRECTOR_RUN_TEMP", "").strip()
+    if not value:
+        return None, "RUN_TEMP_MISSING"
+    try:
+        info = Path(value).lstat()
+    except OSError:
+        return None, "RUN_TEMP_UNUSABLE"
+    if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
+        return None, "RUN_TEMP_UNUSABLE"
+    try:
+        return Path(value).resolve(strict=True), None
+    except OSError:
+        return None, "RUN_TEMP_UNUSABLE"
+
+
+def _source_signature(path: Path) -> tuple[int, int, int, int] | None:
+    """Identity/size/mtime of a regular source file; None when absent."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
+        raise ValueError("SOURCE_NOT_REGULAR")
+    return (
+        int(info.st_dev),
+        int(info.st_ino),
+        int(info.st_size),
+        int(info.st_mtime_ns),
+    )
+
+
+def _copy_regular_file(source: Path, destination: Path) -> None:
+    with source.open("rb") as source_stream, destination.open("xb") as destination_stream:
+        while True:
+            chunk = source_stream.read(1024 * 1024)
+            if not chunk:
+                break
+            destination_stream.write(chunk)
+
+
+def _snapshot_database(database: Path, run_temp: Path) -> tuple[Path | None, str | None]:
+    """Copy DB+WAL into run temp without opening the source database.
+
+    The copy is retried while the source identity, size or mtime changes.
+    Exhausted retries fail closed; a partial snapshot is never returned.
+    """
+    wal = database.with_name(database.name + "-wal")
+    last_error = "DATABASE_SNAPSHOT_UNSTABLE"
+    for _attempt in range(SNAPSHOT_RETRY_LIMIT):
+        try:
+            snapshot_dir = Path(tempfile.mkdtemp(
+                prefix=SNAPSHOT_DIR_PREFIX, dir=str(run_temp)))
+        except OSError:
+            return None, "DATABASE_SNAPSHOT_FAILED"
+        try:
+            before_database = _source_signature(database)
+            before_wal = _source_signature(wal)
+            if before_database is None:
+                shutil.rmtree(snapshot_dir, ignore_errors=True)
+                return None, "DATABASE_SNAPSHOT_FAILED"
+            snapshot_database = snapshot_dir / database.name
+            _copy_regular_file(database, snapshot_database)
+            snapshot_wal = snapshot_dir / wal.name
+            if before_wal is not None:
+                _copy_regular_file(wal, snapshot_wal)
+            after_database = _source_signature(database)
+            after_wal = _source_signature(wal)
+            database_stable = before_database == after_database
+            wal_stable = before_wal == after_wal
+            size_ok = snapshot_database.stat().st_size == before_database[2]
+            wal_size_ok = (
+                before_wal is None
+                or snapshot_wal.stat().st_size == before_wal[2]
+            )
+            if database_stable and wal_stable and size_ok and wal_size_ok:
+                return snapshot_dir, None
+            last_error = "DATABASE_SNAPSHOT_UNSTABLE"
+        except ValueError:
+            shutil.rmtree(snapshot_dir, ignore_errors=True)
+            return None, "DATABASE_SNAPSHOT_SOURCE_UNSAFE"
+        except OSError:
+            last_error = "DATABASE_SNAPSHOT_COPY_FAILED"
+        shutil.rmtree(snapshot_dir, ignore_errors=True)
+    return None, last_error
+
+
 def _read_database(storage_root: Path) -> tuple[dict[str, dict[str, Any]], str, str | None]:
-    """Open composer.db with mode=ro; never call store.init_db/list_projects."""
+    """Read composer.db from a stable run-temp snapshot; never open the source."""
     database = storage_root / "composer.db"
     try:
         info = database.lstat()
@@ -193,10 +287,18 @@ def _read_database(storage_root: Path) -> tuple[dict[str, dict[str, Any]], str, 
     if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
         return {}, "UNSAFE", "DATABASE_NOT_REGULAR"
 
+    run_temp, temp_error = _snapshot_root()
+    if run_temp is None:
+        return {}, "UNKNOWN", temp_error or "RUN_TEMP_UNUSABLE"
+
+    snapshot_dir, snapshot_error = _snapshot_database(database, run_temp)
+    if snapshot_dir is None:
+        return {}, "UNKNOWN", snapshot_error or "DATABASE_SNAPSHOT_FAILED"
+
     connection = None
     try:
-        connection = sqlite3.connect(database.resolve(strict=True).as_uri() + "?mode=ro",
-                                     uri=True, timeout=10)
+        snapshot_database = snapshot_dir / database.name
+        connection = sqlite3.connect(snapshot_database, timeout=10)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA query_only=ON")
         connection.execute("BEGIN")
@@ -235,6 +337,7 @@ def _read_database(storage_root: Path) -> tuple[dict[str, dict[str, Any]], str, 
                 connection.close()
             except sqlite3.Error:
                 pass
+        shutil.rmtree(snapshot_dir, ignore_errors=True)
 
 
 def _is_project_signature(path: Path) -> bool:
@@ -346,11 +449,12 @@ def _inspect_asset_dependency_closure(
         # between preflight and dependency closure, so bind the existing,
         # already-validated root for this call instead of using the creator.
         from unittest.mock import patch
+
         from video_director import config
         from video_director.film_dependency_closure import compute_dependency_closure
         with patch.object(config, "composer_storage_root", return_value=storage_root):
             closure = compute_dependency_closure(project_id)
-    except Exception:
+    except Exception:  # noqa: BLE001 - closure failure must fail closed
         return {
             "state": "UNKNOWN", "node_count": 0, "missing_count": 0,
             "unresolved_count": 0, "external_count": 0,
@@ -424,7 +528,7 @@ def _inspect_film_transaction(project_root: Path, project_id: str) -> str:
             return "UNKNOWN"
         parse_film(payload["film_text"])
         return "PENDING"
-    except Exception:
+    except Exception:  # noqa: BLE001 - unparseable transaction fails closed
         return "UNKNOWN"
 
 
@@ -497,7 +601,7 @@ def _inspect_project_history_transactions(project_root: Path) -> dict[str, int |
                         unknown += 1
                     elif record["state"] in {"PENDING", "IN_PROGRESS"}:
                         pending += 1
-                except Exception:
+                except Exception:  # noqa: BLE001 - malformed history stays UNKNOWN
                     # The existing B2 pure validator rejects malformed refs,
                     # digest mismatches and unsafe paths without touching disk.
                     unknown += 1
@@ -752,7 +856,7 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
             record["film_state"] = "VALID"
             record["film_revision"] = revision_of(film_text)
             record["film_sha256"] = film["sha256"]
-        except (UnicodeDecodeError, ValueError, Exception):
+        except Exception:  # noqa: BLE001 - parse or validation failure is INVALID
             record["film_state"] = "INVALID"
     else:
         record["film_state"] = film["state"]
@@ -767,7 +871,7 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
             CompositionIR.model_validate(composition_data)
             record["composition_state"] = "VALID"
             record["composition_sha256"] = composition["sha256"]
-        except Exception:
+        except Exception:  # noqa: BLE001 - CompositionIR validation failure is INVALID
             record["composition_state"] = "INVALID"
             record["composition_sha256"] = composition["sha256"]
     else:
@@ -1048,7 +1152,7 @@ def run_audit(storage_root: Path) -> tuple[dict[str, Any], int]:
     if root_state != "READY" or resolved_root is None:
         payload = {
             "schema_version": 1,
-            "created_at_utc": datetime.now(timezone.utc).isoformat(),
+            "created_at_utc": datetime.now(UTC).isoformat(),
             "read_only": True,
             "storage_root_state": root_state,
             "database_state": "NOT_SCANNED",
@@ -1091,7 +1195,7 @@ def run_audit(storage_root: Path) -> tuple[dict[str, Any], int]:
     errors = [code for code in (database_error, directory_error) if code]
     payload = {
         "schema_version": 1,
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "created_at_utc": datetime.now(UTC).isoformat(),
         "read_only": True,
         "storage_root_state": "READY",
         "storage_root_token": hashlib.sha256(

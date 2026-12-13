@@ -3,10 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -29,6 +31,46 @@ def _create_db(root: Path, project_ids: tuple[str, ...] = ()) -> Path:
             [(project_id,) for project_id in project_ids],
         )
     return database
+
+
+def _create_wal_db(root: Path, project_ids: tuple[str, ...]) -> sqlite3.Connection:
+    """Create a WAL-mode database with committed, uncheckpointed rows.
+
+    The returned connection must stay open; closing it may checkpoint and
+    remove the WAL that the test is about to exercise.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(root / "composer.db")
+    result = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+    assert result is not None and str(result[0]).lower() == "wal"
+    connection.execute("PRAGMA wal_autocheckpoint=0")
+    connection.execute(
+        "CREATE TABLE projects ("
+        "project_id TEXT PRIMARY KEY, script TEXT NOT NULL DEFAULT '', "
+        "params_json TEXT NOT NULL DEFAULT '{}', stage TEXT NOT NULL DEFAULT 'CREATED', "
+        "created_at REAL NOT NULL DEFAULT 0, updated_at REAL NOT NULL DEFAULT 0)"
+    )
+    connection.executemany(
+        "INSERT INTO projects(project_id) VALUES (?)",
+        [(project_id,) for project_id in project_ids],
+    )
+    connection.commit()
+    wal = root / "composer.db-wal"
+    assert wal.is_file() and wal.stat().st_size > 0
+    return connection
+
+
+def _source_states(root: Path, names: tuple[str, ...]) -> dict[str, tuple[int, int, int] | None]:
+    states: dict[str, tuple[int, int, int] | None] = {}
+    for name in names:
+        path = root / name
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            states[name] = None
+        else:
+            states[name] = (int(info.st_size), int(info.st_mtime_ns), int(info.st_ino))
+    return states
 
 
 def _composition_bytes() -> bytes:
@@ -77,16 +119,27 @@ def _make_native_film_project(root: Path, project_id: str = "web-native-01",
 def _run(root: Path, *extra: str, env: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess[str], dict]:
     process_env = os.environ.copy()
     process_env.pop("VIDEO_DIRECTOR_RUN_TEMP", None)
+    explicit_run_temp = bool(env and env.get("VIDEO_DIRECTOR_RUN_TEMP"))
     if env:
         process_env.update(env)
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT), "--storage-root", str(root), *extra],
-        cwd=REPO_ROOT,
-        env=process_env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    owned_run_temp = None
+    if not explicit_run_temp:
+        # The audited database now requires an isolated snapshot directory.
+        # Tests get their own run temp unless they pass one explicitly.
+        owned_run_temp = Path(tempfile.mkdtemp(prefix="b3-run-temp-"))
+        process_env["VIDEO_DIRECTOR_RUN_TEMP"] = str(owned_run_temp)
+    try:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--storage-root", str(root), *extra],
+            cwd=REPO_ROOT,
+            env=process_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+    finally:
+        if owned_run_temp is not None:
+            shutil.rmtree(owned_run_temp, ignore_errors=True)
     if not result.stdout.strip():
         return result, {}
     try:
@@ -898,3 +951,114 @@ def test_report_file_must_be_inside_run_temp_and_parent_must_exist(tmp_path):
     assert result.returncode == 0
     assert output.is_file()
     assert json.loads(output.read_text(encoding="utf-8"))["read_only"] is True
+
+
+def test_wal_committed_rows_are_visible_through_snapshot(tmp_path):
+    root = tmp_path / "composer"
+    writer = _create_wal_db(root, ("web-wal-visible-1", "web-wal-visible-2"))
+    try:
+        names = ("composer.db", "composer.db-wal", "composer.db-shm")
+        before = _source_states(root, names)
+        assert before["composer.db-wal"] is not None
+        assert before["composer.db-shm"] is not None
+        run_temp = tmp_path / "run"
+        run_temp.mkdir()
+
+        result, payload = _run(root, env={"VIDEO_DIRECTOR_RUN_TEMP": str(run_temp)})
+
+        after = _source_states(root, names)
+        assert result.returncode == 0
+        assert payload["database_state"] == "READY"
+        assert payload["database_record_count"] == 2
+        project_ids = {item["project_id"] for item in payload["projects"]}
+        assert {"web-wal-visible-1", "web-wal-visible-2"} <= project_ids
+        # The source DB/WAL/SHM must be byte-for-byte untouched, and the
+        # snapshot directory must be removed after the read.
+        assert before == after
+        assert list(run_temp.iterdir()) == []
+    finally:
+        writer.close()
+
+
+def test_scan_does_not_create_source_sidecars_when_absent(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-no-sidecars",))
+    names = ("composer.db", "composer.db-wal", "composer.db-shm")
+    before = _source_states(root, names)
+    assert before["composer.db-wal"] is None
+    assert before["composer.db-shm"] is None
+    run_temp = tmp_path / "run"
+    run_temp.mkdir()
+
+    result, payload = _run(root, env={"VIDEO_DIRECTOR_RUN_TEMP": str(run_temp)})
+
+    after = _source_states(root, names)
+    assert result.returncode == 0
+    assert payload["database_state"] == "READY"
+    assert after == before
+    assert not (root / "composer.db-wal").exists()
+    assert not (root / "composer.db-shm").exists()
+    assert list(run_temp.iterdir()) == []
+
+
+def test_snapshot_race_fails_closed(tmp_path, monkeypatch):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "audit_film_project_migrations_tool", SCRIPT
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    root = tmp_path / "composer"
+    _create_db(root, ("web-snapshot-race",))
+    run_temp = tmp_path / "run"
+    run_temp.mkdir()
+    monkeypatch.setenv("VIDEO_DIRECTOR_RUN_TEMP", str(run_temp))
+    monkeypatch.setattr(module, "SNAPSHOT_RETRY_LIMIT", 2)
+    original_copy = module._copy_regular_file
+
+    def racing_copy(source: Path, destination: Path) -> None:
+        original_copy(source, destination)
+        if source.name == "composer.db":
+            info = source.stat()
+            os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000))
+
+    monkeypatch.setattr(module, "_copy_regular_file", racing_copy)
+
+    rows, state, error = module._read_database(root)
+
+    assert rows == {}
+    assert state == "UNKNOWN"
+    assert error == "DATABASE_SNAPSHOT_UNSTABLE"
+    assert list(run_temp.iterdir()) == []
+
+
+def test_missing_run_temp_fails_closed_without_source_or_global_temp_writes(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-no-run-temp",))
+    names = ("composer.db", "composer.db-wal", "composer.db-shm")
+    before = _source_states(root, names)
+    global_temp = Path(tempfile.gettempdir())
+    before_snapshots = set(global_temp.glob("composer-db-snapshot-*"))
+
+    env = os.environ.copy()
+    env.pop("VIDEO_DIRECTOR_RUN_TEMP", None)
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--storage-root", str(root)],
+        cwd=REPO_ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    payload = json.loads(result.stdout)
+    after = _source_states(root, names)
+    assert result.returncode == 2
+    assert payload["database_state"] == "UNKNOWN"
+    assert payload["inventory_complete"] is False
+    assert "RUN_TEMP_MISSING" in payload["error_codes"]
+    assert before == after
+    assert set(global_temp.glob("composer-db-snapshot-*")) == before_snapshots
