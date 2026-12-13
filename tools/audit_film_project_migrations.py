@@ -393,6 +393,163 @@ def _path_contains_symlink(path: Path, storage_root: Path) -> bool:
     return False
 
 
+def _inspect_film_transaction(project_root: Path, project_id: str) -> str:
+    """Inspect, but never recover, the FilmDocument write-ahead journal."""
+    journal = _read_snapshot(project_root, ".film-transaction.json")
+    if journal["state"] == "ABSENT":
+        return "ABSENT"
+    if journal["state"] != "REGULAR":
+        return "UNKNOWN"
+    try:
+        payload = json.loads(journal["data"].decode("utf-8"))
+        from video_director.film_document import parse_film, revision_of
+        valid = (
+            isinstance(payload, dict)
+            and payload.get("version") == 1
+            and payload.get("project_id") == project_id
+            and isinstance(payload.get("film_text"), str)
+            and isinstance(payload.get("history"), dict)
+            and isinstance(payload["history"].get("past"), list)
+            and isinstance(payload["history"].get("future"), list)
+            and isinstance(payload.get("before_rev"), str)
+            and isinstance(payload.get("after_rev"), str)
+            and revision_of(payload["film_text"]) == payload.get("after_rev")
+        )
+        if not valid:
+            return "UNKNOWN"
+        parse_film(payload["film_text"])
+        return "PENDING"
+    except Exception:
+        return "UNKNOWN"
+
+
+def _inspect_legacy_film_history(project_root: Path) -> tuple[str, int]:
+    snapshot = _read_snapshot(project_root, ".film-history.json")
+    if snapshot["state"] == "ABSENT":
+        return "ABSENT", 0
+    if snapshot["state"] != "REGULAR":
+        return "UNKNOWN", 0
+    try:
+        payload = json.loads(snapshot["data"].decode("utf-8"))
+        if not isinstance(payload, dict):
+            return "UNKNOWN", 0
+        past, future = payload.get("past"), payload.get("future")
+        if not isinstance(past, list) or not isinstance(future, list):
+            return "UNKNOWN", 0
+        return "VALID", len(past) + len(future)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "UNKNOWN", 0
+
+
+def _inspect_composition_revision_log(project_root: Path) -> tuple[str, int]:
+    snapshot = _read_snapshot(project_root, "plans/revisions.jsonl")
+    if snapshot["state"] == "ABSENT":
+        return "ABSENT", 0
+    if snapshot["state"] != "REGULAR":
+        return "UNKNOWN", 0
+    try:
+        lines = [line for line in snapshot["data"].decode("utf-8").splitlines() if line.strip()]
+        for line in lines:
+            if not isinstance(json.loads(line), dict):
+                return "UNKNOWN", 0
+        return "VALID", len(lines)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "UNKNOWN", 0
+
+
+def _inspect_project_history_transactions(project_root: Path) -> dict[str, int | str]:
+    """Count B2 transaction records read-only; pending journals are never recovered here."""
+    directory = project_root / ".video-director" / "history" / "transactions"
+    current = project_root
+    for part in (".video-director", "history", "transactions"):
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return {"state": "ABSENT", "count": 0, "pending_count": 0, "unknown_count": 0}
+        except OSError:
+            return {"state": "UNKNOWN", "count": 0, "pending_count": 0, "unknown_count": 1}
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return {"state": "UNSAFE", "count": 0, "pending_count": 0, "unknown_count": 1}
+    count = pending = unknown = 0
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                count += 1
+                name = entry.name
+                if not name.endswith(".json") or not re.fullmatch(r"[0-9a-zA-Z._-]{1,128}", name[:-5]):
+                    unknown += 1
+                    continue
+                snapshot = _read_snapshot(project_root,
+                    ".video-director/history/transactions/" + name)
+                if snapshot["state"] != "REGULAR":
+                    unknown += 1
+                    continue
+                try:
+                    record = json.loads(snapshot["data"].decode("utf-8"))
+                    transaction_id = record.get("transaction_id") if isinstance(record, dict) else None
+                    state = record.get("state") if isinstance(record, dict) else None
+                    if (not isinstance(record, dict)
+                            or transaction_id != name[:-5]
+                            or state not in {"PENDING", "IN_PROGRESS", "COMMITTED", "ROLLED_BACK"}
+                            or not isinstance(record.get("version_id"), str)
+                            or not isinstance(record.get("operations"), list)):
+                        unknown += 1
+                    elif state in {"PENDING", "IN_PROGRESS"}:
+                        pending += 1
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    unknown += 1
+    except OSError:
+        return {"state": "UNKNOWN", "count": count, "pending_count": pending,
+                "unknown_count": unknown + 1}
+    state = "UNKNOWN" if unknown else ("PENDING" if pending else ("VALID" if count else "EMPTY"))
+    return {"state": state, "count": count, "pending_count": pending, "unknown_count": unknown}
+
+
+def _count_legacy_version_and_backup_directories(project_root: Path) -> tuple[int, int, str]:
+    version_names = {"versions", "version", "history", ".history"}
+    backup_names = {"backup", "backups", "migration-backup", "migration_backups",
+                    "migration-backups", ".migration-backup"}
+    versions = backups = 0
+    try:
+        with os.scandir(project_root) as entries:
+            for entry in entries:
+                name = entry.name.casefold()
+                if name not in version_names and name not in backup_names:
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                    return versions, backups, "UNKNOWN"
+                if name in version_names:
+                    versions += 1
+                else:
+                    backups += 1
+    except OSError:
+        return versions, backups, "UNKNOWN"
+    return versions, backups, "VALID"
+
+
+def _count_migration_directory_temps(project_root: Path) -> tuple[int, str]:
+    directory = project_root / "migration"
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return 0, "ABSENT"
+    except OSError:
+        return 0, "UNKNOWN"
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return 0, "UNSAFE"
+    temporary_count = 0
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.lower().endswith((".tmp", ".partial", ".pending")):
+                    temporary_count += 1
+    except OSError:
+        return temporary_count, "UNKNOWN"
+    return temporary_count, "VALID"
+
+
 def _inspect_migration_record(project_root: Path, film_revision: str) -> dict[str, Any]:
     record = _read_snapshot(project_root, "film-migration.json")
     if record["state"] == "ABSENT":
@@ -490,6 +647,28 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
     storyboard = _read_snapshot(project_root, "plans/storyboard.json")
     migration = _read_snapshot(project_root, "film-migration.json")
     source_snapshot = _read_snapshot(project_root, "migration/source-composition.json")
+    film_transaction_state = _inspect_film_transaction(project_root, project_id)
+    legacy_history_state, legacy_history_entries = _inspect_legacy_film_history(project_root)
+    composition_revision_log_state, composition_revision_entries = _inspect_composition_revision_log(project_root)
+    project_history_transactions = _inspect_project_history_transactions(project_root)
+    old_version_dirs, backup_dirs, version_backup_state = _count_legacy_version_and_backup_directories(project_root)
+    migration_temp_files, migration_directory_state = _count_migration_directory_temps(project_root)
+    record.update({
+        "film_transaction_state": film_transaction_state,
+        "legacy_film_history_state": legacy_history_state,
+        "legacy_film_history_entry_count": legacy_history_entries,
+        "composition_revision_log_state": composition_revision_log_state,
+        "composition_revision_entry_count": composition_revision_entries,
+        "project_history_transaction_state": project_history_transactions["state"],
+        "project_history_transaction_count": project_history_transactions["count"],
+        "project_history_pending_transaction_count": project_history_transactions["pending_count"],
+        "project_history_unknown_transaction_count": project_history_transactions["unknown_count"],
+        "old_version_directory_count": old_version_dirs,
+        "backup_directory_count": backup_dirs,
+        "version_backup_state": version_backup_state,
+        "migration_directory_state": migration_directory_state,
+        "migration_temp_file_count": migration_temp_files,
+    })
 
     film_doc = None
     if film["state"] == "ABSENT":
@@ -538,6 +717,12 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
     elif composition_data is not None:
         record["asset_reference_count"] = _asset_id_reference_count(composition_data)
 
+    if (legacy_history_state == "UNKNOWN" or composition_revision_log_state == "UNKNOWN"
+            or project_history_transactions["state"] in {"UNKNOWN", "UNSAFE"}
+            or version_backup_state == "UNKNOWN" or migration_directory_state in {"UNKNOWN", "UNSAFE"}):
+        record.update({"inventory_state": "HISTORICAL_ARTIFACT_READ_UNKNOWN",
+                       "terminal_status": "UNKNOWN", "reason_code": "HISTORICAL_ARTIFACT_READ_UNVERIFIED"})
+        return record
     if record["film_state"] == "INVALID" or record["composition_state"] == "INVALID":
         record.update({"source_format": "INVALID", "inventory_state": "INVALID_SOURCE",
                        "terminal_status": "INVALID_SOURCE", "reason_code": "SOURCE_PARSE_FAILED"})
@@ -546,6 +731,19 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
             composition["state"] in {"UNKNOWN", "UNSAFE_PATH"}):
         record.update({"inventory_state": "SOURCE_READ_UNKNOWN",
                        "terminal_status": "UNKNOWN", "reason_code": "SOURCE_READ_UNVERIFIED"})
+        return record
+
+    if film_transaction_state == "UNKNOWN":
+        record.update({"inventory_state": "FILM_TRANSACTION_UNKNOWN",
+                       "terminal_status": "UNKNOWN", "reason_code": "FILM_TRANSACTION_UNVERIFIED"})
+        return record
+    if film_transaction_state == "PENDING" or project_history_transactions["pending_count"] > 0:
+        record.update({"inventory_state": "PENDING_PROJECT_TRANSACTION",
+                       "terminal_status": "BLOCKED", "reason_code": "PROJECT_TRANSACTION_PENDING"})
+        return record
+    if migration_temp_files > 0:
+        record.update({"inventory_state": "MIGRATION_TEMP_ARTIFACTS_PRESENT",
+                       "terminal_status": "BLOCKED", "reason_code": "MIGRATION_TEMP_ARTIFACTS_PRESENT"})
         return record
 
     migration_result: dict[str, Any] | None = None
