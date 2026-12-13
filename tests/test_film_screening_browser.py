@@ -7,6 +7,7 @@ import math
 import threading
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -52,6 +53,18 @@ FILM_IMAGE = '''<!doctype html>
 <body>
 <section id="image-track" data-label="image">
 <img id="i1" src="img/p.png#t=0,4" at="0"
+ style="left:0px;top:0px;width:160px;height:90px">
+</section>
+</body></html>'''
+
+FILM_IMAGE_TWO = '''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=160,height=90">
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#111}</style></head>
+<body>
+<section id="image-track" data-label="image">
+<img id="i1" src="img/p.png#t=0,4" at="0"
+ style="left:0px;top:0px;width:160px;height:90px">
+<img id="i2" src="img/p.png#t=0,4" at="4"
  style="left:0px;top:0px;width:160px;height:90px">
 </section>
 </body></html>'''
@@ -372,39 +385,123 @@ def test_monitor_zoom_pan_reset_keep_film_document_unchanged(tmp_path, monkeypat
         assert page.locator("#fs-monitor-zoom-label").inner_text() == "100%"
 
 
-def test_filmstrip_uses_real_look_api_when_available(tmp_path, monkeypatch):
-    with _studio(tmp_path, monkeypatch, {"strip-real": FILM_IMAGE}, None) as (page, storage, port):
+def _post_look(port: int, project_id: str, revision: str) -> dict:
+    request = Request(
+        f"http://127.0.0.1:{port}/api/editor/film/look",
+        data=json.dumps({
+            "project_id": project_id,
+            "expected_revision": revision,
+            "max_samples": 24,
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(request, timeout=180) as response:
+        assert response.status == 200
+        payload = json.loads(response.read().decode("utf-8"))
+    assert payload["ok"] is True
+    return payload
+
+
+def test_filmstrip_uses_real_look_api(tmp_path, monkeypatch):
+    films = {
+        "strip-real": FILM_IMAGE_TWO,
+        "strip-real-b": FILM_IMAGE.replace('id="i1"', 'id="b1"'),
+    }
+    with _studio(tmp_path, monkeypatch, films, None) as (page, storage, port):
+        for project_id in films:
+            Image.new("RGB", (160, 90), (40, 80, 120)).save(
+                storage / project_id / "img" / "p.png", format="PNG")
         project = storage / "strip-real"
-        image = Image.new("RGB", (160, 90), (40, 80, 120))
-        image.save(project / "img" / "p.png", format="PNG")
-        revision = fd.read_project_film("strip-real")["rev"]
-        request = Request(
+        before = _film_bytes(project)
+        before_rev = fd.read_project_film("strip-real")["rev"]
+
+        payload = _post_look(port, "strip-real", before_rev)
+        assert payload["revision"] == before_rev
+        assert payload["determinism_status"] == "PASS"
+        assert [frame["time"] for frame in payload["frames"]] == [2.0, 6.0]
+        assert [[clip["clip_id"] for clip in frame["active_clips"]]
+                for frame in payload["frames"]] == [["i1"], ["i2"]]
+        assert payload["sheet"]["count"] == 2
+        assert payload["sheet"]["columns"] == 2
+        assert payload["image_url"].startswith("/file?path=")
+
+        with urlopen(f"http://127.0.0.1:{port}{payload['image_url']}", timeout=30) as response:
+            assert response.status == 200
+            sheet_bytes = response.read()
+        with Image.open(BytesIO(sheet_bytes)) as sheet:
+            assert sheet.size == (
+                payload["sheet"]["image_width"], payload["sheet"]["image_height"])
+
+        _open_studio(page, port, "strip-real")
+        tiles = page.locator("#fs-filmstrip .fs-filmstrip-tile")
+        tiles.nth(1).wait_for(state="visible", timeout=60000)
+        assert tiles.count() == 2
+        first, second = tiles.nth(0), tiles.nth(1)
+        assert "i1" in first.inner_text() and "image-track" in first.inner_text()
+        assert "00:02" in first.inner_text()
+        assert "i2" in second.inner_text() and "image-track" in second.inner_text()
+        assert "00:06" in second.inner_text()
+        assert payload["image_url"] in first.evaluate("el => el.style.backgroundImage")
+        assert "未采样" not in page.locator("#fs-filmstrip .fs-filmstrip-meta").inner_text()
+
+        first.click()
+        page.wait_for_function(
+            "() => document.querySelector('#fs-monitor-time').textContent.includes('00:02')")
+        assert page.evaluate("window.filmStudioSelectionState()")["selectedId"] == "i1"
+        second.click()
+        page.wait_for_function(
+            "() => document.querySelector('#fs-monitor-time').textContent.includes('00:06')")
+        assert page.evaluate("window.filmStudioSelectionState()")["selectedId"] == "i2"
+
+        page.locator('[data-monitor-view="in"]').click()
+        page.wait_for_function(
+            "() => document.querySelector('#fs-monitor-zoom-label').textContent === '125%'")
+        page.locator('[data-monitor-view="reset"]').click()
+        page.wait_for_function(
+            "() => document.querySelector('#fs-monitor-zoom-label').textContent === '100%'")
+        assert _film_bytes(project) == before
+        assert fd.read_project_film("strip-real")["rev"] == before_rev
+
+        page.evaluate("""() => {
+          const select=document.querySelector('#editor-project');
+          if(![...select.options].find(item=>item.value==='strip-real-b')){
+            select.add(new Option('strip-real-b','strip-real-b'));
+          }
+          select.value='strip-real-b';
+        }""")
+        page.evaluate("window.filmStudioLoad(true)")
+        page.wait_for_function(
+            "() => (document.querySelector('#fs-filmstrip')?.textContent || '').includes('b1')")
+        strip_text = page.locator("#fs-filmstrip").inner_text()
+        assert "b1" in strip_text and "i1" not in strip_text
+
+        old_rev = fd.read_project_film("strip-real-b")["rev"]
+        changed = fd.edit_project_film(
+            "strip-real-b", old_rev,
+            [{"op": "set", "clip": "b1", "field": "at", "value": "2"}],
+            require_base=True, source="screening-real-look-browser-test",
+        )
+        assert changed.get("ok") is True
+        stale = Request(
             f"http://127.0.0.1:{port}/api/editor/film/look",
             data=json.dumps({
-                "project_id": "strip-real",
-                "expected_revision": revision,
+                "project_id": "strip-real-b",
+                "expected_revision": old_rev,
                 "max_samples": 24,
             }).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        try:
-            with urlopen(request, timeout=120) as response:
-                status = response.status
-                payload = json.loads(response.read().decode("utf-8"))
-        except HTTPError as exc:
-            if exc.code == 404:
-                pytest.skip("W3 look API is not present on this base (PR #454 open)")
-            raise
-        assert status == 200 and payload["ok"] is True
-        assert payload["revision"] == revision
-        assert payload["sheet"]["count"] == 1
+        with pytest.raises(HTTPError) as raised:
+            urlopen(stale, timeout=30)
+        assert raised.value.code == 409
+        conflict = json.loads(raised.value.read().decode("utf-8"))
+        assert conflict["code"] == "REVISION_CONFLICT"
 
-        _open_studio(page, port, "strip-real")
-        tile = page.locator("#fs-filmstrip .fs-filmstrip-tile").first
-        tile.wait_for(state="visible", timeout=60000)
-        assert "i1" in tile.inner_text()
-        tile.click()
+        page.evaluate("window.filmStudioLoad(true)")
         page.wait_for_function(
-            "() => document.querySelector('#fs-monitor-time').textContent.includes('00:02')"
-        )
+            "(rev) => window.filmStudioFilmStripState().rev === rev", arg=changed["rev"])
+        page.wait_for_function(
+            "() => (document.querySelector('#fs-filmstrip')?.textContent || '').includes('00:04')")
+        assert "00:02" not in page.locator("#fs-filmstrip").inner_text()
