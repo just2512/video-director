@@ -1,0 +1,1138 @@
+#!/usr/bin/env python3
+"""Read-only, bidirectional inventory of historical Video Director projects.
+
+This command is an inventory tool only. It never initializes SQLite, creates
+storage directories, acquires project locks, migrates a project, or writes into
+a project directory. JSON is printed to stdout unless --output is explicitly
+set to a file below VIDEO_DIRECTOR_RUN_TEMP.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import sqlite3
+import stat
+import sys
+from datetime import datetime, timezone
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+MAX_SOURCE_BYTES = 64 * 1024 * 1024
+PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+RESERVED_ROOT_NAMES = {
+    "assets", "audio_library", "composer.db", "composer.db-shm",
+    "composer.db-wal", "composer.db.init.lock", "studio.db",
+    "studio.db-shm", "studio.db-wal", ".git",
+}
+PROJECT_SIGNATURES = (
+    "film.html",
+    "film-migration.json",
+    "plans/composition.json",
+    "plans/graphic_plan.json",
+    "plans/storyboard.json",
+    "migration/source-composition.json",
+    ".video-director/history/format.json",
+)
+ALLOWED_TERMINAL_STATES = {
+    "ALREADY_FILM", "MIGRATED", "MIGRATED_WITH_WARNINGS",
+    "BLOCKED", "INVALID_SOURCE", "MISSING_ASSET", "UNKNOWN",
+}
+
+
+def _default_storage_root() -> Path:
+    configured = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path(__file__).resolve().parents[1] / "storage" / "composer"
+
+
+def _is_reparse_point(info: os.stat_result) -> bool:
+    mask = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    attributes = int(getattr(info, "st_file_attributes", 0) or 0)
+    return stat.S_ISLNK(info.st_mode) or bool(attributes & mask)
+
+
+def _safe_project_root(storage_root: Path, project_id: str) -> str:
+    path = storage_root / project_id
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "MISSING"
+    except OSError:
+        return "UNKNOWN"
+    if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
+        return "UNSAFE"
+    try:
+        resolved = path.resolve(strict=True)
+        expected_parent = storage_root.resolve(strict=True)
+    except OSError:
+        return "UNKNOWN"
+    if (os.path.normcase(str(resolved.parent)) != os.path.normcase(str(expected_parent))
+            or os.path.normcase(resolved.name) != os.path.normcase(project_id)):
+        return "UNSAFE"
+    return "READY"
+
+
+def _identity(info: os.stat_result) -> tuple[int, int, int, int]:
+    return (int(info.st_dev), int(info.st_ino), int(info.st_size), int(info.st_mtime_ns))
+
+
+def _safe_relative_parts(relative: str) -> tuple[str, ...] | None:
+    value = str(relative or "").replace("\\", "/")
+    pure = PurePosixPath(value)
+    if not value or pure.is_absolute() or any(part in {"", ".", ".."} for part in pure.parts):
+        return None
+    return tuple(pure.parts)
+
+
+def _read_snapshot(root: Path, relative: str) -> dict[str, Any]:
+    """Read one regular file without following a symlink and detect concurrent changes."""
+    parts = _safe_relative_parts(relative)
+    if parts is None:
+        return {"state": "UNSAFE_PATH", "code": "INVALID_RELATIVE_PATH"}
+    current = root
+    try:
+        root_info = root.lstat()
+        if _is_reparse_point(root_info) or not stat.S_ISDIR(root_info.st_mode):
+            return {"state": "UNSAFE_PATH", "code": "UNSAFE_PROJECT_ROOT"}
+        for part in parts[:-1]:
+            current = current / part
+            info = current.lstat()
+            if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
+                return {"state": "UNSAFE_PATH", "code": "UNSAFE_PARENT"}
+        path = current / parts[-1]
+        before_path = path.lstat()
+    except FileNotFoundError:
+        return {"state": "ABSENT", "code": None}
+    except OSError:
+        return {"state": "UNKNOWN", "code": "STAT_FAILED"}
+
+    if _is_reparse_point(before_path) or not stat.S_ISREG(before_path.st_mode):
+        return {"state": "UNSAFE_PATH", "code": "NOT_REGULAR_FILE"}
+    if int(before_path.st_size) > MAX_SOURCE_BYTES:
+        return {"state": "UNKNOWN", "code": "SOURCE_SIZE_LIMIT"}
+
+    flags = os.O_RDONLY
+    flags |= getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    descriptor = None
+    try:
+        descriptor = os.open(str(path), flags)
+        before_fd = os.fstat(descriptor)
+        if not stat.S_ISREG(before_fd.st_mode) or _identity(before_fd) != _identity(before_path):
+            return {"state": "UNKNOWN", "code": "FILE_IDENTITY_CHANGED"}
+        digest = hashlib.sha256()
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_SOURCE_BYTES:
+                return {"state": "UNKNOWN", "code": "SOURCE_SIZE_LIMIT"}
+            digest.update(chunk)
+            chunks.append(chunk)
+        after_fd = os.fstat(descriptor)
+        after_path = path.lstat()
+        if (_is_reparse_point(after_path)
+                or _identity(before_fd) != _identity(after_fd)
+                or _identity(after_fd) != _identity(after_path)
+                or size != int(after_fd.st_size)):
+            return {"state": "UNKNOWN", "code": "FILE_CHANGED_DURING_READ"}
+        return {
+            "state": "REGULAR",
+            "code": None,
+            "data": b"".join(chunks),
+            "sha256": digest.hexdigest(),
+            "size_bytes": size,
+            "mtime_ns": int(after_fd.st_mtime_ns),
+        }
+    except OSError:
+        return {"state": "UNKNOWN", "code": "READ_FAILED"}
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+
+def _storage_root_state(root: Path) -> tuple[Path | None, str]:
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return None, "MISSING"
+    except OSError:
+        return None, "UNKNOWN"
+    if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
+        return None, "UNSAFE"
+    try:
+        resolved = root.resolve(strict=True)
+    except OSError:
+        return None, "UNKNOWN"
+    return resolved, "READY"
+
+
+def _read_database(storage_root: Path) -> tuple[dict[str, dict[str, Any]], str, str | None]:
+    """Open composer.db with mode=ro; never call store.init_db/list_projects."""
+    database = storage_root / "composer.db"
+    try:
+        info = database.lstat()
+    except FileNotFoundError:
+        return {}, "MISSING", "DATABASE_MISSING"
+    except OSError:
+        return {}, "UNKNOWN", "DATABASE_STAT_FAILED"
+    if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
+        return {}, "UNSAFE", "DATABASE_NOT_REGULAR"
+
+    connection = None
+    try:
+        connection = sqlite3.connect(database.resolve(strict=True).as_uri() + "?mode=ro",
+                                     uri=True, timeout=10)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'"
+        ).fetchone()
+        if table is None:
+            return {}, "INVALID_SCHEMA", "PROJECTS_TABLE_MISSING"
+        columns = {
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(projects)").fetchall()
+        }
+        if "project_id" not in columns:
+            return {}, "INVALID_SCHEMA", "PROJECT_ID_COLUMN_MISSING"
+        # The inventory only needs project identity. Avoid reading script,
+        # prompt, params_json or other user-content columns into memory.
+        query = 'SELECT "project_id" FROM projects'
+        rows: dict[str, dict[str, Any]] = {}
+        for row_number, record in enumerate(connection.execute(query), start=1):
+            raw_project_id = record["project_id"]
+            if isinstance(raw_project_id, str) and PROJECT_ID_RE.fullmatch(raw_project_id):
+                rows[raw_project_id] = {"project_id": raw_project_id}
+            else:
+                # Keep every database row in the census without exposing an
+                # invalid/null identifier or treating it as a storage path.
+                # The NUL-prefixed internal key cannot collide with a disk name
+                # and is rejected before any filesystem access in _inspect_project.
+                opaque_key = f"\x00invalid-db-project-row-{row_number}"
+                rows[opaque_key] = {"project_id": None, "invalid_project_id": True}
+        return rows, "READY", None
+    except sqlite3.Error:
+        return {}, "UNKNOWN", "DATABASE_READ_FAILED"
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+
+
+def _is_project_signature(path: Path) -> bool:
+    for relative in PROJECT_SIGNATURES:
+        candidate = path
+        safe = True
+        for part in relative.split("/"):
+            candidate = candidate / part
+            try:
+                info = candidate.lstat()
+            except FileNotFoundError:
+                safe = False
+                break
+            except OSError:
+                return True
+            if _is_reparse_point(info):
+                return True
+        if safe:
+            return True
+    try:
+        plans = path / "plans"
+        info = plans.lstat()
+        if stat.S_ISDIR(info.st_mode) and not _is_reparse_point(info):
+            return True
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return True
+    return False
+
+
+def _scan_directories(storage_root: Path) -> tuple[dict[str, str], str | None]:
+    directories: dict[str, str] = {}
+    try:
+        with os.scandir(storage_root) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.casefold() in RESERVED_ROOT_NAMES:
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    directories[name] = "UNKNOWN"
+                    continue
+                if _is_reparse_point(info):
+                    # Never probe children of a reparse point: even lstat on
+                    # "link/child" traverses the link's target. Retain it as an
+                    # opaque candidate for manual classification instead.
+                    directories[name] = "UNSAFE"
+                    continue
+                if not stat.S_ISDIR(info.st_mode):
+                    continue
+                # Valid project IDs are not restricted to historical prefixes.
+                # Count every non-reserved valid directory so an empty or
+                # unrecognized project cannot silently disappear from the census.
+                if PROJECT_ID_RE.fullmatch(name) or _is_project_signature(Path(entry.path)):
+                    directories[name] = "PRESENT"
+        return directories, None
+    except OSError:
+        return directories, "DIRECTORY_ENUMERATION_FAILED"
+
+
+def _asset_id_reference_count(value: Any) -> int:
+    count = 0
+
+    def visit(node: Any) -> None:
+        nonlocal count
+        if isinstance(node, dict):
+            for key, child in node.items():
+                if key == "asset_id" and isinstance(child, str) and child.strip():
+                    count += 1
+                visit(child)
+        elif isinstance(node, list):
+            for child in node:
+                visit(child)
+
+    visit(value)
+    return count
+
+
+def _film_asset_references(document: dict[str, Any]) -> list[str]:
+    references: list[str] = []
+    for track in document.get("tracks") or []:
+        if not isinstance(track, dict):
+            continue
+        for clip in track.get("clips") or []:
+            if not isinstance(clip, dict):
+                continue
+            attrs = clip.get("attrs") or {}
+            if not isinstance(attrs, dict):
+                continue
+            src = attrs.get("src")
+            asset_id = attrs.get("data-asset-id")
+            # A clip with both src and data-asset-id is one asset reference.
+            if isinstance(src, str) and src.strip():
+                references.append(src.strip())
+            elif isinstance(asset_id, str) and asset_id.strip():
+                references.append("asset-id:" + asset_id.strip())
+    return references
+
+
+def _inspect_asset_dependency_closure(
+    storage_root: Path, project_id: str, expected_film_sha256: str
+) -> dict[str, Any]:
+    """Reuse B1's read-only dependency graph and require the same FilmDocument snapshot."""
+    try:
+        # config.composer_storage_root() normally mkdirs its target. The
+        # inventory must stay read-only even if the storage root disappears
+        # between preflight and dependency closure, so bind the existing,
+        # already-validated root for this call instead of using the creator.
+        from unittest.mock import patch
+        from video_director import config
+        from video_director.film_dependency_closure import compute_dependency_closure
+        with patch.object(config, "composer_storage_root", return_value=storage_root):
+            closure = compute_dependency_closure(project_id)
+    except Exception:
+        return {
+            "state": "UNKNOWN", "node_count": 0, "missing_count": 0,
+            "unresolved_count": 0, "external_count": 0,
+            "invalid_count": 0, "unknown_count": 1,
+        }
+    film = closure.get("film") if isinstance(closure, dict) else None
+    if (not isinstance(film, dict) or film.get("status") != "PRESENT"
+            or film.get("sha256") != expected_film_sha256):
+        return {
+            "state": "UNKNOWN", "node_count": int(closure.get("node_count") or 0),
+            "missing_count": 0, "unresolved_count": 0, "external_count": 0,
+            "invalid_count": 0, "unknown_count": 1,
+        }
+    nodes = closure.get("nodes") if isinstance(closure.get("nodes"), list) else []
+    statuses = [node.get("status") for node in nodes if isinstance(node, dict)]
+    missing_count = len(closure.get("missing") or [])
+    unresolved_count = len(closure.get("unresolved") or []) + statuses.count("UNRESOLVED")
+    external_count = len(closure.get("external") or [])
+    invalid_count = statuses.count("INVALID")
+    unknown_count = statuses.count("UNKNOWN")
+    if invalid_count:
+        state = "INVALID"
+    elif unresolved_count:
+        state = "UNRESOLVED"
+    elif unknown_count:
+        state = "UNKNOWN"
+    else:
+        state = "VALID"
+    return {
+        "state": state,
+        "node_count": int(closure.get("node_count") or len(nodes)),
+        "missing_count": missing_count,
+        "unresolved_count": unresolved_count,
+        "external_count": external_count,
+        "invalid_count": invalid_count,
+        "unknown_count": unknown_count,
+    }
+
+
+def _is_relative_to(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _inspect_film_transaction(project_root: Path, project_id: str) -> str:
+    """Inspect, but never recover, the FilmDocument write-ahead journal."""
+    journal = _read_snapshot(project_root, ".film-transaction.json")
+    if journal["state"] == "ABSENT":
+        return "ABSENT"
+    if journal["state"] != "REGULAR":
+        return "UNKNOWN"
+    try:
+        payload = json.loads(journal["data"].decode("utf-8"))
+        from video_director.film_document import parse_film, revision_of
+        valid = (
+            isinstance(payload, dict)
+            and payload.get("version") == 1
+            and payload.get("project_id") == project_id
+            and isinstance(payload.get("film_text"), str)
+            and isinstance(payload.get("history"), dict)
+            and isinstance(payload["history"].get("past"), list)
+            and isinstance(payload["history"].get("future"), list)
+            and isinstance(payload.get("before_rev"), str)
+            and isinstance(payload.get("after_rev"), str)
+            and revision_of(payload["film_text"]) == payload.get("after_rev")
+        )
+        if not valid:
+            return "UNKNOWN"
+        parse_film(payload["film_text"])
+        return "PENDING"
+    except Exception:
+        return "UNKNOWN"
+
+
+def _inspect_legacy_film_history(project_root: Path) -> tuple[str, int]:
+    snapshot = _read_snapshot(project_root, ".film-history.json")
+    if snapshot["state"] == "ABSENT":
+        return "ABSENT", 0
+    if snapshot["state"] != "REGULAR":
+        return "UNKNOWN", 0
+    try:
+        payload = json.loads(snapshot["data"].decode("utf-8"))
+        if not isinstance(payload, dict):
+            return "UNKNOWN", 0
+        past, future = payload.get("past"), payload.get("future")
+        if not isinstance(past, list) or not isinstance(future, list):
+            return "UNKNOWN", 0
+        return "VALID", len(past) + len(future)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "UNKNOWN", 0
+
+
+def _inspect_composition_revision_log(project_root: Path) -> tuple[str, int]:
+    snapshot = _read_snapshot(project_root, "plans/revisions.jsonl")
+    if snapshot["state"] == "ABSENT":
+        return "ABSENT", 0
+    if snapshot["state"] != "REGULAR":
+        return "UNKNOWN", 0
+    try:
+        lines = [line for line in snapshot["data"].decode("utf-8").splitlines() if line.strip()]
+        for line in lines:
+            if not isinstance(json.loads(line), dict):
+                return "UNKNOWN", 0
+        return "VALID", len(lines)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "UNKNOWN", 0
+
+
+def _inspect_project_history_transactions(project_root: Path) -> dict[str, int | str]:
+    """Count B2 transaction records read-only; pending journals are never recovered here."""
+    directory = project_root / ".video-director" / "history" / "transactions"
+    current = project_root
+    for part in (".video-director", "history", "transactions"):
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return {"state": "ABSENT", "count": 0, "pending_count": 0, "unknown_count": 0}
+        except OSError:
+            return {"state": "UNKNOWN", "count": 0, "pending_count": 0, "unknown_count": 1}
+        if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
+            return {"state": "UNSAFE", "count": 0, "pending_count": 0, "unknown_count": 1}
+    count = pending = unknown = 0
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                count += 1
+                name = entry.name
+                if not name.endswith(".json") or not re.fullmatch(r"[0-9a-zA-Z._-]{1,128}", name[:-5]):
+                    unknown += 1
+                    continue
+                snapshot = _read_snapshot(project_root,
+                    ".video-director/history/transactions/" + name)
+                if snapshot["state"] != "REGULAR":
+                    unknown += 1
+                    continue
+                try:
+                    from video_director.history_transaction import _validate_record
+                    record = _validate_record(json.loads(snapshot["data"].decode("utf-8")))
+                    if record["transaction_id"] != name[:-5]:
+                        unknown += 1
+                    elif record["state"] in {"PENDING", "IN_PROGRESS"}:
+                        pending += 1
+                except Exception:
+                    # The existing B2 pure validator rejects malformed refs,
+                    # digest mismatches and unsafe paths without touching disk.
+                    unknown += 1
+    except OSError:
+        return {"state": "UNKNOWN", "count": count, "pending_count": pending,
+                "unknown_count": unknown + 1}
+    state = "UNKNOWN" if unknown else ("PENDING" if pending else ("VALID" if count else "EMPTY"))
+    return {"state": state, "count": count, "pending_count": pending, "unknown_count": unknown}
+
+
+def _count_legacy_version_and_backup_directories(project_root: Path) -> tuple[int, int, str]:
+    version_names = {"versions", "version", "history", ".history"}
+    backup_names = {"backup", "backups", "migration-backup", "migration_backups",
+                    "migration-backups", ".migration-backup"}
+    versions = backups = 0
+    try:
+        with os.scandir(project_root) as entries:
+            for entry in entries:
+                name = entry.name.casefold()
+                if name not in version_names and name not in backup_names:
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
+                    return versions, backups, "UNKNOWN"
+                if name in version_names:
+                    versions += 1
+                else:
+                    backups += 1
+    except OSError:
+        return versions, backups, "UNKNOWN"
+    return versions, backups, "VALID"
+
+
+def _count_migration_directory_temps(project_root: Path) -> tuple[int, str]:
+    directory = project_root / "migration"
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return 0, "ABSENT"
+    except OSError:
+        return 0, "UNKNOWN"
+    if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
+        return 0, "UNSAFE"
+    temporary_count = 0
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.lower().endswith((".tmp", ".partial", ".pending")):
+                    temporary_count += 1
+    except OSError:
+        return temporary_count, "UNKNOWN"
+    return temporary_count, "VALID"
+
+
+def _inspect_composition_revision(
+    project_root: Path, revision_log_state: str, revision_log_count: int
+) -> tuple[str, int | None]:
+    """Calculate the same effective legacy revision used by editor._read_legacy_composition_version."""
+    if revision_log_state == "UNKNOWN":
+        return "UNKNOWN", None
+    revision_floor = revision_log_count + 1
+    version = _read_snapshot(project_root, "plans/composition_version.json")
+    if version["state"] == "ABSENT":
+        return "VALID", revision_floor
+    if version["state"] != "REGULAR":
+        return "UNKNOWN", None
+    try:
+        payload = json.loads(version["data"].decode("utf-8"))
+        value = payload.get("version") if isinstance(payload, dict) else None
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return "INVALID", None
+        return "VALID", max(revision_floor, value)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "INVALID", None
+
+
+def _inspect_migration_record(
+    project_root: Path,
+    film_revision: str,
+    composition_data: dict[str, Any] | None,
+    composition_revision: int | None,
+    composition_sha256: str | None,
+) -> dict[str, Any]:
+    record = _read_snapshot(project_root, "film-migration.json")
+    if record["state"] == "ABSENT":
+        return {"state": "ABSENT", "warnings_count": 0, "source_snapshot_verified": False}
+    if record["state"] != "REGULAR":
+        return {"state": record["state"], "code": record.get("code"),
+                "warnings_count": 0, "source_snapshot_verified": False}
+    try:
+        payload = json.loads(record["data"].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {"state": "INVALID", "code": "MIGRATION_RECORD_INVALID",
+                "warnings_count": 0, "source_snapshot_verified": False}
+    if not isinstance(payload, dict) or payload.get("format") != "video-director-film-migration/1":
+        return {"state": "INVALID", "code": "MIGRATION_FORMAT_UNSUPPORTED",
+                "warnings_count": 0, "source_snapshot_verified": False}
+    warnings = payload.get("warnings")
+    if not isinstance(warnings, list) or not all(isinstance(item, str) for item in warnings):
+        return {"state": "INVALID", "code": "MIGRATION_WARNINGS_INVALID",
+                "warnings_count": 0, "source_snapshot_verified": False}
+    if payload.get("document_revision") != film_revision:
+        return {"state": "INVALID", "code": "MIGRATION_DOCUMENT_REVISION_MISMATCH",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    snapshot_path = payload.get("source_snapshot_path")
+    snapshot_sha = payload.get("source_snapshot_sha256")
+    if snapshot_path != "migration/source-composition.json" or not isinstance(snapshot_sha, str):
+        return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_REFERENCE_INVALID",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    source_version = payload.get("source_composition_version")
+    if (not isinstance(source_version, int) or isinstance(source_version, bool)
+            or source_version < 0):
+        return {"state": "INVALID", "code": "MIGRATION_SOURCE_VERSION_INVALID",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    if (composition_data is None or composition_revision is None
+            or not isinstance(composition_sha256, str)):
+        return {"state": "INVALID", "code": "MIGRATION_SOURCE_COMPOSITION_MISSING",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    if source_version != composition_revision:
+        return {"state": "INVALID", "code": "MIGRATION_SOURCE_VERSION_MISMATCH",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    snapshot = _read_snapshot(project_root, snapshot_path)
+    if snapshot["state"] != "REGULAR":
+        return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_MISSING_OR_UNREADABLE",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    if snapshot["sha256"] != snapshot_sha:
+        return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_HASH_MISMATCH",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    if snapshot["sha256"] != composition_sha256:
+        return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_BYTE_MISMATCH",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    try:
+        archived_composition = json.loads(snapshot["data"].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_INVALID_JSON",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    if (not isinstance(archived_composition, dict)
+            or json.dumps(archived_composition, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            != json.dumps(composition_data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))):
+        return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_CONTENT_MISMATCH",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    archive = payload.get("source_archive")
+    if not isinstance(archive, dict) or archive.get("status") != "written":
+        return {"state": "INVALID", "code": "MIGRATION_ARCHIVE_STATE_INVALID",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    if archive.get("sha256") != snapshot_sha or archive.get("path") != snapshot_path:
+        return {"state": "INVALID", "code": "MIGRATION_ARCHIVE_METADATA_MISMATCH",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    return {
+        "state": "VALID",
+        "warnings_count": len(warnings),
+        "source_snapshot_verified": True,
+        "source_composition_version": source_version,
+        "source_composition_revision_matches": True,
+        "source_composition_content_matches": True,
+        "source_composition_bytes_match": True,
+        "selected_variant_present": payload.get("selected_variant_id") is not None,
+    }
+
+
+def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any] | None,
+                     directory_state: str, database_known: bool) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "project_id": project_id if PROJECT_ID_RE.fullmatch(project_id) else None,
+        "project_path_token": hashlib.sha256(
+            ("video-director-project-path-v1:" + project_id.casefold()).encode("utf-8")
+        ).hexdigest()[:16],
+        "db_record_present": (db_row is not None) if database_known else None,
+        "directory_state": directory_state,
+        "source_format": "UNKNOWN",
+        "film_state": "UNKNOWN",
+        "composition_state": "UNKNOWN",
+        "composition_revision": None,
+        "composition_sha256": None,
+        "film_revision": None,
+        "film_sha256": None,
+        "migration_record_state": "NOT_CHECKED",
+        "source_archive_verified": False,
+        "source_composition_bytes_match": False,
+        "asset_reference_count": 0,
+        "missing_asset_count": 0,
+        "unresolved_asset_count": 0,
+        "external_asset_reference_count": 0,
+        "asset_closure_node_count": 0,
+        "asset_closure_state": "NOT_CHECKED",
+        "asset_closure_invalid_count": 0,
+        "asset_closure_unknown_count": 0,
+        "inventory_state": "UNKNOWN",
+        "terminal_status": "UNKNOWN",
+        "reason_code": None,
+        "warning_count": 0,
+    }
+    if not PROJECT_ID_RE.fullmatch(project_id):
+        record.update({"directory_state": "INVALID_ID", "inventory_state": "INVALID_PROJECT_ID",
+                       "terminal_status": "BLOCKED", "reason_code": "INVALID_PROJECT_ID"})
+        return record
+    if directory_state == "MISSING":
+        record.update({"source_format": "NONE", "film_state": "ABSENT",
+                       "composition_state": "ABSENT", "inventory_state": "DATABASE_ONLY",
+                       "terminal_status": "BLOCKED", "reason_code": "PROJECT_DIRECTORY_MISSING"})
+        return record
+    if directory_state != "PRESENT":
+        record.update({"inventory_state": "UNSAFE_OR_UNREADABLE_DIRECTORY",
+                       "terminal_status": "UNKNOWN", "reason_code": "PROJECT_DIRECTORY_UNSAFE"})
+        return record
+
+    project_root = storage_root / project_id
+    project_root_state = _safe_project_root(storage_root, project_id)
+    if project_root_state != "READY":
+        record.update({"directory_state": project_root_state,
+                       "inventory_state": "PROJECT_ROOT_UNSAFE_OR_UNAVAILABLE",
+                       "terminal_status": "UNKNOWN",
+                       "reason_code": "PROJECT_ROOT_UNVERIFIED"})
+        return record
+    film = _read_snapshot(project_root, "film.html")
+    composition = _read_snapshot(project_root, "plans/composition.json")
+    graphic_plan = _read_snapshot(project_root, "plans/graphic_plan.json")
+    storyboard = _read_snapshot(project_root, "plans/storyboard.json")
+    migration = _read_snapshot(project_root, "film-migration.json")
+    source_snapshot = _read_snapshot(project_root, "migration/source-composition.json")
+    film_transaction_state = _inspect_film_transaction(project_root, project_id)
+    legacy_history_state, legacy_history_entries = _inspect_legacy_film_history(project_root)
+    composition_revision_log_state, composition_revision_entries = _inspect_composition_revision_log(project_root)
+    project_history_transactions = _inspect_project_history_transactions(project_root)
+    old_version_dirs, backup_dirs, version_backup_state = _count_legacy_version_and_backup_directories(project_root)
+    migration_temp_files, migration_directory_state = _count_migration_directory_temps(project_root)
+    record.update({
+        "film_transaction_state": film_transaction_state,
+        "legacy_film_history_state": legacy_history_state,
+        "legacy_film_history_entry_count": legacy_history_entries,
+        "composition_revision_log_state": composition_revision_log_state,
+        "composition_revision_entry_count": composition_revision_entries,
+        "project_history_transaction_state": project_history_transactions["state"],
+        "project_history_transaction_count": project_history_transactions["count"],
+        "project_history_pending_transaction_count": project_history_transactions["pending_count"],
+        "project_history_unknown_transaction_count": project_history_transactions["unknown_count"],
+        "old_version_directory_count": old_version_dirs,
+        "backup_directory_count": backup_dirs,
+        "version_backup_state": version_backup_state,
+        "migration_directory_state": migration_directory_state,
+        "migration_temp_file_count": migration_temp_files,
+    })
+
+    film_doc = None
+    if film["state"] == "ABSENT":
+        record["film_state"] = "ABSENT"
+    elif film["state"] == "REGULAR":
+        try:
+            from video_director.film_document import parse_film, revision_of
+            film_text = film["data"].decode("utf-8")
+            film_doc = parse_film(film_text)
+            record["film_state"] = "VALID"
+            record["film_revision"] = revision_of(film_text)
+            record["film_sha256"] = film["sha256"]
+        except (UnicodeDecodeError, ValueError, Exception):
+            record["film_state"] = "INVALID"
+    else:
+        record["film_state"] = film["state"]
+
+    composition_data = None
+    if composition["state"] == "ABSENT":
+        record["composition_state"] = "ABSENT"
+    elif composition["state"] == "REGULAR":
+        try:
+            composition_data = json.loads(composition["data"].decode("utf-8"))
+            from video_director.models import CompositionIR
+            CompositionIR.model_validate(composition_data)
+            record["composition_state"] = "VALID"
+            record["composition_sha256"] = composition["sha256"]
+        except Exception:
+            record["composition_state"] = "INVALID"
+            record["composition_sha256"] = composition["sha256"]
+    else:
+        record["composition_state"] = composition["state"]
+
+    composition_revision_state, composition_revision = _inspect_composition_revision(
+        project_root, composition_revision_log_state, composition_revision_entries
+    )
+    record["composition_revision_state"] = composition_revision_state
+    record["composition_revision"] = composition_revision
+
+    if record["film_state"] == "VALID":
+        film_refs = _film_asset_references(film_doc or {})
+        closure = _inspect_asset_dependency_closure(
+            storage_root, project_id, str(record["film_sha256"])
+        )
+        record["asset_reference_count"] = len(film_refs)
+        record["asset_closure_node_count"] = closure["node_count"]
+        record["missing_asset_count"] = closure["missing_count"]
+        record["unresolved_asset_count"] = closure["unresolved_count"]
+        record["external_asset_reference_count"] = closure["external_count"]
+        record["asset_closure_state"] = closure["state"]
+        record["asset_closure_invalid_count"] = closure["invalid_count"]
+        record["asset_closure_unknown_count"] = closure["unknown_count"]
+    elif composition_data is not None:
+        record["asset_reference_count"] = _asset_id_reference_count(composition_data)
+
+    # A valid FilmDocument is already the current authority. A damaged
+    # leftover Composition file must remain visible in composition_state but
+    # cannot demote ALREADY_FILM to INVALID_SOURCE (plan §6.2 precedence).
+    if (record["film_state"] == "INVALID"
+            or (record["composition_state"] == "INVALID" and record["film_state"] != "VALID")):
+        record.update({"source_format": "INVALID", "inventory_state": "INVALID_SOURCE",
+                       "terminal_status": "INVALID_SOURCE", "reason_code": "SOURCE_PARSE_FAILED"})
+        return record
+
+    # Known BLOCKED conditions take precedence over uncertain secondary records.
+    if film_transaction_state == "PENDING" or project_history_transactions["pending_count"] > 0:
+        record.update({"inventory_state": "PENDING_PROJECT_TRANSACTION",
+                       "terminal_status": "BLOCKED", "reason_code": "PROJECT_TRANSACTION_PENDING"})
+        return record
+    if migration_temp_files > 0:
+        record.update({"inventory_state": "MIGRATION_TEMP_ARTIFACTS_PRESENT",
+                       "terminal_status": "BLOCKED", "reason_code": "MIGRATION_TEMP_ARTIFACTS_PRESENT"})
+        return record
+
+    migration_result: dict[str, Any] | None = None
+    if migration["state"] == "REGULAR":
+        if record["film_state"] != "VALID":
+            migration_result = {"state": "INVALID", "code": "MIGRATION_RECORD_WITHOUT_VALID_FILM"}
+        else:
+            migration_result = _inspect_migration_record(
+                project_root, str(record["film_revision"]), composition_data,
+                composition_revision, record.get("composition_sha256")
+            )
+        record["migration_record_state"] = migration_result["state"]
+        record["source_archive_verified"] = bool(migration_result.get("source_snapshot_verified"))
+        record["source_composition_bytes_match"] = bool(
+            migration_result.get("source_composition_bytes_match")
+        )
+        record["warning_count"] = int(migration_result.get("warnings_count") or 0)
+    elif migration["state"] == "ABSENT":
+        record["migration_record_state"] = "ABSENT"
+    else:
+        record["migration_record_state"] = migration["state"]
+
+    # Structural conflicts and invalid migration evidence are BLOCKED, not UNKNOWN.
+    if (record["film_state"] == "VALID" and migration["state"] == "REGULAR"
+            and migration_result and migration_result["state"] == "INVALID"):
+        record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "MIGRATION_RECORD_INVALID",
+                       "terminal_status": "BLOCKED",
+                       "reason_code": migration_result.get("code", "MIGRATION_RECORD_INVALID")})
+        return record
+    if (record["film_state"] == "VALID" and migration["state"] == "ABSENT"
+            and record["composition_state"] == "VALID"):
+        record.update({"source_format": "BOTH", "inventory_state": "FILM_COMPOSITION_CONFLICT",
+                       "terminal_status": "BLOCKED", "reason_code": "DUAL_SOURCE_WITHOUT_MIGRATION_PROOF"})
+        return record
+    if (record["film_state"] == "VALID" and migration["state"] == "ABSENT"
+            and source_snapshot["state"] not in {"ABSENT", "UNKNOWN", "UNSAFE_PATH"}):
+        record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "INCOMPLETE_MIGRATION_ARTIFACTS",
+                       "terminal_status": "BLOCKED", "reason_code": "SOURCE_ARCHIVE_WITHOUT_MIGRATION_RECORD"})
+        return record
+    if (film["state"] == "ABSENT"
+            and (migration["state"] == "REGULAR" or source_snapshot["state"] == "REGULAR")):
+        record.update({"source_format": "MIGRATION_ARTIFACTS_ONLY",
+                       "inventory_state": "INCOMPLETE_MIGRATION_TRANSACTION",
+                       "terminal_status": "BLOCKED", "reason_code": "MIGRATION_ARTIFACTS_WITHOUT_FILM"})
+        return record
+    if graphic_plan["state"] == "REGULAR":
+        record.update({"source_format": "GRAPHIC_PLAN",
+                       "inventory_state": "LEGACY_GRAPHIC_PLAN",
+                       "terminal_status": "BLOCKED", "reason_code": "GRAPHIC_PLAN_ADAPTER_NOT_IN_THIS_BATCH"})
+        return record
+
+    # Native FilmDocument does not need migration. The explicit migration
+    # target proof, when present, must still pass full source and asset checks.
+    if (record["film_state"] == "VALID" and migration["state"] == "ABSENT"
+            and record["composition_state"] == "ABSENT"
+            and source_snapshot["state"] == "ABSENT"):
+        record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "NATIVE_FILM",
+                       "terminal_status": "ALREADY_FILM"})
+        return record
+    if (record["film_state"] == "VALID" and migration_result
+            and migration_result["state"] == "VALID"):
+        if record["asset_closure_state"] in {"INVALID", "UNRESOLVED"}:
+            record.update({"source_format": "MIGRATED_COMPOSITION",
+                           "inventory_state": "MIGRATED_ASSET_CLOSURE_BLOCKED",
+                           "terminal_status": "BLOCKED",
+                           "reason_code": "ASSET_DEPENDENCY_UNRESOLVED"})
+            return record
+        if record["missing_asset_count"] > 0:
+            record.update({"source_format": "MIGRATED_COMPOSITION",
+                           "inventory_state": "MIGRATED_FILM_HAS_MISSING_ASSETS",
+                           "terminal_status": "MISSING_ASSET",
+                           "reason_code": "FILM_LOCAL_ASSET_MISSING"})
+            return record
+
+    # Only after known blockers have been ruled out may incomplete observations be UNKNOWN.
+    if (legacy_history_state == "UNKNOWN" or composition_revision_log_state == "UNKNOWN"
+            or composition_revision_state in {"UNKNOWN", "INVALID"}
+            or project_history_transactions["state"] in {"UNKNOWN", "UNSAFE"}
+            or version_backup_state == "UNKNOWN" or migration_directory_state in {"UNKNOWN", "UNSAFE"}):
+        record.update({"inventory_state": "HISTORICAL_ARTIFACT_READ_UNKNOWN",
+                       "terminal_status": "UNKNOWN", "reason_code": "HISTORICAL_ARTIFACT_READ_UNVERIFIED"})
+        return record
+    if film_transaction_state == "UNKNOWN":
+        record.update({"inventory_state": "FILM_TRANSACTION_UNKNOWN",
+                       "terminal_status": "UNKNOWN", "reason_code": "FILM_TRANSACTION_UNVERIFIED"})
+        return record
+    if (film["state"] in {"UNKNOWN", "UNSAFE_PATH"} or
+            composition["state"] in {"UNKNOWN", "UNSAFE_PATH"}):
+        record.update({"inventory_state": "SOURCE_READ_UNKNOWN",
+                       "terminal_status": "UNKNOWN", "reason_code": "SOURCE_READ_UNVERIFIED"})
+        return record
+    if record["film_state"] == "VALID" and migration["state"] not in {"ABSENT", "REGULAR"}:
+        record.update({"inventory_state": "MIGRATION_RECORD_UNKNOWN",
+                       "terminal_status": "UNKNOWN", "reason_code": "MIGRATION_RECORD_UNREADABLE"})
+        return record
+    if (record["film_state"] == "VALID" and migration["state"] == "ABSENT"
+            and source_snapshot["state"] in {"UNKNOWN", "UNSAFE_PATH"}):
+        record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "MIGRATION_ARCHIVE_UNKNOWN",
+                       "terminal_status": "UNKNOWN", "reason_code": "MIGRATION_ARCHIVE_READ_UNVERIFIED"})
+        return record
+
+    if record["film_state"] == "VALID":
+        if migration["state"] not in {"ABSENT", "REGULAR"}:
+            record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "MIGRATION_RECORD_UNKNOWN",
+                           "terminal_status": "UNKNOWN", "reason_code": "MIGRATION_RECORD_UNREADABLE"})
+            return record
+        if migration["state"] == "REGULAR":
+            if migration_result and migration_result["state"] == "VALID":
+                if record["asset_closure_state"] in {"INVALID", "UNRESOLVED"}:
+                    record.update({"source_format": "MIGRATED_COMPOSITION",
+                                   "inventory_state": "MIGRATED_ASSET_CLOSURE_BLOCKED",
+                                   "terminal_status": "BLOCKED",
+                                   "reason_code": "ASSET_DEPENDENCY_UNRESOLVED"})
+                    return record
+                if record["missing_asset_count"] > 0:
+                    record.update({"source_format": "MIGRATED_COMPOSITION",
+                                   "inventory_state": "MIGRATED_FILM_HAS_MISSING_ASSETS",
+                                   "terminal_status": "MISSING_ASSET",
+                                   "reason_code": "FILM_LOCAL_ASSET_MISSING"})
+                    return record
+                if record["asset_closure_state"] == "UNKNOWN":
+                    record.update({"source_format": "MIGRATED_COMPOSITION",
+                                   "inventory_state": "MIGRATED_ASSET_CLOSURE_UNKNOWN",
+                                   "terminal_status": "UNKNOWN",
+                                   "reason_code": "ASSET_DEPENDENCY_UNVERIFIED"})
+                    return record
+                if record["warning_count"] > 0:
+                    record.update({"source_format": "MIGRATED_COMPOSITION",
+                                   "inventory_state": "MIGRATED_WITH_WARNINGS",
+                                   "terminal_status": "MIGRATED_WITH_WARNINGS"})
+                else:
+                    record.update({"source_format": "MIGRATED_COMPOSITION",
+                                   "inventory_state": "MIGRATED",
+                                   "terminal_status": "MIGRATED"})
+                return record
+            record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "MIGRATION_RECORD_INVALID",
+                           "terminal_status": "BLOCKED",
+                           "reason_code": (migration_result or {}).get("code", "MIGRATION_RECORD_INVALID")})
+            return record
+        if record["composition_state"] == "VALID":
+            record.update({"source_format": "BOTH", "inventory_state": "FILM_COMPOSITION_CONFLICT",
+                           "terminal_status": "BLOCKED", "reason_code": "DUAL_SOURCE_WITHOUT_MIGRATION_PROOF"})
+            return record
+        if source_snapshot["state"] in {"UNKNOWN", "UNSAFE_PATH"}:
+            record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "MIGRATION_ARCHIVE_UNKNOWN",
+                           "terminal_status": "UNKNOWN", "reason_code": "MIGRATION_ARCHIVE_READ_UNVERIFIED"})
+            return record
+        if source_snapshot["state"] != "ABSENT":
+            record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "INCOMPLETE_MIGRATION_ARTIFACTS",
+                           "terminal_status": "BLOCKED", "reason_code": "SOURCE_ARCHIVE_WITHOUT_MIGRATION_RECORD"})
+            return record
+        record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "NATIVE_FILM",
+                       "terminal_status": "ALREADY_FILM"})
+        return record
+
+    if film["state"] == "ABSENT":
+        if migration["state"] in {"UNKNOWN", "UNSAFE_PATH"} or source_snapshot["state"] in {"UNKNOWN", "UNSAFE_PATH"}:
+            record.update({"inventory_state": "MIGRATION_ARTIFACTS_UNKNOWN",
+                           "terminal_status": "UNKNOWN", "reason_code": "MIGRATION_ARTIFACT_READ_UNVERIFIED"})
+            return record
+        if migration["state"] != "ABSENT" or source_snapshot["state"] != "ABSENT":
+            record.update({"source_format": "MIGRATION_ARTIFACTS_ONLY",
+                           "inventory_state": "INCOMPLETE_MIGRATION_TRANSACTION",
+                           "terminal_status": "BLOCKED", "reason_code": "MIGRATION_ARTIFACTS_WITHOUT_FILM"})
+            return record
+
+    if record["composition_state"] == "VALID":
+        # The census is read-only: an unmigrated Composition remains a pending
+        # candidate, never a successful migration.  §6.2 still requires exactly
+        # one terminal state per discovered project, so use BLOCKED with an
+        # explicit reason until a later, separately authorized migration batch.
+        record.update({"source_format": "COMPOSITION_IR",
+                       "inventory_state": "LEGACY_COMPOSITION_CANDIDATE",
+                       "terminal_status": "BLOCKED",
+                       "reason_code": "MIGRATION_NOT_YET_RUN"})
+        return record
+    if record["composition_state"] in {"UNKNOWN", "UNSAFE_PATH"}:
+        record.update({"source_format": "UNKNOWN", "inventory_state": "COMPOSITION_READ_UNKNOWN",
+                       "terminal_status": "UNKNOWN", "reason_code": "COMPOSITION_READ_UNVERIFIED"})
+        return record
+    if graphic_plan["state"] in {"UNKNOWN", "UNSAFE_PATH"} or storyboard["state"] in {"UNKNOWN", "UNSAFE_PATH"}:
+        record.update({"inventory_state": "LEGACY_SOURCE_READ_UNKNOWN",
+                       "terminal_status": "UNKNOWN", "reason_code": "LEGACY_SOURCE_READ_UNVERIFIED"})
+        return record
+    if graphic_plan["state"] == "REGULAR":
+        record.update({"source_format": "GRAPHIC_PLAN",
+                       "inventory_state": "LEGACY_GRAPHIC_PLAN",
+                       "terminal_status": "BLOCKED", "reason_code": "GRAPHIC_PLAN_ADAPTER_NOT_IN_THIS_BATCH"})
+        return record
+    if storyboard["state"] == "REGULAR":
+        record.update({"source_format": "STORYBOARD_ONLY",
+                       "inventory_state": "STORYBOARD_ONLY",
+                       "terminal_status": "UNKNOWN", "reason_code": "NO_TIMELINE_SOURCE"})
+        return record
+    if source_snapshot["state"] != "ABSENT":
+        record.update({"source_format": "MIGRATION_ARTIFACTS_ONLY",
+                       "inventory_state": "INCOMPLETE_MIGRATION_ARTIFACTS",
+                       "terminal_status": "BLOCKED", "reason_code": "MIGRATION_SOURCE_WITHOUT_TARGET"})
+        return record
+    record.update({"source_format": "NONE", "inventory_state": "NO_TIMELINE_SOURCE",
+                   "terminal_status": "UNKNOWN", "reason_code": "NO_RECOGNIZED_TIMELINE_SOURCE"})
+    return record
+
+
+def _write_report(path: Path, payload: dict[str, Any]) -> None:
+    temp_root_value = os.environ.get("VIDEO_DIRECTOR_RUN_TEMP", "").strip()
+    if not temp_root_value:
+        raise ValueError("OUTPUT_REQUIRES_VIDEO_DIRECTOR_RUN_TEMP")
+    temp_root = Path(temp_root_value).resolve(strict=True)
+    target = path.expanduser().resolve(strict=False)
+    if not _is_relative_to(target, temp_root) or target == temp_root:
+        raise ValueError("OUTPUT_MUST_BE_INSIDE_VIDEO_DIRECTOR_RUN_TEMP")
+    if not target.parent.is_dir() or target.parent.is_symlink():
+        raise ValueError("OUTPUT_PARENT_MUST_ALREADY_EXIST_AND_BE_REGULAR")
+    temporary = target.with_name(target.name + f".{os.getpid()}.tmp")
+    encoded = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        descriptor = os.open(str(temporary), flags, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def run_audit(storage_root: Path) -> tuple[dict[str, Any], int]:
+    resolved_root, root_state = _storage_root_state(storage_root)
+    if root_state != "READY" or resolved_root is None:
+        payload = {
+            "schema_version": 1,
+            "created_at_utc": datetime.now(timezone.utc).isoformat(),
+            "read_only": True,
+            "storage_root_state": root_state,
+            "database_state": "NOT_SCANNED",
+            "directory_enumeration_complete": False,
+            "inventory_complete": False,
+            "terminal_classification_complete": False,
+            "project_count": 0,
+            "projects": [],
+            "error_codes": ["STORAGE_ROOT_" + root_state],
+        }
+        return payload, 2
+
+    database_rows, database_state, database_error = _read_database(resolved_root)
+    directory_rows, directory_error = _scan_directories(resolved_root)
+    if directory_error:
+        directory_rows = directory_rows or {}
+    project_ids = sorted(set(database_rows) | set(directory_rows))
+    projects = [
+        _inspect_project(resolved_root, project_id, database_rows.get(project_id),
+                         directory_rows.get(project_id, "MISSING"),
+                         database_known=(database_state == "READY"))
+        for project_id in project_ids
+    ]
+    terminal_counts = {state: 0 for state in sorted(ALLOWED_TERMINAL_STATES)}
+    for item in projects:
+        state = item.get("terminal_status")
+        if state in terminal_counts:
+            terminal_counts[state] += 1
+    # Pending migration candidates are still fully inventoried and have the
+    # explicit BLOCKED terminal state required by §6.2. Keep their count
+    # separate from unknown/unclassified records.
+    pending_count = sum(
+        1 for item in projects
+        if item.get("inventory_state") == "LEGACY_COMPOSITION_CANDIDATE"
+    )
+    unknown_count = terminal_counts["UNKNOWN"]
+    inventory_complete = database_state == "READY" and directory_error is None
+    all_terminal = all(item.get("terminal_status") in ALLOWED_TERMINAL_STATES for item in projects)
+    terminal_complete = inventory_complete and all_terminal and unknown_count == 0
+    errors = [code for code in (database_error, directory_error) if code]
+    payload = {
+        "schema_version": 1,
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "read_only": True,
+        "storage_root_state": "READY",
+        "storage_root_token": hashlib.sha256(
+            ("video-director-storage-root-v1:" + str(resolved_root).casefold()).encode("utf-8")
+        ).hexdigest()[:16],
+        "database_state": database_state,
+        "directory_enumeration_complete": directory_error is None,
+        "inventory_complete": inventory_complete,
+        "terminal_classification_complete": terminal_complete,
+        "project_count": len(projects),
+        "database_record_count": len(database_rows),
+        "directory_candidate_count": len(directory_rows),
+        "terminal_state_counts": terminal_counts,
+        "pending_migration_count": pending_count,
+        "unknown_count": unknown_count,
+        "projects": projects,
+        "error_codes": errors,
+    }
+    return payload, 0 if inventory_complete else 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="只读双向盘点 composer.db 项目记录与磁盘项目目录；不创建目录、不迁移、不修改文件。"
+    )
+    parser.add_argument("--storage-root", type=Path, default=_default_storage_root(),
+                        help="composer storage root (default: VIDEO_DIRECTOR_STORAGE_ROOT or repository storage/composer)")
+    parser.add_argument("--output", type=Path,
+                        help="write JSON only to a path below VIDEO_DIRECTOR_RUN_TEMP; default is stdout")
+    args = parser.parse_args(argv)
+    payload, exit_code = run_audit(args.storage_root)
+    try:
+        if args.output:
+            _write_report(args.output, payload)
+        else:
+            sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    except (OSError, ValueError):
+        sys.stderr.write("AUDIT_REPORT_WRITE_FAILED\n")
+        return 2
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
