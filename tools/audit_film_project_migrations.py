@@ -19,7 +19,6 @@ import stat
 import sys
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import unquote, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -248,13 +247,15 @@ def _scan_directories(storage_root: Path) -> tuple[dict[str, str], str | None]:
                     directories[name] = "UNKNOWN"
                     continue
                 if stat.S_ISLNK(info.st_mode):
-                    if PROJECT_ID_RE.fullmatch(name):
+                    if PROJECT_ID_RE.fullmatch(name) or _is_project_signature(Path(entry.path)):
                         directories[name] = "UNSAFE"
                     continue
                 if not stat.S_ISDIR(info.st_mode):
                     continue
-                if (name.startswith(PROJECT_PREFIXES) or
-                        (PROJECT_ID_RE.fullmatch(name) and _is_project_signature(Path(entry.path)))):
+                # Valid project IDs are not restricted to historical prefixes.
+                # Count every non-reserved valid directory so an empty or
+                # unrecognized project cannot silently disappear from the census.
+                if PROJECT_ID_RE.fullmatch(name) or _is_project_signature(Path(entry.path)):
                     directories[name] = "PRESENT"
         return directories, None
     except OSError:
@@ -317,54 +318,49 @@ def _film_asset_references(document: dict[str, Any]) -> list[str]:
     return references
 
 
-def _check_film_assets(storage_root: Path, project_root: Path,
-                       references: set[str]) -> tuple[int, int]:
-    """Count missing local FilmDocument src paths without exposing their names."""
-    missing = 0
-    unresolved = 0
-    allowed_shared = (storage_root / "assets", storage_root / "audio_library")
-    for reference in references:
-        if reference.startswith("asset-id:"):
-            unresolved += 1
-            continue
-        raw = unquote(reference.split("#", 1)[0]).strip()
-        parsed = urlsplit(raw)
-        if parsed.scheme or parsed.netloc or raw.startswith("//"):
-            unresolved += 1
-            continue
-        if not raw or raw.startswith(("/", "\\")) or "\\" in raw:
-            unresolved += 1
-            continue
-        relative = PurePosixPath(raw)
-        if any(part == ".." for part in relative.parts):
-            # Parent traversal is accepted only when resolution remains in the
-            # project root or one of the two existing shared media libraries.
-            try:
-                candidate = (project_root / Path(*relative.parts)).resolve(strict=False)
-            except OSError:
-                unresolved += 1
-                continue
-        else:
-            candidate = project_root.joinpath(*relative.parts).resolve(strict=False)
-        allowed_roots = (project_root.resolve(strict=False),) + allowed_shared
-        if not any(_is_relative_to(candidate, allowed.resolve(strict=False))
-                   for allowed in allowed_roots):
-            unresolved += 1
-            continue
-        if _path_contains_symlink(candidate, storage_root):
-            unresolved += 1
-            continue
-        try:
-            info = candidate.stat()
-        except FileNotFoundError:
-            missing += 1
-            continue
-        except OSError:
-            unresolved += 1
-            continue
-        if not stat.S_ISREG(info.st_mode):
-            unresolved += 1
-    return missing, unresolved
+def _inspect_asset_dependency_closure(project_id: str, expected_film_sha256: str) -> dict[str, Any]:
+    """Reuse B1's read-only dependency graph and require the same FilmDocument snapshot."""
+    try:
+        from video_director.film_dependency_closure import compute_dependency_closure
+        closure = compute_dependency_closure(project_id)
+    except Exception:
+        return {
+            "state": "UNKNOWN", "node_count": 0, "missing_count": 0,
+            "unresolved_count": 0, "external_count": 0,
+            "invalid_count": 0, "unknown_count": 1,
+        }
+    film = closure.get("film") if isinstance(closure, dict) else None
+    if (not isinstance(film, dict) or film.get("status") != "PRESENT"
+            or film.get("sha256") != expected_film_sha256):
+        return {
+            "state": "UNKNOWN", "node_count": int(closure.get("node_count") or 0),
+            "missing_count": 0, "unresolved_count": 0, "external_count": 0,
+            "invalid_count": 0, "unknown_count": 1,
+        }
+    nodes = closure.get("nodes") if isinstance(closure.get("nodes"), list) else []
+    statuses = [node.get("status") for node in nodes if isinstance(node, dict)]
+    missing_count = len(closure.get("missing") or [])
+    unresolved_count = len(closure.get("unresolved") or [])
+    external_count = len(closure.get("external") or [])
+    invalid_count = statuses.count("INVALID")
+    unknown_count = statuses.count("UNKNOWN")
+    if invalid_count:
+        state = "INVALID"
+    elif unresolved_count:
+        state = "UNRESOLVED"
+    elif unknown_count:
+        state = "UNKNOWN"
+    else:
+        state = "VALID"
+    return {
+        "state": state,
+        "node_count": int(closure.get("node_count") or len(nodes)),
+        "missing_count": missing_count,
+        "unresolved_count": unresolved_count,
+        "external_count": external_count,
+        "invalid_count": invalid_count,
+        "unknown_count": unknown_count,
+    }
 
 
 def _is_relative_to(path: Path, parent: Path) -> bool:
@@ -669,6 +665,11 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
         "asset_reference_count": 0,
         "missing_asset_count": 0,
         "unresolved_asset_count": 0,
+        "external_asset_reference_count": 0,
+        "asset_closure_node_count": 0,
+        "asset_closure_state": "NOT_CHECKED",
+        "asset_closure_invalid_count": 0,
+        "asset_closure_unknown_count": 0,
         "inventory_state": "UNKNOWN",
         "terminal_status": "UNKNOWN",
         "reason_code": None,
@@ -758,10 +759,15 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
 
     if record["film_state"] == "VALID":
         film_refs = _film_asset_references(film_doc or {})
+        closure = _inspect_asset_dependency_closure(project_id, str(record["film_sha256"]))
         record["asset_reference_count"] = len(film_refs)
-        missing, unresolved = _check_film_assets(storage_root, project_root, film_refs)
-        record["missing_asset_count"] = missing
-        record["unresolved_asset_count"] = unresolved
+        record["asset_closure_node_count"] = closure["node_count"]
+        record["missing_asset_count"] = closure["missing_count"]
+        record["unresolved_asset_count"] = closure["unresolved_count"]
+        record["external_asset_reference_count"] = closure["external_count"]
+        record["asset_closure_state"] = closure["state"]
+        record["asset_closure_invalid_count"] = closure["invalid_count"]
+        record["asset_closure_unknown_count"] = closure["unknown_count"]
     elif composition_data is not None:
         record["asset_reference_count"] = _asset_id_reference_count(composition_data)
 
@@ -819,6 +825,18 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
             return record
         if migration["state"] == "REGULAR":
             if migration_result and migration_result["state"] == "VALID":
+                if record["asset_closure_state"] in {"INVALID", "UNRESOLVED"}:
+                    record.update({"source_format": "MIGRATED_COMPOSITION",
+                                   "inventory_state": "MIGRATED_ASSET_CLOSURE_BLOCKED",
+                                   "terminal_status": "BLOCKED",
+                                   "reason_code": "ASSET_DEPENDENCY_UNRESOLVED"})
+                    return record
+                if record["asset_closure_state"] == "UNKNOWN":
+                    record.update({"source_format": "MIGRATED_COMPOSITION",
+                                   "inventory_state": "MIGRATED_ASSET_CLOSURE_UNKNOWN",
+                                   "terminal_status": "UNKNOWN",
+                                   "reason_code": "ASSET_DEPENDENCY_UNVERIFIED"})
+                    return record
                 if record["missing_asset_count"] > 0:
                     record.update({"source_format": "MIGRATED_COMPOSITION",
                                    "inventory_state": "MIGRATED_FILM_HAS_MISSING_ASSETS",
