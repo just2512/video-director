@@ -45,7 +45,7 @@ def _composition_bytes() -> bytes:
     return (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-def _film_bytes(src: str = "assets/present.png") -> bytes:
+def _film_bytes(src: str = "assets/present.png#t=0,1") -> bytes:
     html = (
         '<!doctype html><html><head><meta charset="utf-8"></head><body>'
         '<section id="video-main" data-label="主画面">'
@@ -85,6 +85,8 @@ def _run(root: Path, *extra: str, env: dict[str, str] | None = None) -> tuple[su
         capture_output=True,
         check=False,
     )
+    if not result.stdout.strip():
+        return result, {}
     try:
         payload = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
@@ -137,7 +139,7 @@ def test_native_film_document_is_classified_only_after_parse_and_asset_check(tmp
 def test_native_film_with_missing_local_asset_is_not_reported_already_film(tmp_path):
     root = tmp_path / "composer"
     _create_db(root, ("web-native-missing-asset",))
-    _make_native_film_project(root, "web-native-missing-asset", "assets/missing.png")
+    _make_native_film_project(root, "web-native-missing-asset", "assets/missing.png#t=0,1")
 
     result, payload = _run(root)
 
