@@ -254,6 +254,28 @@ jobs:
           for file in webui/static/js/*.js; do node --check "$file"; done
           for file in $(find third_party/huashu-art-motion/clip -name '*.js'); do node --check "$file"; done
           node --check third_party/huashu/huashu_motion_bundle.js
+      - name: W6 teardown isolation diagnostic
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          files=(
+            tests/test_film_studio_react_timeline_toolbar.py
+            tests/test_film_runtime_unmatched_preview.py
+            tests/test_film_unmatched_replacement_browser.py
+            tests/test_studio_build_contract.py
+          )
+          for count in 1 2 3 4; do
+            subset=("${files[@]:0:$count}")
+            echo "::group::W6 cumulative ${count}: ${subset[*]}"
+            env -u VD_LLM_API_KEY -u VD_LLM_BASE_URL -u VD_LLM_MODEL \
+              -u VD_LLM_LIVE_STREAM_TEST -u VIDEO_DIRECTOR_STORAGE_ROOT \
+              -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
+              timeout --signal=TERM --kill-after=10s 8m python -m pytest -q --tb=short \
+                "${subset[@]}"
+            echo "W6_EXIT_CUMULATIVE_${count}=$?"
+            echo "::endgroup::"
+          done
       - name: Retain Studio release-gate diagnostics
         if: always()
         uses: actions/upload-artifact@v7
