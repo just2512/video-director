@@ -1889,6 +1889,51 @@ def _assert_real_directory(path: Path, root: Path) -> None:
             "LOOK_CACHE_UNSAFE", "Look cache 路径逃逸当前项目。", 500) from exc
 
 
+def _validated_project_root(project_id: str) -> Path:
+    """Validate the *unresolved* project root before any storage-root resolve().
+
+    ``fd._project_root()`` resolves first, which would erase the reparse
+    attribute of a project directory junctioned to another project.  This
+    helper checks the configured storage root and the raw project entry with
+    lstat before accepting the resolved path.
+    """
+    pid = fd.validate_project_id(project_id)
+    raw_storage = Path(config.composer_storage_root())
+    _assert_real_directory(raw_storage, raw_storage)
+    raw_project = raw_storage / pid
+    try:
+        info = raw_project.lstat()
+    except OSError as exc:
+        raise FilmRenderError(
+            "LOOK_PROJECT_ROOT_UNSAFE",
+            f"项目根目录不可验证：{exc}",
+            500,
+        ) from exc
+    if _is_reparse_stat(info) or not stat.S_ISDIR(info.st_mode):
+        raise FilmRenderError(
+            "LOOK_PROJECT_ROOT_UNSAFE",
+            "项目根目录是符号链接、junction 或其他重解析点，已拒绝 Look。",
+            500,
+        )
+    try:
+        resolved_storage = raw_storage.resolve(strict=True)
+        resolved = raw_project.resolve(strict=True)
+    except OSError as exc:
+        raise FilmRenderError(
+            "LOOK_PROJECT_ROOT_UNSAFE", f"项目根目录不可解析：{exc}", 500) from exc
+    if os.path.normcase(str(resolved.parent)) != os.path.normcase(str(resolved_storage)):
+        raise FilmRenderError(
+            "LOOK_PROJECT_ROOT_UNSAFE", "项目根目录不在当前 storage root 内。", 500)
+    if resolved.name.casefold() != pid.casefold():
+        raise FilmRenderError(
+            "LOOK_PROJECT_ROOT_UNSAFE", "项目根目录解析到另一个项目，已拒绝 Look。", 500)
+    expected = fd._project_root(pid)
+    if os.path.normcase(str(expected)) != os.path.normcase(str(resolved)):
+        raise FilmRenderError(
+            "LOOK_PROJECT_ROOT_UNSAFE", "项目根目录归属不一致，已拒绝 Look。", 500)
+    return resolved
+
+
 def _look_cache_dir(project_id: str, *, create: bool) -> Path:
     """Return this project's real `.film/cache/look` directory.
 
@@ -1898,7 +1943,7 @@ def _look_cache_dir(project_id: str, *, create: bool) -> Path:
     treated as an equivalent resolved path.
     """
     pid = fd.validate_project_id(project_id)
-    root = fd._project_root(pid)
+    root = _validated_project_root(pid)
     _assert_real_directory(root, root)
     current = root
     for index, part in enumerate(_LOOK_CACHE_PARTS):
@@ -1940,6 +1985,51 @@ def _contact_cache_path(cache_dir: Path, revision: str) -> Path:
         raise FilmRenderError(
             "LOOK_CACHE_UNSAFE", "联系表路径不是项目内的普通文件。", 500)
     return path
+
+
+def _publish_contact_sheet_locked(project_id: str, sheet, revision: str) -> Path:
+    """Save and atomically publish one contact sheet while the project lock is held.
+
+    The temporary PNG lives in the already-validated project root, never in the
+    Look cache itself.  The root and cache chain are revalidated after the
+    temporary file is written and immediately before the atomic move.
+    """
+    pid = fd.validate_project_id(project_id)
+    root = _validated_project_root(pid)
+    _look_cache_dir(pid, create=True)
+    handle, temp_name = tempfile.mkstemp(
+        prefix=".film-look-", suffix=".tmp.png", dir=str(root))
+    os.close(handle)
+    temp_path = Path(temp_name)
+    try:
+        sheet.save(temp_path, format="PNG")
+        root_after = _validated_project_root(pid)
+        if os.path.normcase(str(root_after)) != os.path.normcase(str(root)):
+            raise FilmRenderError(
+                "LOOK_PROJECT_ROOT_UNSAFE", "项目根目录在联系表写入期间发生变化。", 500)
+        try:
+            temp_info = temp_path.lstat()
+        except OSError as exc:
+            raise FilmRenderError(
+                "LOOK_CACHE_UNSAFE", f"联系表临时文件不可验证：{exc}", 500) from exc
+        if (_is_reparse_stat(temp_info) or not stat.S_ISREG(temp_info.st_mode)
+                or os.path.normcase(str(temp_path.parent))
+                != os.path.normcase(str(root))):
+            raise FilmRenderError(
+                "LOOK_CACHE_UNSAFE", "联系表临时文件不在当前项目根目录内。", 500)
+        cache_dir = _look_cache_dir(pid, create=False)
+        output = _contact_cache_path(cache_dir, revision)
+        if (os.path.normcase(str(output.parent))
+                != os.path.normcase(str(cache_dir))):
+            raise FilmRenderError(
+                "LOOK_CACHE_UNSAFE", "联系表缓存目录在发布前发生变化，已拒绝写入。", 500)
+        _atomic_replace(temp_path, output)
+        return output
+    finally:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def look_sheet_dimensions(sample_count: int) -> dict:
@@ -2054,6 +2144,7 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
     a complete video or touch CompositionIR.
     """
     pid = fd.validate_project_id(project_id)
+    _validated_project_root(pid)
     state = fd.read_project_film(pid)
     if not state.get("exists"):
         raise FilmRenderError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html。", 409)
@@ -2099,11 +2190,10 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
     if any(not math.isfinite(value) or value < 0 or value >= duration for value in samples):
         raise FilmRenderError("INVALID_LOOK_TIMES", f"look 检查时刻必须位于 [0, {duration:.3f}) 秒内。", 422)
 
-    cache_dir = _look_cache_dir(pid, create=True)
+    _look_cache_dir(pid, create=True)
 
     media_server = None
     browser = None
-    temp_output = None
     snapshot_temp = tempfile.TemporaryDirectory(prefix="film-look-resources-")
     resource_snapshot = None
     diagnostic_dir_value = os.environ.get("VIDEO_DIRECTOR_FRAME_DIAGNOSTIC_DIR", "")
@@ -2445,8 +2535,6 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
 
         from PIL import ImageDraw
         from PIL import ImageOps
-        cache_dir = _look_cache_dir(pid, create=True)
-        output = _contact_cache_path(cache_dir, revision)
         cell_width, image_height, label_height = (
             LOOK_CELL_WIDTH, LOOK_IMAGE_HEIGHT, LOOK_LABEL_HEIGHT)
         # Three samples fit on one row at native preview scale; longer films
@@ -2464,13 +2552,12 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
                                     y + (image_height - thumbnail.height) // 2))
             draw.text((x + 8, y + image_height + 6),
                       f"t={timestamp:.3f}s  revision={revision[:12]}", fill=(235, 235, 235))
-        temp_output = output.with_name(f".{output.stem}.{os.getpid()}.{time.time_ns()}.tmp.png")
-        sheet.save(temp_output, format="PNG")
         # A look result is a preview of one immutable film revision. Do not
         # publish its contact sheet if the authoritative document changed while
         # Chromium was sampling frames.
         # Keep the revision check and contact-sheet publication in the same
-        # project transaction as Studio/CLI edits.
+        # project transaction as Studio/CLI edits. The temporary PNG is written
+        # inside the validated project root, never through an unverified cache.
         with fd.project_lock(pid):
             try:
                 resource_snapshot.validate_sources()
@@ -2478,28 +2565,12 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
                 raise FilmRenderError("RESOURCE_REVISION_CONFLICT", str(exc), 409) from exc
             after = fd.read_project_film(pid)
             if after.get("rev") != revision:
-                temp_output.unlink(missing_ok=True)
                 raise FilmRenderError(
                     "REVISION_CONFLICT",
                     "look 检查期间影片文档已变化；旧 revision 的预览接触表未发布。请重新载入最新版本后再检查。",
                     409,
                 )
-            cache_dir = _look_cache_dir(pid, create=False)
-            if os.path.normcase(str(output.parent)) != os.path.normcase(str(cache_dir)):
-                temp_output.unlink(missing_ok=True)
-                raise FilmRenderError(
-                    "LOOK_CACHE_UNSAFE", "联系表缓存目录在发布前发生变化，已拒绝写入。", 500)
-            output = _contact_cache_path(cache_dir, revision)
-            try:
-                temp_info = temp_output.lstat()
-            except OSError as exc:
-                raise FilmRenderError(
-                    "LOOK_CACHE_UNSAFE", f"联系表临时文件不可验证：{exc}", 500) from exc
-            if _is_reparse_stat(temp_info) or not stat.S_ISREG(temp_info.st_mode):
-                temp_output.unlink(missing_ok=True)
-                raise FilmRenderError(
-                    "LOOK_CACHE_UNSAFE", "联系表临时文件不是项目缓存内的普通文件。", 500)
-            _atomic_replace(temp_output, output)
+            output = _publish_contact_sheet_locked(pid, sheet, revision)
         return {
             "ok": True,
             "project_id": pid,
@@ -2516,11 +2587,6 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
     except Exception as exc:
         raise FilmRenderError("FILM_LOOK_FAILED", f"look 检查失败：{exc}", 500) from exc
     finally:
-        if temp_output is not None:
-            try:
-                temp_output.unlink(missing_ok=True)
-            except OSError:
-                pass
         if browser is not None:
             try:
                 browser.close()

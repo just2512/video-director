@@ -11,6 +11,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import pytest
+from PIL import Image
 
 from video_director import config, film_render
 from video_director import film_document as fd
@@ -450,3 +451,66 @@ def test_contact_cache_path_rejects_reparse_contact_file(tmp_path):
 
     assert raised.value.code == "LOOK_CACHE_UNSAFE"
     assert target.read_bytes() == b"TARGET-CONTACT"
+
+
+def test_look_rejects_project_root_junction_to_another_project(tmp_path, monkeypatch):
+    storage = tmp_path / "composer"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    target = _synthetic_project(storage, "project-target")
+    target_cache = target / ".film" / "cache" / "look"
+    target_cache.mkdir(parents=True)
+    sentinel = target_cache / "contact-deadbeef.png"
+    sentinel.write_bytes(b"TARGET-PROJECT-CONTACT")
+    listing_before = sorted(path.name for path in target_cache.iterdir())
+    alias = storage / "project-alias"
+    if not _make_directory_link(alias, target):
+        pytest.skip("directory links are unavailable on this runner")
+    if os.name == "nt":
+        info = alias.lstat()
+        assert int(getattr(info, "st_file_attributes", 0)) & 0x400
+
+    with pytest.raises(film_render.FilmRenderError) as raised:
+        film_render.look_project_film("project-alias")
+
+    assert raised.value.code == "LOOK_PROJECT_ROOT_UNSAFE"
+    assert sentinel.read_bytes() == b"TARGET-PROJECT-CONTACT"
+    assert sorted(path.name for path in target_cache.iterdir()) == listing_before
+
+
+def test_contact_sheet_temp_write_is_not_redirected_into_other_project(
+    tmp_path, monkeypatch
+):
+    storage = tmp_path / "composer"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    project = _synthetic_project(storage, "cache-swap-owner")
+    other = _synthetic_project(storage, "cache-swap-target")
+    project_cache = project / ".film" / "cache" / "look"
+    project_cache.mkdir(parents=True)
+    other_cache = other / ".film" / "cache" / "look"
+    other_cache.mkdir(parents=True)
+    sentinel = other_cache / "contact-deadbeef.png"
+    sentinel.write_bytes(b"TARGET-CONTACT")
+    listing_before = sorted(path.name for path in other_cache.iterdir())
+
+    real_look_cache = film_render._look_cache_dir
+    calls = {"count": 0}
+
+    def swapping_look_cache(project_id, *, create):
+        result = real_look_cache(project_id, create=create)
+        calls["count"] += 1
+        if calls["count"] == 1:
+            project_cache.rmdir()
+            assert _make_directory_link(project_cache, other_cache)
+        return result
+
+    monkeypatch.setattr(film_render, "_look_cache_dir", swapping_look_cache)
+    sheet = Image.new("RGB", (640, 388), (24, 24, 24))
+    with (pytest.raises(film_render.FilmRenderError) as raised,
+          fd.project_lock("cache-swap-owner")):
+        film_render._publish_contact_sheet_locked(
+            "cache-swap-owner", sheet, "deadbeef")
+
+    assert raised.value.code == "LOOK_CACHE_UNSAFE"
+    assert not list(project.glob(".film-look-*"))
+    assert sentinel.read_bytes() == b"TARGET-CONTACT"
+    assert sorted(path.name for path in other_cache.iterdir()) == listing_before

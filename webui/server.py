@@ -1215,6 +1215,13 @@ class Handler(BaseHTTPRequestHandler):
                                  f"{film_render_mod.MAX_LOOK_SAMPLES} 之间的整数",
                     }, 422)
                     return True
+                try:
+                    film_render_mod._validated_project_root(pid)
+                except film_render_mod.FilmRenderError as exc:
+                    self._send_json(
+                        {"ok": False, "code": exc.code, "error": str(exc)}, exc.status
+                    )
+                    return True
                 state = fd.read_project_film(pid)
                 if not state.get("exists"):
                     self._send_json({"ok": False, "code": "FILM_NOT_INITIALIZED",
