@@ -26,7 +26,6 @@ if str(REPO_ROOT) not in sys.path:
 
 MAX_SOURCE_BYTES = 64 * 1024 * 1024
 PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-PROJECT_PREFIXES = ("web-", "tpl-", "gfx-", "ser-")
 RESERVED_ROOT_NAMES = {
     "assets", "audio_library", "composer.db", "composer.db-shm",
     "composer.db-wal", "composer.db.init.lock", "studio.db",
@@ -262,23 +261,6 @@ def _scan_directories(storage_root: Path) -> tuple[dict[str, str], str | None]:
         return directories, "DIRECTORY_ENUMERATION_FAILED"
 
 
-def _asset_id_references(value: Any) -> set[str]:
-    found: set[str] = set()
-
-    def visit(node: Any) -> None:
-        if isinstance(node, dict):
-            for key, child in node.items():
-                if key == "asset_id" and isinstance(child, str) and child.strip():
-                    found.add(child.strip())
-                visit(child)
-        elif isinstance(node, list):
-            for child in node:
-                visit(child)
-
-    visit(value)
-    return found
-
-
 def _asset_id_reference_count(value: Any) -> int:
     count = 0
 
@@ -378,24 +360,6 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
         return True
     except ValueError:
         return False
-
-
-def _path_contains_symlink(path: Path, storage_root: Path) -> bool:
-    try:
-        relative = path.relative_to(storage_root)
-    except ValueError:
-        return True
-    current = storage_root
-    for part in relative.parts:
-        current = current / part
-        try:
-            if stat.S_ISLNK(current.lstat().st_mode):
-                return True
-        except FileNotFoundError:
-            return False
-        except OSError:
-            return True
-    return False
 
 
 def _inspect_film_transaction(project_root: Path, project_id: str) -> str:
@@ -842,17 +806,17 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
                                    "terminal_status": "BLOCKED",
                                    "reason_code": "ASSET_DEPENDENCY_UNRESOLVED"})
                     return record
-                if record["asset_closure_state"] == "UNKNOWN":
-                    record.update({"source_format": "MIGRATED_COMPOSITION",
-                                   "inventory_state": "MIGRATED_ASSET_CLOSURE_UNKNOWN",
-                                   "terminal_status": "UNKNOWN",
-                                   "reason_code": "ASSET_DEPENDENCY_UNVERIFIED"})
-                    return record
                 if record["missing_asset_count"] > 0:
                     record.update({"source_format": "MIGRATED_COMPOSITION",
                                    "inventory_state": "MIGRATED_FILM_HAS_MISSING_ASSETS",
                                    "terminal_status": "MISSING_ASSET",
                                    "reason_code": "FILM_LOCAL_ASSET_MISSING"})
+                    return record
+                if record["asset_closure_state"] == "UNKNOWN":
+                    record.update({"source_format": "MIGRATED_COMPOSITION",
+                                   "inventory_state": "MIGRATED_ASSET_CLOSURE_UNKNOWN",
+                                   "terminal_status": "UNKNOWN",
+                                   "reason_code": "ASSET_DEPENDENCY_UNVERIFIED"})
                     return record
                 if record["warning_count"] > 0:
                     record.update({"source_format": "MIGRATED_COMPOSITION",
