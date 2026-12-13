@@ -579,6 +579,7 @@ def _inspect_migration_record(
     film_revision: str,
     composition_data: dict[str, Any] | None,
     composition_revision: int | None,
+    composition_sha256: str | None,
 ) -> dict[str, Any]:
     record = _read_snapshot(project_root, "film-migration.json")
     if record["state"] == "ABSENT":
@@ -611,7 +612,8 @@ def _inspect_migration_record(
             or source_version < 0):
         return {"state": "INVALID", "code": "MIGRATION_SOURCE_VERSION_INVALID",
                 "warnings_count": len(warnings), "source_snapshot_verified": False}
-    if composition_data is None or composition_revision is None:
+    if (composition_data is None or composition_revision is None
+            or not isinstance(composition_sha256, str)):
         return {"state": "INVALID", "code": "MIGRATION_SOURCE_COMPOSITION_MISSING",
                 "warnings_count": len(warnings), "source_snapshot_verified": False}
     if source_version != composition_revision:
@@ -623,6 +625,9 @@ def _inspect_migration_record(
                 "warnings_count": len(warnings), "source_snapshot_verified": False}
     if snapshot["sha256"] != snapshot_sha:
         return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_HASH_MISMATCH",
+                "warnings_count": len(warnings), "source_snapshot_verified": False}
+    if snapshot["sha256"] != composition_sha256:
+        return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_BYTE_MISMATCH",
                 "warnings_count": len(warnings), "source_snapshot_verified": False}
     try:
         archived_composition = json.loads(snapshot["data"].decode("utf-8"))
@@ -648,6 +653,7 @@ def _inspect_migration_record(
         "source_composition_version": source_version,
         "source_composition_revision_matches": True,
         "source_composition_content_matches": True,
+        "source_composition_bytes_match": True,
         "selected_variant_present": payload.get("selected_variant_id") is not None,
     }
 
@@ -670,6 +676,7 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
         "film_sha256": None,
         "migration_record_state": "NOT_CHECKED",
         "source_archive_verified": False,
+        "source_composition_bytes_match": False,
         "asset_reference_count": 0,
         "missing_asset_count": 0,
         "unresolved_asset_count": 0,
@@ -809,10 +816,14 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
             migration_result = {"state": "INVALID", "code": "MIGRATION_RECORD_WITHOUT_VALID_FILM"}
         else:
             migration_result = _inspect_migration_record(
-                project_root, str(record["film_revision"]), composition_data, composition_revision
+                project_root, str(record["film_revision"]), composition_data,
+                composition_revision, record.get("composition_sha256")
             )
         record["migration_record_state"] = migration_result["state"]
         record["source_archive_verified"] = bool(migration_result.get("source_snapshot_verified"))
+        record["source_composition_bytes_match"] = bool(
+            migration_result.get("source_composition_bytes_match")
+        )
         record["warning_count"] = int(migration_result.get("warnings_count") or 0)
     elif migration["state"] == "ABSENT":
         record["migration_record_state"] = "ABSENT"

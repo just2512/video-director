@@ -261,7 +261,7 @@ def test_migration_marker_with_stale_composition_revision_is_blocked(tmp_path):
     assert item["reason_code"] == "MIGRATION_SOURCE_VERSION_MISMATCH"
 
 
-def test_migration_archive_must_match_current_persisted_composition_json(tmp_path):
+def test_migration_archive_must_match_current_persisted_composition_bytes(tmp_path):
     root = tmp_path / "composer"
     _create_db(root, ("web-migrated-stale-source",))
     project = root / "web-migrated-stale-source"
@@ -302,7 +302,51 @@ def test_migration_archive_must_match_current_persisted_composition_json(tmp_pat
     item = _project(payload, "web-migrated-stale-source")
     assert result.returncode == 0
     assert item["terminal_status"] == "BLOCKED"
-    assert item["reason_code"] == "MIGRATION_SOURCE_ARCHIVE_CONTENT_MISMATCH"
+    assert item["reason_code"] == "MIGRATION_SOURCE_ARCHIVE_BYTE_MISMATCH"
+
+
+def test_migration_archive_with_same_json_but_different_bytes_is_blocked(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-migrated-whitespace-source",))
+    project = root / "web-migrated-whitespace-source"
+    plans = project / "plans"
+    plans.mkdir(parents=True)
+    source = _composition_bytes()
+    semantically_same = json.dumps(
+        json.loads(source.decode("utf-8")), ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    assert json.loads(source) == json.loads(semantically_same)
+    assert source != semantically_same
+    (plans / "composition.json").write_bytes(semantically_same)
+    (plans / "composition_version.json").write_text(json.dumps({"version": 4}), encoding="utf-8")
+    (project / "film.html").write_bytes(_film_bytes())
+    (project / "assets").mkdir()
+    (project / "assets" / "present.png").write_bytes(b"fixture-image")
+    (project / "migration").mkdir()
+    (project / "migration" / "source-composition.json").write_bytes(source)
+    from video_director.film_document import revision_of
+
+    film_text = (project / "film.html").read_bytes().decode("utf-8")
+    source_sha = hashlib.sha256(source).hexdigest()
+    marker = {
+        "format": "video-director-film-migration/1",
+        "source_composition_version": 4,
+        "selected_variant_id": None,
+        "warnings": [],
+        "document_revision": revision_of(film_text),
+        "source_snapshot_path": "migration/source-composition.json",
+        "source_snapshot_sha256": source_sha,
+        "source_archive": {"path": "migration/source-composition.json",
+                           "sha256": source_sha, "status": "written"},
+    }
+    (project / "film-migration.json").write_text(json.dumps(marker), encoding="utf-8")
+
+    result, payload = _run(root)
+
+    item = _project(payload, "web-migrated-whitespace-source")
+    assert result.returncode == 0
+    assert item["terminal_status"] == "BLOCKED"
+    assert item["reason_code"] == "MIGRATION_SOURCE_ARCHIVE_BYTE_MISMATCH"
 
 
 def test_migration_marker_without_current_composition_source_is_blocked(tmp_path):
