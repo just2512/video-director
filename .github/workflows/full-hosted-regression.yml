@@ -168,6 +168,7 @@ jobs:
     timeout-minutes: 55
     env:
       VIDEO_DIRECTOR_REQUIRE_REACT_STUDIO: "1"
+      PYTHONFAULTHANDLER: "1"
     steps:
       - name: Check out exact source revision
         uses: actions/checkout@v7
@@ -242,6 +243,7 @@ jobs:
             -u VD_LLM_LIVE_STREAM_TEST -u VIDEO_DIRECTOR_STORAGE_ROOT \
             -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
             timeout --signal=TERM --kill-after=10s 8m python -m pytest -q --tb=short \
+              --junitxml=timeline-junit.xml \
               tests/test_film_studio_react_timeline_toolbar.py \
               tests/test_film_runtime_unmatched_preview.py \
               tests/test_film_unmatched_replacement_browser.py \
