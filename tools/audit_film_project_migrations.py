@@ -318,8 +318,12 @@ def _film_asset_references(document: dict[str, Any]) -> list[str]:
     return references
 
 
-def _inspect_asset_dependency_closure(project_id: str, expected_film_sha256: str) -> dict[str, Any]:
+def _inspect_asset_dependency_closure(
+    storage_root: Path, project_id: str, expected_film_sha256: str
+) -> dict[str, Any]:
     """Reuse B1's read-only dependency graph and require the same FilmDocument snapshot."""
+    prior_root = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT")
+    os.environ["VIDEO_DIRECTOR_STORAGE_ROOT"] = str(storage_root)
     try:
         from video_director.film_dependency_closure import compute_dependency_closure
         closure = compute_dependency_closure(project_id)
@@ -329,6 +333,11 @@ def _inspect_asset_dependency_closure(project_id: str, expected_film_sha256: str
             "unresolved_count": 0, "external_count": 0,
             "invalid_count": 0, "unknown_count": 1,
         }
+    finally:
+        if prior_root is None:
+            os.environ.pop("VIDEO_DIRECTOR_STORAGE_ROOT", None)
+        else:
+            os.environ["VIDEO_DIRECTOR_STORAGE_ROOT"] = prior_root
     film = closure.get("film") if isinstance(closure, dict) else None
     if (not isinstance(film, dict) or film.get("status") != "PRESENT"
             or film.get("sha256") != expected_film_sha256):
@@ -759,7 +768,9 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
 
     if record["film_state"] == "VALID":
         film_refs = _film_asset_references(film_doc or {})
-        closure = _inspect_asset_dependency_closure(project_id, str(record["film_sha256"]))
+        closure = _inspect_asset_dependency_closure(
+            storage_root, project_id, str(record["film_sha256"])
+        )
         record["asset_reference_count"] = len(film_refs)
         record["asset_closure_node_count"] = closure["node_count"]
         record["missing_asset_count"] = closure["missing_count"]
