@@ -64,7 +64,7 @@ def _make_composition_project(root: Path, project_id: str = "web-legacy-01") -> 
 
 
 def _make_native_film_project(root: Path, project_id: str = "web-native-01",
-                              src: str = "assets/present.png") -> Path:
+                              src: str = "assets/present.png#t=0,1") -> Path:
     project = root / project_id
     (project / "assets").mkdir(parents=True)
     (project / "assets" / "present.png").write_bytes(b"fixture-image")
