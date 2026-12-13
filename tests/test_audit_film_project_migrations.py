@@ -438,7 +438,7 @@ def test_valid_native_film_outweighs_invalid_leftover_composition_source(tmp_pat
 def test_database_only_and_directory_only_projects_are_both_included(tmp_path):
     root = tmp_path / "composer"
     _create_db(root, ("web-database-only",))
-    orphan = _make_composition_project(root, "historical-without-prefix")
+    _make_composition_project(root, "historical-without-prefix")
 
     result, payload = _run(root)
 
@@ -709,9 +709,18 @@ def test_migrated_cross_project_dependency_is_blocked_by_b1_closure(tmp_path):
     assert item["asset_closure_state"] == "UNRESOLVED"
     assert item["terminal_status"] == "BLOCKED"
     assert item["reason_code"] == "ASSET_DEPENDENCY_UNRESOLVED"
-    # The report must not expose the sibling project or its media filename.
-    assert "web-secret-other" not in result.stdout
+    # Plan §6.1 requires every on-disk directory to be inventoried with its
+    # project ID, so the sibling directory is reported as its own UNKNOWN
+    # record. The migrated project's record must not carry the sibling
+    # identity or media path, and no raw dependency path or filename may leak
+    # anywhere in the report.
+    assert "web-secret-other" not in json.dumps(item, ensure_ascii=False)
     assert "private.mp4" not in result.stdout
+    assert "../web-secret-other" not in result.stdout
+    sibling = _project(payload, "web-secret-other")
+    assert sibling["db_record_present"] is False
+    assert sibling["terminal_status"] == "UNKNOWN"
+    assert sibling["reason_code"] == "NO_RECOGNIZED_TIMELINE_SOURCE"
 
 
 def test_invalid_database_project_id_is_redacted_from_report(tmp_path):
