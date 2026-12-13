@@ -843,6 +843,29 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
                        "terminal_status": "BLOCKED", "reason_code": "GRAPHIC_PLAN_ADAPTER_NOT_IN_THIS_BATCH"})
         return record
 
+    # Native FilmDocument does not need migration. The explicit migration
+    # target proof, when present, must still pass full source and asset checks.
+    if (record["film_state"] == "VALID" and migration["state"] == "ABSENT"
+            and record["composition_state"] == "ABSENT"
+            and source_snapshot["state"] == "ABSENT"):
+        record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "NATIVE_FILM",
+                       "terminal_status": "ALREADY_FILM"})
+        return record
+    if (record["film_state"] == "VALID" and migration_result
+            and migration_result["state"] == "VALID"):
+        if record["asset_closure_state"] in {"INVALID", "UNRESOLVED"}:
+            record.update({"source_format": "MIGRATED_COMPOSITION",
+                           "inventory_state": "MIGRATED_ASSET_CLOSURE_BLOCKED",
+                           "terminal_status": "BLOCKED",
+                           "reason_code": "ASSET_DEPENDENCY_UNRESOLVED"})
+            return record
+        if record["missing_asset_count"] > 0:
+            record.update({"source_format": "MIGRATED_COMPOSITION",
+                           "inventory_state": "MIGRATED_FILM_HAS_MISSING_ASSETS",
+                           "terminal_status": "MISSING_ASSET",
+                           "reason_code": "FILM_LOCAL_ASSET_MISSING"})
+            return record
+
     # Only after known blockers have been ruled out may incomplete observations be UNKNOWN.
     if (legacy_history_state == "UNKNOWN" or composition_revision_log_state == "UNKNOWN"
             or composition_revision_state in {"UNKNOWN", "INVALID"}
