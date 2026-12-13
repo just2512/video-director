@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -126,6 +127,13 @@ FPS_DEFAULT = 30
 MAX_RENDER_SECONDS = 600
 MAX_RENDER_FRAMES = 18_000
 MAX_STAGE_EDGE = 3840
+LOOK_CELL_WIDTH = 640
+LOOK_IMAGE_HEIGHT = 360
+LOOK_LABEL_HEIGHT = 28
+LOOK_CELL_HEIGHT = LOOK_IMAGE_HEIGHT + LOOK_LABEL_HEIGHT
+LOOK_MAX_COLUMNS = 3
+MAX_LOOK_SAMPLES = 24
+VISUAL_CLIP_TAGS = frozenset({"video", "img", "iframe", "unmatched", "gap"})
 _MEDIA_CHUNK = 64 * 1024
 _RENDER_WORKDIR_RE = re.compile(r"^\.film-render-([0-9a-f]{64})-(\d+)-(\d+)\.work$")
 _QC_TEMP_RE = re.compile(r"^\.film-(?:final|non-final)-([0-9a-f]{64})\.json\.(\d+)\.(\d+)\.tmp$")
@@ -1843,6 +1851,290 @@ def render_project_film(
             pass
 
 
+_LOOK_CACHE_PARTS = (".film", "cache", "look")
+
+
+def _is_reparse_stat(info: os.stat_result) -> bool:
+    mask = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(info.st_mode) or bool(
+        int(getattr(info, "st_file_attributes", 0) or 0) & mask
+    )
+
+
+def _assert_real_directory(path: Path, root: Path) -> None:
+    """Require a real (non-reparse) directory that resolves to itself."""
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise FilmRenderError(
+            "LOOK_CACHE_UNSAFE", f"Look cache 路径不可验证：{exc}", 500) from exc
+    if _is_reparse_stat(info) or not stat.S_ISDIR(info.st_mode):
+        raise FilmRenderError(
+            "LOOK_CACHE_UNSAFE",
+            "Look cache 路径包含符号链接、junction 或其他重解析点。",
+            500,
+        )
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise FilmRenderError(
+            "LOOK_CACHE_UNSAFE", f"Look cache 路径不可解析：{exc}", 500) from exc
+    if os.path.normcase(str(resolved)) != os.path.normcase(str(path)):
+        raise FilmRenderError(
+            "LOOK_CACHE_UNSAFE", "Look cache 路径发生重定向，已拒绝访问。", 500)
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise FilmRenderError(
+            "LOOK_CACHE_UNSAFE", "Look cache 路径逃逸当前项目。", 500) from exc
+
+
+def _validated_project_root(project_id: str) -> Path:
+    """Validate the *unresolved* project root before any storage-root resolve().
+
+    ``fd._project_root()`` resolves first, which would erase the reparse
+    attribute of a project directory junctioned to another project.  This
+    helper checks the configured storage root and the raw project entry with
+    lstat before accepting the resolved path.
+    """
+    pid = fd.validate_project_id(project_id)
+    raw_storage = Path(config.composer_storage_root())
+    _assert_real_directory(raw_storage, raw_storage)
+    raw_project = raw_storage / pid
+    try:
+        info = raw_project.lstat()
+    except OSError as exc:
+        raise FilmRenderError(
+            "LOOK_PROJECT_ROOT_UNSAFE",
+            f"项目根目录不可验证：{exc}",
+            500,
+        ) from exc
+    if _is_reparse_stat(info) or not stat.S_ISDIR(info.st_mode):
+        raise FilmRenderError(
+            "LOOK_PROJECT_ROOT_UNSAFE",
+            "项目根目录是符号链接、junction 或其他重解析点，已拒绝 Look。",
+            500,
+        )
+    try:
+        resolved_storage = raw_storage.resolve(strict=True)
+        resolved = raw_project.resolve(strict=True)
+    except OSError as exc:
+        raise FilmRenderError(
+            "LOOK_PROJECT_ROOT_UNSAFE", f"项目根目录不可解析：{exc}", 500) from exc
+    if os.path.normcase(str(resolved.parent)) != os.path.normcase(str(resolved_storage)):
+        raise FilmRenderError(
+            "LOOK_PROJECT_ROOT_UNSAFE", "项目根目录不在当前 storage root 内。", 500)
+    if resolved.name.casefold() != pid.casefold():
+        raise FilmRenderError(
+            "LOOK_PROJECT_ROOT_UNSAFE", "项目根目录解析到另一个项目，已拒绝 Look。", 500)
+    expected = fd._project_root(pid)
+    if os.path.normcase(str(expected)) != os.path.normcase(str(resolved)):
+        raise FilmRenderError(
+            "LOOK_PROJECT_ROOT_UNSAFE", "项目根目录归属不一致，已拒绝 Look。", 500)
+    return resolved
+
+
+def _look_cache_dir(project_id: str, *, create: bool) -> Path:
+    """Return this project's real `.film/cache/look` directory.
+
+    Every component is lstat-checked (including the Windows reparse attribute)
+    before use; creation is one component at a time and revalidated after each
+    step.  A junction to another project's cache is rejected instead of being
+    treated as an equivalent resolved path.
+    """
+    pid = fd.validate_project_id(project_id)
+    root = _validated_project_root(pid)
+    _assert_real_directory(root, root)
+    current = root
+    for index, part in enumerate(_LOOK_CACHE_PARTS):
+        current = current / part
+        try:
+            current.lstat()
+        except FileNotFoundError:
+            if not create:
+                raise FilmRenderError(
+                    "LOOK_CACHE_UNSAFE", "Look cache 目录缺失或已被替换。", 500)
+            try:
+                current.mkdir()
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise FilmRenderError(
+                    "LOOK_CACHE_UNSAFE", f"Look cache 目录创建失败：{exc}", 500) from exc
+        except OSError as exc:
+            raise FilmRenderError(
+                "LOOK_CACHE_UNSAFE", f"Look cache 目录不可验证：{exc}", 500) from exc
+        check = root
+        for ancestor in _LOOK_CACHE_PARTS[:index + 1]:
+            check = check / ancestor
+            _assert_real_directory(check, root)
+    return current
+
+
+def _contact_cache_path(cache_dir: Path, revision: str) -> Path:
+    """Require the contact-sheet path itself to be a regular file (when present)."""
+    path = cache_dir / f"contact-{revision}.png"
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    except OSError as exc:
+        raise FilmRenderError(
+            "LOOK_CACHE_UNSAFE", f"联系表路径不可验证：{exc}", 500) from exc
+    if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
+        raise FilmRenderError(
+            "LOOK_CACHE_UNSAFE", "联系表路径不是项目内的普通文件。", 500)
+    return path
+
+
+def _publish_contact_sheet_locked(project_id: str, sheet, revision: str) -> Path:
+    """Save and atomically publish one contact sheet while the project lock is held.
+
+    The temporary PNG lives in the already-validated project root, never in the
+    Look cache itself.  The root and cache chain are revalidated after the
+    temporary file is written and immediately before the atomic move.
+    """
+    pid = fd.validate_project_id(project_id)
+    root = _validated_project_root(pid)
+    _look_cache_dir(pid, create=True)
+    handle, temp_name = tempfile.mkstemp(
+        prefix=".film-look-", suffix=".tmp.png", dir=str(root))
+    os.close(handle)
+    temp_path = Path(temp_name)
+    try:
+        sheet.save(temp_path, format="PNG")
+        root_after = _validated_project_root(pid)
+        if os.path.normcase(str(root_after)) != os.path.normcase(str(root)):
+            raise FilmRenderError(
+                "LOOK_PROJECT_ROOT_UNSAFE", "项目根目录在联系表写入期间发生变化。", 500)
+        try:
+            temp_info = temp_path.lstat()
+        except OSError as exc:
+            raise FilmRenderError(
+                "LOOK_CACHE_UNSAFE", f"联系表临时文件不可验证：{exc}", 500) from exc
+        if (_is_reparse_stat(temp_info) or not stat.S_ISREG(temp_info.st_mode)
+                or os.path.normcase(str(temp_path.parent))
+                != os.path.normcase(str(root))):
+            raise FilmRenderError(
+                "LOOK_CACHE_UNSAFE", "联系表临时文件不在当前项目根目录内。", 500)
+        cache_dir = _look_cache_dir(pid, create=False)
+        output = _contact_cache_path(cache_dir, revision)
+        if (os.path.normcase(str(output.parent))
+                != os.path.normcase(str(cache_dir))):
+            raise FilmRenderError(
+                "LOOK_CACHE_UNSAFE", "联系表缓存目录在发布前发生变化，已拒绝写入。", 500)
+        _atomic_replace(temp_path, output)
+        return output
+    finally:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def look_sheet_dimensions(sample_count: int) -> dict:
+    """Contact-sheet geometry shared by the renderer and the Screening API."""
+    count = max(0, int(sample_count))
+    columns = min(LOOK_MAX_COLUMNS, count) if count else 0
+    rows = math.ceil(count / columns) if columns else 0
+    return {
+        "columns": columns,
+        "rows": rows,
+        "cell_width": LOOK_CELL_WIDTH,
+        "cell_height": LOOK_CELL_HEIGHT,
+        "image_width": columns * LOOK_CELL_WIDTH,
+        "image_height": rows * LOOK_CELL_HEIGHT,
+        "count": count,
+    }
+
+
+def plan_film_look_frames(payload: dict, *, max_samples: int = MAX_LOOK_SAMPLES) -> dict:
+    """Choose visual-clip midpoint samples without creating a second player.
+
+    Only visual clips contribute candidates.  If more unique midpoint times
+    exist than ``max_samples``, the selection is deterministic and evenly
+    spaced across the sorted times; every clip that was not sampled is
+    reported explicitly instead of being implied as checked.
+    """
+    if (isinstance(max_samples, bool) or not isinstance(max_samples, int)
+            or not 1 <= max_samples <= MAX_LOOK_SAMPLES):
+        raise FilmRenderError(
+            "INVALID_MAX_SAMPLES",
+            f"max_samples 必须是 1 到 {MAX_LOOK_SAMPLES} 之间的整数。",
+            422,
+        )
+    film_duration = float(payload.get("duration") or 0)
+    clips: list[dict] = []
+    for track in payload.get("tracks") or []:
+        track_id = str(track.get("id") or "")
+        for clip in track.get("clips") or []:
+            tag = str(clip.get("tag") or "")
+            if tag not in VISUAL_CLIP_TAGS:
+                continue
+            duration = clip.get("duration")
+            if duration is None:
+                raise FilmRenderError(
+                    "SOURCE_RANGE_REQUIRED",
+                    f"片段 {clip.get('id')} 缺少明确源区间，无法生成审看联系表。",
+                    422,
+                )
+            clip_duration = float(duration)
+            if clip_duration <= 0:
+                continue
+            start = float(clip.get("at") or 0)
+            end = float(clip.get("end") or (start + clip_duration))
+            midpoint = start + clip_duration / 2
+            if film_duration > 0 and midpoint >= film_duration:
+                midpoint = max(0.0, film_duration - 1e-6)
+            clips.append({
+                "clip_id": str(clip.get("id") or ""),
+                "track_id": track_id,
+                "tag": tag,
+                "at": start,
+                "end": end,
+                "midpoint": round(midpoint, 6),
+            })
+    if not clips:
+        raise FilmRenderError(
+            "NO_VISUAL_CLIPS", "影片没有可见画面片段，无法生成审看联系表。", 422
+        )
+
+    unique_times = sorted({clip["midpoint"] for clip in clips})
+    if len(unique_times) > max_samples:
+        if max_samples == 1:
+            selected_times = [unique_times[(len(unique_times) - 1) // 2]]
+        else:
+            indices = sorted({
+                round(index * (len(unique_times) - 1) / (max_samples - 1))
+                for index in range(max_samples)
+            })
+            selected_times = [unique_times[index] for index in indices]
+    else:
+        selected_times = unique_times
+    selected_set = set(selected_times)
+    sampled_ids = list(dict.fromkeys(
+        clip["clip_id"] for clip in clips if clip["midpoint"] in selected_set
+    ))
+    unsampled_ids = list(dict.fromkeys(
+        clip["clip_id"] for clip in clips if clip["midpoint"] not in selected_set
+    ))
+    frames = []
+    for index, timestamp in enumerate(selected_times):
+        active = [
+            {"clip_id": clip["clip_id"], "track_id": clip["track_id"], "tag": clip["tag"]}
+            for clip in clips
+            if clip["at"] <= timestamp < clip["end"]
+        ]
+        frames.append({"index": index, "time": timestamp, "active_clips": active})
+    return {
+        "times": selected_times,
+        "frames": frames,
+        "sampled_clip_ids": sampled_ids,
+        "unsampled_clip_ids": unsampled_ids,
+        "visual_clip_count": len(clips),
+    }
+
+
 def look_project_film(project_id: str, expected_revision: str | None = None,
                       times: list[float] | None = None) -> dict:
     """Render a visual contact sheet and re-check sample timestamps in reverse order.
@@ -1852,6 +2144,7 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
     a complete video or touch CompositionIR.
     """
     pid = fd.validate_project_id(project_id)
+    _validated_project_root(pid)
     state = fd.read_project_film(pid)
     if not state.get("exists"):
         raise FilmRenderError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html。", 409)
@@ -1892,14 +2185,15 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
     else:
         candidates = [float(value) for value in times]
     samples = sorted(set(round(value, 6) for value in candidates))
-    if not samples or len(samples) > 24:
+    if not samples or len(samples) > MAX_LOOK_SAMPLES:
         raise FilmRenderError("INVALID_LOOK_TIMES", "look 至少需要 1 个、至多 24 个检查时刻。", 422)
     if any(not math.isfinite(value) or value < 0 or value >= duration for value in samples):
         raise FilmRenderError("INVALID_LOOK_TIMES", f"look 检查时刻必须位于 [0, {duration:.3f}) 秒内。", 422)
 
+    _look_cache_dir(pid, create=True)
+
     media_server = None
     browser = None
-    temp_output = None
     snapshot_temp = tempfile.TemporaryDirectory(prefix="film-look-resources-")
     resource_snapshot = None
     diagnostic_dir_value = os.environ.get("VIDEO_DIRECTOR_FRAME_DIAGNOSTIC_DIR", "")
@@ -2241,13 +2535,11 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
 
         from PIL import ImageDraw
         from PIL import ImageOps
-        cache_dir = config.project_dir(pid) / ".film" / "cache" / "look"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        output = cache_dir / f"contact-{revision}.png"
-        cell_width, image_height, label_height = 640, 360, 28
+        cell_width, image_height, label_height = (
+            LOOK_CELL_WIDTH, LOOK_IMAGE_HEIGHT, LOOK_LABEL_HEIGHT)
         # Three samples fit on one row at native preview scale; longer films
         # wrap to additional rows without making each thumbnail too small.
-        columns = min(3, len(samples))
+        columns = min(LOOK_MAX_COLUMNS, len(samples))
         rows = int(math.ceil(len(samples) / columns))
         sheet = Image.new("RGB", (columns * cell_width, rows * (image_height + label_height)), (24, 24, 24))
         draw = ImageDraw.Draw(sheet)
@@ -2260,13 +2552,12 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
                                     y + (image_height - thumbnail.height) // 2))
             draw.text((x + 8, y + image_height + 6),
                       f"t={timestamp:.3f}s  revision={revision[:12]}", fill=(235, 235, 235))
-        temp_output = output.with_name(f".{output.stem}.{os.getpid()}.{time.time_ns()}.tmp.png")
-        sheet.save(temp_output, format="PNG")
         # A look result is a preview of one immutable film revision. Do not
         # publish its contact sheet if the authoritative document changed while
         # Chromium was sampling frames.
         # Keep the revision check and contact-sheet publication in the same
-        # project transaction as Studio/CLI edits.
+        # project transaction as Studio/CLI edits. The temporary PNG is written
+        # inside the validated project root, never through an unverified cache.
         with fd.project_lock(pid):
             try:
                 resource_snapshot.validate_sources()
@@ -2274,13 +2565,12 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
                 raise FilmRenderError("RESOURCE_REVISION_CONFLICT", str(exc), 409) from exc
             after = fd.read_project_film(pid)
             if after.get("rev") != revision:
-                temp_output.unlink(missing_ok=True)
                 raise FilmRenderError(
                     "REVISION_CONFLICT",
                     "look 检查期间影片文档已变化；旧 revision 的预览接触表未发布。请重新载入最新版本后再检查。",
                     409,
                 )
-            _atomic_replace(temp_output, output)
+            output = _publish_contact_sheet_locked(pid, sheet, revision)
         return {
             "ok": True,
             "project_id": pid,
@@ -2297,11 +2587,6 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
     except Exception as exc:
         raise FilmRenderError("FILM_LOOK_FAILED", f"look 检查失败：{exc}", 500) from exc
     finally:
-        if temp_output is not None:
-            try:
-                temp_output.unlink(missing_ok=True)
-            except OSError:
-                pass
         if browser is not None:
             try:
                 browser.close()
