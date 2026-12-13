@@ -2443,3 +2443,45 @@ All required default push workflows completed successfully on the same exact int
 - After the B2 merge the branch cleanup deleted exactly one provably merged branch
   (`work/w3-project-history-engine-20261212 [MERGED_PR_HEAD #450]`) and retained 23
   with explicit reasons.
+
+### Process-tree identity hardening (2026-12-13, second review)
+
+- Defects found in `18a338cc`: descendant identities stored only a PID; the
+  current run-temp was deleted without checking whether descendants survived;
+  a failed process enumeration was treated as an empty tree; invalid entries in
+  a valid run.json were ignored during the orphan sweep.
+- `extra_pids` entries are now `{pid, started_at}` with the real
+  `Process.StartTime` in ISO-8601 UTC (`UNKNOWN` when it cannot be read, never
+  a fabricated time).  Descendants are sampled while Claude runs -- 1 s during
+  the first 30 s, then 5 s up to 5 minutes, then 15 s -- and identities
+  accumulate for the whole run, including processes that already exited.  A
+  sample failure increments a failure counter and sets
+  `descendants_complete=false`; it is never converted into an empty list.
+- The current run-temp is deleted only when every recorded descendant identity
+  is provably gone (PID absent, or the PID now belongs to a different process by
+  start time).  A live descendant, an unknown identity or incomplete sampling
+  retains the directory, keeps run.json and reports
+  `TEMP_CLEANUP=RETAINED` or `TEMP_CLEANUP=UNKNOWN` instead of `PASS`.  The
+  orphan sweep uses the same gate including the wrapper and Claude identities;
+  legacy integer `extra_pids` entries are read conservatively: an absent PID is
+  gone, a live PID without a start time is unknown.
+- Tests: `tools/tests/Test-CleanupTools.ps1` now has 57 checks (all 42 earlier
+  checks preserved) covering matching start retained, PID reuse removable,
+  missing/damaged start retained, invalid entries retained, incomplete sampling
+  retained, legacy integer live/dead, same PID with different starts as distinct
+  identities, the current-run gate blocking a live descendant and allowing
+  removal after it exits, and the next-run sweep reclaiming the directory.
+- Real wrapper acceptance (not a stub fixture):
+  * normal run: `TEMP_CLEANUP=PASS`, run directory removed, no recorded process
+    alive afterwards;
+  * during post-run branch cleanup the wrapper environment still carried
+    TEMP/TMP/TMPDIR/VIDEO_DIRECTOR_RUN_TEMP pointing at the run directory, and
+    the directory existed until the final cleanup decision;
+  * a real PowerShell process created with PROC_THREAD_ATTRIBUTE_PARENT_PROCESS
+    under the real Claude PID was sampled and recorded with its real start time
+    (alongside a real node descendant recorded as UNKNOWN).  Killing only the
+    Claude PID left those descendants alive: the wrapper retained the run
+    directory and kept run.json instead of reporting PASS;
+  * after every recorded descendant exited, the next real wrapper start printed
+    `ORPHAN_TEMP_REMOVED=<retired run id>` and removed the retained directory;
+    that run's own directory then reported `TEMP_CLEANUP=PASS`.

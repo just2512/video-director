@@ -49,4 +49,9 @@ def test_cleanup_and_run_temp_tool_fixtures(tmp_path):
     assert "FAIL_COUNT=0" in result.stdout, combined
     assert "pagination_beyond_300_proven" in result.stdout, combined
     assert "orphan_with_dead_wrapper_and_live_child_retained" in result.stdout, combined
+    assert "structured_descendant_matching_start_retained" in result.stdout, combined
+    assert "structured_descendant_reused_pid_removable" in result.stdout, combined
+    assert "incomplete_process_sampling_retained" in result.stdout, combined
+    assert "current_run_gate_blocks_live_descendant" in result.stdout, combined
+    assert "next_run_sweep_removes_reclaimed_run" in result.stdout, combined
     assert "temp_tmp_tmpdir_agree" in result.stdout, combined

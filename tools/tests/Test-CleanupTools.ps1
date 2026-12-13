@@ -362,6 +362,105 @@ try {
     $lockStream = $null
 
     # =====================================================================
+    # Part B2: structured process identities and the run-temp deletion gate
+    # =====================================================================
+    $gateRoot = Join-Path $root "gate-runs"
+    New-Item -ItemType Directory -Path $gateRoot -Force | Out-Null
+    $gateCurrent = Join-Path $gateRoot "current-run"
+    New-Item -ItemType Directory -Path $gateCurrent -Force | Out-Null
+
+    $descLive = Start-DummyProcess -Seconds 120
+    $dummyProcesses.Add($descLive)
+    Start-Sleep -Milliseconds 300
+    $descStart = Get-RealStartTime -ProcessId $descLive.Id
+    Check "descendant_start_time_observed" ($null -ne $descStart) "pid=$($descLive.Id)"
+
+    function New-IdentityRun {
+        param(
+            [string]$Name,
+            [object[]]$Identities = @(),
+            $DescendantsComplete = $true,
+            $ClaudePid = 0,
+            $ClaudeStart = $null
+        )
+        $dir = Join-Path $gateRoot $Name
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $record = [ordered]@{
+            run_id = $Name
+            wrapper_pid = $deadPid
+            wrapper_started_at = $deadStart
+            claude_pid = $ClaudePid
+            claude_started_at = $ClaudeStart
+            extra_pids = @($Identities)
+            descendants_complete = $DescendantsComplete
+            repository = $repo
+        }
+        $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $dir "run.json")
+        return $dir
+    }
+
+    $matchingDir = New-IdentityRun -Name "descendant-matching" `
+        -Identities @(@{ pid = $descLive.Id; started_at = $descStart })
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $matchingDir "run.json") -IncludeWrapper
+    Check "structured_descendant_matching_start_retained" (-not $gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $reusedDir = New-IdentityRun -Name "descendant-reused" `
+        -Identities @(@{ pid = $descLive.Id; started_at = ([datetime]$descStart).AddHours(-2).ToString("o") })
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $reusedDir "run.json") -IncludeWrapper
+    Check "structured_descendant_reused_pid_removable" ($gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $missingStartDir = New-IdentityRun -Name "descendant-missing-start" `
+        -Identities @(@{ pid = $descLive.Id })
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $missingStartDir "run.json") -IncludeWrapper
+    Check "structured_descendant_missing_start_retained" (-not $gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $damagedStartDir = New-IdentityRun -Name "descendant-damaged-start" `
+        -Identities @(@{ pid = $descLive.Id; started_at = "not-a-timestamp" })
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $damagedStartDir "run.json") -IncludeWrapper
+    Check "structured_descendant_damaged_start_retained" (-not $gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $invalidEntryDir = New-IdentityRun -Name "invalid-entry" -Identities @("garbage")
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $invalidEntryDir "run.json") -IncludeWrapper
+    Check "invalid_extra_pid_entry_retained" (-not $gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $incompleteDir = New-IdentityRun -Name "incomplete-sampling" -DescendantsComplete $false
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $incompleteDir "run.json") -IncludeWrapper
+    Check "incomplete_process_sampling_retained" (-not $gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $legacyLiveDir = New-IdentityRun -Name "legacy-live" -Identities @($descLive.Id)
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $legacyLiveDir "run.json") -IncludeWrapper
+    Check "legacy_integer_live_retained" (-not $gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $legacyDeadDir = New-IdentityRun -Name "legacy-dead" -Identities @($deadPid)
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $legacyDeadDir "run.json") -IncludeWrapper
+    Check "legacy_integer_dead_removable" ($gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    $mergeList = New-Object System.Collections.Generic.List[object]
+    [void](Merge-ProcessIdentities -Existing $mergeList -New @(@{ pid = 4242; started_at = "2026-01-01T00:00:00Z" }))
+    [void](Merge-ProcessIdentities -Existing $mergeList -New @(@{ pid = 4242; started_at = "2026-01-02T00:00:00Z" }))
+    [void](Merge-ProcessIdentities -Existing $mergeList -New @(@{ pid = 4242; started_at = "2026-01-01T00:00:00Z" }))
+    Check "pid_reuse_creates_distinct_identities" ($mergeList.Count -eq 2) "count=$($mergeList.Count)"
+
+    # Current-run gate: a live descendant must block deletion even though the
+    # wrapper that owns the directory is this test process (alive).  Once the
+    # descendant exits, the next sweep must reclaim the directory.
+    $currentGateDir = New-IdentityRun -Name "current-gate" `
+        -Identities @(@{ pid = $descLive.Id; started_at = $descStart }) `
+        -ClaudePid $deadPid -ClaudeStart $deadStart
+    $currentGate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $currentGateDir "run.json")
+    Check "current_run_gate_blocks_live_descendant" (-not $currentGate.Safe) "reasons=$($currentGate.Reasons -join ',')"
+
+    Stop-Quietly -Process $descLive
+    Start-Sleep -Milliseconds 500
+    $currentGateAfter = Test-RunTempSafeToRemove -MetadataPath (Join-Path $currentGateDir "run.json")
+    Check "current_run_gate_allows_after_descendant_exit" ($currentGateAfter.Safe)
+
+    Remove-OrphanRunTemps -TempBase $gateRoot -CurrentRunTemp $gateCurrent
+    Check "next_run_sweep_removes_reclaimed_run" (-not (Test-Path -LiteralPath $currentGateDir))
+    Check "next_run_sweep_keeps_incomplete_sampling" (Test-Path -LiteralPath $incompleteDir)
+    Check "next_run_sweep_keeps_invalid_entry" (Test-Path -LiteralPath $invalidEntryDir)
+
+    # =====================================================================
     # Part C: wrapper TEMP/TMP/TMPDIR lifecycle end-to-end
     # =====================================================================
     $wrapperRoot = Join-Path $root "wrapper"
