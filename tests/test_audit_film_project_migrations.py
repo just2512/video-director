@@ -462,6 +462,39 @@ def test_pending_project_history_restore_transaction_is_reported_blocked(tmp_pat
     assert item["terminal_status"] == "BLOCKED"
 
 
+def test_malformed_project_history_operation_is_unknown_not_valid(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-malformed-history-op",))
+    project = _make_native_film_project(root, "web-malformed-history-op")
+    transactions = project / ".video-director" / "history" / "transactions"
+    transactions.mkdir(parents=True)
+    transaction = {
+        "transaction_id": "restore-fixture-bad-ref",
+        "version_id": "a" * 40,
+        "state": "COMMITTED",
+        "operations": [{
+            "ref": "../outside-project/secret.bin",
+            "kind": "object",
+            "cas": "a" * 64,
+            "after_sha": "b" * 64,
+            "before_sha": None,
+            "before_exists": False,
+            "before_backup": None,
+        }],
+    }
+    (transactions / "restore-fixture-bad-ref.json").write_text(
+        json.dumps(transaction), encoding="utf-8"
+    )
+
+    result, payload = _run(root)
+
+    item = _project(payload, "web-malformed-history-op")
+    assert result.returncode == 0
+    assert item["project_history_transaction_state"] == "UNKNOWN"
+    assert item["project_history_unknown_transaction_count"] == 1
+    assert item["terminal_status"] == "UNKNOWN"
+
+
 def test_migration_temporary_artifacts_are_reported_without_cleanup(tmp_path):
     root = tmp_path / "composer"
     _create_db(root, ("web-migration-temp",))
