@@ -254,7 +254,9 @@ def _closure_status(closure: dict) -> str:
         return "INVALID_ASSETS"
     if _STATUS_UNKNOWN in statuses:
         return "UNKNOWN_ASSETS"
-    if closure["unresolved"] or closure["external"]:
+    if closure["unresolved"]:
+        return "UNRESOLVED_ASSETS"
+    if closure["external"]:
         return "COMPLETE_WITH_EXTERNALS"
     return "COMPLETE"
 

@@ -272,7 +272,7 @@ def _restore_report(version_id: str, manifest: dict) -> dict:
         restore_status = "PARTIAL_INVALID_ASSETS"
     elif unknown or closure_status == "UNKNOWN_ASSETS":
         restore_status = "PARTIAL_UNKNOWN_ASSETS"
-    elif unresolved:
+    elif unresolved or closure_status == "UNRESOLVED_ASSETS":
         restore_status = "PARTIAL_UNRESOLVED_DEPENDENCIES"
     else:
         restore_status = "PARTIAL_EXTERNAL_DEPENDENCIES"

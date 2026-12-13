@@ -28,6 +28,7 @@ from video_director import film_document as fd
 from video_director import history_manifest as manifest_codec
 from video_director import history_transaction as journal
 from video_director import project_history as history
+from video_director import project_version_store as store_module
 
 
 def _storage(tmp_path, monkeypatch) -> Path:
@@ -1864,3 +1865,125 @@ def test_restore_report_distinguishes_unresolved_from_external():
     assert report["complete"] is False
     assert report["external"] == ["https://cdn.example.com/x.png"]
     assert report["unresolved"] == ["../escape.png"]
+
+
+def _history_state(project_id: str) -> dict:
+    root = _history_root(project_id)
+    git_dir = root / "git"
+    refs = subprocess.run(
+        ["git", "--git-dir", str(git_dir), "show-ref"],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    objects = sorted(
+        str(path.relative_to(root))
+        for path in (root / "objects").rglob("*")
+        if path.is_file()
+    )
+    head = history.ProjectVersionStore(project_id).head()
+    return {"refs": refs, "objects": objects, "head": head}
+
+
+def _project_file_hashes(root: Path) -> dict[str, str]:
+    return {
+        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+@pytest.mark.parametrize("mode", ["unknown", "missing_sha", "mismatch"])
+def test_save_rejects_unverified_film_closure_without_side_effects(
+    tmp_path, monkeypatch, mode
+):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    store = history.ProjectVersionStore("p1")
+    store.save()
+    before_state = _history_state("p1")
+    before_files = _project_file_hashes(root)
+
+    real_closure = store_module.compute_dependency_closure
+
+    def altered_closure(project_id):
+        closure = real_closure(project_id)
+        film = dict(closure["film"])
+        if mode == "unknown":
+            film.update(status="UNKNOWN", sha256=None)
+        elif mode == "missing_sha":
+            film.update(sha256=None)
+        else:
+            film.update(sha256=hashlib.sha256(b"different-film-bytes").hexdigest())
+        return dict(closure, film=film)
+
+    monkeypatch.setattr(store_module, "compute_dependency_closure", altered_closure)
+
+    with pytest.raises(history.HistoryError):
+        store.save()
+
+    assert _history_state("p1") == before_state
+    assert _project_file_hashes(root) == before_files
+
+
+def _synthetic_closure(*, nodes=(), missing=(), unresolved=(), external=()):
+    return {
+        "film": {"status": "PRESENT", "sha256": "a" * 64},
+        "nodes": list(nodes),
+        "missing": list(missing),
+        "unresolved": list(unresolved),
+        "external": list(external),
+    }
+
+
+@pytest.mark.parametrize(("closure", "expected"), [
+    (_synthetic_closure(unresolved=[{"ref": "u"}]), "UNRESOLVED_ASSETS"),
+    (_synthetic_closure(external=[{"ref": "e"}]), "COMPLETE_WITH_EXTERNALS"),
+    (_synthetic_closure(unresolved=[{"ref": "u"}], external=[{"ref": "e"}]),
+     "UNRESOLVED_ASSETS"),
+    (_synthetic_closure(nodes=[{"status": "UNKNOWN"}], unresolved=[{"ref": "u"}]),
+     "UNKNOWN_ASSETS"),
+    (_synthetic_closure(nodes=[{"status": "INVALID"}]), "INVALID_ASSETS"),
+    (_synthetic_closure(nodes=[{"status": "MISSING"}]), "MISSING_ASSETS"),
+    (_synthetic_closure(), "COMPLETE"),
+])
+def test_closure_status_separates_unresolved_from_external(closure, expected):
+    assert history._closure_status(closure) == expected
+
+
+def test_save_records_unresolved_separately_and_restore_reports_it(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    film = _FILM.replace("media/clip.mp4#t=0,1", "../../escape.mp4#t=0,1")
+    _write(root, "film.html", film.encode("utf-8"))
+    store = history.ProjectVersionStore("p1")
+
+    saved = store.save()
+
+    assert saved["closure_status"] == "UNRESOLVED_ASSETS"
+    assert any(
+        ref.startswith("../../escape.mp4")
+        for ref in saved["closure_summary"]["unresolved"]
+    )
+    result = store.restore(saved["version_id"])
+    assert result["restore_status"] == "PARTIAL_UNRESOLVED_DEPENDENCIES"
+    assert result["complete"] is False
+    assert any(ref.startswith("../../escape.mp4") for ref in result["unresolved"])
+
+
+def test_restore_report_reads_legacy_manifest_without_new_summary_keys():
+    legacy_external = manifest_codec._restore_report(
+        "v", {"closure_status": "COMPLETE_WITH_EXTERNALS",
+              "closure_summary": {"missing": [], "external": ["e"], "unresolved": []},
+              "entries": []})
+    assert legacy_external["restore_status"] == "PARTIAL_EXTERNAL_DEPENDENCIES"
+    assert legacy_external["invalid"] == []
+    assert legacy_external["unknown"] == []
+
+    legacy_unresolved = manifest_codec._restore_report(
+        "v", {"closure_status": "COMPLETE_WITH_EXTERNALS",
+              "closure_summary": {"missing": [], "external": ["e"], "unresolved": ["u"]},
+              "entries": []})
+    assert legacy_unresolved["restore_status"] == "PARTIAL_UNRESOLVED_DEPENDENCIES"
+    assert legacy_unresolved["external"] == ["e"]
+    assert legacy_unresolved["unresolved"] == ["u"]
