@@ -610,6 +610,20 @@ def test_migrated_cross_project_dependency_is_blocked_by_b1_closure(tmp_path):
     assert "private.mp4" not in result.stdout
 
 
+def test_invalid_database_project_id_is_redacted_from_report(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("C:\\\\Users\\\\Private\\\\ProjectMedia",))
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    item = payload["projects"][0]
+    assert item["project_id"] is None
+    assert item["terminal_status"] == "BLOCKED"
+    assert item["reason_code"] == "INVALID_PROJECT_ID"
+    assert "C:\\\\Users\\\\Private\\\\ProjectMedia" not in result.stdout
+
+
 def test_database_inventory_does_not_read_or_emit_user_content_columns(tmp_path):
     root = tmp_path / "composer"
     _create_db(root, ("web-content-private",))
