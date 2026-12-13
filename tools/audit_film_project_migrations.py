@@ -211,17 +211,15 @@ def _read_database(storage_root: Path) -> tuple[dict[str, dict[str, Any]], str, 
         }
         if "project_id" not in columns:
             return {}, "INVALID_SCHEMA", "PROJECT_ID_COLUMN_MISSING"
-        selected = [
-            name for name in ("project_id", "params_json", "stage", "created_at", "updated_at")
-            if name in columns
-        ]
-        query = "SELECT " + ", ".join(f'"{name}"' for name in selected) + " FROM projects"
+        # The inventory only needs project identity. Avoid reading script,
+        # prompt, params_json or other user-content columns into memory.
+        query = 'SELECT "project_id" FROM projects'
         rows: dict[str, dict[str, Any]] = {}
         for record in connection.execute(query):
             project_id = str(record["project_id"] or "")
             if not project_id:
                 continue
-            rows[project_id] = {name: record[name] for name in selected}
+            rows[project_id] = {"project_id": project_id}
         return rows, "READY", None
     except sqlite3.Error:
         return {}, "UNKNOWN", "DATABASE_READ_FAILED"
@@ -361,7 +359,7 @@ def _inspect_asset_dependency_closure(
     nodes = closure.get("nodes") if isinstance(closure.get("nodes"), list) else []
     statuses = [node.get("status") for node in nodes if isinstance(node, dict)]
     missing_count = len(closure.get("missing") or [])
-    unresolved_count = len(closure.get("unresolved") or [])
+    unresolved_count = len(closure.get("unresolved") or []) + statuses.count("UNRESOLVED")
     external_count = len(closure.get("external") or [])
     invalid_count = statuses.count("INVALID")
     unknown_count = statuses.count("UNKNOWN")
@@ -626,7 +624,9 @@ def _inspect_migration_record(
     except (UnicodeDecodeError, json.JSONDecodeError):
         return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_INVALID_JSON",
                 "warnings_count": len(warnings), "source_snapshot_verified": False}
-    if not isinstance(archived_composition, dict) or archived_composition != composition_data:
+    if (not isinstance(archived_composition, dict)
+            or json.dumps(archived_composition, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            != json.dumps(composition_data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))):
         return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_CONTENT_MISMATCH",
                 "warnings_count": len(warnings), "source_snapshot_verified": False}
     archive = payload.get("source_archive")
