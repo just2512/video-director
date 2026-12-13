@@ -493,6 +493,60 @@ def test_legacy_history_revision_log_and_backup_directories_are_counted(tmp_path
     assert item["backup_directory_count"] == 1
 
 
+def test_empty_unprefixed_project_directory_is_not_silently_ignored(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root)
+    (root / "historical-empty-01").mkdir()
+
+    result, payload = _run(root)
+
+    item = _project(payload, "historical-empty-01")
+    assert result.returncode == 0
+    assert item["db_record_present"] is False
+    assert item["directory_state"] == "PRESENT"
+    assert item["terminal_status"] == "UNKNOWN"
+    assert item["reason_code"] == "NO_RECOGNIZED_TIMELINE_SOURCE"
+
+
+def test_migrated_project_with_missing_asset_gets_missing_asset_terminal_state(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-migrated-missing-asset",))
+    project = root / "web-migrated-missing-asset"
+    plans = project / "plans"
+    plans.mkdir(parents=True)
+    source = _composition_bytes()
+    (plans / "composition.json").write_bytes(source)
+    (plans / "composition_version.json").write_text(
+        json.dumps({"version": 4}), encoding="utf-8"
+    )
+    (project / "film.html").write_bytes(_film_bytes("assets/missing.png#t=0,1"))
+    (project / "migration").mkdir()
+    (project / "migration" / "source-composition.json").write_bytes(source)
+    from video_director.film_document import revision_of
+
+    film_text = (project / "film.html").read_bytes().decode("utf-8")
+    source_sha = hashlib.sha256(source).hexdigest()
+    marker = {
+        "format": "video-director-film-migration/1",
+        "source_composition_version": 4,
+        "selected_variant_id": None,
+        "warnings": [],
+        "document_revision": revision_of(film_text),
+        "source_snapshot_path": "migration/source-composition.json",
+        "source_snapshot_sha256": source_sha,
+        "source_archive": {"path": "migration/source-composition.json",
+                           "sha256": source_sha, "status": "written"},
+    }
+    (project / "film-migration.json").write_text(json.dumps(marker), encoding="utf-8")
+
+    result, payload = _run(root)
+
+    item = _project(payload, "web-migrated-missing-asset")
+    assert result.returncode == 0
+    assert item["missing_asset_count"] == 1
+    assert item["terminal_status"] == "MISSING_ASSET"
+
+
 def test_missing_storage_root_is_not_created_or_reported_as_empty(tmp_path):
     root = tmp_path / "not-created"
 
