@@ -1,11 +1,13 @@
 """ProjectVersionStore: private-Git-DAG project versions for one project."""
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from typing import Any
 
 from video_director import film_document as fd
+from video_director import history_git_store as git_store
 from video_director import history_manifest as manifest_codec
 from video_director import history_transaction as journal
 from video_director.film_dependency_closure import compute_dependency_closure
@@ -24,7 +26,6 @@ from video_director.project_history import (
     _store_object,
     _write_atomic_bytes,
 )
-from video_director import history_git_store as git_store
 
 # Every saved version is pinned under its own ref so restoring an old version
 # and saving again can never make the discarded tip unreachable.
@@ -82,7 +83,7 @@ class ProjectVersionStore:
         self._ensure_git()
         refs = git_store.list_refs(self.git_dir, self.work_tree)
         rows: dict[str, dict] = {}
-        for ref, commit_id in refs.items():
+        for commit_id in refs.values():
             result = git_store.run_git(
                 self.git_dir, self.work_tree, "log", "--format=%H", commit_id, check=False
             )
@@ -185,6 +186,15 @@ class ProjectVersionStore:
         film_digest = _sha256_bytes(film_text.encode("utf-8"))
 
         closure = compute_dependency_closure(self.project_id)
+        film_record = closure.get("film") or {}
+        closure_film_sha = film_record.get("sha256")
+        if film_record.get("status") != "PRESENT":
+            raise HistoryError("film.html 闭包状态不是 PRESENT，拒绝保存工程版本")
+        if (not isinstance(closure_film_sha, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", closure_film_sha)):
+            raise HistoryError("film.html 闭包 SHA-256 缺失或不合法，拒绝保存工程版本")
+        if closure_film_sha != film_digest:
+            raise HistoryError("film.html 在闭包计算与保存之间发生变化，请重试")
         closure_status = _closure_status(closure)
 
         tree_entries: dict[str, str] = {}
@@ -200,6 +210,9 @@ class ProjectVersionStore:
                 path = fd.media_path_for_src(self.project_id, ref)
                 data = _read_stable(path, ref)
             digest = _sha256_bytes(data)
+            expected_digest = node.get("sha256")
+            if expected_digest and digest != expected_digest:
+                raise HistoryError(f"素材在闭包计算与保存之间发生变化：{ref}")
             kind, cas_digest = _store_object(self.project_id, data)
             # The Git tree holds a pointer, never the bytes: media stays in the
             # CAS once, so a multi-MB asset cannot be duplicated into Git.
@@ -257,6 +270,14 @@ class ProjectVersionStore:
                 "missing": [item["ref"] for item in closure["missing"]],
                 "external": [item["ref"] for item in closure["external"]],
                 "unresolved": [item["ref"] for item in closure["unresolved"]],
+                "invalid": [
+                    {"ref": node["ref"], "reason": node.get("reason")}
+                    for node in closure["nodes"] if node["status"] == "INVALID"
+                ],
+                "unknown": [
+                    {"ref": node["ref"], "reason": node.get("reason")}
+                    for node in closure["nodes"] if node["status"] == "UNKNOWN"
+                ],
                 "duplicate_content": closure["duplicate_content"],
             },
         }
@@ -378,7 +399,7 @@ class ProjectVersionStore:
             journal.mark_state(self.project_id, transaction_id, "COMMITTED")
             journal.clear(self.project_id, transaction_id)
             return True
-        except Exception:
+        except Exception:  # noqa: BLE001 - terminal bookkeeping keeps journal pending
             return False
 
     def _rollback_transaction(self, transaction_id: str, record: dict) -> dict:
@@ -421,7 +442,7 @@ class ProjectVersionStore:
             try:
                 manifest_codec._complete_journal(
                     self.project_id, record, self._restore_destination)
-            except Exception:
+            except Exception:  # noqa: BLE001 - materialization failure rolls back
                 outcomes.append(self._rollback_transaction(transaction_id, record))
                 continue
 
@@ -429,7 +450,7 @@ class ProjectVersionStore:
             try:
                 self._validate_version_commit(version_id)
                 self._write_head(version_id)
-            except Exception:
+            except Exception:  # noqa: BLE001 - commit-point failure rolls back
                 # If the ref already points at the version, the restore is
                 # committed and a file rollback would contradict HEAD.
                 if self._head_ref() != version_id:

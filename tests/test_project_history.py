@@ -16,10 +16,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import time
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -28,6 +28,7 @@ from video_director import film_document as fd
 from video_director import history_manifest as manifest_codec
 from video_director import history_transaction as journal
 from video_director import project_history as history
+from video_director import project_version_store as store_module
 
 
 def _storage(tmp_path, monkeypatch) -> Path:
@@ -150,7 +151,7 @@ def test_save_creates_git_commit_with_bound_revision(tmp_path, monkeypatch):
     git_dir = _history_root("p1") / "git"
     listed = subprocess.run(
         ["git", "--git-dir", str(git_dir), "log", "--format=%H", saved["version_id"]],
-        capture_output=True, text=True,
+        capture_output=True, text=True, check=False,
     ).stdout.strip()
     assert listed == saved["version_id"]
     assert (git_dir / "objects").is_dir()
@@ -1673,3 +1674,316 @@ def test_missing_film_restore_status_is_not_external_dependencies():
               "closure_summary": {"missing": [], "external": ["x"], "unresolved": []},
               "entries": []})
     assert external["restore_status"] == "PARTIAL_EXTERNAL_DEPENDENCIES"
+
+
+def _write_manifest(root: Path, entries: list[dict]) -> None:
+    _write(root, "assets/manifest.json",
+           json.dumps(entries, ensure_ascii=False).encode("utf-8"))
+
+
+def _sha_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_manifest_and_declared_local_asset_round_trip(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    _write(root, "input/videos/local.mp4", b"local-v1")
+    _write_manifest(root, [
+        {"id": "local", "type": "video", "file": "input/videos/local.mp4"},
+    ])
+    store = history.ProjectVersionStore("p1")
+
+    saved = store.save(label="manifest-v1")
+
+    assert saved["closure_status"] == "COMPLETE"
+    refs = {entry["ref"] for entry in saved["entries"]}
+    assert {"assets/manifest.json", "input/videos/local.mp4"} <= refs
+    manifest_sha = _sha_file(root / "assets/manifest.json")
+    asset_sha = _sha_file(root / "input/videos/local.mp4")
+
+    _write_manifest(root, [
+        {"id": "local", "type": "video", "file": "input/videos/local.mp4",
+         "description": "changed-after-save"},
+    ])
+    _write(root, "input/videos/local.mp4", b"local-v2")
+
+    result = store.restore(saved["version_id"])
+
+    assert result["restore_status"] == "COMPLETE"
+    assert result["complete"] is True
+    assert _sha_file(root / "assets/manifest.json") == manifest_sha
+    assert _sha_file(root / "input/videos/local.mp4") == asset_sha
+
+
+def test_absent_manifest_keeps_existing_history_behavior(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    store = history.ProjectVersionStore("p1")
+
+    saved = store.save()
+
+    assert saved["closure_status"] == "COMPLETE"
+    assert "assets/manifest.json" not in {entry["ref"] for entry in saved["entries"]}
+    assert saved["closure_summary"]["missing"] == []
+    assert not (root / "assets").exists()
+
+
+def test_manifest_external_asset_is_not_copied_or_restored(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    library = tmp_path / "library"
+    library.mkdir()
+    external = library / "lib.mp4"
+    external.write_bytes(b"external-library-v1")
+    _write_manifest(root, [{"id": "lib", "file": str(external)}])
+    store = history.ProjectVersionStore("p1")
+
+    saved = store.save()
+
+    assert saved["closure_status"] == "COMPLETE_WITH_EXTERNALS"
+    assert str(external) in saved["closure_summary"]["external"]
+    assert str(external) not in {entry["ref"] for entry in saved["entries"]}
+
+    external.write_bytes(b"external-library-changed")
+    result = store.restore(saved["version_id"])
+
+    assert result["restore_status"] == "PARTIAL_EXTERNAL_DEPENDENCIES"
+    assert result["complete"] is False
+    assert str(external) in result["external"]
+    assert external.read_bytes() == b"external-library-changed"
+
+
+def test_manifest_missing_declared_asset_stays_missing(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    _write_manifest(root, [{"id": "gone", "file": "input/videos/missing.mp4"}])
+    store = history.ProjectVersionStore("p1")
+
+    saved = store.save()
+
+    assert saved["closure_status"] == "MISSING_ASSETS"
+    assert "input/videos/missing.mp4" in saved["closure_summary"]["missing"]
+    result = store.restore(saved["version_id"])
+    assert result["restore_status"] == "PARTIAL_MISSING_ASSETS"
+    assert result["complete"] is False
+
+
+def test_manifest_unknown_dependency_never_reports_complete(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    _write_manifest(root, [])
+    from video_director import film_dependency_closure as closure
+
+    real_snapshot = closure._snapshot
+
+    def drifting_snapshot(path):
+        snapshot = real_snapshot(path)
+        if path.name == "manifest.json":
+            snapshot["stable"] = False
+        return snapshot
+
+    monkeypatch.setattr(closure, "_snapshot", drifting_snapshot)
+    store = history.ProjectVersionStore("p1")
+
+    saved = store.save()
+
+    assert saved["closure_status"] == "UNKNOWN_ASSETS"
+    unknown_refs = {item["ref"] for item in saved["closure_summary"]["unknown"]}
+    assert "assets/manifest.json" in unknown_refs
+    result = store.restore(saved["version_id"])
+    assert result["restore_status"] == "PARTIAL_UNKNOWN_ASSETS"
+    assert result["complete"] is False
+    assert "assets/manifest.json" in {item["ref"] for item in result["unknown"]}
+
+
+def test_manifest_declared_asset_changed_during_read_is_unknown(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    _write(root, "input/videos/local.mp4", b"asset-v1")
+    _write_manifest(root, [{"id": "local", "file": "input/videos/local.mp4"}])
+    from video_director import film_dependency_closure as closure
+
+    real_snapshot = closure._snapshot
+
+    def drifting_snapshot(path):
+        snapshot = real_snapshot(path)
+        if path.name == "local.mp4":
+            snapshot["stable"] = False
+        return snapshot
+
+    monkeypatch.setattr(closure, "_snapshot", drifting_snapshot)
+    store = history.ProjectVersionStore("p1")
+
+    saved = store.save()
+
+    assert saved["closure_status"] == "UNKNOWN_ASSETS"
+    unknown_refs = {item["ref"] for item in saved["closure_summary"]["unknown"]}
+    assert "input/videos/local.mp4" in unknown_refs
+    result = store.restore(saved["version_id"])
+    assert result["restore_status"] == "PARTIAL_UNKNOWN_ASSETS"
+    assert result["complete"] is False
+    assert "input/videos/local.mp4" in {item["ref"] for item in result["unknown"]}
+
+
+def test_manifest_invalid_dependency_never_reports_complete(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    _write(root, "assets/manifest.json", b"{broken-json")
+    store = history.ProjectVersionStore("p1")
+
+    saved = store.save()
+
+    assert saved["closure_status"] == "INVALID_ASSETS"
+    invalid_refs = {item["ref"] for item in saved["closure_summary"]["invalid"]}
+    assert "assets/manifest.json" in invalid_refs
+    result = store.restore(saved["version_id"])
+    assert result["restore_status"] == "PARTIAL_INVALID_ASSETS"
+    assert result["complete"] is False
+    assert "assets/manifest.json" in {item["ref"] for item in result["invalid"]}
+
+
+def test_restore_report_distinguishes_unresolved_from_external():
+    report = manifest_codec._restore_report(
+        "v", {"closure_status": "COMPLETE_WITH_EXTERNALS",
+              "closure_summary": {
+                  "missing": [],
+                  "external": ["https://cdn.example.com/x.png"],
+                  "unresolved": ["../escape.png"],
+                  "invalid": [],
+                  "unknown": [],
+              },
+              "entries": []})
+    assert report["restore_status"] == "PARTIAL_UNRESOLVED_DEPENDENCIES"
+    assert report["complete"] is False
+    assert report["external"] == ["https://cdn.example.com/x.png"]
+    assert report["unresolved"] == ["../escape.png"]
+
+
+def _history_state(project_id: str) -> dict:
+    root = _history_root(project_id)
+    git_dir = root / "git"
+    refs = subprocess.run(
+        ["git", "--git-dir", str(git_dir), "show-ref"],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    objects = sorted(
+        str(path.relative_to(root))
+        for path in (root / "objects").rglob("*")
+        if path.is_file()
+    )
+    head = history.ProjectVersionStore(project_id).head()
+    return {"refs": refs, "objects": objects, "head": head}
+
+
+def _project_file_hashes(root: Path) -> dict[str, str]:
+    return {
+        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+@pytest.mark.parametrize("mode", ["unknown", "missing_sha", "mismatch"])
+def test_save_rejects_unverified_film_closure_without_side_effects(
+    tmp_path, monkeypatch, mode
+):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    store = history.ProjectVersionStore("p1")
+    store.save()
+    before_state = _history_state("p1")
+    before_files = _project_file_hashes(root)
+
+    real_closure = store_module.compute_dependency_closure
+
+    def altered_closure(project_id):
+        closure = real_closure(project_id)
+        film = dict(closure["film"])
+        if mode == "unknown":
+            film.update(status="UNKNOWN", sha256=None)
+        elif mode == "missing_sha":
+            film.update(sha256=None)
+        else:
+            film.update(sha256=hashlib.sha256(b"different-film-bytes").hexdigest())
+        return dict(closure, film=film)
+
+    monkeypatch.setattr(store_module, "compute_dependency_closure", altered_closure)
+
+    with pytest.raises(history.HistoryError):
+        store.save()
+
+    assert _history_state("p1") == before_state
+    assert _project_file_hashes(root) == before_files
+
+
+def _synthetic_closure(*, nodes=(), missing=(), unresolved=(), external=()):
+    return {
+        "film": {"status": "PRESENT", "sha256": "a" * 64},
+        "nodes": list(nodes),
+        "missing": list(missing),
+        "unresolved": list(unresolved),
+        "external": list(external),
+    }
+
+
+@pytest.mark.parametrize(("closure", "expected"), [
+    (_synthetic_closure(unresolved=[{"ref": "u"}]), "UNRESOLVED_ASSETS"),
+    (_synthetic_closure(external=[{"ref": "e"}]), "COMPLETE_WITH_EXTERNALS"),
+    (_synthetic_closure(unresolved=[{"ref": "u"}], external=[{"ref": "e"}]),
+     "UNRESOLVED_ASSETS"),
+    (_synthetic_closure(nodes=[{"status": "UNKNOWN"}], unresolved=[{"ref": "u"}]),
+     "UNKNOWN_ASSETS"),
+    (_synthetic_closure(nodes=[{"status": "INVALID"}]), "INVALID_ASSETS"),
+    (_synthetic_closure(nodes=[{"status": "MISSING"}]), "MISSING_ASSETS"),
+    (_synthetic_closure(), "COMPLETE"),
+])
+def test_closure_status_separates_unresolved_from_external(closure, expected):
+    assert history._closure_status(closure) == expected
+
+
+def test_save_records_unresolved_separately_and_restore_reports_it(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    film = _FILM.replace("media/clip.mp4#t=0,1", "../../escape.mp4#t=0,1")
+    _write(root, "film.html", film.encode("utf-8"))
+    store = history.ProjectVersionStore("p1")
+
+    saved = store.save()
+
+    assert saved["closure_status"] == "UNRESOLVED_ASSETS"
+    assert any(
+        ref.startswith("../../escape.mp4")
+        for ref in saved["closure_summary"]["unresolved"]
+    )
+    result = store.restore(saved["version_id"])
+    assert result["restore_status"] == "PARTIAL_UNRESOLVED_DEPENDENCIES"
+    assert result["complete"] is False
+    assert any(ref.startswith("../../escape.mp4") for ref in result["unresolved"])
+
+
+def test_restore_report_reads_legacy_manifest_without_new_summary_keys():
+    legacy_external = manifest_codec._restore_report(
+        "v", {"closure_status": "COMPLETE_WITH_EXTERNALS",
+              "closure_summary": {"missing": [], "external": ["e"], "unresolved": []},
+              "entries": []})
+    assert legacy_external["restore_status"] == "PARTIAL_EXTERNAL_DEPENDENCIES"
+    assert legacy_external["invalid"] == []
+    assert legacy_external["unknown"] == []
+
+    legacy_unresolved = manifest_codec._restore_report(
+        "v", {"closure_status": "COMPLETE_WITH_EXTERNALS",
+              "closure_summary": {"missing": [], "external": ["e"], "unresolved": ["u"]},
+              "entries": []})
+    assert legacy_unresolved["restore_status"] == "PARTIAL_UNRESOLVED_DEPENDENCIES"
+    assert legacy_unresolved["external"] == ["e"]
+    assert legacy_unresolved["unresolved"] == ["u"]
