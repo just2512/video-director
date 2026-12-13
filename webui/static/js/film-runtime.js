@@ -1,7 +1,7 @@
 /* Multi-track browser preview from the authoritative film.html projection. */
 (function(){
   'use strict';
-  var state={data:null,time:0,playing:false,renderMode:false,inspectMode:false,originTime:0,originClock:0,lastParentUpdate:0,rev:'',seekId:0,tracks:[],duration:0,raf:0,currentRenderFrame:NaN};
+  var state={data:null,time:0,playing:false,renderMode:false,inspectMode:false,originTime:0,originClock:0,lastParentUpdate:0,rev:'',seekId:0,tracks:[],duration:0,raf:0,currentRenderFrame:NaN,zoom:1,panX:0,panY:0};
   var stage=document.getElementById('stage'),viewport=document.getElementById('viewport'),notice=document.getElementById('notice');
   var byId=Object.create(null);
   function finite(v,fallback){var n=Number(v);return Number.isFinite(n)?n:fallback;}
@@ -12,10 +12,39 @@
   function fitStage(){
     if(!state.data||!state.data.stage)return;
     var w=Math.max(1,finite(state.data.stage.width,1920)),h=Math.max(1,finite(state.data.stage.height,1080));
-    var scale=Math.min(viewport.clientWidth/w,viewport.clientHeight/h);
+    var zoom=clamp(finite(state.zoom,1),0.5,4);
+    var scale=Math.min(viewport.clientWidth/w,viewport.clientHeight/h)*zoom;
+    var panX=finite(state.panX,0),panY=finite(state.panY,0);
     stage.style.width=w+'px';stage.style.height=h+'px';
-    stage.style.transform='translate(-50%,-50%) scale('+scale+')';
+    stage.style.transform='translate(-50%,-50%) translate('+panX+'px,'+panY+'px) scale('+scale+')';
   }
+  function postViewState(){
+    post({type:'film-runtime:view-state',zoom:finite(state.zoom,1),
+      panX:finite(state.panX,0),panY:finite(state.panY,0)});
+  }
+  var panDrag=null;
+  viewport.addEventListener('pointerdown',function(event){
+    if(state.inspectMode||event.button!==0)return;
+    panDrag={id:event.pointerId,x:event.clientX,y:event.clientY,
+      panX:finite(state.panX,0),panY:finite(state.panY,0)};
+    try{viewport.setPointerCapture(event.pointerId);}catch(_){}
+    event.preventDefault();
+  });
+  viewport.addEventListener('pointermove',function(event){
+    if(!panDrag||event.pointerId!==panDrag.id)return;
+    state.panX=clamp(panDrag.panX+(event.clientX-panDrag.x),
+      -2*viewport.clientWidth,2*viewport.clientWidth);
+    state.panY=clamp(panDrag.panY+(event.clientY-panDrag.y),
+      -2*viewport.clientHeight,2*viewport.clientHeight);
+    fitStage();
+  });
+  function endPan(event){
+    if(!panDrag||event.pointerId!==panDrag.id)return;
+    panDrag=null;
+    postViewState();
+  }
+  viewport.addEventListener('pointerup',endPan);
+  viewport.addEventListener('pointercancel',endPan);
   function safeStyle(styleText,el){
     var allowed={left:1,top:1,width:1,height:1,opacity:1,'object-fit':1,'border-radius':1,rotate:1,'transform-origin':1,'clip-path':1,'z-index':1,'pointer-events':1};
     String(styleText||'').split(';').forEach(function(part){
@@ -244,7 +273,9 @@
     }
     var time=state.time,playing=state.playing;
     pauseAll();stage.innerHTML='';byId=Object.create(null);
-    state.data=data;state.rev=rev||data.rev||'';state.duration=Math.max(0,finite(data.duration,0));state.tracks=[];
+    var nextRev=rev||data.rev||'';
+    if(state.rev!==nextRev){state.zoom=1;state.panX=0;state.panY=0;}
+    state.data=data;state.rev=nextRev;state.duration=Math.max(0,finite(data.duration,0));state.tracks=[];
     var oldStyle=document.getElementById('film-document-style');
     if(oldStyle)oldStyle.remove();
     if(data.render_css){
@@ -1400,6 +1431,16 @@
       state.inspectMode=!!message.enabled;
       sendInspectMode(state.inspectMode);
     }
+    else if(message.type==='film-runtime:view'){
+      if(message.reset){
+        state.zoom=1;state.panX=0;state.panY=0;
+      }else{
+        if(Number.isFinite(Number(message.zoom)))state.zoom=clamp(Number(message.zoom),0.5,4);
+        if(Number.isFinite(Number(message.panX)))state.panX=Number(message.panX);
+        if(Number.isFinite(Number(message.panY)))state.panY=Number(message.panY);
+      }
+      fitStage();postViewState();
+    }
     else if(message.type==='film-runtime:element-edit'){
       var target=byId[message.clipId];
       if(target&&target.clip.tag==='iframe'&&target.el.contentWindow){
@@ -1407,5 +1448,8 @@
       }
     }
   });
+  window.filmRuntimeViewState=function(){
+    return {zoom:finite(state.zoom,1),panX:finite(state.panX,0),panY:finite(state.panY,0),rev:state.rev};
+  };
   post({type:'film-runtime:ready'});
 })();
