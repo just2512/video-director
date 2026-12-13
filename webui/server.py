@@ -983,7 +983,8 @@ class Handler(BaseHTTPRequestHandler):
         post_routes = {"/api/editor/film/initialize", "/api/editor/film/insert-asset", "/api/editor/film/edit",
                        "/api/editor/film/undo", "/api/editor/film/redo",
                        "/api/editor/film/command", "/api/editor/film/command/cancel",
-                       "/api/editor/film/apply-proposal", "/api/editor/film/render"}
+                       "/api/editor/film/apply-proposal", "/api/editor/film/render",
+                       "/api/editor/film/look"}
         if method in {"GET", "HEAD"} and route not in get_routes:
             return False
         if method == "HEAD" and route != "/api/editor/film/media":
@@ -1197,6 +1198,100 @@ class Handler(BaseHTTPRequestHandler):
             return True
         try:
             pid = fd.validate_project_id(pid)
+            if route == "/api/editor/film/look":
+                from video_director import film_render as film_render_mod
+                expected_revision = str(payload.get("expected_revision") or "").strip()
+                if not expected_revision:
+                    self._send_json({"ok": False, "code": "EXPECTED_REVISION_REQUIRED",
+                                     "error": "缺少 expected_revision"}, 400)
+                    return True
+                max_samples = payload.get("max_samples", film_render_mod.MAX_LOOK_SAMPLES)
+                if (isinstance(max_samples, bool) or not isinstance(max_samples, int)
+                        or not 1 <= max_samples <= film_render_mod.MAX_LOOK_SAMPLES):
+                    self._send_json({
+                        "ok": False, "code": "INVALID_MAX_SAMPLES",
+                        "error": "max_samples 必须是 1 到 "
+                                 f"{film_render_mod.MAX_LOOK_SAMPLES} 之间的整数",
+                    }, 422)
+                    return True
+                state = fd.read_project_film(pid)
+                if not state.get("exists"):
+                    self._send_json({"ok": False, "code": "FILM_NOT_INITIALIZED",
+                                     "error": "当前项目尚未初始化 film.html"}, 409)
+                    return True
+                if expected_revision != state.get("rev"):
+                    self._send_json({
+                        "ok": False, "code": "REVISION_CONFLICT",
+                        "error": "影片文档已变化，请重新载入后再生成审看联系表",
+                        "revision": state.get("rev"),
+                    }, 409)
+                    return True
+                try:
+                    plan = film_render_mod.plan_film_look_frames(
+                        fd.film_payload(pid, state), max_samples=max_samples
+                    )
+                    look = film_render_mod.look_project_film(
+                        pid, expected_revision=expected_revision, times=plan["times"]
+                    )
+                    after_state = fd.read_project_film(pid)
+                    if after_state.get("rev") != expected_revision:
+                        raise film_render_mod.FilmRenderError(
+                            "REVISION_CONFLICT",
+                            "look 执行期间影片文档已变化；旧联系表未返回，请重新载入。",
+                            409,
+                        )
+                    image_path = Path(str(look.get("image_path") or "")).resolve()
+                    look_root = (
+                        vd_config.project_dir(pid) / ".film" / "cache" / "look"
+                    ).resolve()
+                    try:
+                        image_path.relative_to(look_root)
+                    except ValueError:
+                        raise film_render_mod.FilmRenderError(
+                            "LOOK_IMAGE_OUTSIDE_CACHE",
+                            "look 联系表不在本项目 Look cache 内。", 500,
+                        ) from None
+                    if (image_path.name != f"contact-{expected_revision}.png"
+                            or not image_path.is_file()):
+                        raise film_render_mod.FilmRenderError(
+                            "LOOK_IMAGE_INVALID",
+                            "look 联系表图片缺失或不属于当前 revision。", 500,
+                        )
+                    if look.get("determinism_status") != "PASS":
+                        raise film_render_mod.FilmRenderError(
+                            "LOOK_NOT_DETERMINISTIC",
+                            "look 未通过确定性检查，不能返回联系表。", 500,
+                        )
+                except film_render_mod.FilmRenderError as exc:
+                    self._send_json(
+                        {"ok": False, "code": exc.code, "error": str(exc)}, exc.status
+                    )
+                    return True
+                sample_times = [
+                    round(float(value), 6) for value in look.get("sample_times") or []
+                ]
+                if sample_times != plan["times"]:
+                    self._send_json({
+                        "ok": False, "code": "LOOK_TIMES_MISMATCH",
+                        "error": "look 返回的采样时刻与请求不一致，已拒绝过期结果",
+                    }, 500)
+                    return True
+                self._send_json({
+                    "ok": True,
+                    "project_id": pid,
+                    "revision": expected_revision,
+                    "duration": float(look.get("duration") or 0),
+                    "image_url": "/file?path=" + urllib_quote(
+                        str(image_path.relative_to(STORAGE.resolve())), safe=""
+                    ),
+                    "sheet": film_render_mod.look_sheet_dimensions(len(sample_times)),
+                    "frames": plan["frames"],
+                    "sampled_clip_ids": plan["sampled_clip_ids"],
+                    "unsampled_clip_ids": plan["unsampled_clip_ids"],
+                    "determinism_status": look["determinism_status"],
+                    "resource_snapshot": look.get("resource_snapshot") or {},
+                }, 200)
+                return True
             if route == "/api/editor/film/command/cancel":
                 request_id = str(payload.get("request_id") or "").strip()
                 if not re.fullmatch(r"[A-Za-z0-9_-]{8,100}", request_id):
@@ -2883,6 +2978,10 @@ class Handler(BaseHTTPRequestHandler):
             qs = parse_qs(parsed.query)
             fpath = qs.get("path", [""])[0]
             p = Path(fpath)
+            if not p.is_absolute():
+                # Look/Screening URLs name a storage-relative artifact instead
+                # of exposing the maintainer's absolute project path.
+                p = STORAGE / p
             # 安全：仅允许 storage 内文件
             try:
                 p.resolve().relative_to(STORAGE.resolve())

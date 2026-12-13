@@ -126,6 +126,13 @@ FPS_DEFAULT = 30
 MAX_RENDER_SECONDS = 600
 MAX_RENDER_FRAMES = 18_000
 MAX_STAGE_EDGE = 3840
+LOOK_CELL_WIDTH = 640
+LOOK_IMAGE_HEIGHT = 360
+LOOK_LABEL_HEIGHT = 28
+LOOK_CELL_HEIGHT = LOOK_IMAGE_HEIGHT + LOOK_LABEL_HEIGHT
+LOOK_MAX_COLUMNS = 3
+MAX_LOOK_SAMPLES = 24
+VISUAL_CLIP_TAGS = frozenset({"video", "img", "iframe", "unmatched", "gap"})
 _MEDIA_CHUNK = 64 * 1024
 _RENDER_WORKDIR_RE = re.compile(r"^\.film-render-([0-9a-f]{64})-(\d+)-(\d+)\.work$")
 _QC_TEMP_RE = re.compile(r"^\.film-(?:final|non-final)-([0-9a-f]{64})\.json\.(\d+)\.(\d+)\.tmp$")
@@ -1843,6 +1850,109 @@ def render_project_film(
             pass
 
 
+def look_sheet_dimensions(sample_count: int) -> dict:
+    """Contact-sheet geometry shared by the renderer and the Screening API."""
+    count = max(0, int(sample_count))
+    columns = min(LOOK_MAX_COLUMNS, count) if count else 0
+    rows = math.ceil(count / columns) if columns else 0
+    return {
+        "columns": columns,
+        "rows": rows,
+        "cell_width": LOOK_CELL_WIDTH,
+        "cell_height": LOOK_CELL_HEIGHT,
+        "image_width": columns * LOOK_CELL_WIDTH,
+        "image_height": rows * LOOK_CELL_HEIGHT,
+        "count": count,
+    }
+
+
+def plan_film_look_frames(payload: dict, *, max_samples: int = MAX_LOOK_SAMPLES) -> dict:
+    """Choose visual-clip midpoint samples without creating a second player.
+
+    Only visual clips contribute candidates.  If more unique midpoint times
+    exist than ``max_samples``, the selection is deterministic and evenly
+    spaced across the sorted times; every clip that was not sampled is
+    reported explicitly instead of being implied as checked.
+    """
+    if (isinstance(max_samples, bool) or not isinstance(max_samples, int)
+            or not 1 <= max_samples <= MAX_LOOK_SAMPLES):
+        raise FilmRenderError(
+            "INVALID_MAX_SAMPLES",
+            f"max_samples 必须是 1 到 {MAX_LOOK_SAMPLES} 之间的整数。",
+            422,
+        )
+    film_duration = float(payload.get("duration") or 0)
+    clips: list[dict] = []
+    for track in payload.get("tracks") or []:
+        track_id = str(track.get("id") or "")
+        for clip in track.get("clips") or []:
+            tag = str(clip.get("tag") or "")
+            if tag not in VISUAL_CLIP_TAGS:
+                continue
+            duration = clip.get("duration")
+            if duration is None:
+                raise FilmRenderError(
+                    "SOURCE_RANGE_REQUIRED",
+                    f"片段 {clip.get('id')} 缺少明确源区间，无法生成审看联系表。",
+                    422,
+                )
+            clip_duration = float(duration)
+            if clip_duration <= 0:
+                continue
+            start = float(clip.get("at") or 0)
+            end = float(clip.get("end") or (start + clip_duration))
+            midpoint = start + clip_duration / 2
+            if film_duration > 0 and midpoint >= film_duration:
+                midpoint = max(0.0, film_duration - 1e-6)
+            clips.append({
+                "clip_id": str(clip.get("id") or ""),
+                "track_id": track_id,
+                "tag": tag,
+                "at": start,
+                "end": end,
+                "midpoint": round(midpoint, 6),
+            })
+    if not clips:
+        raise FilmRenderError(
+            "NO_VISUAL_CLIPS", "影片没有可见画面片段，无法生成审看联系表。", 422
+        )
+
+    unique_times = sorted({clip["midpoint"] for clip in clips})
+    if len(unique_times) > max_samples:
+        if max_samples == 1:
+            selected_times = [unique_times[(len(unique_times) - 1) // 2]]
+        else:
+            indices = sorted({
+                round(index * (len(unique_times) - 1) / (max_samples - 1))
+                for index in range(max_samples)
+            })
+            selected_times = [unique_times[index] for index in indices]
+    else:
+        selected_times = unique_times
+    selected_set = set(selected_times)
+    sampled_ids = list(dict.fromkeys(
+        clip["clip_id"] for clip in clips if clip["midpoint"] in selected_set
+    ))
+    unsampled_ids = list(dict.fromkeys(
+        clip["clip_id"] for clip in clips if clip["midpoint"] not in selected_set
+    ))
+    frames = []
+    for index, timestamp in enumerate(selected_times):
+        active = [
+            {"clip_id": clip["clip_id"], "track_id": clip["track_id"], "tag": clip["tag"]}
+            for clip in clips
+            if clip["at"] <= timestamp < clip["end"]
+        ]
+        frames.append({"index": index, "time": timestamp, "active_clips": active})
+    return {
+        "times": selected_times,
+        "frames": frames,
+        "sampled_clip_ids": sampled_ids,
+        "unsampled_clip_ids": unsampled_ids,
+        "visual_clip_count": len(clips),
+    }
+
+
 def look_project_film(project_id: str, expected_revision: str | None = None,
                       times: list[float] | None = None) -> dict:
     """Render a visual contact sheet and re-check sample timestamps in reverse order.
@@ -1892,7 +2002,7 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
     else:
         candidates = [float(value) for value in times]
     samples = sorted(set(round(value, 6) for value in candidates))
-    if not samples or len(samples) > 24:
+    if not samples or len(samples) > MAX_LOOK_SAMPLES:
         raise FilmRenderError("INVALID_LOOK_TIMES", "look 至少需要 1 个、至多 24 个检查时刻。", 422)
     if any(not math.isfinite(value) or value < 0 or value >= duration for value in samples):
         raise FilmRenderError("INVALID_LOOK_TIMES", f"look 检查时刻必须位于 [0, {duration:.3f}) 秒内。", 422)
@@ -2244,10 +2354,11 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
         cache_dir = config.project_dir(pid) / ".film" / "cache" / "look"
         cache_dir.mkdir(parents=True, exist_ok=True)
         output = cache_dir / f"contact-{revision}.png"
-        cell_width, image_height, label_height = 640, 360, 28
+        cell_width, image_height, label_height = (
+            LOOK_CELL_WIDTH, LOOK_IMAGE_HEIGHT, LOOK_LABEL_HEIGHT)
         # Three samples fit on one row at native preview scale; longer films
         # wrap to additional rows without making each thumbnail too small.
-        columns = min(3, len(samples))
+        columns = min(LOOK_MAX_COLUMNS, len(samples))
         rows = int(math.ceil(len(samples) / columns))
         sheet = Image.new("RGB", (columns * cell_width, rows * (image_height + label_height)), (24, 24, 24))
         draw = ImageDraw.Draw(sheet)
