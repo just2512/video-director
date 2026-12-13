@@ -2411,3 +2411,35 @@ All required default push workflows completed successfully on the same exact int
   dirty, 18 not provably merged). The B2 linked worktree was removed with git worktree
   remove only after its own checks passed: clean status, HEAD equal to the merged PR head
   `6d8679d0`, and the merge commit present in `origin/main`.
+
+### Rebase onto the B2-merged main and real wrapper first run (2026-12-13)
+
+- New main after PR #450 squash merge: `d2be6fc77a5349655c841a7d1088e4c3c85922cc`.
+  The merged B2 PR head was `6d8679d077d0640ec12c054e04c3f9a5f5a1b102`; a squash merge
+  does not make that tip a literal ancestor, so the branch was proven merged through
+  the GitHub record (`state=MERGED`, `headRefOid` equal to the branch tip, merge
+  commit `d2be6fc7` inside `origin/main`) and cleaned by the script as
+  `MERGED_PR_HEAD #450`, never by a raw `git branch -D`.
+- The B2 linked worktree was removed with `git worktree remove` only after its own
+  checks passed: clean status, HEAD equal to the merged PR head, merge commit present
+  in `origin/main`.
+- W6 was rebased onto `origin/main`. The only conflict was `docs/execution-ledger.md`;
+  it was resolved by keeping the merged B2 entries 83 and 84 verbatim and renumbering
+  the W6 entry to 85. No B2 production code or test was changed by the rebase.
+- Real wrapper first run (not a stub fixture), two observations:
+  * The wrapper was executed for real; its child launcher was the real `claude`
+    binary (`claude --version` = 2.1.330). With no TTY the child exited on its own;
+    wrapper stdout recorded both branch-cleanup JSON documents, the child error,
+    `TEMP_CLEANUP=PASS RUN_ID=20261213-075450-2d958eda`, and wrapper exit code 1
+    (the child's own exit code, not a wrapper failure).
+  * A second real run attached a console so the real Claude process stayed alive.
+    While it lived, its environment was read read-only from the process PEB:
+    `TEMP`, `TMP`, `TMPDIR` and `VIDEO_DIRECTOR_RUN_TEMP` all equalled
+    `...\video-director-claude-runs\<run-id>`. The wrapper process carried the same
+    four values; the recorded Claude PID/StartTime matched the live process. The
+    child was then terminated, the wrapper completed its post-run branch cleanup and
+    removed the run directory: `RUN_DIR_STILL_EXISTS=False`,
+    `CLAUDE_PROCESS_AFTER_EXIT=False`, `WRAPPER_PROCESS_AFTER_EXIT=False`.
+- After the B2 merge the branch cleanup deleted exactly one provably merged branch
+  (`work/w3-project-history-engine-20261212 [MERGED_PR_HEAD #450]`) and retained 23
+  with explicit reasons.
