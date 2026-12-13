@@ -21,6 +21,10 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 MAX_SOURCE_BYTES = 64 * 1024 * 1024
 PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 PROJECT_PREFIXES = ("web-", "tpl-", "gfx-", "ser-")
@@ -274,8 +278,26 @@ def _asset_id_references(value: Any) -> set[str]:
     return found
 
 
-def _film_asset_references(document: dict[str, Any]) -> set[str]:
-    found: set[str] = set()
+def _asset_id_reference_count(value: Any) -> int:
+    count = 0
+
+    def visit(node: Any) -> None:
+        nonlocal count
+        if isinstance(node, dict):
+            for key, child in node.items():
+                if key == "asset_id" and isinstance(child, str) and child.strip():
+                    count += 1
+                visit(child)
+        elif isinstance(node, list):
+            for child in node:
+                visit(child)
+
+    visit(value)
+    return count
+
+
+def _film_asset_references(document: dict[str, Any]) -> list[str]:
+    references: list[str] = []
     for track in document.get("tracks") or []:
         if not isinstance(track, dict):
             continue
@@ -287,11 +309,12 @@ def _film_asset_references(document: dict[str, Any]) -> set[str]:
                 continue
             src = attrs.get("src")
             asset_id = attrs.get("data-asset-id")
+            # A clip with both src and data-asset-id is one asset reference.
             if isinstance(src, str) and src.strip():
-                found.add(src.strip())
-            if isinstance(asset_id, str) and asset_id.strip():
-                found.add("asset-id:" + asset_id.strip())
-    return found
+                references.append(src.strip())
+            elif isinstance(asset_id, str) and asset_id.strip():
+                references.append("asset-id:" + asset_id.strip())
+    return references
 
 
 def _check_film_assets(storage_root: Path, project_root: Path,
@@ -421,13 +444,13 @@ def _inspect_migration_record(project_root: Path, film_revision: str) -> dict[st
 
 
 def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any] | None,
-                     directory_state: str) -> dict[str, Any]:
+                     directory_state: str, database_known: bool) -> dict[str, Any]:
     record: dict[str, Any] = {
         "project_id": project_id,
         "project_path_token": hashlib.sha256(
             ("video-director-project-path-v1:" + project_id.casefold()).encode("utf-8")
         ).hexdigest()[:16],
-        "db_record_present": db_row is not None,
+        "db_record_present": (db_row is not None) if database_known else None,
         "directory_state": directory_state,
         "source_format": "UNKNOWN",
         "film_state": "UNKNOWN",
@@ -513,7 +536,7 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
         record["missing_asset_count"] = missing
         record["unresolved_asset_count"] = unresolved
     elif composition_data is not None:
-        record["asset_reference_count"] = len(_asset_id_references(composition_data))
+        record["asset_reference_count"] = _asset_id_reference_count(composition_data)
 
     if record["film_state"] == "INVALID" or record["composition_state"] == "INVALID":
         record.update({"source_format": "INVALID", "inventory_state": "INVALID_SOURCE",
@@ -574,6 +597,17 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
                        "terminal_status": "ALREADY_FILM"})
         return record
 
+    if film["state"] == "ABSENT":
+        if migration["state"] in {"UNKNOWN", "UNSAFE_PATH"} or source_snapshot["state"] in {"UNKNOWN", "UNSAFE_PATH"}:
+            record.update({"inventory_state": "MIGRATION_ARTIFACTS_UNKNOWN",
+                           "terminal_status": "UNKNOWN", "reason_code": "MIGRATION_ARTIFACT_READ_UNVERIFIED"})
+            return record
+        if migration["state"] != "ABSENT" or source_snapshot["state"] != "ABSENT":
+            record.update({"source_format": "MIGRATION_ARTIFACTS_ONLY",
+                           "inventory_state": "INCOMPLETE_MIGRATION_TRANSACTION",
+                           "terminal_status": "BLOCKED", "reason_code": "MIGRATION_ARTIFACTS_WITHOUT_FILM"})
+            return record
+
     if record["composition_state"] == "VALID":
         record.update({"source_format": "COMPOSITION_IR",
                        "inventory_state": "LEGACY_COMPOSITION_CANDIDATE",
@@ -583,6 +617,10 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
     if record["composition_state"] in {"UNKNOWN", "UNSAFE_PATH"}:
         record.update({"source_format": "UNKNOWN", "inventory_state": "COMPOSITION_READ_UNKNOWN",
                        "terminal_status": "UNKNOWN", "reason_code": "COMPOSITION_READ_UNVERIFIED"})
+        return record
+    if graphic_plan["state"] in {"UNKNOWN", "UNSAFE_PATH"} or storyboard["state"] in {"UNKNOWN", "UNSAFE_PATH"}:
+        record.update({"inventory_state": "LEGACY_SOURCE_READ_UNKNOWN",
+                       "terminal_status": "UNKNOWN", "reason_code": "LEGACY_SOURCE_READ_UNVERIFIED"})
         return record
     if graphic_plan["state"] == "REGULAR":
         record.update({"source_format": "GRAPHIC_PLAN",
@@ -656,7 +694,8 @@ def run_audit(storage_root: Path) -> tuple[dict[str, Any], int]:
     project_ids = sorted(set(database_rows) | set(directory_rows))
     projects = [
         _inspect_project(resolved_root, project_id, database_rows.get(project_id),
-                         directory_rows.get(project_id, "MISSING"))
+                         directory_rows.get(project_id, "MISSING"),
+                         database_known=(database_state == "READY"))
         for project_id in project_ids
     ]
     terminal_counts = {state: 0 for state in sorted(ALLOWED_TERMINAL_STATES)}
