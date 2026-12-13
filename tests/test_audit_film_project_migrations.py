@@ -1,0 +1,321 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "tools" / "audit_film_project_migrations.py"
+
+
+def _create_db(root: Path, project_ids: tuple[str, ...] = ()) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    database = root / "composer.db"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE projects ("
+            "project_id TEXT PRIMARY KEY, script TEXT NOT NULL DEFAULT '', "
+            "params_json TEXT NOT NULL DEFAULT '{}', stage TEXT NOT NULL DEFAULT 'CREATED', "
+            "created_at REAL NOT NULL DEFAULT 0, updated_at REAL NOT NULL DEFAULT 0)"
+        )
+        connection.executemany(
+            "INSERT INTO projects(project_id) VALUES (?)",
+            [(project_id,) for project_id in project_ids],
+        )
+    return database
+
+
+def _composition_bytes() -> bytes:
+    payload = {
+        "project": {"title": "private fixture title", "width": 1080, "height": 1920,
+                    "fps": 30, "duration": 1.0},
+        "scenes": [
+            {"id": "scene-1", "start": 0.0, "duration": 1.0,
+             "text": "private fixture narration", "layers": []}
+        ],
+        "audio": [],
+        "watermarks": [],
+    }
+    return (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def _film_bytes(src: str = "assets/present.png") -> bytes:
+    html = (
+        '<!doctype html><html><head><meta charset="utf-8"></head><body>'
+        '<section id="video-main" data-label="主画面">'
+        f'<img id="fixture-clip" src="{src}" at="0">'
+        '</section></body></html>'
+    )
+    return html.encode("utf-8")
+
+
+def _make_composition_project(root: Path, project_id: str = "web-legacy-01") -> Path:
+    project = root / project_id
+    plans = project / "plans"
+    plans.mkdir(parents=True)
+    (plans / "composition.json").write_bytes(_composition_bytes())
+    return project
+
+
+def _make_native_film_project(root: Path, project_id: str = "web-native-01",
+                              src: str = "assets/present.png") -> Path:
+    project = root / project_id
+    (project / "assets").mkdir(parents=True)
+    (project / "assets" / "present.png").write_bytes(b"fixture-image")
+    (project / "film.html").write_bytes(_film_bytes(src))
+    return project
+
+
+def _run(root: Path, *extra: str, env: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess[str], dict]:
+    process_env = os.environ.copy()
+    process_env.pop("VIDEO_DIRECTOR_RUN_TEMP", None)
+    if env:
+        process_env.update(env)
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--storage-root", str(root), *extra],
+        cwd=REPO_ROOT,
+        env=process_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(
+            f"auditor did not emit JSON: exit={result.returncode} stdout={result.stdout!r} "
+            f"stderr={result.stderr!r}"
+        ) from exc
+    return result, payload
+
+
+def _project(payload: dict, project_id: str) -> dict:
+    return next(item for item in payload["projects"] if item["project_id"] == project_id)
+
+
+def test_composition_only_project_is_reported_as_pending_candidate_not_fake_terminal_state(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-legacy-01",))
+    _make_composition_project(root)
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    item = _project(payload, "web-legacy-01")
+    assert item["composition_state"] == "VALID"
+    assert item["inventory_state"] == "LEGACY_COMPOSITION_CANDIDATE"
+    assert item["terminal_status"] is None
+    assert item["reason_code"] == "MIGRATION_NOT_YET_RUN"
+    assert payload["pending_migration_count"] == 1
+    assert payload["terminal_classification_complete"] is False
+
+
+def test_native_film_document_is_classified_only_after_parse_and_asset_check(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-native-01",))
+    _make_native_film_project(root)
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    item = _project(payload, "web-native-01")
+    assert item["film_state"] == "VALID"
+    assert item["source_format"] == "FILM_DOCUMENT"
+    assert item["terminal_status"] == "ALREADY_FILM"
+    assert item["film_sha256"]
+    assert item["film_revision"]
+    assert item["asset_reference_count"] == 1
+    assert item["missing_asset_count"] == 0
+
+
+def test_native_film_with_missing_local_asset_is_not_reported_already_film(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-native-missing-asset",))
+    _make_native_film_project(root, "web-native-missing-asset", "assets/missing.png")
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    item = _project(payload, "web-native-missing-asset")
+    assert item["missing_asset_count"] == 1
+    assert item["terminal_status"] == "MISSING_ASSET"
+
+
+@pytest.mark.parametrize(
+    ("warnings", "expected"),
+    [
+        ([], "MIGRATED"),
+        (["unsupported legacy field archived"], "MIGRATED_WITH_WARNINGS"),
+    ],
+)
+def test_migration_status_requires_matching_document_revision_and_source_archive(
+    tmp_path, warnings, expected
+):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-migrated-01",))
+    project = root / "web-migrated-01"
+    project.mkdir()
+    (project / "film.html").write_bytes(_film_bytes())
+    (project / "assets").mkdir()
+    (project / "assets" / "present.png").write_bytes(b"fixture-image")
+    (project / "migration").mkdir()
+    source = _composition_bytes()
+    (project / "migration" / "source-composition.json").write_bytes(source)
+    from video_director.film_document import revision_of
+
+    film_text = (project / "film.html").read_bytes().decode("utf-8")
+    source_sha = hashlib.sha256(source).hexdigest()
+    marker = {
+        "format": "video-director-film-migration/1",
+        "source_composition_version": 4,
+        "selected_variant_id": None,
+        "warnings": warnings,
+        "document_revision": revision_of(film_text),
+        "source_snapshot_path": "migration/source-composition.json",
+        "source_snapshot_sha256": source_sha,
+        "source_archive": {
+            "path": "migration/source-composition.json",
+            "sha256": source_sha,
+            "status": "written",
+        },
+    }
+    (project / "film-migration.json").write_text(
+        json.dumps(marker), encoding="utf-8"
+    )
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    item = _project(payload, "web-migrated-01")
+    assert item["terminal_status"] == expected
+    assert item["source_archive_verified"] is True
+    assert item["warning_count"] == len(warnings)
+
+
+def test_film_and_composition_without_migration_proof_is_blocked(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-conflict-01",))
+    project = _make_composition_project(root, "web-conflict-01")
+    (project / "film.html").write_bytes(_film_bytes())
+    (project / "assets").mkdir()
+    (project / "assets" / "present.png").write_bytes(b"fixture-image")
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    item = _project(payload, "web-conflict-01")
+    assert item["inventory_state"] == "FILM_COMPOSITION_CONFLICT"
+    assert item["terminal_status"] == "BLOCKED"
+
+
+def test_invalid_composition_source_is_not_silently_accepted(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-invalid-01",))
+    project = root / "web-invalid-01"
+    (project / "plans").mkdir(parents=True)
+    (project / "plans" / "composition.json").write_text("{broken", encoding="utf-8")
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    item = _project(payload, "web-invalid-01")
+    assert item["composition_state"] == "INVALID"
+    assert item["terminal_status"] == "INVALID_SOURCE"
+
+
+def test_database_only_and_directory_only_projects_are_both_included(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-database-only",))
+    orphan = _make_composition_project(root, "historical-without-prefix")
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    assert _project(payload, "web-database-only")["reason_code"] == "PROJECT_DIRECTORY_MISSING"
+    assert _project(payload, "historical-without-prefix")["db_record_present"] is False
+    assert _project(payload, "historical-without-prefix")["inventory_state"] == "LEGACY_COMPOSITION_CANDIDATE"
+
+
+def test_database_enumeration_has_no_project_manager_1000_row_limit(tmp_path):
+    root = tmp_path / "composer"
+    ids = tuple(f"web-project-{index:04d}" for index in range(1005))
+    _create_db(root, ids)
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    assert payload["database_record_count"] == 1005
+    assert payload["project_count"] == 1005
+    assert _project(payload, "web-project-1004")["terminal_status"] == "BLOCKED"
+
+
+def test_invalid_migration_marker_is_blocked_instead_of_assumed_native_film(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-bad-marker",))
+    _make_native_film_project(root, "web-bad-marker")
+    (root / "web-bad-marker" / "film-migration.json").write_text(
+        json.dumps({"format": "unknown"}), encoding="utf-8"
+    )
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    item = _project(payload, "web-bad-marker")
+    assert item["migration_record_state"] == "INVALID"
+    assert item["terminal_status"] == "BLOCKED"
+
+
+def test_missing_storage_root_is_not_created_or_reported_as_empty(tmp_path):
+    root = tmp_path / "not-created"
+
+    result, payload = _run(root)
+
+    assert result.returncode == 2
+    assert not root.exists()
+    assert payload["storage_root_state"] == "MISSING"
+    assert payload["inventory_complete"] is False
+
+
+def test_audit_does_not_create_or_modify_storage_files(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-read-only",))
+    _make_composition_project(root, "web-read-only")
+    before = {
+        str(path.relative_to(root)): (path.stat().st_size, path.stat().st_mtime_ns)
+        for path in root.rglob("*") if path.is_file()
+    }
+
+    result, payload = _run(root)
+
+    after = {
+        str(path.relative_to(root)): (path.stat().st_size, path.stat().st_mtime_ns)
+        for path in root.rglob("*") if path.is_file()
+    }
+    assert result.returncode == 0
+    assert before == after
+    assert payload["read_only"] is True
+
+
+def test_report_file_must_be_inside_run_temp_and_parent_must_exist(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root)
+    run_temp = tmp_path / "run-temp"
+    run_temp.mkdir()
+    outside = tmp_path / "outside.json"
+    env = {"VIDEO_DIRECTOR_RUN_TEMP": str(run_temp)}
+
+    result, _payload = _run(root, "--output", str(outside), env=env)
+    assert result.returncode == 2
+    assert not outside.exists()
+
+    output = run_temp / "audit.json"
+    result, _payload = _run(root, "--output", str(output), env=env)
+    assert result.returncode == 0
+    assert output.is_file()
+    assert json.loads(output.read_text(encoding="utf-8"))["read_only"] is True
