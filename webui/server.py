@@ -18,6 +18,7 @@ import os
 import mimetypes
 import re
 import shutil
+import stat
 import sys
 import threading
 import time
@@ -1240,23 +1241,29 @@ class Handler(BaseHTTPRequestHandler):
                             "look 执行期间影片文档已变化；旧联系表未返回，请重新载入。",
                             409,
                         )
-                    image_path = Path(str(look.get("image_path") or "")).resolve()
-                    look_root = (
-                        vd_config.project_dir(pid) / ".film" / "cache" / "look"
-                    ).resolve()
-                    try:
-                        image_path.relative_to(look_root)
-                    except ValueError:
+                    cache_dir = film_render_mod._look_cache_dir(pid, create=False)
+                    image_path = Path(str(look.get("image_path") or ""))
+                    if (image_path.name != f"contact-{expected_revision}.png"
+                            or os.path.normcase(str(image_path.parent))
+                            != os.path.normcase(str(cache_dir))):
                         raise film_render_mod.FilmRenderError(
                             "LOOK_IMAGE_OUTSIDE_CACHE",
-                            "look 联系表不在本项目 Look cache 内。", 500,
-                        ) from None
-                    if (image_path.name != f"contact-{expected_revision}.png"
-                            or not image_path.is_file()):
+                            "look 联系表不属于当前项目的 Look cache。", 500,
+                        )
+                    try:
+                        image_info = image_path.lstat()
+                    except OSError as exc:
                         raise film_render_mod.FilmRenderError(
                             "LOOK_IMAGE_INVALID",
-                            "look 联系表图片缺失或不属于当前 revision。", 500,
+                            f"look 联系表图片不可验证：{exc}", 500,
+                        ) from exc
+                    if (film_render_mod._is_reparse_stat(image_info)
+                            or not stat.S_ISREG(image_info.st_mode)):
+                        raise film_render_mod.FilmRenderError(
+                            "LOOK_IMAGE_INVALID",
+                            "look 联系表图片不是项目缓存内的普通文件。", 500,
                         )
+                    image_path = image_path.resolve()
                     if look.get("determinism_status") != "PASS":
                         raise film_render_mod.FilmRenderError(
                             "LOOK_NOT_DETERMINISTIC",

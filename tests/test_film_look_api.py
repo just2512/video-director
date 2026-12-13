@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import threading
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
@@ -125,7 +127,7 @@ def test_look_api_returns_revision_bound_contact_sheet(tmp_path, monkeypatch):
             "max_samples": 24,
         })
 
-        assert status == 200 and payload["ok"] is True
+        assert status == 200 and payload["ok"] is True, payload
         assert payload["revision"] == state["rev"]
         assert payload["duration"] == 8.0
         assert [frame["time"] for frame in payload["frames"]] == [2.0, 6.0]
@@ -246,6 +248,7 @@ def test_look_api_audio_only_film_has_explicit_state(tmp_path, monkeypatch):
 def test_look_api_rejects_image_outside_project_look_cache(tmp_path, monkeypatch):
     film = _film_html(_VIDEO)
     with _running_server(tmp_path, monkeypatch, film) as (project, state, base):
+        (project / ".film" / "cache" / "look").mkdir(parents=True)
         outside = project / "outside-contact.png"
         outside.write_bytes(b"PNG-CONTACT")
         _fake_look(monkeypatch, project, image_override=outside)
@@ -323,3 +326,127 @@ def test_plan_rejects_audio_only_and_missing_source_range():
     with pytest.raises(film_render.FilmRenderError) as range_error:
         film_render.plan_film_look_frames(payload)
     assert range_error.value.code == "SOURCE_RANGE_REQUIRED"
+
+
+def _make_directory_link(link: Path, target: Path) -> bool:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        result = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True, text=True, check=False,
+        )
+        return result.returncode == 0
+    try:
+        link.symlink_to(target, target_is_directory=True)
+        return True
+    except OSError:
+        return False
+
+
+def _make_file_link(link: Path, target: Path) -> bool:
+    if os.name == "nt":
+        result = subprocess.run(
+            ["cmd", "/c", "mklink", str(link), str(target)],
+            capture_output=True, text=True, check=False,
+        )
+        return result.returncode == 0
+    try:
+        link.symlink_to(target)
+        return True
+    except OSError:
+        return False
+
+
+def _synthetic_project(root: Path, project_id: str) -> Path:
+    project = root / project_id
+    project.mkdir(parents=True, exist_ok=True)
+    (project / "film.html").write_text(_film_html(_VIDEO), encoding="utf-8")
+    return project
+
+
+def test_look_rejects_look_cache_junction_to_another_project(tmp_path, monkeypatch):
+    storage = tmp_path / "composer"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    project = _synthetic_project(storage, "cache-owner")
+    other = _synthetic_project(storage, "cache-target")
+    other_cache = other / ".film" / "cache" / "look"
+    other_cache.mkdir(parents=True)
+    sentinel = other_cache / "contact-deadbeef.png"
+    sentinel.write_bytes(b"OTHER-PROJECT-CONTACT")
+    (project / ".film" / "cache").mkdir(parents=True)
+    link = project / ".film" / "cache" / "look"
+    if not _make_directory_link(link, other_cache):
+        pytest.skip("directory links are unavailable on this runner")
+    if os.name == "nt":
+        info = link.lstat()
+        assert int(getattr(info, "st_file_attributes", 0)) & 0x400
+
+    revision = fd.read_project_film("cache-owner")["rev"]
+    with pytest.raises(film_render.FilmRenderError) as raised:
+        film_render.look_project_film(
+            "cache-owner", expected_revision=revision, times=[0.5]
+        )
+
+    assert raised.value.code == "LOOK_CACHE_UNSAFE"
+    assert sentinel.read_bytes() == b"OTHER-PROJECT-CONTACT"
+    assert sorted(path.name for path in other_cache.iterdir()) == ["contact-deadbeef.png"]
+
+
+def test_look_api_rejects_contact_sheet_from_another_project_cache(tmp_path, monkeypatch):
+    film = _film_html(_VIDEO)
+    with _running_server(tmp_path, monkeypatch, film) as (project, state, base):
+        other = _synthetic_project(tmp_path / "composer", "other-cache-project")
+        other_cache = other / ".film" / "cache" / "look"
+        other_cache.mkdir(parents=True)
+        foreign_contact = other_cache / f"contact-{state['rev']}.png"
+        foreign_contact.write_bytes(b"FOREIGN-CONTACT")
+        (project / ".film" / "cache" / "look").mkdir(parents=True)
+
+        def fake_look(project_id, expected_revision=None, times=None):
+            return {
+                "ok": True,
+                "project_id": project_id,
+                "revision": expected_revision,
+                "duration": 8.0,
+                "sample_times": list(times or []),
+                "image_path": str(foreign_contact),
+                "resource_snapshot": {},
+                "determinism_status": "PASS",
+            }
+
+        monkeypatch.setattr(film_render, "look_project_film", fake_look)
+        status, payload = _request(base, "/api/editor/film/look", method="POST", payload={
+            "project_id": PROJECT_ID,
+            "expected_revision": state["rev"],
+        })
+
+        assert status == 500
+        assert payload["code"] == "LOOK_IMAGE_OUTSIDE_CACHE"
+        assert foreign_contact.read_bytes() == b"FOREIGN-CONTACT"
+
+
+def test_contact_cache_path_rejects_non_regular_contact_file(tmp_path):
+    cache = tmp_path / "look"
+    cache.mkdir()
+    (cache / "contact-deadbeef.png").mkdir()
+
+    with pytest.raises(film_render.FilmRenderError) as raised:
+        film_render._contact_cache_path(cache, "deadbeef")
+
+    assert raised.value.code == "LOOK_CACHE_UNSAFE"
+
+
+def test_contact_cache_path_rejects_reparse_contact_file(tmp_path):
+    cache = tmp_path / "look"
+    cache.mkdir()
+    target = tmp_path / "other-contact.png"
+    target.write_bytes(b"TARGET-CONTACT")
+    link = cache / "contact-deadbeef.png"
+    if not _make_file_link(link, target):
+        pytest.skip("file links are unavailable on this runner")
+
+    with pytest.raises(film_render.FilmRenderError) as raised:
+        film_render._contact_cache_path(cache, "deadbeef")
+
+    assert raised.value.code == "LOOK_CACHE_UNSAFE"
+    assert target.read_bytes() == b"TARGET-CONTACT"

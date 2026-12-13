@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -1850,6 +1851,97 @@ def render_project_film(
             pass
 
 
+_LOOK_CACHE_PARTS = (".film", "cache", "look")
+
+
+def _is_reparse_stat(info: os.stat_result) -> bool:
+    mask = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(info.st_mode) or bool(
+        int(getattr(info, "st_file_attributes", 0) or 0) & mask
+    )
+
+
+def _assert_real_directory(path: Path, root: Path) -> None:
+    """Require a real (non-reparse) directory that resolves to itself."""
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise FilmRenderError(
+            "LOOK_CACHE_UNSAFE", f"Look cache 路径不可验证：{exc}", 500) from exc
+    if _is_reparse_stat(info) or not stat.S_ISDIR(info.st_mode):
+        raise FilmRenderError(
+            "LOOK_CACHE_UNSAFE",
+            "Look cache 路径包含符号链接、junction 或其他重解析点。",
+            500,
+        )
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise FilmRenderError(
+            "LOOK_CACHE_UNSAFE", f"Look cache 路径不可解析：{exc}", 500) from exc
+    if os.path.normcase(str(resolved)) != os.path.normcase(str(path)):
+        raise FilmRenderError(
+            "LOOK_CACHE_UNSAFE", "Look cache 路径发生重定向，已拒绝访问。", 500)
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise FilmRenderError(
+            "LOOK_CACHE_UNSAFE", "Look cache 路径逃逸当前项目。", 500) from exc
+
+
+def _look_cache_dir(project_id: str, *, create: bool) -> Path:
+    """Return this project's real `.film/cache/look` directory.
+
+    Every component is lstat-checked (including the Windows reparse attribute)
+    before use; creation is one component at a time and revalidated after each
+    step.  A junction to another project's cache is rejected instead of being
+    treated as an equivalent resolved path.
+    """
+    pid = fd.validate_project_id(project_id)
+    root = fd._project_root(pid)
+    _assert_real_directory(root, root)
+    current = root
+    for index, part in enumerate(_LOOK_CACHE_PARTS):
+        current = current / part
+        try:
+            current.lstat()
+        except FileNotFoundError:
+            if not create:
+                raise FilmRenderError(
+                    "LOOK_CACHE_UNSAFE", "Look cache 目录缺失或已被替换。", 500)
+            try:
+                current.mkdir()
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise FilmRenderError(
+                    "LOOK_CACHE_UNSAFE", f"Look cache 目录创建失败：{exc}", 500) from exc
+        except OSError as exc:
+            raise FilmRenderError(
+                "LOOK_CACHE_UNSAFE", f"Look cache 目录不可验证：{exc}", 500) from exc
+        check = root
+        for ancestor in _LOOK_CACHE_PARTS[:index + 1]:
+            check = check / ancestor
+            _assert_real_directory(check, root)
+    return current
+
+
+def _contact_cache_path(cache_dir: Path, revision: str) -> Path:
+    """Require the contact-sheet path itself to be a regular file (when present)."""
+    path = cache_dir / f"contact-{revision}.png"
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    except OSError as exc:
+        raise FilmRenderError(
+            "LOOK_CACHE_UNSAFE", f"联系表路径不可验证：{exc}", 500) from exc
+    if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
+        raise FilmRenderError(
+            "LOOK_CACHE_UNSAFE", "联系表路径不是项目内的普通文件。", 500)
+    return path
+
+
 def look_sheet_dimensions(sample_count: int) -> dict:
     """Contact-sheet geometry shared by the renderer and the Screening API."""
     count = max(0, int(sample_count))
@@ -2006,6 +2098,8 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
         raise FilmRenderError("INVALID_LOOK_TIMES", "look 至少需要 1 个、至多 24 个检查时刻。", 422)
     if any(not math.isfinite(value) or value < 0 or value >= duration for value in samples):
         raise FilmRenderError("INVALID_LOOK_TIMES", f"look 检查时刻必须位于 [0, {duration:.3f}) 秒内。", 422)
+
+    cache_dir = _look_cache_dir(pid, create=True)
 
     media_server = None
     browser = None
@@ -2351,9 +2445,8 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
 
         from PIL import ImageDraw
         from PIL import ImageOps
-        cache_dir = config.project_dir(pid) / ".film" / "cache" / "look"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        output = cache_dir / f"contact-{revision}.png"
+        cache_dir = _look_cache_dir(pid, create=True)
+        output = _contact_cache_path(cache_dir, revision)
         cell_width, image_height, label_height = (
             LOOK_CELL_WIDTH, LOOK_IMAGE_HEIGHT, LOOK_LABEL_HEIGHT)
         # Three samples fit on one row at native preview scale; longer films
@@ -2391,6 +2484,21 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
                     "look 检查期间影片文档已变化；旧 revision 的预览接触表未发布。请重新载入最新版本后再检查。",
                     409,
                 )
+            cache_dir = _look_cache_dir(pid, create=False)
+            if os.path.normcase(str(output.parent)) != os.path.normcase(str(cache_dir)):
+                temp_output.unlink(missing_ok=True)
+                raise FilmRenderError(
+                    "LOOK_CACHE_UNSAFE", "联系表缓存目录在发布前发生变化，已拒绝写入。", 500)
+            output = _contact_cache_path(cache_dir, revision)
+            try:
+                temp_info = temp_output.lstat()
+            except OSError as exc:
+                raise FilmRenderError(
+                    "LOOK_CACHE_UNSAFE", f"联系表临时文件不可验证：{exc}", 500) from exc
+            if _is_reparse_stat(temp_info) or not stat.S_ISREG(temp_info.st_mode):
+                temp_output.unlink(missing_ok=True)
+                raise FilmRenderError(
+                    "LOOK_CACHE_UNSAFE", "联系表临时文件不是项目缓存内的普通文件。", 500)
             _atomic_replace(temp_output, output)
         return {
             "ok": True,
