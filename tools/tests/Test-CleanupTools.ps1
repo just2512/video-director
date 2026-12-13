@@ -525,10 +525,13 @@ try {
     Check "job_live_member_retained" (-not $gate.Safe -and (@($gate.Reasons) -match "job_active:")) `
         "reasons=$($gate.Reasons -join ',')"
 
-    # The keeper keeps the name openable after the creator handle closes.
+    # The keeper keeps the name openable after the creator handle closes, and
+    # publishes the empty-job marker once it observes zero members.
     $keeperReady = Join-Path $jobRoot "keeper.ready"
+    $keeperMarkerPath = Join-Path $jobGateDir "job-empty.marker"
     $keeper = Start-RunJobKeeper -JobName $jobName -ReadyPath $keeperReady `
-        -LibraryPath (Join-Path $toolsDir "ClaudeRunTemp.ps1") -WrapperPid $PID
+        -LibraryPath (Join-Path $toolsDir "ClaudeRunTemp.ps1") -WrapperPid $PID `
+        -RunId "job-live-member" -MarkerPath $keeperMarkerPath
     $deadline = (Get-Date).AddSeconds(15)
     while (-not (Test-Path -LiteralPath $keeperReady) -and (Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 100
@@ -539,17 +542,109 @@ try {
     $reopenedActive = Get-NamedJobActiveProcesses -JobName $jobName
     Check "job_keeper_keeps_name_open" ($reopenedActive -eq 1) "active=$reopenedActive"
 
-    # Stop the member: the keeper observes the empty job and exits; the name is gone.
+    # Stop the member: the keeper observes the empty job, publishes the marker
+    # and exits; the name is gone.
     & taskkill.exe /T /F /PID $memberInfo.dwProcessId 2>&1 | Out-Null
-    Start-Sleep -Seconds 2
-    $keeper.Refresh()
+    $deadline = (Get-Date).AddSeconds(15)
+    while (-not $keeper.HasExited -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 100
+        $keeper.Refresh()
+    }
     Check "job_keeper_exits_when_empty" ($keeper.HasExited)
     Check "job_name_gone_after_empty" ((Get-NamedJobActiveProcesses -JobName $jobName) -eq -1)
+    Check "job_empty_marker_published" (Test-Path -LiteralPath $keeperMarkerPath)
+    $markerCheck = Test-JobEmptyMarker -MarkerPath $keeperMarkerPath `
+        -RunId "job-live-member" -JobName $jobName
+    Check "job_empty_marker_valid" $markerCheck.Valid "reason=$($markerCheck.Reason)"
     [JobObjectNative]::CloseProcessHandles($memberInfo)
 
-    # With the job gone and identities dead, the gate allows removal.
+    # With the job gone and a valid empty marker, the gate allows removal.
     $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $jobGateDir "run.json")
     Check "job_gate_allows_after_members_exit" ($gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    # ---- keeper fail-closed: a missing job name alone is never "empty". ----
+    $missingJobName = "Local\VideoDirectorClaudeRun_missing-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    $noMarkerDir = New-IdentityRun -Name "job-no-marker" -JobName $missingJobName -JobCreated $true
+    $noMarkerPath = Join-Path $noMarkerDir "run.json"
+    $gate = Test-RunTempSafeToRemove -MetadataPath $noMarkerPath
+    Check "job_name_missing_without_marker_retains" (-not $gate.Safe -and (@($gate.Reasons) -match "job_name_missing_without_marker")) `
+        "reasons=$($gate.Reasons -join ',')"
+
+    # Corrupt marker.
+    Set-Content -LiteralPath (Join-Path $noMarkerDir "job-empty.marker") -Value "{ not json"
+    $gate = Test-RunTempSafeToRemove -MetadataPath $noMarkerPath
+    Check "job_marker_corrupt_retains" (-not $gate.Safe -and (@($gate.Reasons) -match "marker_unreadable")) `
+        "reasons=$($gate.Reasons -join ',')"
+
+    # Wrong run_id in the marker.
+    [void](Write-JobEmptyMarker -MarkerPath (Join-Path $noMarkerDir "job-empty.marker") `
+        -RunId "another-run" -JobName $missingJobName -KeeperPid $PID `
+        -KeeperStartedAt (Get-RealStartTime -ProcessId $PID))
+    $gate = Test-RunTempSafeToRemove -MetadataPath $noMarkerPath
+    Check "job_marker_run_id_mismatch_retains" (-not $gate.Safe -and (@($gate.Reasons) -match "marker_run_id_mismatch")) `
+        "reasons=$($gate.Reasons -join ',')"
+
+    # Wrong job_name in the marker.
+    [void](Write-JobEmptyMarker -MarkerPath (Join-Path $noMarkerDir "job-empty.marker") `
+        -RunId "job-no-marker" -JobName "Local\VideoDirectorClaudeRun_other" -KeeperPid $PID `
+        -KeeperStartedAt (Get-RealStartTime -ProcessId $PID))
+    $gate = Test-RunTempSafeToRemove -MetadataPath $noMarkerPath
+    Check "job_marker_job_name_mismatch_retains" (-not $gate.Safe -and (@($gate.Reasons) -match "marker_job_name_mismatch")) `
+        "reasons=$($gate.Reasons -join ',')"
+
+    # A valid marker plus a vanished job name allows removal.
+    [void](Write-JobEmptyMarker -MarkerPath (Join-Path $noMarkerDir "job-empty.marker") `
+        -RunId "job-no-marker" -JobName $missingJobName -KeeperPid $PID `
+        -KeeperStartedAt (Get-RealStartTime -ProcessId $PID))
+    $markerCheck = Test-JobEmptyMarker -MarkerPath (Join-Path $noMarkerDir "job-empty.marker") `
+        -RunId "job-no-marker" -JobName $missingJobName
+    Check "job_marker_valid_for_matching_run" $markerCheck.Valid "reason=$($markerCheck.Reason)"
+    $gate = Test-RunTempSafeToRemove -MetadataPath $noMarkerPath
+    Check "job_name_missing_with_valid_marker_allows" ($gate.Safe) "reasons=$($gate.Reasons -join ',')"
+    Check "job_marker_write_leaves_no_temp_files" (
+        @(Get-ChildItem -LiteralPath $noMarkerDir -Filter "*.tmp" -ErrorAction SilentlyContinue).Count -eq 0)
+
+    # A live job handle reporting zero is authoritative without a marker.
+    $emptyJobName = "Local\VideoDirectorClaudeRun_empty-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    $emptyJob = [JobObjectNative]::Create($emptyJobName)
+    $currentHandleDir = New-IdentityRun -Name "job-current-handle" -JobName $emptyJobName -JobCreated $true
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $currentHandleDir "run.json") `
+        -JobHandle $emptyJob
+    Check "job_current_handle_zero_allows_without_marker" ($gate.Safe) "reasons=$($gate.Reasons -join ',')"
+    [JobObjectNative]::Close($emptyJob)
+
+    # Keeper killed while a member is alive: name disappears with no marker, so
+    # the gate must retain even after the member later exits.
+    $killedKeeperName = "Local\VideoDirectorClaudeRun_killedkeeper-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    $killedKeeperDir = New-IdentityRun -Name "job-keeper-killed" -JobName $killedKeeperName -JobCreated $true
+    $killedJob = [JobObjectNative]::Create($killedKeeperName)
+    $killedMember = [JobObjectNative]::StartSuspended(
+        $powershellExe, "powershell.exe -NoProfile -Command Start-Sleep -Seconds 120", $root)
+    [JobObjectNative]::Assign($killedJob, $killedMember.hProcess)
+    [JobObjectNative]::Resume($killedMember.hThread)
+    $killedKeeperReady = Join-Path $jobRoot "killed-keeper.ready"
+    $killedKeeper = Start-RunJobKeeper -JobName $killedKeeperName -ReadyPath $killedKeeperReady `
+        -LibraryPath (Join-Path $toolsDir "ClaudeRunTemp.ps1") -WrapperPid $PID `
+        -RunId "job-keeper-killed" -MarkerPath (Join-Path $killedKeeperDir "job-empty.marker")
+    $deadline = (Get-Date).AddSeconds(15)
+    while (-not (Test-Path -LiteralPath $killedKeeperReady) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 100
+    }
+    Check "killed_keeper_ready" ((Get-Content -LiteralPath $killedKeeperReady -Raw -ErrorAction SilentlyContinue).Trim() -eq "READY")
+    & taskkill.exe /T /F /PID $killedKeeper.Id 2>&1 | Out-Null
+    Start-Sleep -Milliseconds 500
+    [JobObjectNative]::Close($killedJob)
+    Start-Sleep -Milliseconds 300
+    Check "killed_keeper_name_gone_with_live_member" ((Get-NamedJobActiveProcesses -JobName $killedKeeperName) -eq -1)
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $killedKeeperDir "run.json")
+    Check "killed_keeper_without_marker_retains" (-not $gate.Safe -and (@($gate.Reasons) -match "job_name_missing_without_marker")) `
+        "reasons=$($gate.Reasons -join ',')"
+    & taskkill.exe /T /F /PID $killedMember.dwProcessId 2>&1 | Out-Null
+    [JobObjectNative]::CloseProcessHandles($killedMember)
+    Start-Sleep -Milliseconds 500
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $killedKeeperDir "run.json")
+    Check "killed_keeper_after_member_exit_still_retains" (-not $gate.Safe) `
+        "reasons=$($gate.Reasons -join ',')"
 
     # =====================================================================
     # Part C: wrapper TEMP/TMP/TMPDIR lifecycle end-to-end

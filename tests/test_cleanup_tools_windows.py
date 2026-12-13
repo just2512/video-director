@@ -61,4 +61,14 @@ def test_cleanup_and_run_temp_tool_fixtures(tmp_path):
     assert "job_keeper_keeps_name_open" in result.stdout, combined
     assert "job_live_member_retained" in result.stdout, combined
     assert "job_gate_allows_after_members_exit" in result.stdout, combined
+    assert "job_empty_marker_published" in result.stdout, combined
+    assert "job_empty_marker_valid" in result.stdout, combined
+    assert "job_name_missing_without_marker_retains" in result.stdout, combined
+    assert "job_marker_corrupt_retains" in result.stdout, combined
+    assert "job_marker_run_id_mismatch_retains" in result.stdout, combined
+    assert "job_marker_job_name_mismatch_retains" in result.stdout, combined
+    assert "job_name_missing_with_valid_marker_allows" in result.stdout, combined
+    assert "job_current_handle_zero_allows_without_marker" in result.stdout, combined
+    assert "killed_keeper_without_marker_retains" in result.stdout, combined
+    assert "killed_keeper_after_member_exit_still_retains" in result.stdout, combined
     assert "temp_tmp_tmpdir_agree" in result.stdout, combined

@@ -368,6 +368,7 @@ function ConvertFrom-RunMetadata {
     $result = @{
         Valid = $false
         Reasons = New-Object System.Collections.Generic.List[string]
+        RunId = $null
         Wrapper = $null
         Claude = $null
         Descendants = New-Object System.Collections.Generic.List[object]
@@ -395,6 +396,13 @@ function ConvertFrom-RunMetadata {
         $result.Reasons.Add("metadata_invalid")
         return $result
     }
+
+    $runId = $record.run_id
+    if ($runId -isnot [string] -or [string]::IsNullOrWhiteSpace($runId)) {
+        $result.Reasons.Add("metadata_invalid:run_id")
+        return $result
+    }
+    $result.RunId = [string]$runId
 
     $wrapperId = 0
     if (-not [int]::TryParse([string]$record.wrapper_pid, [ref]$wrapperId) -or $wrapperId -le 0) {
@@ -524,25 +532,109 @@ function Get-NamedJobProcessIds {
     }
 }
 
+function Write-JobEmptyMarker {
+    <#
+    Publish the "job confirmed empty" completion marker.  Only the keeper
+    writes it, and only after a successful ActiveProcesses == 0 query.  The
+    marker is written to a same-directory temporary file and atomically renamed,
+    so a crash can never leave a partially written marker at the final path.
+    #>
+    param([string]$MarkerPath, [string]$RunId, [string]$JobName,
+          [int]$KeeperPid, [string]$KeeperStartedAt)
+    $temporary = $MarkerPath + "." + [guid]::NewGuid().ToString("N") + ".tmp"
+    try {
+        $payload = [ordered]@{
+            marker_version = 1
+            run_id = $RunId
+            job_name = $JobName
+            observed_active_processes = 0
+            keeper_pid = $KeeperPid
+            keeper_started_at = $KeeperStartedAt
+            observed_at_utc = (Get-Date).ToUniversalTime().ToString("o")
+        }
+        $payload | ConvertTo-Json | Set-Content -LiteralPath $temporary -Encoding UTF8
+        Move-Item -LiteralPath $temporary -Destination $MarkerPath -Force
+        return $true
+    } catch {
+        try { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } } catch { }
+        return $false
+    }
+}
+
+function Test-JobEmptyMarker {
+    <#
+    Validate the completion marker against this run.  Any missing, damaged or
+    mismatched marker is invalid: a missing job name alone never proves the job
+    was empty.
+    #>
+    param([string]$MarkerPath, [string]$RunId, [string]$JobName)
+    if (-not (Test-Path -LiteralPath $MarkerPath)) {
+        return @{ Valid = $false; Reason = "marker_missing" }
+    }
+    try {
+        $raw = Get-Content -LiteralPath $MarkerPath -Raw
+    } catch {
+        return @{ Valid = $false; Reason = "marker_unreadable" }
+    }
+    try {
+        $marker = $raw | ConvertFrom-Json
+    } catch {
+        return @{ Valid = $false; Reason = "marker_unreadable" }
+    }
+    if ($null -eq $marker -or $marker -isnot [pscustomobject]) {
+        return @{ Valid = $false; Reason = "marker_invalid" }
+    }
+    if ($marker.marker_version -ne 1) {
+        return @{ Valid = $false; Reason = "marker_invalid:version" }
+    }
+    if ([string]$marker.run_id -ne $RunId) {
+        return @{ Valid = $false; Reason = "marker_run_id_mismatch" }
+    }
+    if ([string]$marker.job_name -ne $JobName) {
+        return @{ Valid = $false; Reason = "marker_job_name_mismatch" }
+    }
+    $observed = 0
+    if (-not [int]::TryParse([string]$marker.observed_active_processes, [ref]$observed) -or $observed -ne 0) {
+        return @{ Valid = $false; Reason = "marker_invalid:observed_active_processes" }
+    }
+    $keeperPid = 0
+    if (-not [int]::TryParse([string]$marker.keeper_pid, [ref]$keeperPid) -or $keeperPid -le 0) {
+        return @{ Valid = $false; Reason = "marker_invalid:keeper_pid" }
+    }
+    $keeperStarted = $null
+    try { $keeperStarted = ConvertTo-UtcTime -Value $marker.keeper_started_at } catch { }
+    if ($null -eq $keeperStarted) {
+        return @{ Valid = $false; Reason = "marker_invalid:keeper_started_at" }
+    }
+    $observedAt = $null
+    try { $observedAt = ConvertTo-UtcTime -Value $marker.observed_at_utc } catch { }
+    if ($null -eq $observedAt) {
+        return @{ Valid = $false; Reason = "marker_invalid:observed_at_utc" }
+    }
+    return @{ Valid = $true; Reason = "ok" }
+}
+
 function Wait-RunJobEmpty {
     <#
     Keeper process body: hold a handle to the run's named job so the name stays
     openable while member processes are alive (a named job loses its name when
     the last handle closes even if members remain).
 
-    The job starts empty before Claude is launched, so an empty count may only
-    end the keeper after it has observed at least one live member.  If the
-    wrapper dies before any member ever appears, the job is provably empty and
-    the keeper exits.  Query failures keep the handle (the job must stay
-    recoverable); they are never treated as "empty".
+    The keeper exits only after a *successful* ActiveProcesses == 0 query, at
+    which point it atomically publishes the empty-job marker.  An empty count is
+    accepted only after a live member was observed, or after the wrapper has
+    exited (the job then never had a member).  Query failures keep the handle;
+    they are never treated as "empty".
     #>
-    param([string]$JobName, [string]$ReadyPath, [int]$WrapperPid)
+    param([string]$JobName, [string]$ReadyPath, [int]$WrapperPid,
+          [string]$RunId, [string]$MarkerPath)
     try {
         $handle = [JobObjectNative]::Open($JobName)
     } catch {
         try { Set-Content -LiteralPath $ReadyPath -Value ("FAILED:" + $_.Exception.Message) } catch { }
         exit 1
     }
+    $keeperStartedAt = Get-RealStartTime -ProcessId $PID
     try {
         Set-Content -LiteralPath $ReadyPath -Value "READY"
         $seenMember = $false
@@ -550,13 +642,19 @@ function Wait-RunJobEmpty {
             $active = $null
             try { $active = [JobObjectNative]::ActiveProcesses($handle) } catch { $active = $null }
             if ($null -ne $active) {
-                if ($active -gt 0) { $seenMember = $true }
-                elseif ($seenMember) { break }
-            }
-            if (-not $seenMember -and
-                $null -eq (Get-Process -Id $WrapperPid -ErrorAction SilentlyContinue)) {
-                # Wrapper died before any member appeared: the job is empty.
-                break
+                if ($active -gt 0) {
+                    $seenMember = $true
+                } else {
+                    $wrapperAlive = $null -ne (Get-Process -Id $WrapperPid -ErrorAction SilentlyContinue)
+                    if ($seenMember -or -not $wrapperAlive) {
+                        # Confirmed empty: publish the evidence, then release the
+                        # name.  A marker write failure simply leaves no marker,
+                        # which the gate treats as UNKNOWN and retains.
+                        [void](Write-JobEmptyMarker -MarkerPath $MarkerPath -RunId $RunId `
+                            -JobName $JobName -KeeperPid $PID -KeeperStartedAt $keeperStartedAt)
+                        break
+                    }
+                }
             }
             Start-Sleep -Milliseconds 500
         }
@@ -569,22 +667,28 @@ function Start-RunJobKeeper {
     <#
     Launch the keeper as an independent process outside the run job.  It opens
     the named job while the wrapper's own handle is still open, then keeps the
-    name alive until every member exits.  The caller waits for the READY file
-    before starting Claude; a missing/failed keeper is fail-closed at the caller.
+    name alive until a successful empty query lets it publish the completion
+    marker.  The caller waits for the READY file before starting Claude; a
+    missing/failed keeper is fail-closed at the caller.
     #>
-    param([string]$JobName, [string]$ReadyPath, [string]$LibraryPath, [int]$WrapperPid)
+    param([string]$JobName, [string]$ReadyPath, [string]$LibraryPath,
+          [int]$WrapperPid, [string]$RunId, [string]$MarkerPath)
     $env:VD_JOB_KEEPER_NAME = $JobName
     $env:VD_JOB_KEEPER_READY = $ReadyPath
     $env:VD_JOB_KEEPER_WRAPPER = [string]$WrapperPid
+    $env:VD_JOB_KEEPER_RUN = $RunId
+    $env:VD_JOB_KEEPER_MARKER = $MarkerPath
     try {
         $process = Start-Process -FilePath "pwsh" -ArgumentList @(
             "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
-            "& { . '$LibraryPath'; Wait-RunJobEmpty -JobName `$env:VD_JOB_KEEPER_NAME -ReadyPath `$env:VD_JOB_KEEPER_READY -WrapperPid ([int]`$env:VD_JOB_KEEPER_WRAPPER) }"
+            "& { . '$LibraryPath'; Wait-RunJobEmpty -JobName `$env:VD_JOB_KEEPER_NAME -ReadyPath `$env:VD_JOB_KEEPER_READY -WrapperPid ([int]`$env:VD_JOB_KEEPER_WRAPPER) -RunId `$env:VD_JOB_KEEPER_RUN -MarkerPath `$env:VD_JOB_KEEPER_MARKER }"
         ) -WindowStyle Hidden -PassThru
     } finally {
         Remove-Item Env:\VD_JOB_KEEPER_NAME -ErrorAction SilentlyContinue
         Remove-Item Env:\VD_JOB_KEEPER_READY -ErrorAction SilentlyContinue
         Remove-Item Env:\VD_JOB_KEEPER_WRAPPER -ErrorAction SilentlyContinue
+        Remove-Item Env:\VD_JOB_KEEPER_RUN -ErrorAction SilentlyContinue
+        Remove-Item Env:\VD_JOB_KEEPER_MARKER -ErrorAction SilentlyContinue
     }
     return $process
 }
@@ -650,10 +754,24 @@ function Test-RunTempSafeToRemove {
             }
             if ($null -ne $active) {
                 if ($active -lt 0) {
-                    # The job object is gone: it had no members and no handles.
-                    $active = 0
+                    # The job name is gone.  This alone does NOT prove the job
+                    # was empty: a dead keeper also loses the name while members
+                    # may still run.  Only the keeper's atomically published
+                    # empty-job marker, bound to this run_id and job_name, may
+                    # convert "name missing" into "confirmed empty".
+                    $markerPath = Join-Path (Split-Path -Parent $MetadataPath) "job-empty.marker"
+                    $marker = Test-JobEmptyMarker -MarkerPath $markerPath `
+                        -RunId $parsed.RunId -JobName $parsed.JobName
+                    if ($marker.Valid) {
+                        $active = 0
+                    } else {
+                        $reasons.Add("job_name_missing_without_marker:" + $marker.Reason)
+                        $active = $null
+                    }
                 }
-                if ($active -gt 0) { $reasons.Add("job_active:" + $active) }
+                if ($null -ne $active -and $active -gt 0) {
+                    $reasons.Add("job_active:" + $active)
+                }
             }
         }
     } elseif (-not $parsed.DescendantsComplete) {

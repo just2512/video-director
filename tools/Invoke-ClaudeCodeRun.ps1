@@ -55,6 +55,7 @@ $jobActiveAtCleanup = $null
 $processInfo = $null
 $claudePid = 0
 $claudeExit = 0
+$keeperProcess = $null
 $descendantIdentities = New-Object System.Collections.Generic.List[object]
 $descendantsComplete = $true
 $sampleFailures = 0
@@ -78,6 +79,9 @@ function Write-RunMetadata {
         job_name = $jobName
         job_created = [bool]$jobCreated
         job_active_at_cleanup = $jobActiveAtCleanup
+        job_keeper_pid = $(if ($null -ne $keeperProcess) { $keeperProcess.Id } else { 0 })
+        job_keeper_started_at = $(if ($null -ne $keeperProcess) {
+            Get-RealStartTime -ProcessId $keeperProcess.Id } else { $null })
         extra_pids = $extra
         descendants_complete = $descendantsComplete
         descendant_sample_failures = $sampleFailures
@@ -159,8 +163,10 @@ try {
     # unrecoverable).  The keeper is an independent process outside the job that
     # holds the name until every member has exited.
     $keeperReadyPath = Join-Path $runTemp "keeper.ready"
+    $keeperMarkerPath = Join-Path $runTemp "job-empty.marker"
     $keeperProcess = Start-RunJobKeeper -JobName $jobName -ReadyPath $keeperReadyPath `
-        -LibraryPath (Join-Path $PSScriptRoot "ClaudeRunTemp.ps1") -WrapperPid $PID
+        -LibraryPath (Join-Path $PSScriptRoot "ClaudeRunTemp.ps1") -WrapperPid $PID `
+        -RunId $runId -MarkerPath $keeperMarkerPath
     $keeperDeadline = (Get-Date).AddSeconds(15)
     $keeperState = ""
     while ((Get-Date) -lt $keeperDeadline) {
@@ -175,6 +181,7 @@ try {
         $claudeExit = 4
         throw
     }
+    Write-RunMetadata
 
     $claudeCommand = Get-Command claude -CommandType Application -ErrorAction Stop |
         Select-Object -First 1

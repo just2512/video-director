@@ -130,7 +130,9 @@ python -m video_director film render --project-id PROJECT_ID --expected-revision
 - 不删除缓存、依赖目录或用户数据；不使用 `git clean` 或 `git reset --hard`。
 - 测试/构建结束后关闭本次启动的子进程，检查退出码；wrapper finally 删除本次 run temp。
 - `TEMP`/`TMP`/`TMPDIR` 在 wrapper 启动后立即指向本次 run temp（在任何可能写文件的清理动作之前设置），直到 post-run 清理完成后才恢复，因此整个 wrapper 生命周期（含清理自身）的临时文件都落在 run temp 内。
-- 上一次被强制终止（未走 finally）留下的 run temp 不会自动消失：下次启动时 wrapper 会扫描 `video-director-claude-runs/`，只在能证明记录的 wrapper PID 与 Claude 子 PID 均已退出、且进程启动时间一致时才删除该目录；元数据缺失/损坏、进程仍在运行、PID 不匹配或文件被占用时保留并报告 `ORPHAN_TEMP_RETAINED` 与原因，不得强行删除。
+- 每次运行使用命名 Windows Job `Local\VideoDirectorClaudeRun_<run_id>` 作为进程生命周期权威：Claude 以 suspended 创建、加入 Job 并验证后才恢复执行；Job 设置默认限制（无 kill-on-close、无 breakaway）。Job 仍有活动成员或查询失败时，run temp 必须保留。
+- 命名 Job 在最后一个句柄关闭后会丢失名称（即使成员仍存活），因此一个 Job 外的 keeper 进程持有名称。只有 keeper 成功查询到 `ActiveProcesses == 0` 后，才原子发布 `job-empty.marker`（含 run_id、job_name、0 活动数、keeper 身份与观测时间）。下次扫描若 Job 名称不存在但标记缺失、损坏或 run_id/job_name 不匹配，一律按 UNKNOWN 保留；只有标记有效或 Job 可直接查询为空时才删除。
+- 上一次被强制终止（未走 finally）留下的 run temp 不会自动消失：下次启动时 wrapper 会扫描 `video-director-claude-runs/`，按上述 Job/标记规则判断；元数据缺失/损坏、Job 有成员、标记无效或文件被占用时保留并报告 `ORPHAN_TEMP_RETAINED` 与原因，不得强行删除。
 - 如果进程无法结束或临时文件被占用，报告具体 PID/path 并标记 TEMP_CLEANUP=MISSING；不得假报清理完成。
 
 ## 6. 结束前强制命令

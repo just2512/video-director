@@ -2533,3 +2533,48 @@ All required default push workflows completed successfully on the same exact int
     the next wrapper start retained the old directory with
     `claude_alive`/`job_active` reasons; after the members were stopped, the
     following start printed `ORPHAN_TEMP_REMOVED=<run id>`.
+
+### Keeper fail-closed completion marker (2026-12-13, fourth review)
+
+- Defect found in `5f074283`: `Get-NamedJobActiveProcesses` mapped "job name does
+  not exist" to `-1`, and the gate treated `-1` as an empty job.  The keeper is
+  the only external holder that keeps the name openable; if it is killed while
+  members are alive, the wrapper then exits and the name disappears, so the next
+  sweep could delete a run directory still used by live job members.
+- A missing name now counts as empty only when the keeper's completion marker
+  proves it.  After a successful `ActiveProcesses == 0` query -- accepted only
+  after a live member was observed, or after the wrapper exited without any
+  member -- the keeper writes `job-empty.marker` through a same-directory
+  temporary file and an atomic rename.  The marker records `marker_version`,
+  `run_id`, `job_name`, `observed_active_processes = 0`, keeper PID, real keeper
+  start time and `observed_at_utc`.
+- Gate rules: an open job with members retains; an open empty job allows
+  removal; a missing name requires a marker whose run_id and job_name match
+  exactly and whose fields are well formed; a missing, unreadable, corrupt or
+  mismatched marker, or any query failure, is UNKNOWN and retains the directory.
+  A live wrapper handle still decides its own run directly and does not depend
+  on the marker.  A wrapper killed after the keeper was killed therefore leaves
+  an UNKNOWN directory instead of risking a wrong delete.
+- Tests: `Test-CleanupTools.ps1` now runs 85 checks (all earlier 71 preserved):
+  marker published/valid after a confirmed empty job; missing marker, corrupt
+  marker, run_id mismatch and job_name mismatch all retain; a valid marker with
+  a vanished job name allows removal; no temporary marker files remain; a live
+  handle reporting zero is authoritative without a marker; a keeper killed while
+  a member is alive leaves the name gone without a marker and the gate retains,
+  even after that member later exits.
+- Real wrapper acceptance:
+  * normal run: `TEMP_CLEANUP=PASS`, run directory removed;
+  * direct member alive after Claude exit: retained; after the member exited the
+    keeper published a valid marker and the next wrapper start removed the old
+    directory;
+  * intermediate process exited with a real grandchild still in the job:
+    retained after Claude was killed; the marker after the grandchild exited
+    allowed the next start to reclaim it;
+  * wrapper force-killed: the next start retained with `claude_alive`/
+    `job_active`; after Claude and the member were stopped the keeper published
+    a valid marker and the following start removed the directory;
+  * keeper force-killed while a member was alive, then Claude stopped and the
+    wrapper exited: the next two wrapper starts both retained the directory as
+    `job_name_missing_without_marker:marker_missing` (UNKNOWN), as required;
+    that test directory lived under an isolated test TEMP root and was removed
+    with the test harness afterwards, not by the production gate.
