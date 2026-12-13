@@ -795,7 +795,11 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
     elif composition_data is not None:
         record["asset_reference_count"] = _asset_id_reference_count(composition_data)
 
-    if record["film_state"] == "INVALID" or record["composition_state"] == "INVALID":
+    # A valid FilmDocument is already the current authority. A damaged
+    # leftover Composition file must remain visible in composition_state but
+    # cannot demote ALREADY_FILM to INVALID_SOURCE (plan §6.2 precedence).
+    if (record["film_state"] == "INVALID"
+            or (record["composition_state"] == "INVALID" and record["film_state"] != "VALID")):
         record.update({"source_format": "INVALID", "inventory_state": "INVALID_SOURCE",
                        "terminal_status": "INVALID_SOURCE", "reason_code": "SOURCE_PARSE_FAILED"})
         return record

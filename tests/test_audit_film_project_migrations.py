@@ -416,6 +416,23 @@ def test_invalid_composition_source_is_not_silently_accepted(tmp_path):
     assert item["terminal_status"] == "INVALID_SOURCE"
 
 
+def test_valid_native_film_outweighs_invalid_leftover_composition_source(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-native-invalid-leftover",))
+    project = _make_native_film_project(root, "web-native-invalid-leftover")
+    plans = project / "plans"
+    plans.mkdir()
+    (plans / "composition.json").write_text("{broken", encoding="utf-8")
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    item = _project(payload, "web-native-invalid-leftover")
+    assert item["film_state"] == "VALID"
+    assert item["composition_state"] == "INVALID"
+    assert item["terminal_status"] == "ALREADY_FILM"
+
+
 def test_database_only_and_directory_only_projects_are_both_included(tmp_path):
     root = tmp_path / "composer"
     _create_db(root, ("web-database-only",))
