@@ -979,9 +979,13 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
             return record
 
     if record["composition_state"] == "VALID":
+        # The census is read-only: an unmigrated Composition remains a pending
+        # candidate, never a successful migration.  §6.2 still requires exactly
+        # one terminal state per discovered project, so use BLOCKED with an
+        # explicit reason until a later, separately authorized migration batch.
         record.update({"source_format": "COMPOSITION_IR",
                        "inventory_state": "LEGACY_COMPOSITION_CANDIDATE",
-                       "terminal_status": None,
+                       "terminal_status": "BLOCKED",
                        "reason_code": "MIGRATION_NOT_YET_RUN"})
         return record
     if record["composition_state"] in {"UNKNOWN", "UNSAFE_PATH"}:
@@ -1073,10 +1077,17 @@ def run_audit(storage_root: Path) -> tuple[dict[str, Any], int]:
         state = item.get("terminal_status")
         if state in terminal_counts:
             terminal_counts[state] += 1
-    pending_count = sum(1 for item in projects if item.get("terminal_status") is None)
+    # Pending migration candidates are still fully inventoried and have the
+    # explicit BLOCKED terminal state required by §6.2. Keep their count
+    # separate from unknown/unclassified records.
+    pending_count = sum(
+        1 for item in projects
+        if item.get("inventory_state") == "LEGACY_COMPOSITION_CANDIDATE"
+    )
     unknown_count = terminal_counts["UNKNOWN"]
     inventory_complete = database_state == "READY" and directory_error is None
-    terminal_complete = inventory_complete and pending_count == 0 and unknown_count == 0
+    all_terminal = all(item.get("terminal_status") in ALLOWED_TERMINAL_STATES for item in projects)
+    terminal_complete = inventory_complete and all_terminal and unknown_count == 0
     errors = [code for code in (database_error, directory_error) if code]
     payload = {
         "schema_version": 1,

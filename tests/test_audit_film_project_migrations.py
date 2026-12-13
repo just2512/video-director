@@ -114,10 +114,12 @@ def test_composition_only_project_is_reported_as_pending_candidate_not_fake_term
     item = _project(payload, "web-legacy-01")
     assert item["composition_state"] == "VALID"
     assert item["inventory_state"] == "LEGACY_COMPOSITION_CANDIDATE"
-    assert item["terminal_status"] is None
+    assert item["terminal_status"] == "BLOCKED"
     assert item["reason_code"] == "MIGRATION_NOT_YET_RUN"
     assert payload["pending_migration_count"] == 1
-    assert payload["terminal_classification_complete"] is False
+    assert payload["terminal_state_counts"]["BLOCKED"] == 1
+    assert payload["unknown_count"] == 0
+    assert payload["terminal_classification_complete"] is True
 
 
 def test_native_film_document_is_classified_only_after_parse_and_asset_check(tmp_path):
