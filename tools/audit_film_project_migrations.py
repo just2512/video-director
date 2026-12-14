@@ -1106,17 +1106,24 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
                        "terminal_status": "BLOCKED", "reason_code": "GRAPHIC_PLAN_ADAPTER_NOT_IN_THIS_BATCH"})
         return record
     if storyboard["state"] == "REGULAR":
+        # A storyboard is a known legacy source this batch cannot migrate. Every
+        # source was checked successfully, so this is a determined BLOCKED
+        # terminal state, not an uncertain read.
         record.update({"source_format": "STORYBOARD_ONLY",
                        "inventory_state": "STORYBOARD_ONLY",
-                       "terminal_status": "UNKNOWN", "reason_code": "NO_TIMELINE_SOURCE"})
+                       "terminal_status": "BLOCKED",
+                       "reason_code": "STORYBOARD_ADAPTER_NOT_IN_THIS_BATCH"})
         return record
     if source_snapshot["state"] != "ABSENT":
         record.update({"source_format": "MIGRATION_ARTIFACTS_ONLY",
                        "inventory_state": "INCOMPLETE_MIGRATION_ARTIFACTS",
                        "terminal_status": "BLOCKED", "reason_code": "MIGRATION_SOURCE_WITHOUT_TARGET"})
         return record
+    # Every source check completed without a read error: there is provably no
+    # recognizable timeline source. §6.2 treats that as a known unsupported
+    # project (BLOCKED), not as an undecidable UNKNOWN.
     record.update({"source_format": "NONE", "inventory_state": "NO_TIMELINE_SOURCE",
-                   "terminal_status": "UNKNOWN", "reason_code": "NO_RECOGNIZED_TIMELINE_SOURCE"})
+                   "terminal_status": "BLOCKED", "reason_code": "NO_RECOGNIZED_TIMELINE_SOURCE"})
     return record
 
 
