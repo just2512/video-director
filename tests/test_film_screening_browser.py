@@ -1,11 +1,13 @@
 """Real Chromium contract for the Program Monitor FilmStrip and view controls."""
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import math
 import threading
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from http.server import ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
@@ -15,9 +17,10 @@ from urllib.request import Request, urlopen
 
 import pytest
 from PIL import Image, ImageDraw
-from playwright.sync_api import sync_playwright
+from playwright.async_api import async_playwright
 
 from video_director import film_document as fd
+from video_director.project_lock import project_lock
 
 FILM_TWO = '''<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=160,height=90">
@@ -116,26 +119,63 @@ def _film_bytes(project: Path) -> bytes:
     return (project / "film.html").read_bytes()
 
 
-def _open_studio(page, port: int, project_id: str) -> None:
-    response = page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+def _rewrite_film_revision(storage: Path, project_id: str) -> str:
+    """Change one clip attribute and return the new revision (caller holds lock)."""
+    film_path = storage / project_id / "film.html"
+    document = fd.parse_film(film_path.read_text(encoding="utf-8"))
+    for track in document["tracks"]:
+        for clip in track["clips"]:
+            if "at" in clip.get("attrs", {}):
+                clip["attrs"]["at"] = "0.25"
+                text = fd.serialize_film(document)
+                film_path.write_text(text, encoding="utf-8")
+                return fd.revision_of(text)
+    raise AssertionError("film has no clip with an at attribute")
+
+
+class _DrainingThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that waits for its request-handler threads on close."""
+
+    daemon_threads = False
+    block_on_close = True
+
+
+def _server_threads() -> set[int]:
+    return {item.ident for item in threading.enumerate() if item.is_alive()}
+
+
+def _drain_server(server, thread, baseline: set[int]) -> None:
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "serve_forever thread is still running after close"
+    leftover = sorted(
+        item.name for item in threading.enumerate()
+        if item.is_alive() and item.ident not in baseline
+    )
+    assert leftover == [], f"server threads outlived server_close: {leftover}"
+
+
+async def _open_studio(page, port: int, project_id: str) -> None:
+    response = await page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
     assert response and response.status == 200
-    page.locator("#tab-editor").click()
-    page.locator("#pane-editor").wait_for(state="visible")
-    page.wait_for_function(
+    await page.locator("#tab-editor").click()
+    await page.locator("#pane-editor").wait_for(state="visible")
+    await page.wait_for_function(
         "() => { const select=document.querySelector('#editor-project'); return !!select && select.options.length > 0; }"
     )
-    page.evaluate("""(pid) => {
+    await page.evaluate("""(pid) => {
       const select=document.querySelector('#editor-project');
       let option=[...select.options].find(item=>item.value===pid);
       if(!option){option=new Option(pid,pid);select.add(option);}
       select.value=pid;
     }""", project_id)
-    page.evaluate("window.filmStudioToggle()")
-    page.locator("#film-studio-panel.fs-studio-expanded").wait_for(state="visible")
+    await page.evaluate("window.filmStudioToggle()")
+    await page.locator("#film-studio-panel.fs-studio-expanded").wait_for(state="visible")
 
 
-@contextmanager
-def _studio(tmp_path, monkeypatch, films: dict[str, str], responder):
+@asynccontextmanager
+async def _studio(tmp_path, monkeypatch, films: dict[str, str], responder):
     storage = tmp_path / "composer"
     storage.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
@@ -150,42 +190,43 @@ def _studio(tmp_path, monkeypatch, films: dict[str, str], responder):
         (project / "media" / "a.mp4").write_bytes(b"")
         (project / "img" / "p.png").write_bytes(b"")
         (project / "film.html").write_text(film, encoding="utf-8")
-    server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    server = _DrainingThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    baseline = _server_threads()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
-            context = browser.new_context(viewport={"width": 1440, "height": 1000})
-            page = context.new_page()
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            context = await browser.new_context(viewport={"width": 1440, "height": 1000})
+            page = await context.new_page()
             if responder is not None:
-                page.route("**/api/editor/film/look", responder)
+                await page.route("**/api/editor/film/look", responder)
             try:
                 yield page, storage, server.server_port
             finally:
-                context.close()
-                browser.close()
+                await context.close()
+                await browser.close()
     finally:
-        server.shutdown()
-        server.server_close()
+        _drain_server(server, thread, baseline)
 
 
 def _respond_ok(storage: Path, state: dict):
-    def respond(route):
+    async def respond(route):
         request = json.loads(route.request.post_data or "{}")
         project_id = request.get("project_id")
         revision = request.get("expected_revision")
         if state.get("error"):
-            route.fulfill(status=500, content_type="application/json",
-                          body=json.dumps({"ok": False, "code": "LOOK_FAILED",
-                                           "error": state["error"]}))
+            await route.fulfill(status=500, content_type="application/json",
+                                body=json.dumps({"ok": False, "code": "LOOK_FAILED",
+                                                 "error": state["error"]}))
             return
         frames = state["frames"]
         if callable(frames):
             frames = frames(project_id, revision)
         payload = _look_payload(storage, project_id, revision, frames,
                                 unsampled=state.get("unsampled"))
-        route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+        await route.fulfill(status=200, content_type="application/json",
+                            body=json.dumps(payload))
     return respond
 
 
@@ -194,33 +235,34 @@ def test_filmstrip_loads_tiles_reports_clips_and_seeks(tmp_path, monkeypatch):
         {"time": 2.0, "active_clips": [{"clip_id": "v1", "track_id": "video-track", "tag": "video"}]},
         {"time": 6.0, "active_clips": [{"clip_id": "i1", "track_id": "image-track", "tag": "img"}]},
     ]}
-    with _studio(tmp_path, monkeypatch, {"strip-a": FILM_TWO}, None) as (page, storage, port):
-        page.route("**/api/editor/film/look", _respond_ok(storage, state))
-        _open_studio(page, port, "strip-a")
-        page.locator("#fs-filmstrip .fs-filmstrip-tile").nth(1).wait_for(state="visible")
-        assert page.locator("#fs-filmstrip .fs-filmstrip-tile").count() == 2
-        first_text = page.locator("#fs-filmstrip .fs-filmstrip-tile").nth(0).inner_text()
-        second_text = page.locator("#fs-filmstrip .fs-filmstrip-tile").nth(1).inner_text()
-        assert "v1" in first_text and "video-track" in first_text
-        assert "i1" in second_text and "image-track" in second_text
-        assert "未采样" not in page.locator("#fs-filmstrip .fs-filmstrip-meta").inner_text()
-        background = page.locator("#fs-filmstrip .fs-filmstrip-tile").nth(1).evaluate(
-            "el => el.style.backgroundImage"
-        )
-        assert "/file?path=" in background
-        assert page.locator("#fs-filmstrip .fs-filmstrip-tile").nth(0).evaluate(
-            "el => el.style.backgroundSize"
-        ) == "200% 100%"
 
-        page.locator("#fs-filmstrip .fs-filmstrip-tile").nth(0).click()
-        page.wait_for_function(
-            "() => document.querySelector('#fs-monitor-time').textContent.includes('00:02')"
-        )
-        assert page.evaluate("window.filmStudioSelectionState()")["selectedId"] == "v1"
-        page.locator("#fs-filmstrip .fs-filmstrip-tile").nth(1).click()
-        page.wait_for_function(
-            "() => document.querySelector('#fs-monitor-time').textContent.includes('00:06')"
-        )
+    async def scenario():
+        async with _studio(tmp_path, monkeypatch, {"strip-a": FILM_TWO}, None) as (page, storage, port):
+            await page.route("**/api/editor/film/look", _respond_ok(storage, state))
+            await _open_studio(page, port, "strip-a")
+            tiles = page.locator("#fs-filmstrip .fs-filmstrip-tile")
+            await tiles.nth(1).wait_for(state="visible")
+            assert await tiles.count() == 2
+            first_text = await tiles.nth(0).inner_text()
+            second_text = await tiles.nth(1).inner_text()
+            assert "v1" in first_text and "video-track" in first_text
+            assert "i1" in second_text and "image-track" in second_text
+            assert "未采样" not in await page.locator("#fs-filmstrip .fs-filmstrip-meta").inner_text()
+            background = await tiles.nth(1).evaluate("el => el.style.backgroundImage")
+            assert "/file?path=" in background
+            assert await tiles.nth(0).evaluate("el => el.style.backgroundSize") == "200% 100%"
+
+            await tiles.nth(0).click()
+            await page.wait_for_function(
+                "() => document.querySelector('#fs-monitor-time').textContent.includes('00:02')"
+            )
+            assert (await page.evaluate("window.filmStudioSelectionState()"))["selectedId"] == "v1"
+            await tiles.nth(1).click()
+            await page.wait_for_function(
+                "() => document.querySelector('#fs-monitor-time').textContent.includes('00:06')"
+            )
+
+    asyncio.run(scenario())
 
 
 def test_filmstrip_shows_all_overlapping_clips_without_guessing(tmp_path, monkeypatch):
@@ -231,35 +273,43 @@ def test_filmstrip_shows_all_overlapping_clips_without_guessing(tmp_path, monkey
             {"clip_id": "i1", "track_id": "image-track", "tag": "img"},
         ],
     }], "unsampled": ["extra-clip"]}
-    with _studio(tmp_path, monkeypatch, {"strip-overlap": FILM_OVERLAP}, None) as (page, storage, port):
-        page.route("**/api/editor/film/look", _respond_ok(storage, state))
-        _open_studio(page, port, "strip-overlap")
-        tile = page.locator("#fs-filmstrip .fs-filmstrip-tile").first
-        tile.wait_for(state="visible")
-        text = tile.inner_text()
-        assert "v1" in text and "i1" in text
-        meta = page.locator("#fs-filmstrip .fs-filmstrip-meta").inner_text()
-        assert "中点未单独采样" in meta
-        assert "未检查" not in meta
-        before = page.evaluate("window.filmStudioSelectionState()")
-        tile.click()
-        page.wait_for_function(
-            "() => document.querySelector('#fs-monitor-time').textContent.includes('00:02')"
-        )
-        after = page.evaluate("window.filmStudioSelectionState()")
-        assert after["selectedId"] == before["selectedId"]
+
+    async def scenario():
+        async with _studio(tmp_path, monkeypatch, {"strip-overlap": FILM_OVERLAP}, None) as (page, storage, port):
+            await page.route("**/api/editor/film/look", _respond_ok(storage, state))
+            await _open_studio(page, port, "strip-overlap")
+            tile = page.locator("#fs-filmstrip .fs-filmstrip-tile").first
+            await tile.wait_for(state="visible")
+            text = await tile.inner_text()
+            assert "v1" in text and "i1" in text
+            meta = await page.locator("#fs-filmstrip .fs-filmstrip-meta").inner_text()
+            assert "中点未单独采样" in meta
+            assert "未检查" not in meta
+            before = await page.evaluate("window.filmStudioSelectionState()")
+            await tile.click()
+            await page.wait_for_function(
+                "() => document.querySelector('#fs-monitor-time').textContent.includes('00:02')"
+            )
+            after = await page.evaluate("window.filmStudioSelectionState()")
+            assert after["selectedId"] == before["selectedId"]
+
+    asyncio.run(scenario())
 
 
 def test_filmstrip_error_state_is_visible(tmp_path, monkeypatch):
     state = {"frames": [], "error": "look backend unavailable"}
-    with _studio(tmp_path, monkeypatch, {"strip-error": FILM_TWO}, None) as (page, storage, port):
-        page.route("**/api/editor/film/look", _respond_ok(storage, state))
-        _open_studio(page, port, "strip-error")
-        page.wait_for_function(
-            "() => (document.querySelector('#fs-filmstrip .fs-filmstrip-meta')?.textContent || '')"
-            ".includes('联系表不可用')"
-        )
-        assert page.locator("#fs-filmstrip .fs-filmstrip-tile").count() == 0
+
+    async def scenario():
+        async with _studio(tmp_path, monkeypatch, {"strip-error": FILM_TWO}, None) as (page, storage, port):
+            await page.route("**/api/editor/film/look", _respond_ok(storage, state))
+            await _open_studio(page, port, "strip-error")
+            await page.wait_for_function(
+                "() => (document.querySelector('#fs-filmstrip .fs-filmstrip-meta')?.textContent || '')"
+                ".includes('联系表不可用')"
+            )
+            assert await page.locator("#fs-filmstrip .fs-filmstrip-tile").count() == 0
+
+    asyncio.run(scenario())
 
 
 def test_filmstrip_replaces_old_revision_and_project(tmp_path, monkeypatch):
@@ -273,23 +323,27 @@ def test_filmstrip_replaces_old_revision_and_project(tmp_path, monkeypatch):
         "strip-a": FILM_TWO,
         "strip-b": FILM_TWO.replace('id="v1"', 'id="b1"'),
     }
-    with _studio(tmp_path, monkeypatch, films, None) as (page, storage, port):
-        page.route("**/api/editor/film/look",
-                   _respond_ok(storage, {"frames": lambda pid, rev: frames_by_project[pid]}))
-        _open_studio(page, port, "strip-a")
-        page.locator("#fs-filmstrip .fs-filmstrip-tile").first.wait_for(state="visible")
-        page.evaluate("""() => {
-          const select=document.querySelector('#editor-project');
-          if(![...select.options].find(item=>item.value==='strip-b')){
-            select.add(new Option('strip-b','strip-b'));
-          }
-          select.value='strip-b';
-        }""")
-        page.evaluate("window.filmStudioLoad(true)")
-        page.wait_for_function(
-            "() => (document.querySelector('#fs-filmstrip')?.textContent || '').includes('b1')"
-        )
-        assert "v1" not in page.locator("#fs-filmstrip").inner_text()
+
+    async def scenario():
+        async with _studio(tmp_path, monkeypatch, films, None) as (page, storage, port):
+            await page.route("**/api/editor/film/look",
+                             _respond_ok(storage, {"frames": lambda pid, rev: frames_by_project[pid]}))
+            await _open_studio(page, port, "strip-a")
+            await page.locator("#fs-filmstrip .fs-filmstrip-tile").first.wait_for(state="visible")
+            await page.evaluate("""() => {
+              const select=document.querySelector('#editor-project');
+              if(![...select.options].find(item=>item.value==='strip-b')){
+                select.add(new Option('strip-b','strip-b'));
+              }
+              select.value='strip-b';
+            }""")
+            await page.evaluate("window.filmStudioLoad(true)")
+            await page.wait_for_function(
+                "() => (document.querySelector('#fs-filmstrip')?.textContent || '').includes('b1')"
+            )
+            assert "v1" not in await page.locator("#fs-filmstrip").inner_text()
+
+    asyncio.run(scenario())
 
 
 def test_filmstrip_invalidates_old_revision_on_same_project(tmp_path, monkeypatch):
@@ -299,90 +353,99 @@ def test_filmstrip_invalidates_old_revision_on_same_project(tmp_path, monkeypatc
                  "active_clips": [{"clip_id": "v1", "track_id": "video-track",
                                    "tag": "video"}],
              }]}
-    with _studio(tmp_path, monkeypatch, {"strip-rev": FILM_TWO}, None) as (page, storage, port):
-        page.route("**/api/editor/film/look", _respond_ok(storage, state))
-        _open_studio(page, port, "strip-rev")
-        page.locator("#fs-filmstrip .fs-filmstrip-tile").first.wait_for(state="visible")
-        assert "00:02" in page.locator("#fs-filmstrip .fs-filmstrip-tile").first.inner_text()
 
-        old_rev = fd.read_project_film("strip-rev")["rev"]
-        changed = fd.edit_project_film(
-            "strip-rev", old_rev,
-            [{"op": "set", "clip": "v1", "field": "at", "value": "0.1"}],
-            require_base=True, source="screening-revision-browser-test",
-        )
-        assert changed.get("ok") is True
-        state["new_rev"] = changed["rev"]
-        page.evaluate("window.filmStudioLoad(true)")
-        page.wait_for_function(
-            "(rev) => window.filmStudioFilmStripState().rev === rev",
-            arg=changed["rev"],
-        )
-        page.wait_for_function(
-            "() => (document.querySelector('#fs-filmstrip')?.textContent || '').includes('00:04')"
-        )
-        assert "00:02" not in page.locator("#fs-filmstrip").inner_text()
+    async def scenario():
+        async with _studio(tmp_path, monkeypatch, {"strip-rev": FILM_TWO}, None) as (page, storage, port):
+            await page.route("**/api/editor/film/look", _respond_ok(storage, state))
+            await _open_studio(page, port, "strip-rev")
+            first = page.locator("#fs-filmstrip .fs-filmstrip-tile").first
+            await first.wait_for(state="visible")
+            assert "00:02" in await first.inner_text()
+
+            old_rev = fd.read_project_film("strip-rev")["rev"]
+            changed = fd.edit_project_film(
+                "strip-rev", old_rev,
+                [{"op": "set", "clip": "v1", "field": "at", "value": "0.1"}],
+                require_base=True, source="screening-revision-browser-test",
+            )
+            assert changed.get("ok") is True
+            state["new_rev"] = changed["rev"]
+            await page.evaluate("window.filmStudioLoad(true)")
+            await page.wait_for_function(
+                "(rev) => window.filmStudioFilmStripState().rev === rev",
+                arg=changed["rev"],
+            )
+            await page.wait_for_function(
+                "() => (document.querySelector('#fs-filmstrip')?.textContent || '').includes('00:04')"
+            )
+            assert "00:02" not in await page.locator("#fs-filmstrip").inner_text()
+
+    asyncio.run(scenario())
 
 
 def test_monitor_zoom_pan_reset_keep_film_document_unchanged(tmp_path, monkeypatch):
     state = {"frames": [{"time": 2.0, "active_clips": [
         {"clip_id": "v1", "track_id": "video-track", "tag": "video"}]}]}
-    with _studio(tmp_path, monkeypatch, {"strip-zoom": FILM_TWO}, None) as (page, storage, port):
-        page.route("**/api/editor/film/look", _respond_ok(storage, state))
-        _open_studio(page, port, "strip-zoom")
-        project = storage / "strip-zoom"
-        before = _film_bytes(project)
-        runtime = next(
-            frame for frame in page.frames if frame.url.endswith("/static/film-runtime.html")
-        )
-        runtime.wait_for_function("() => !!document.querySelector('#stage')")
-        baseline = runtime.locator("#stage").evaluate("el => el.style.transform")
-        baseline_scale = float(baseline.rsplit("scale(", 1)[1].rstrip(")"))
 
-        page.locator('[data-monitor-view="in"]').click()
-        page.wait_for_function(
-            "() => document.querySelector('#fs-monitor-zoom-label').textContent === '125%'"
-        )
-        runtime.wait_for_function("() => window.filmRuntimeViewState().zoom === 1.25")
-        zoomed = runtime.locator("#stage").evaluate("el => el.style.transform")
-        assert float(zoomed.rsplit("scale(", 1)[1].rstrip(")")) > baseline_scale
+    async def scenario():
+        async with _studio(tmp_path, monkeypatch, {"strip-zoom": FILM_TWO}, None) as (page, storage, port):
+            await page.route("**/api/editor/film/look", _respond_ok(storage, state))
+            await _open_studio(page, port, "strip-zoom")
+            project = storage / "strip-zoom"
+            before = _film_bytes(project)
+            runtime = next(
+                frame for frame in page.frames if frame.url.endswith("/static/film-runtime.html")
+            )
+            await runtime.wait_for_function("() => !!document.querySelector('#stage')")
+            baseline = await runtime.locator("#stage").evaluate("el => el.style.transform")
+            baseline_scale = float(baseline.rsplit("scale(", 1)[1].rstrip(")"))
 
-        box = runtime.locator("#viewport").bounding_box()
-        assert box is not None
-        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-        page.mouse.down()
-        page.mouse.move(box["x"] + box["width"] / 2 + 32,
-                        box["y"] + box["height"] / 2 + 20, steps=4)
-        page.mouse.up()
-        panned = runtime.locator("#stage").evaluate("el => el.style.transform")
-        assert "translate(" in panned
-        import re
-        pan = re.search(r"translate\((-?[\d.]+)px,\s*(-?[\d.]+)px\)", panned)
-        assert pan and (abs(float(pan.group(1))) > 0 or abs(float(pan.group(2))) > 0)
+            await page.locator('[data-monitor-view="in"]').click()
+            await page.wait_for_function(
+                "() => document.querySelector('#fs-monitor-zoom-label').textContent === '125%'"
+            )
+            await runtime.wait_for_function("() => window.filmRuntimeViewState().zoom === 1.25")
+            zoomed = await runtime.locator("#stage").evaluate("el => el.style.transform")
+            assert float(zoomed.rsplit("scale(", 1)[1].rstrip(")")) > baseline_scale
 
-        page.locator('[data-monitor-view="reset"]').click()
-        page.wait_for_function(
-            "() => document.querySelector('#fs-monitor-zoom-label').textContent === '100%'"
-        )
-        runtime.wait_for_function(
-            "() => { const s=window.filmRuntimeViewState(); "
-            "return s.zoom === 1 && s.panX === 0 && s.panY === 0; }"
-        )
-        reset_transform = runtime.locator("#stage").evaluate("el => el.style.transform")
-        assert "translate(0px, 0px)" in reset_transform
-        assert _film_bytes(project) == before
+            box = await runtime.locator("#viewport").bounding_box()
+            assert box is not None
+            await page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            await page.mouse.down()
+            await page.mouse.move(box["x"] + box["width"] / 2 + 32,
+                                  box["y"] + box["height"] / 2 + 20, steps=4)
+            await page.mouse.up()
+            panned = await runtime.locator("#stage").evaluate("el => el.style.transform")
+            assert "translate(" in panned
+            import re
+            pan = re.search(r"translate\((-?[\d.]+)px,\s*(-?[\d.]+)px\)", panned)
+            assert pan and (abs(float(pan.group(1))) > 0 or abs(float(pan.group(2))) > 0)
 
-        page.set_viewport_size({"width": 1100, "height": 820})
-        page.wait_for_timeout(150)
-        resized = runtime.locator("#stage").evaluate("el => el.style.transform")
-        assert "scale(" in resized
-        assert page.locator("#fs-monitor-zoom-label").inner_text() == "100%"
+            await page.locator('[data-monitor-view="reset"]').click()
+            await page.wait_for_function(
+                "() => document.querySelector('#fs-monitor-zoom-label').textContent === '100%'"
+            )
+            await runtime.wait_for_function(
+                "() => { const s=window.filmRuntimeViewState(); "
+                "return s.zoom === 1 && s.panX === 0 && s.panY === 0; }"
+            )
+            reset_transform = await runtime.locator("#stage").evaluate("el => el.style.transform")
+            assert "translate(0px, 0px)" in reset_transform
+            assert _film_bytes(project) == before
 
-        page.locator('[data-film-action="monitor-fullscreen"]').click()
-        page.wait_for_function("() => !!document.fullscreenElement", timeout=5000)
-        page.evaluate("document.exitFullscreen()")
-        page.wait_for_function("() => !document.fullscreenElement", timeout=5000)
-        assert page.locator("#fs-monitor-zoom-label").inner_text() == "100%"
+            await page.set_viewport_size({"width": 1100, "height": 820})
+            await page.wait_for_timeout(150)
+            resized = await runtime.locator("#stage").evaluate("el => el.style.transform")
+            assert "scale(" in resized
+            assert await page.locator("#fs-monitor-zoom-label").inner_text() == "100%"
+
+            await page.locator('[data-film-action="monitor-fullscreen"]').click()
+            await page.wait_for_function("() => !!document.fullscreenElement", timeout=5000)
+            await page.evaluate("document.exitFullscreen()")
+            await page.wait_for_function("() => !document.fullscreenElement", timeout=5000)
+            assert await page.locator("#fs-monitor-zoom-label").inner_text() == "100%"
+
+    asyncio.run(scenario())
 
 
 def _post_look(port: int, project_id: str, revision: str) -> dict:
@@ -408,100 +471,713 @@ def test_filmstrip_uses_real_look_api(tmp_path, monkeypatch):
         "strip-real": FILM_IMAGE_TWO,
         "strip-real-b": FILM_IMAGE.replace('id="i1"', 'id="b1"'),
     }
-    with _studio(tmp_path, monkeypatch, films, None) as (page, storage, port):
-        for project_id in films:
-            Image.new("RGB", (160, 90), (40, 80, 120)).save(
-                storage / project_id / "img" / "p.png", format="PNG")
-        project = storage / "strip-real"
-        before = _film_bytes(project)
-        before_rev = fd.read_project_film("strip-real")["rev"]
 
-        payload = _post_look(port, "strip-real", before_rev)
-        assert payload["revision"] == before_rev
-        assert payload["determinism_status"] == "PASS"
-        assert [frame["time"] for frame in payload["frames"]] == [2.0, 6.0]
-        assert [[clip["clip_id"] for clip in frame["active_clips"]]
-                for frame in payload["frames"]] == [["i1"], ["i2"]]
-        assert payload["sheet"]["count"] == 2
-        assert payload["sheet"]["columns"] == 2
-        assert payload["image_url"].startswith("/file?path=")
+    async def scenario():
+        async with _studio(tmp_path, monkeypatch, films, None) as (page, storage, port):
+            for project_id in films:
+                Image.new("RGB", (160, 90), (40, 80, 120)).save(
+                    storage / project_id / "img" / "p.png", format="PNG")
+            project = storage / "strip-real"
+            before = _film_bytes(project)
+            before_rev = fd.read_project_film("strip-real")["rev"]
 
-        with urlopen(f"http://127.0.0.1:{port}{payload['image_url']}", timeout=30) as response:
-            assert response.status == 200
-            sheet_bytes = response.read()
-        with Image.open(BytesIO(sheet_bytes)) as sheet:
-            assert sheet.size == (
-                payload["sheet"]["image_width"], payload["sheet"]["image_height"])
+            payload = _post_look(port, "strip-real", before_rev)
+            assert payload["revision"] == before_rev
+            assert payload["determinism_status"] == "PASS"
+            assert [frame["time"] for frame in payload["frames"]] == [2.0, 6.0]
+            assert [[clip["clip_id"] for clip in frame["active_clips"]]
+                    for frame in payload["frames"]] == [["i1"], ["i2"]]
+            assert payload["sheet"]["count"] == 2
+            assert payload["sheet"]["columns"] == 2
+            assert payload["image_url"].startswith("/file?path=")
 
-        _open_studio(page, port, "strip-real")
-        tiles = page.locator("#fs-filmstrip .fs-filmstrip-tile")
-        tiles.nth(1).wait_for(state="visible", timeout=60000)
-        assert tiles.count() == 2
-        first, second = tiles.nth(0), tiles.nth(1)
-        assert "i1" in first.inner_text() and "image-track" in first.inner_text()
-        assert "00:02" in first.inner_text()
-        assert "i2" in second.inner_text() and "image-track" in second.inner_text()
-        assert "00:06" in second.inner_text()
-        assert payload["image_url"] in first.evaluate("el => el.style.backgroundImage")
-        assert "未采样" not in page.locator("#fs-filmstrip .fs-filmstrip-meta").inner_text()
+            with urlopen(f"http://127.0.0.1:{port}{payload['image_url']}", timeout=30) as response:  # noqa: ASYNC210 - test-local blocking fetch
+                assert response.status == 200
+                sheet_bytes = response.read()
+            with Image.open(BytesIO(sheet_bytes)) as sheet:
+                assert sheet.size == (
+                    payload["sheet"]["image_width"], payload["sheet"]["image_height"])
 
-        first.click()
-        page.wait_for_function(
-            "() => document.querySelector('#fs-monitor-time').textContent.includes('00:02')")
-        assert page.evaluate("window.filmStudioSelectionState()")["selectedId"] == "i1"
-        second.click()
-        page.wait_for_function(
-            "() => document.querySelector('#fs-monitor-time').textContent.includes('00:06')")
-        assert page.evaluate("window.filmStudioSelectionState()")["selectedId"] == "i2"
+            await _open_studio(page, port, "strip-real")
+            tiles = page.locator("#fs-filmstrip .fs-filmstrip-tile")
+            await tiles.nth(1).wait_for(state="visible", timeout=60000)
+            assert await tiles.count() == 2
+            first, second = tiles.nth(0), tiles.nth(1)
+            first_text = await first.inner_text()
+            second_text = await second.inner_text()
+            assert "i1" in first_text and "image-track" in first_text
+            assert "00:02" in first_text
+            assert "i2" in second_text and "image-track" in second_text
+            assert "00:06" in second_text
+            assert payload["image_url"] in await first.evaluate("el => el.style.backgroundImage")
+            assert "未采样" not in await page.locator("#fs-filmstrip .fs-filmstrip-meta").inner_text()
 
-        page.locator('[data-monitor-view="in"]').click()
-        page.wait_for_function(
+            await first.click()
+            await page.wait_for_function(
+                "() => document.querySelector('#fs-monitor-time').textContent.includes('00:02')")
+            assert (await page.evaluate("window.filmStudioSelectionState()"))["selectedId"] == "i1"
+            await second.click()
+            await page.wait_for_function(
+                "() => document.querySelector('#fs-monitor-time').textContent.includes('00:06')")
+            assert (await page.evaluate("window.filmStudioSelectionState()"))["selectedId"] == "i2"
+
+            await page.locator('[data-monitor-view="in"]').click()
+            await page.wait_for_function(
+                "() => document.querySelector('#fs-monitor-zoom-label').textContent === '125%'")
+            await page.locator('[data-monitor-view="reset"]').click()
+            await page.wait_for_function(
+                "() => document.querySelector('#fs-monitor-zoom-label').textContent === '100%'")
+            assert _film_bytes(project) == before
+            assert fd.read_project_film("strip-real")["rev"] == before_rev
+
+            await page.evaluate("""() => {
+              const select=document.querySelector('#editor-project');
+              if(![...select.options].find(item=>item.value==='strip-real-b')){
+                select.add(new Option('strip-real-b','strip-real-b'));
+              }
+              select.value='strip-real-b';
+            }""")
+            await page.evaluate("window.filmStudioLoad(true)")
+            await page.wait_for_function(
+                "() => (document.querySelector('#fs-filmstrip')?.textContent || '').includes('b1')")
+            strip_text = await page.locator("#fs-filmstrip").inner_text()
+            assert "b1" in strip_text and "i1" not in strip_text
+
+            old_rev = fd.read_project_film("strip-real-b")["rev"]
+            changed = fd.edit_project_film(
+                "strip-real-b", old_rev,
+                [{"op": "set", "clip": "b1", "field": "at", "value": "2"}],
+                require_base=True, source="screening-real-look-browser-test",
+            )
+            assert changed.get("ok") is True
+            stale = Request(
+                f"http://127.0.0.1:{port}/api/editor/film/look",
+                data=json.dumps({
+                    "project_id": "strip-real-b",
+                    "expected_revision": old_rev,
+                    "max_samples": 24,
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(HTTPError) as raised:
+                urlopen(stale, timeout=30)  # noqa: ASYNC210 - test-local blocking request
+            assert raised.value.code == 409
+            conflict = json.loads(raised.value.read().decode("utf-8"))
+            assert conflict["code"] == "REVISION_CONFLICT"
+
+            await page.evaluate("window.filmStudioLoad(true)")
+            await page.wait_for_function(
+                "(rev) => window.filmStudioFilmStripState().rev === rev", arg=changed["rev"])
+            await page.wait_for_function(
+                "() => (document.querySelector('#fs-filmstrip')?.textContent || '').includes('00:04')")
+            assert "00:02" not in await page.locator("#fs-filmstrip").inner_text()
+
+    asyncio.run(scenario())
+
+
+def _runtime_frame(page):
+    return next(
+        frame for frame in page.frames if frame.url.endswith("/static/film-runtime.html"))
+
+
+async def _open_studio_async(page, port: int, project_id: str) -> None:
+    response = await page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+    assert response and response.status == 200
+    await page.locator("#tab-editor").click()
+    await page.locator("#pane-editor").wait_for(state="visible")
+    await page.wait_for_function(
+        "() => { const select=document.querySelector('#editor-project');"
+        "return !!select && select.options.length > 0; }")
+    await page.evaluate("""(pid) => {
+      const select=document.querySelector('#editor-project');
+      let option=[...select.options].find(item=>item.value===pid);
+      if(!option){option=new Option(pid,pid);select.add(option);}
+      select.value=pid;
+    }""", project_id)
+    await page.evaluate("window.filmStudioToggle()")
+    await page.locator("#film-studio-panel.fs-studio-expanded").wait_for(state="visible")
+
+
+async def _switch_project_async(page, project_id: str) -> None:
+    await page.evaluate("""(pid) => {
+      const select=document.querySelector('#editor-project');
+      if(![...select.options].find(item=>item.value===pid)){
+        select.add(new Option(pid,pid));
+      }
+      select.value=pid;
+    }""", project_id)
+    await page.evaluate("window.filmStudioLoad(true)")
+
+
+async def _draw_annotation(page, overlay, tool: str, start, end, expected_count: int) -> None:
+    await page.locator(f'[data-review-tool="{tool}"]').click()
+    box = await overlay.bounding_box()
+    assert box and box["width"] > 0 and box["height"] > 0
+    x1 = box["x"] + box["width"] * start[0]
+    y1 = box["y"] + box["height"] * start[1]
+    await page.mouse.move(x1, y1)
+    await page.mouse.down()
+    if end is None:
+        await page.mouse.up()
+    else:
+        await page.mouse.move(
+            box["x"] + box["width"] * end[0],
+            box["y"] + box["height"] * end[1], steps=8)
+        await page.mouse.up()
+    await page.locator("#fs-review-save").click()
+    await page.wait_for_function(
+        "(count) => window.filmStudioReviewState().items.length === count",
+        arg=expected_count)
+
+
+def _get_review_state(port: int, project_id: str) -> dict:
+    with urlopen(
+            f"http://127.0.0.1:{port}/api/editor/film/review-state"
+            f"?project_id={quote(project_id)}", timeout=30) as response:
+        assert response.status == 200
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _post_review_item(port: int, project_id: str, revision: str, item: dict):
+    request = Request(
+        f"http://127.0.0.1:{port}/api/editor/film/review-state",
+        data=json.dumps({
+            "project_id": project_id,
+            "expected_revision": revision,
+            "item": item,
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=30) as response:
+            return response.status, json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+
+def _run_async_studio(tmp_path, monkeypatch, films: dict[str, str], scenario) -> None:
+    storage = tmp_path / "composer"
+    storage.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    import webui.server as web_server
+    web_server = importlib.reload(web_server)
+    web_server.COMPOSER_ROOT = storage
+    web_server.STORAGE = storage.parent
+    for project_id, film in films.items():
+        project = storage / project_id
+        (project / "media").mkdir(parents=True, exist_ok=True)
+        (project / "img").mkdir(parents=True, exist_ok=True)
+        (project / "media" / "a.mp4").write_bytes(b"")
+        (project / "img" / "p.png").write_bytes(b"")
+        (project / "film.html").write_text(film, encoding="utf-8")
+    server = _DrainingThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    baseline = _server_threads()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    async def run():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            context = await browser.new_context(viewport={"width": 1440, "height": 1000})
+            page = await context.new_page()
+            try:
+                await scenario(page, storage, server.server_port)
+            finally:
+                await context.close()
+                await browser.close()
+
+    try:
+        asyncio.run(run())
+    finally:
+        _drain_server(server, thread, baseline)
+
+
+def _run_review_api(tmp_path, monkeypatch, films: dict[str, str], scenario) -> None:
+    storage = tmp_path / "composer"
+    storage.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    import webui.server as web_server
+    web_server = importlib.reload(web_server)
+    web_server.COMPOSER_ROOT = storage
+    web_server.STORAGE = storage.parent
+    for project_id, film in films.items():
+        project = storage / project_id
+        (project / "img").mkdir(parents=True, exist_ok=True)
+        (project / "film.html").write_text(film, encoding="utf-8")
+    server = _DrainingThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    baseline = _server_threads()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        scenario(server.server_port, storage)
+    finally:
+        _drain_server(server, thread, baseline)
+
+
+def test_review_state_concurrent_posts_preserve_all_items(tmp_path, monkeypatch):
+    def scenario(port, storage):
+        revision = fd.read_project_film("review-atomic")["rev"]
+        items = [{
+            "id": f"concurrent-{index}",
+            "type": "annotation",
+            "film_revision": revision,
+            "time": 0.1 * index,
+            "geometry": {"kind": "point", "x": 0.01 * index, "y": 0.5},
+        } for index in range(16)]
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            results = list(pool.map(
+                lambda item: _post_review_item(
+                    port, "review-atomic", revision, item), items))
+        assert [status for status, _payload in results] == [200] * 16, results
+        persisted = _get_review_state(port, "review-atomic")
+        persisted_ids = {item["id"] for item in persisted["state"]["items"]}
+        assert persisted_ids == {item["id"] for item in items}
+        assert len(persisted["state"]["items"]) == 16
+
+    _run_review_api(tmp_path, monkeypatch, {"review-atomic": FILM_IMAGE}, scenario)
+
+
+def test_review_post_revision_check_and_append_share_one_lock(tmp_path, monkeypatch):
+    editor_inside = threading.Event()
+    release_editor = threading.Event()
+    lock_attempted = threading.Event()
+    post_done = threading.Event()
+
+    def scenario(port, storage):
+        from video_director import project_review_state as review_state
+        project_id = "review-lock-atomic"
+        old_revision = fd.read_project_film(project_id)["rev"]
+        before_items = _get_review_state(port, project_id)["state"]["items"]
+        real_module_lock = review_state.project_lock
+
+        def tracking_lock(pid):
+            lock_attempted.set()
+            return real_module_lock(pid)
+
+        monkeypatch.setattr(review_state, "project_lock", tracking_lock)
+
+        def editor():
+            with project_lock(project_id):
+                editor_inside.set()
+                assert release_editor.wait(15)
+                _rewrite_film_revision(storage, project_id)
+
+        result = {}
+
+        def post():
+            item = {
+                "id": "stale-lock-atomic",
+                "type": "annotation",
+                "film_revision": old_revision,
+                "time": 0.5,
+                "geometry": {"kind": "point", "x": 0.2, "y": 0.5},
+            }
+            result["value"] = _post_review_item(port, project_id, old_revision, item)
+            post_done.set()
+
+        editor_thread = threading.Thread(target=editor, daemon=True)
+        editor_thread.start()
+        assert editor_inside.wait(10), "editor never took the project lock"
+        post_thread = threading.Thread(target=post, daemon=True)
+        post_thread.start()
+        assert lock_attempted.wait(10), "review POST never reached project_lock"
+        assert not post_done.is_set(), (
+            "review POST completed while the FilmDocument writer held the lock")
+        release_editor.set()
+        editor_thread.join(timeout=20)
+        post_thread.join(timeout=20)
+        assert not editor_thread.is_alive()
+        assert not post_thread.is_alive(), "review POST deadlocked on the project lock"
+
+        status, payload = result["value"]
+        assert status == 409, (status, payload)
+        assert payload["code"] == "REVISION_CONFLICT"
+        assert payload.get("saved") is not True
+        assert _get_review_state(port, project_id)["state"]["items"] == before_items
+        assert fd.read_project_film(project_id)["rev"] != old_revision
+
+    _run_review_api(tmp_path, monkeypatch, {"review-lock-atomic": FILM_IMAGE}, scenario)
+
+
+def test_review_get_revision_and_state_are_one_locked_snapshot(tmp_path, monkeypatch):
+    editor_inside = threading.Event()
+    release_editor = threading.Event()
+    get_attempted = threading.Event()
+    get_done = threading.Event()
+
+    def scenario(port, storage):
+        from video_director import project_review_state as review_state
+        project_id = "review-lock-snapshot"
+        old_revision = fd.read_project_film(project_id)["rev"]
+        real_module_lock = review_state.project_lock
+
+        def tracking_lock(pid):
+            get_attempted.set()
+            return real_module_lock(pid)
+
+        monkeypatch.setattr(review_state, "project_lock", tracking_lock)
+
+        def editor():
+            with project_lock(project_id):
+                editor_inside.set()
+                assert release_editor.wait(15)
+                _rewrite_film_revision(storage, project_id)
+
+        holder = {}
+
+        def read():
+            holder["value"] = _get_review_state(port, project_id)
+            get_done.set()
+
+        editor_thread = threading.Thread(target=editor, daemon=True)
+        editor_thread.start()
+        assert editor_inside.wait(10), "editor never took the project lock"
+        get_thread = threading.Thread(target=read, daemon=True)
+        get_thread.start()
+        assert get_attempted.wait(10), "review GET never reached project_lock"
+        assert not get_done.is_set(), (
+            "review GET returned while the FilmDocument writer held the lock")
+        release_editor.set()
+        editor_thread.join(timeout=20)
+        get_thread.join(timeout=20)
+        assert not editor_thread.is_alive()
+        assert not get_thread.is_alive()
+
+        new_revision = fd.read_project_film(project_id)["rev"]
+        assert new_revision != old_revision
+        assert holder["value"]["revision"] == new_revision
+        assert isinstance(holder["value"]["state"]["items"], list)
+
+    _run_review_api(tmp_path, monkeypatch, {"review-lock-snapshot": FILM_IMAGE}, scenario)
+
+
+def test_review_ui_annotations_comments_and_reload(tmp_path, monkeypatch):
+    async def scenario(page, storage, port):
+        project = storage / "review-a"
+        film_before = _film_bytes(project)
+        revision = fd.read_project_film("review-a")["rev"]
+        await _open_studio_async(page, port, "review-a")
+        runtime = _runtime_frame(page)
+        await runtime.wait_for_function("() => !!document.querySelector('#stage')")
+        overlay = runtime.locator("#fs-review-overlay")
+        await overlay.wait_for(state="attached", timeout=15000)
+
+        await _draw_annotation(page, overlay, "rect", (0.18, 0.22), (0.52, 0.56), 1)
+        await _draw_annotation(page, overlay, "point", (0.42, 0.38), None, 2)
+        await _draw_annotation(page, overlay, "freehand", (0.2, 0.68), (0.62, 0.8), 3)
+
+        await page.evaluate("window.filmStudioSeek(1)")
+        await page.locator("#fs-review-range-start").click()
+        await page.evaluate("window.filmStudioSeek(2)")
+        await page.locator("#fs-review-range-end").click()
+        await page.locator("#fs-review-text").fill("  需要复核这一帧  ")
+        await page.locator('[data-review-add="comment"]').click()
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().items.length === 4")
+
+        await page.evaluate("window.filmStudioSeek(2.5)")
+        await page.locator("#fs-review-range-start").click()
+        await page.evaluate("window.filmStudioSeek(3.5)")
+        await page.locator("#fs-review-range-end").click()
+        await page.locator("#fs-review-text").fill("这个镜头是否符合脚本？")
+        await page.locator('[data-review-add="question"]').click()
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().items.length === 5")
+
+        state = await page.evaluate("window.filmStudioReviewState()")
+        items = state["items"]
+        assert [item["type"] for item in items] == [
+            "annotation", "annotation", "annotation", "comment", "question"]
+        assert all(item["film_revision"] == revision for item in items)
+        assert all(item.get("clip_id") == "i1" for item in items)
+
+        rect, point, freehand = (items[0]["geometry"], items[1]["geometry"],
+                                 items[2]["geometry"])
+        assert rect["kind"] == "rect"
+        assert 0 <= rect["x"] <= 1 and 0 <= rect["y"] <= 1
+        assert 0 < rect["width"] <= 1 and 0 < rect["height"] <= 1
+        assert point["kind"] == "point" and 0 <= point["x"] <= 1 and 0 <= point["y"] <= 1
+        assert freehand["kind"] == "freehand"
+        assert len(freehand["points"]) >= 2
+        for x, y in freehand["points"]:
+            assert 0 <= x <= 1 and 0 <= y <= 1
+        assert items[0]["time"] == 0
+        assert items[3]["time_range"] == [1.0, 2.0]
+        assert items[3]["text"] == "需要复核这一帧"
+        assert items[4]["time_range"] == [2.5, 3.5]
+
+        persisted = _get_review_state(port, "review-a")
+        assert persisted["revision"] == revision
+        assert len(persisted["state"]["items"]) == 5
+        assert _film_bytes(project) == film_before
+        assert fd.read_project_film("review-a")["rev"] == revision
+        assert not (project / "assets" / "manifest.json").exists()
+
+        await page.reload(wait_until="domcontentloaded")
+        await _open_studio_async(page, port, "review-a")
+        runtime = _runtime_frame(page)
+        overlay = runtime.locator("#fs-review-overlay")
+        await overlay.wait_for(state="attached", timeout=15000)
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().items.length === 5")
+        assert await runtime.locator("#fs-review-overlay rect").count() == 1
+        assert await runtime.locator("#fs-review-overlay polyline").count() == 1
+        assert await runtime.locator("#fs-review-overlay line").count() == 2
+        review_list = await page.locator("#fs-review-list").inner_text()
+        assert "需要复核这一帧" in review_list
+        assert "这个镜头是否符合脚本？" in review_list
+        assert "评论" in review_list and "问题" in review_list
+        assert "clip i1" in review_list
+        assert "历史" not in review_list
+
+    _run_async_studio(tmp_path, monkeypatch, {"review-a": FILM_IMAGE}, scenario)
+
+
+async def _review_shape_fraction(runtime):
+    stage_box = await runtime.locator("#stage").bounding_box()
+    shape_box = await runtime.locator("#fs-review-overlay rect").first.bounding_box()
+    assert stage_box and shape_box
+    return (
+        (shape_box["x"] + shape_box["width"] / 2 - stage_box["x"]) / stage_box["width"],
+        (shape_box["y"] + shape_box["height"] / 2 - stage_box["y"]) / stage_box["height"],
+    )
+
+
+def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, monkeypatch):
+    films = {
+        "review-a": FILM_IMAGE,
+        "review-b": FILM_IMAGE.replace('id="i1"', 'id="b1"'),
+    }
+
+    async def scenario(page, storage, port):
+        project = storage / "review-a"
+        film_before = _film_bytes(project)
+        revision = fd.read_project_film("review-a")["rev"]
+        await _open_studio_async(page, port, "review-a")
+        runtime = _runtime_frame(page)
+        overlay = runtime.locator("#fs-review-overlay")
+        await overlay.wait_for(state="attached", timeout=15000)
+        await _draw_annotation(page, overlay, "rect", (0.25, 0.25), (0.55, 0.6), 1)
+        await page.evaluate("window.filmStudioSeek(1)")
+        await page.locator("#fs-review-range-start").click()
+        await page.evaluate("window.filmStudioSeek(2)")
+        await page.locator("#fs-review-range-end").click()
+        await page.locator("#fs-review-text").fill("历史评论")
+        await page.locator('[data-review-add="comment"]').click()
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().items.length === 2")
+
+        baseline_fraction = await _review_shape_fraction(runtime)
+        assert abs(baseline_fraction[0] - 0.4) < 0.03
+        assert abs(baseline_fraction[1] - 0.425) < 0.03
+
+        await page.locator('[data-monitor-view="in"]').click()
+        await page.wait_for_function(
             "() => document.querySelector('#fs-monitor-zoom-label').textContent === '125%'")
-        page.locator('[data-monitor-view="reset"]').click()
-        page.wait_for_function(
+        zoomed_fraction = await _review_shape_fraction(runtime)
+        assert abs(zoomed_fraction[0] - baseline_fraction[0]) < 0.02
+        assert abs(zoomed_fraction[1] - baseline_fraction[1]) < 0.02
+
+        await page.locator('[data-monitor-view="reset"]').click()
+        await page.wait_for_function(
             "() => document.querySelector('#fs-monitor-zoom-label').textContent === '100%'")
-        assert _film_bytes(project) == before
-        assert fd.read_project_film("strip-real")["rev"] == before_rev
+        await page.locator('[data-review-tool="rect"]').click()
+        viewport_box = await runtime.locator("#viewport").bounding_box()
+        assert viewport_box
+        await page.mouse.move(viewport_box["x"] + viewport_box["width"] / 2,
+                              viewport_box["y"] + viewport_box["height"] / 2)
+        await page.mouse.down()
+        await page.mouse.move(viewport_box["x"] + viewport_box["width"] / 2 + 24,
+                              viewport_box["y"] + viewport_box["height"] / 2 + 16, steps=4)
+        await page.mouse.up()
+        panned_fraction = await _review_shape_fraction(runtime)
+        assert abs(panned_fraction[0] - baseline_fraction[0]) < 0.02
+        assert abs(panned_fraction[1] - baseline_fraction[1]) < 0.02
 
-        page.evaluate("""() => {
-          const select=document.querySelector('#editor-project');
-          if(![...select.options].find(item=>item.value==='strip-real-b')){
-            select.add(new Option('strip-real-b','strip-real-b'));
-          }
-          select.value='strip-real-b';
-        }""")
-        page.evaluate("window.filmStudioLoad(true)")
-        page.wait_for_function(
-            "() => (document.querySelector('#fs-filmstrip')?.textContent || '').includes('b1')")
-        strip_text = page.locator("#fs-filmstrip").inner_text()
-        assert "b1" in strip_text and "i1" not in strip_text
+        await page.locator('[data-film-action="monitor-fullscreen"]').click()
+        await page.wait_for_function(
+            "() => !!document.fullscreenElement", timeout=5000)
+        fullscreen_fraction = await _review_shape_fraction(runtime)
+        assert abs(fullscreen_fraction[0] - baseline_fraction[0]) < 0.02
+        assert abs(fullscreen_fraction[1] - baseline_fraction[1]) < 0.02
+        await page.evaluate("document.exitFullscreen()")
+        await page.wait_for_function(
+            "() => !document.fullscreenElement", timeout=5000)
 
-        old_rev = fd.read_project_film("strip-real-b")["rev"]
+        await _switch_project_async(page, "review-b")
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().projectId === 'review-b'")
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().items.length === 0")
+        runtime = _runtime_frame(page)
+        await runtime.locator("#fs-review-overlay").wait_for(
+            state="attached", timeout=15000)
+        assert await runtime.locator("#fs-review-overlay rect").count() == 0
+
+        await _switch_project_async(page, "review-a")
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().projectId === 'review-a'")
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().items.length === 2")
+        runtime = _runtime_frame(page)
+        await runtime.locator("#fs-review-overlay").wait_for(
+            state="attached", timeout=15000)
+        assert await runtime.locator("#fs-review-overlay rect").count() == 1
+        assert _film_bytes(project) == film_before
+
         changed = fd.edit_project_film(
-            "strip-real-b", old_rev,
-            [{"op": "set", "clip": "b1", "field": "at", "value": "2"}],
-            require_base=True, source="screening-real-look-browser-test",
+            "review-a", revision,
+            [{"op": "set", "clip": "i1", "field": "at", "value": "0.5"}],
+            require_base=True, source="w2-review-browser-test",
         )
         assert changed.get("ok") is True
-        stale = Request(
-            f"http://127.0.0.1:{port}/api/editor/film/look",
-            data=json.dumps({
-                "project_id": "strip-real-b",
-                "expected_revision": old_rev,
-                "max_samples": 24,
-            }).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with pytest.raises(HTTPError) as raised:
-            urlopen(stale, timeout=30)
-        assert raised.value.code == 409
-        conflict = json.loads(raised.value.read().decode("utf-8"))
-        assert conflict["code"] == "REVISION_CONFLICT"
+        film_after_edit = _film_bytes(project)
+        assert film_after_edit != film_before
+        await page.evaluate("window.filmStudioLoad(true)")
+        await page.wait_for_function(
+            "(rev) => window.filmStudioReviewState().revision === rev",
+            arg=changed["rev"])
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().items.length === 2")
+        runtime = _runtime_frame(page)
+        await runtime.locator("#fs-review-overlay").wait_for(
+            state="attached", timeout=15000)
+        assert await runtime.locator("#fs-review-overlay rect").count() == 0
+        history_list = await page.locator("#fs-review-list").inner_text()
+        assert "历史评论" in history_list
+        assert "历史" in history_list
 
-        page.evaluate("window.filmStudioLoad(true)")
-        page.wait_for_function(
-            "(rev) => window.filmStudioFilmStripState().rev === rev", arg=changed["rev"])
-        page.wait_for_function(
-            "() => (document.querySelector('#fs-filmstrip')?.textContent || '').includes('00:04')")
-        assert "00:02" not in page.locator("#fs-filmstrip").inner_text()
+        stale_status, stale_payload = _post_review_item(
+            port, "review-a", revision,
+            {"id": "stale-item", "type": "annotation", "film_revision": revision,
+             "time": 0, "geometry": {"kind": "point", "x": 0.5, "y": 0.5}},
+        )
+        assert stale_status == 409
+        assert stale_payload["code"] == "REVISION_CONFLICT"
+        unchanged = _get_review_state(port, "review-a")
+        assert len(unchanged["state"]["items"]) == 2
+
+        mismatch_status, mismatch_payload = _post_review_item(
+            port, "review-a", changed["rev"],
+            {"id": "mismatch-item", "type": "annotation", "film_revision": revision,
+             "time": 0, "geometry": {"kind": "point", "x": 0.4, "y": 0.4}},
+        )
+        assert mismatch_status == 422
+        assert mismatch_payload["code"] == "ITEM_REVISION_MISMATCH"
+        assert len(_get_review_state(port, "review-a")["state"]["items"]) == 2
+
+        saved_status, saved_payload = _post_review_item(
+            port, "review-a", changed["rev"],
+            {"id": "current-item", "type": "annotation",
+             "film_revision": changed["rev"], "time": 0.5,
+             "geometry": {"kind": "point", "x": 0.25, "y": 0.75}},
+        )
+        assert saved_status == 200
+        assert len(saved_payload["items"]) == 3
+        assert _film_bytes(project) == film_after_edit
+
+    _run_async_studio(tmp_path, monkeypatch, films, scenario)
+
+
+def test_review_ui_freehand_over_limit_is_simplified_and_saved(tmp_path, monkeypatch):
+    async def scenario(page, storage, port):
+        revision = fd.read_project_film("review-a")["rev"]
+        await _open_studio_async(page, port, "review-a")
+        runtime = _runtime_frame(page)
+        overlay = runtime.locator("#fs-review-overlay")
+        await overlay.wait_for(state="attached", timeout=15000)
+        await page.locator('[data-review-tool="freehand"]').click()
+        await runtime.evaluate("""() => {
+          const svg=document.querySelector('#fs-review-overlay');
+          const rect=svg.getBoundingClientRect();
+          const fire=(type,x,y)=>svg.dispatchEvent(new PointerEvent(type,{
+            bubbles:true,cancelable:true,clientX:rect.left+x*rect.width,
+            clientY:rect.top+y*rect.height,pointerId:1,pointerType:'mouse',
+            button:0,buttons:type==='pointerup'?0:1}));
+          fire('pointerdown',0.1,0.5);
+          for(let i=0;i<1200;i++){
+            fire('pointermove',0.1+0.8*i/1199,(i%2===0)?0.2:0.8);
+          }
+          fire('pointerup',0.9,0.5);
+        }""")
+        await page.locator("#fs-review-save").click()
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().items.length === 1")
+        state = await page.evaluate("window.filmStudioReviewState()")
+        item = state["items"][0]
+        assert item["film_revision"] == revision
+        assert item["clip_id"] == "i1"
+        points = item["geometry"]["points"]
+        assert len(points) == 1000
+        assert points[0] == [0.1, 0.5]
+        assert points[-1] == [0.9, 0.8]
+        persisted = _get_review_state(port, "review-a")
+        assert len(persisted["state"]["items"][0]["geometry"]["points"]) == 1000
+
+    _run_async_studio(tmp_path, monkeypatch, {"review-a": FILM_IMAGE}, scenario)
+
+
+def test_review_ui_rejects_mismatched_get_revision(tmp_path, monkeypatch):
+    async def scenario(page, storage, port):
+        old_revision = fd.read_project_film("review-a")["rev"]
+        await _open_studio_async(page, port, "review-a")
+        runtime = _runtime_frame(page)
+        await runtime.locator("#fs-review-overlay").wait_for(
+            state="attached", timeout=15000)
+        await page.wait_for_function(
+            "(rev) => window.filmStudioReviewState().loadedRevision === rev",
+            arg=old_revision)
+        calls = {"count": 0}
+
+        async def handler(route):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                await route.fulfill(
+                    status=200, content_type="application/json",
+                    body=json.dumps({
+                        "ok": True,
+                        "project_id": "review-a",
+                        "revision": old_revision,
+                        "state": {
+                            "schema": "video-director-review-state/1",
+                            "items": [{
+                                "id": "stale-render",
+                                "type": "comment",
+                                "film_revision": old_revision,
+                                "time": 1,
+                                "time_range": [1, 2],
+                                "text": "STALE-RENDER",
+                            }],
+                        },
+                    }))
+            else:
+                await route.continue_()
+
+        # Install the route before the edit so any load triggered by the edit
+        # (including the external watcher) is counted; otherwise a GET issued
+        # before installation can win the generation race and calls stays 1.
+        await page.route("**/api/editor/film/review-state*", handler)
+        changed = fd.edit_project_film(
+            "review-a", old_revision,
+            [{"op": "set", "clip": "i1", "field": "at", "value": "0.5"}],
+            require_base=True, source="w2-review-guard-test",
+        )
+        assert changed.get("ok") is True
+        await page.evaluate("window.filmStudioLoad(true)")
+        # filmStudioLoad clears review state and exposes the new film revision
+        # immediately; wait for the successful review GET to be processed.
+        await page.wait_for_function(
+            "(rev) => { const s=window.filmStudioReviewState(); "
+            "return s.revision === rev && s.loadedRevision === rev && s.error === ''; }",
+            arg=changed["rev"])
+        assert calls["count"] >= 2, await page.evaluate(
+            "window.filmStudioReviewState()")
+        state = await page.evaluate("window.filmStudioReviewState()")
+        assert all(item.get("text") != "STALE-RENDER" for item in state["items"])
+        assert "STALE-RENDER" not in await page.locator("#fs-review-list").inner_text()
+        assert await runtime.locator("#fs-review-overlay rect").count() == 0
+        await page.unroute("**/api/editor/film/review-state*")
+
+    _run_async_studio(tmp_path, monkeypatch, {"review-a": FILM_IMAGE}, scenario)
