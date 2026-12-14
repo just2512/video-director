@@ -168,6 +168,7 @@ jobs:
     timeout-minutes: 55
     env:
       VIDEO_DIRECTOR_REQUIRE_REACT_STUDIO: "1"
+      PYTHONFAULTHANDLER: "1"
     steps:
       - name: Check out exact source revision
         uses: actions/checkout@v7
@@ -237,15 +238,39 @@ jobs:
         id: timeline_release_gate
         shell: bash
         run: |
-          set -o pipefail
-          env -u VD_LLM_API_KEY -u VD_LLM_BASE_URL -u VD_LLM_MODEL \
-            -u VD_LLM_LIVE_STREAM_TEST -u VIDEO_DIRECTOR_STORAGE_ROOT \
-            -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
-            timeout --signal=TERM --kill-after=10s 8m python -m pytest -q --tb=short \
-              tests/test_film_studio_react_timeline_toolbar.py \
-              tests/test_film_runtime_unmatched_preview.py \
-              tests/test_film_unmatched_replacement_browser.py \
-              tests/test_studio_build_contract.py
+          set -uo pipefail
+          status=0
+          modules=(
+            tests/test_film_studio_react_timeline_toolbar.py
+            tests/test_film_runtime_unmatched_preview.py
+            tests/test_film_unmatched_replacement_browser.py
+            tests/test_studio_build_contract.py
+          )
+          for module in "${modules[@]}"; do
+            name="$(basename "$module" .py)"
+            junit="timeline-junit-${name}.xml"
+            if [ "${name}" = "test_film_studio_react_timeline_toolbar" ]; then
+              junit="timeline-junit.xml"
+            fi
+            echo "::group::Studio smoke: ${module}"
+            env -u VD_LLM_API_KEY -u VD_LLM_BASE_URL -u VD_LLM_MODEL \
+              -u VD_LLM_LIVE_STREAM_TEST -u VIDEO_DIRECTOR_STORAGE_ROOT \
+              -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
+              PYTHONFAULTHANDLER=1 \
+              timeout --signal=TERM --kill-after=10s 8m \
+              python -m pytest -q --tb=short \
+                --junitxml="${junit}" "${module}"
+            code=$?
+            echo "STUDIO_SMOKE_EXIT[${module}]=${code}"
+            echo "::endgroup::"
+            if [ "${code}" -ne 0 ]; then
+              status="${code}"
+            fi
+          done
+          if [ "${status}" -ne 0 ]; then
+            echo "Studio smoke failed: one or more modules exited non-zero" >&2
+          fi
+          exit "${status}"
       - name: Check JavaScript syntax
         if: ${{ !cancelled() }}
         run: |
@@ -259,6 +284,7 @@ jobs:
           name: studio-release-gate-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
             timeline-junit.xml
+            timeline-junit-*.xml
           if-no-files-found: warn
           retention-days: 7
 
