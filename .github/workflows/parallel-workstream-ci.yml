@@ -175,7 +175,8 @@ jobs:
             tests/test_embedding_cache_frame_integrity.py \
             tests/test_embedding_cache_segment_bounds.py \
             tests/test_embedding_cache_verified_read.py \
-            tests/test_embedding_provider_request_scope.py
+            tests/test_embedding_provider_request_scope.py \
+            tests/test_film_screening_browser.py
 
   lifecycle-export:
     if: startsWith(github.ref, 'refs/heads/work/w3-')
