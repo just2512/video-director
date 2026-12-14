@@ -19,6 +19,20 @@ SAMPLE = """<!doctype html>
 </section></body></html>"""
 
 
+class _DrainingThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that waits for its request-handler threads.
+
+    The stdlib class marks handler threads as daemons, so ``server_close``
+    returns without waiting for a handler still blocked in ``recv``.  A handler
+    that outlives the test races with interpreter/native teardown.  Non-daemon
+    workers plus ``block_on_close`` make ``server_close`` join every request
+    thread, so the test can prove no server thread is alive afterwards.
+    """
+
+    daemon_threads = False
+    block_on_close = True
+
+
 def _clips(document):
     return {clip["id"]: clip for track in document["tracks"] for clip in track["clips"]}
 
@@ -58,8 +72,9 @@ def test_studio_library_selection_replaces_unmatched_slot_and_undo_restores_it(t
     web_server = importlib.reload(web_server)
     web_server.COMPOSER_ROOT = storage_root
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    server = _DrainingThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
+    baseline_threads = {item.ident for item in threading.enumerate() if item.is_alive()}
     thread.start()
 
     async def scenario():
@@ -171,3 +186,9 @@ def test_studio_library_selection_replaces_unmatched_slot_and_undo_restores_it(t
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+    assert not thread.is_alive(), "serve_forever thread is still running after close"
+    leftover = sorted(
+        item.name for item in threading.enumerate()
+        if item.is_alive() and item.ident not in baseline_threads
+    )
+    assert leftover == [], f"server threads outlived server_close: {leftover}"
