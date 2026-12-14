@@ -161,6 +161,68 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+      - name: Install gdb for the Shotcraft hang diagnostic
+        if: ${{ failure() && !cancelled() && steps.full_pytest.outcome == 'failure' }}
+        shell: bash
+        run: |
+          set -e
+          if ! command -v gdb >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq gdb
+          fi
+          gdb --version | head -1
+      - name: Shotcraft hang diagnostic under gdb (diagnostic only)
+        if: ${{ failure() && !cancelled() && steps.full_pytest.outcome == 'failure' }}
+        shell: bash
+        run: |
+          # Diagnostic only. The full regression already failed in the gate
+          # step above; this step records native evidence and exits 0 so it
+          # can neither mask nor rewrite the main gate result.
+          set +e
+          mkdir -p shotcraft-diagnostic
+          run_case() {
+            label="$1"
+            shift
+            log="shotcraft-diagnostic/${label}.log"
+            echo "::group::SHOTCRAFT_DIAGNOSTIC ${label}"
+            env -u VD_LLM_API_KEY -u VD_LLM_BASE_URL -u VD_LLM_MODEL \
+              -u VD_LLM_LIVE_STREAM_TEST -u VIDEO_DIRECTOR_STORAGE_ROOT \
+              -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
+              PYTHONFAULTHANDLER=1 \
+              timeout --signal=INT --kill-after=15s 5m \
+              gdb -batch -nx \
+                -ex "set pagination off" \
+                -ex "set print thread-events off" \
+                -ex "set confirm off" \
+                -ex "handle SIGPIPE nostop noprint pass" \
+                -ex "handle SIGCHLD nostop noprint pass" \
+                -ex "handle SIGSEGV stop print pass" \
+                -ex "run" \
+                -ex "thread apply all bt" \
+                -ex "info threads" \
+                --args python -m pytest -q --tb=short \
+                  -o faulthandler_timeout=45 "$@" \
+                > "${log}" 2>&1
+            code=$?
+            echo "SHOTCRAFT_DIAGNOSTIC_EXIT[${label}]=${code}"
+            tail -80 "${log}" || true
+            echo "::endgroup::"
+          }
+          run_case SINGLE \
+            tests/test_shotcraft_regression_pack.py::TestAIProviderDispatch::test_image_unconfigured_falls_back_to_graphic
+          run_case AFTER_BROWSER \
+            tests/test_browser_workspace_smoke.py::test_chromium_loads_unified_editor_workspace \
+            tests/test_shotcraft_regression_pack.py::TestAIProviderDispatch::test_image_unconfigured_falls_back_to_graphic
+          exit 0
+      - name: Retain Shotcraft gdb diagnostic
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: shotcraft-gdb-${{ github.event.pull_request.head.sha || github.sha }}
+          path: shotcraft-diagnostic/**
+          if-no-files-found: warn
+          retention-days: 7
+
   studio_release_gate:
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     name: Studio build, timeline, lifecycle, export and QC release gate
@@ -238,16 +300,40 @@ jobs:
         id: timeline_release_gate
         shell: bash
         run: |
-          set -o pipefail
-          env -u VD_LLM_API_KEY -u VD_LLM_BASE_URL -u VD_LLM_MODEL \
-            -u VD_LLM_LIVE_STREAM_TEST -u VIDEO_DIRECTOR_STORAGE_ROOT \
-            -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
-            timeout --signal=TERM --kill-after=10s 8m python -m pytest -q --tb=short \
-              --junitxml=timeline-junit.xml \
-              tests/test_film_studio_react_timeline_toolbar.py \
-              tests/test_film_runtime_unmatched_preview.py \
-              tests/test_film_unmatched_replacement_browser.py \
-              tests/test_studio_build_contract.py
+          set +e
+          set -uo pipefail
+          status=0
+          modules=(
+            tests/test_film_studio_react_timeline_toolbar.py
+            tests/test_film_runtime_unmatched_preview.py
+            tests/test_film_unmatched_replacement_browser.py
+            tests/test_studio_build_contract.py
+          )
+          for module in "${modules[@]}"; do
+            name="$(basename "$module" .py)"
+            junit="timeline-junit-${name}.xml"
+            if [ "${name}" = "test_film_studio_react_timeline_toolbar" ]; then
+              junit="timeline-junit.xml"
+            fi
+            echo "::group::Studio smoke: ${module}"
+            env -u VD_LLM_API_KEY -u VD_LLM_BASE_URL -u VD_LLM_MODEL \
+              -u VD_LLM_LIVE_STREAM_TEST -u VIDEO_DIRECTOR_STORAGE_ROOT \
+              -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
+              PYTHONFAULTHANDLER=1 \
+              timeout --signal=TERM --kill-after=10s 8m \
+              python -m pytest -q --tb=short \
+                --junitxml="${junit}" "${module}"
+            code=$?
+            echo "STUDIO_SMOKE_EXIT[${module}]=${code}"
+            echo "::endgroup::"
+            if [ "${code}" -ne 0 ]; then
+              status="${code}"
+            fi
+          done
+          if [ "${status}" -ne 0 ]; then
+            echo "Studio smoke failed: one or more modules exited non-zero" >&2
+          fi
+          exit "${status}"
       - name: Check JavaScript syntax
         if: ${{ !cancelled() }}
         run: |
@@ -311,6 +397,7 @@ jobs:
           name: studio-release-gate-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
             timeline-junit.xml
+            timeline-junit-*.xml
           if-no-files-found: warn
           retention-days: 7
 
