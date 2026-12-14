@@ -672,8 +672,47 @@ def test_empty_unprefixed_project_directory_is_not_silently_ignored(tmp_path):
     assert result.returncode == 0
     assert item["db_record_present"] is False
     assert item["directory_state"] == "PRESENT"
-    assert item["terminal_status"] == "UNKNOWN"
+    # Every source check completed: no timeline source is a determined,
+    # unsupported state, not an undecidable read.
+    assert item["terminal_status"] == "BLOCKED"
     assert item["reason_code"] == "NO_RECOGNIZED_TIMELINE_SOURCE"
+    assert item["inventory_state"] == "NO_TIMELINE_SOURCE"
+    assert payload["terminal_classification_complete"] is True
+
+
+def test_storyboard_only_project_is_a_known_unsupported_blocked_state(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-storyboard-only",))
+    project = root / "web-storyboard-only"
+    (project / "plans").mkdir(parents=True)
+    (project / "plans" / "storyboard.json").write_text("{}", encoding="utf-8")
+
+    result, payload = _run(root)
+
+    item = _project(payload, "web-storyboard-only")
+    assert result.returncode == 0
+    assert item["inventory_state"] == "STORYBOARD_ONLY"
+    assert item["terminal_status"] == "BLOCKED"
+    assert item["reason_code"] == "STORYBOARD_ADAPTER_NOT_IN_THIS_BATCH"
+    assert payload["terminal_state_counts"]["UNKNOWN"] == 0
+    assert payload["terminal_classification_complete"] is True
+
+
+def test_unreadable_composition_path_remains_unknown(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-unreadable-composition",))
+    project = root / "web-unreadable-composition"
+    (project / "plans" / "composition.json").mkdir(parents=True)
+
+    result, payload = _run(root)
+
+    item = _project(payload, "web-unreadable-composition")
+    assert result.returncode == 0
+    assert item["composition_state"] == "UNSAFE_PATH"
+    assert item["terminal_status"] == "UNKNOWN"
+    assert item["reason_code"] == "SOURCE_READ_UNVERIFIED"
+    assert payload["unknown_count"] == 1
+    assert payload["terminal_classification_complete"] is False
 
 
 def test_migrated_project_with_missing_asset_gets_missing_asset_terminal_state(tmp_path):
@@ -763,8 +802,8 @@ def test_migrated_cross_project_dependency_is_blocked_by_b1_closure(tmp_path):
     assert item["terminal_status"] == "BLOCKED"
     assert item["reason_code"] == "ASSET_DEPENDENCY_UNRESOLVED"
     # Plan §6.1 requires every on-disk directory to be inventoried with its
-    # project ID, so the sibling directory is reported as its own UNKNOWN
-    # record. The migrated project's record must not carry the sibling
+    # project ID, so the sibling directory is reported as its own BLOCKED
+    # no-source record. The migrated project's record must not carry the sibling
     # identity or media path, and no raw dependency path or filename may leak
     # anywhere in the report.
     assert "web-secret-other" not in json.dumps(item, ensure_ascii=False)
@@ -772,7 +811,7 @@ def test_migrated_cross_project_dependency_is_blocked_by_b1_closure(tmp_path):
     assert "../web-secret-other" not in result.stdout
     sibling = _project(payload, "web-secret-other")
     assert sibling["db_record_present"] is False
-    assert sibling["terminal_status"] == "UNKNOWN"
+    assert sibling["terminal_status"] == "BLOCKED"
     assert sibling["reason_code"] == "NO_RECOGNIZED_TIMELINE_SOURCE"
 
 
