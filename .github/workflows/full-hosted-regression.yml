@@ -34,7 +34,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: full-hosted-regression-${{ github.ref }}
+  group: full-hosted-regression-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && inputs.run_shotcraft_diagnostic && '-shotcraft-diagnostic' || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -457,7 +457,7 @@ jobs:
               -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
               PYTHONFAULTHANDLER=1 \
               timeout --signal=TERM --kill-after=10s 5m \
-              python -m pytest -q --tb=short -o faulthandler_timeout=45 "$@" \
+              python -m pytest -q --tb=short -o faulthandler_timeout=90 "$@" \
               > "${log}" 2>&1
             code=$?
             echo "SHOTCRAFT_TEST_EXIT[${label}]=${code}"
@@ -488,7 +488,7 @@ jobs:
                 -ex "thread apply all bt" \
                 -ex "info threads" \
                 --args python -m pytest -q --tb=short \
-                  -o faulthandler_timeout=45 "$@" \
+                  -o faulthandler_timeout=90 "$@" \
                 > "${log}" 2>&1
             echo "SHOTCRAFT_GDB_EXIT[${label}]=$?"
             tail -80 "${log}" || true
