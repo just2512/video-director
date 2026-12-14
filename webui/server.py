@@ -1008,19 +1008,18 @@ class Handler(BaseHTTPRequestHandler):
                 if route == "/api/editor/film/review-state":
                     from video_director import project_review_state as review_state
                     try:
-                        review_payload = review_state.read_review_state(pid)
+                        snapshot = review_state.read_review_snapshot(pid)
                     except review_state.ReviewStateError as exc:
                         status = 422 if exc.code == "INVALID_REVIEW_STATE" else (
                             409 if exc.code in {"REVIEW_STATE_UNSAFE", "REVIEW_PATH_UNSAFE"} else 500
                         )
                         self._send_json({"ok": False, "code": exc.code, "error": str(exc)}, status)
                         return True
-                    film_state = fd.read_project_film(pid)
                     self._send_json({
                         "ok": True,
                         "project_id": pid,
-                        "revision": film_state.get("rev") if film_state.get("exists") else None,
-                        "state": review_payload,
+                        "revision": snapshot["revision"],
+                        "state": snapshot["state"],
                     })
                     return True
                 if route == "/api/editor/film/media":
@@ -1227,19 +1226,6 @@ class Handler(BaseHTTPRequestHandler):
                         "error": "需要 expected_revision 和 item 对象",
                     }, 400)
                     return True
-                film_state = fd.read_project_film(pid)
-                if not film_state.get("exists"):
-                    self._send_json({"ok": False, "code": "FILM_NOT_INITIALIZED",
-                                     "error": "当前项目尚未初始化 film.html"}, 409)
-                    return True
-                current_revision = film_state.get("rev")
-                if expected_revision != current_revision:
-                    self._send_json({
-                        "ok": False, "code": "REVISION_CONFLICT",
-                        "error": "影片文档已变化；审看记录未写入，请重新载入。",
-                        "revision": current_revision,
-                    }, 409)
-                    return True
                 new_item = dict(item)
                 if str(new_item.get("film_revision") or "") != expected_revision:
                     self._send_json({
@@ -1248,27 +1234,28 @@ class Handler(BaseHTTPRequestHandler):
                     }, 422)
                     return True
                 try:
-                    saved = review_state.append_review_item(pid, new_item)
+                    outcome = review_state.append_review_item_for_revision(
+                        pid, expected_revision, new_item)
                 except review_state.ReviewStateError as exc:
                     status = 422 if exc.code == "INVALID_REVIEW_STATE" else (
-                        409 if exc.code in {"REVIEW_STATE_UNSAFE", "REVIEW_PATH_UNSAFE"} else 500
+                        409 if exc.code in {
+                            "REVISION_CONFLICT", "FILM_NOT_INITIALIZED",
+                            "REVIEW_STATE_UNSAFE", "REVIEW_PATH_UNSAFE",
+                        } else 500
                     )
-                    self._send_json({"ok": False, "code": exc.code, "error": str(exc)}, status)
-                    return True
-                after_state = fd.read_project_film(pid)
-                if after_state.get("rev") != expected_revision:
-                    self._send_json({
-                        "ok": False, "code": "REVISION_CONFLICT",
-                        "error": "审看记录已按提交 revision 保存，但影片文档随后变化；请重新载入。",
-                        "revision": after_state.get("rev"),
-                        "saved": True,
-                    }, 409)
+                    body = {"ok": False, "code": exc.code, "error": str(exc)}
+                    if exc.code == "REVISION_CONFLICT":
+                        # Advisory only: the atomic check already refused the
+                        # write; this revision helps the client reload.
+                        latest = fd.read_project_film(pid)
+                        body["revision"] = latest.get("rev") if latest.get("exists") else None
+                    self._send_json(body, status)
                     return True
                 self._send_json({
                     "ok": True,
                     "project_id": pid,
-                    "revision": expected_revision,
-                    "items": saved["items"],
+                    "revision": outcome["revision"],
+                    "items": outcome["state"]["items"],
                 })
                 return True
             if route == "/api/editor/film/look":

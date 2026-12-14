@@ -20,6 +20,7 @@ from PIL import Image, ImageDraw
 from playwright.async_api import async_playwright
 
 from video_director import film_document as fd
+from video_director.project_lock import project_lock
 
 FILM_TWO = '''<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=160,height=90">
@@ -116,6 +117,20 @@ def _look_payload(storage: Path, project_id: str, revision: str, frames: list[di
 
 def _film_bytes(project: Path) -> bytes:
     return (project / "film.html").read_bytes()
+
+
+def _rewrite_film_revision(storage: Path, project_id: str) -> str:
+    """Change one clip attribute and return the new revision (caller holds lock)."""
+    film_path = storage / project_id / "film.html"
+    document = fd.parse_film(film_path.read_text(encoding="utf-8"))
+    for track in document["tracks"]:
+        for clip in track["clips"]:
+            if "at" in clip.get("attrs", {}):
+                clip["attrs"]["at"] = "0.25"
+                text = fd.serialize_film(document)
+                film_path.write_text(text, encoding="utf-8")
+                return fd.revision_of(text)
+    raise AssertionError("film has no clip with an at attribute")
 
 
 class _DrainingThreadingHTTPServer(ThreadingHTTPServer):
@@ -724,6 +739,120 @@ def test_review_state_concurrent_posts_preserve_all_items(tmp_path, monkeypatch)
     _run_review_api(tmp_path, monkeypatch, {"review-atomic": FILM_IMAGE}, scenario)
 
 
+def test_review_post_revision_check_and_append_share_one_lock(tmp_path, monkeypatch):
+    editor_inside = threading.Event()
+    release_editor = threading.Event()
+    lock_attempted = threading.Event()
+    post_done = threading.Event()
+
+    def scenario(port, storage):
+        from video_director import project_review_state as review_state
+        project_id = "review-lock-atomic"
+        old_revision = fd.read_project_film(project_id)["rev"]
+        before_items = _get_review_state(port, project_id)["state"]["items"]
+        real_module_lock = review_state.project_lock
+
+        def tracking_lock(pid):
+            lock_attempted.set()
+            return real_module_lock(pid)
+
+        monkeypatch.setattr(review_state, "project_lock", tracking_lock)
+
+        def editor():
+            with project_lock(project_id):
+                editor_inside.set()
+                assert release_editor.wait(15)
+                _rewrite_film_revision(storage, project_id)
+
+        result = {}
+
+        def post():
+            item = {
+                "id": "stale-lock-atomic",
+                "type": "annotation",
+                "film_revision": old_revision,
+                "time": 0.5,
+                "geometry": {"kind": "point", "x": 0.2, "y": 0.5},
+            }
+            result["value"] = _post_review_item(port, project_id, old_revision, item)
+            post_done.set()
+
+        editor_thread = threading.Thread(target=editor, daemon=True)
+        editor_thread.start()
+        assert editor_inside.wait(10), "editor never took the project lock"
+        post_thread = threading.Thread(target=post, daemon=True)
+        post_thread.start()
+        assert lock_attempted.wait(10), "review POST never reached project_lock"
+        assert not post_done.is_set(), (
+            "review POST completed while the FilmDocument writer held the lock")
+        release_editor.set()
+        editor_thread.join(timeout=20)
+        post_thread.join(timeout=20)
+        assert not editor_thread.is_alive()
+        assert not post_thread.is_alive(), "review POST deadlocked on the project lock"
+
+        status, payload = result["value"]
+        assert status == 409, (status, payload)
+        assert payload["code"] == "REVISION_CONFLICT"
+        assert payload.get("saved") is not True
+        assert _get_review_state(port, project_id)["state"]["items"] == before_items
+        assert fd.read_project_film(project_id)["rev"] != old_revision
+
+    _run_review_api(tmp_path, monkeypatch, {"review-lock-atomic": FILM_IMAGE}, scenario)
+
+
+def test_review_get_revision_and_state_are_one_locked_snapshot(tmp_path, monkeypatch):
+    editor_inside = threading.Event()
+    release_editor = threading.Event()
+    get_attempted = threading.Event()
+    get_done = threading.Event()
+
+    def scenario(port, storage):
+        from video_director import project_review_state as review_state
+        project_id = "review-lock-snapshot"
+        old_revision = fd.read_project_film(project_id)["rev"]
+        real_module_lock = review_state.project_lock
+
+        def tracking_lock(pid):
+            get_attempted.set()
+            return real_module_lock(pid)
+
+        monkeypatch.setattr(review_state, "project_lock", tracking_lock)
+
+        def editor():
+            with project_lock(project_id):
+                editor_inside.set()
+                assert release_editor.wait(15)
+                _rewrite_film_revision(storage, project_id)
+
+        holder = {}
+
+        def read():
+            holder["value"] = _get_review_state(port, project_id)
+            get_done.set()
+
+        editor_thread = threading.Thread(target=editor, daemon=True)
+        editor_thread.start()
+        assert editor_inside.wait(10), "editor never took the project lock"
+        get_thread = threading.Thread(target=read, daemon=True)
+        get_thread.start()
+        assert get_attempted.wait(10), "review GET never reached project_lock"
+        assert not get_done.is_set(), (
+            "review GET returned while the FilmDocument writer held the lock")
+        release_editor.set()
+        editor_thread.join(timeout=20)
+        get_thread.join(timeout=20)
+        assert not editor_thread.is_alive()
+        assert not get_thread.is_alive()
+
+        new_revision = fd.read_project_film(project_id)["rev"]
+        assert new_revision != old_revision
+        assert holder["value"]["revision"] == new_revision
+        assert isinstance(holder["value"]["state"]["items"], list)
+
+    _run_review_api(tmp_path, monkeypatch, {"review-lock-snapshot": FILM_IMAGE}, scenario)
+
+
 def test_review_ui_annotations_comments_and_reload(tmp_path, monkeypatch):
     async def scenario(page, storage, port):
         project = storage / "review-a"
@@ -1037,11 +1166,12 @@ def test_review_ui_rejects_mismatched_get_revision(tmp_path, monkeypatch):
         )
         assert changed.get("ok") is True
         await page.evaluate("window.filmStudioLoad(true)")
+        # filmStudioLoad clears review state and exposes the new film revision
+        # immediately; wait for the successful review GET to be processed.
         await page.wait_for_function(
-            "(rev) => window.filmStudioReviewState().revision === rev",
+            "(rev) => { const s=window.filmStudioReviewState(); "
+            "return s.revision === rev && s.loadedRevision === rev && s.error === ''; }",
             arg=changed["rev"])
-        await page.wait_for_function(
-            "() => window.filmStudioReviewState().error === ''")
         assert calls["count"] >= 2, await page.evaluate(
             "window.filmStudioReviewState()")
         state = await page.evaluate("window.filmStudioReviewState()")
