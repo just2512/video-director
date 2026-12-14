@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import json
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ import pytest
 from video_director import film_document as fd
 from video_director import film_migration_batch as batch
 from video_director import project_history
+from video_director.project_lock import project_lock
 from video_director.project_version_store import ProjectVersionStore
 
 
@@ -251,19 +253,19 @@ def test_batch_resumes_after_history_failure_without_reinitializing(tmp_path, mo
     storage = _storage(tmp_path, monkeypatch)
     project = _write_composition_project(storage, "legacy-resume")
     _create_db(storage, ("legacy-resume",))
-    original_ensure = batch._ensure_history
+    original_ensure = batch._ensure_history_locked
 
     def fail_history(project_id):
         raise batch.BatchMigrationError("HISTORY_SNAPSHOT_FAILED", "injected")
 
-    monkeypatch.setattr(batch, "_ensure_history", fail_history)
+    monkeypatch.setattr(batch, "_ensure_history_locked", fail_history)
     first = batch.run_film_migration_batch(
         storage, apply=True, accept_warnings=True, include_ids=True)
     assert _project(first, "legacy-resume")["terminal_status"] == "BLOCKED"
     assert (project / fd.FILM_NAME).exists()
     film_bytes = (project / fd.FILM_NAME).read_bytes()
 
-    monkeypatch.setattr(batch, "_ensure_history", original_ensure)
+    monkeypatch.setattr(batch, "_ensure_history_locked", original_ensure)
     second = batch.run_film_migration_batch(
         storage, apply=True, accept_warnings=True, include_ids=True)
     item = _project(second, "legacy-resume")
@@ -346,7 +348,8 @@ def test_batch_history_head_tracks_current_film_and_reuses_exact_snapshot(
     _rewrite_film_at(project, "0.5")
     current = fd.read_project_film("legacy-head")
     current_sha = hashlib.sha256((project / fd.FILM_NAME).read_bytes()).hexdigest()
-    version_id, verify = batch._ensure_history("legacy-head")
+    with project_lock("legacy-head"):
+        version_id, verify = batch._ensure_history_locked("legacy-head")
 
     assert version_id != manual["version_id"]
     assert version_id == ProjectVersionStore("legacy-head").head()
@@ -356,9 +359,80 @@ def test_batch_history_head_tracks_current_film_and_reuses_exact_snapshot(
     assert verify["problems"] == [] and verify["git_problems"] == []
     assert len(ProjectVersionStore("legacy-head").versions()) == versions_after_manual + 1
 
-    reused, _ = batch._ensure_history("legacy-head")
+    with project_lock("legacy-head"):
+        reused, _ = batch._ensure_history_locked("legacy-head")
     assert reused == version_id
     assert len(ProjectVersionStore("legacy-head").versions()) == versions_after_manual + 1
+
+
+def test_batch_holds_project_lock_across_initialize_and_history(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _write_composition_project(storage, "legacy-atomic")
+    _create_db(storage, ("legacy-atomic",))
+
+    history_entered = threading.Event()
+    release_history = threading.Event()
+    writer_attempted = threading.Event()
+    writer_acquired = threading.Event()
+    original_ensure = batch._ensure_history_locked
+
+    def blocking_ensure(project_id):
+        history_entered.set()
+        assert release_history.wait(15), "test did not release the migration"
+        return original_ensure(project_id)
+
+    original_save = project_history.save_project_version
+
+    def tracking_save(project_id, *, label=None):
+        writer_attempted.set()
+        saved = original_save(project_id, label=label)
+        writer_acquired.set()
+        return saved
+
+    monkeypatch.setattr(batch, "_ensure_history_locked", blocking_ensure)
+    monkeypatch.setattr(project_history, "save_project_version", tracking_save)
+
+    results: dict[str, dict] = {}
+    migration_thread = threading.Thread(
+        target=lambda: results.setdefault(
+            "batch",
+            batch.run_film_migration_batch(
+                storage, apply=True, accept_warnings=True, include_ids=True)),
+        daemon=True)
+    migration_thread.start()
+    assert history_entered.wait(30), "migration never reached the History step"
+
+    writer_thread = threading.Thread(
+        target=lambda: results.setdefault(
+            "writer",
+            project_history.save_project_version(
+                "legacy-atomic", label="concurrent")),
+        daemon=True)
+    writer_thread.start()
+    assert writer_attempted.wait(10), "concurrent writer never attempted the lock"
+    assert not writer_acquired.is_set(), (
+        "a History write entered while the migration lock was held")
+
+    release_history.set()
+    migration_thread.join(timeout=60)
+    writer_thread.join(timeout=60)
+    assert not migration_thread.is_alive()
+    assert not writer_thread.is_alive()
+    assert writer_acquired.is_set()
+
+    assert "batch" in results and results["batch"]["projects"]
+    item = _project(results["batch"], "legacy-atomic")
+    assert item["terminal_status"] in {"MIGRATED", "MIGRATED_WITH_WARNINGS"}
+    version_id = item["history_version_id"]
+    store = ProjectVersionStore("legacy-atomic")
+    manifest = store.load(version_id)
+    current = fd.read_project_film("legacy-atomic")
+    assert manifest["film_revision"] == current["rev"]
+    assert manifest["film_sha256"] == hashlib.sha256(
+        (project / fd.FILM_NAME).read_bytes()).hexdigest()
+    assert store.verify()["problems"] == []
+    restored = project_history.restore_project_version("legacy-atomic", version_id)
+    assert restored["restore_status"] == "COMPLETE"
 
 
 def test_batch_fails_closed_when_census_is_incomplete(tmp_path, monkeypatch):
@@ -395,10 +469,9 @@ def test_batch_fails_closed_when_census_is_incomplete(tmp_path, monkeypatch):
 def test_batch_subset_and_unknown_cannot_claim_global_completion(tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
     _write_native_film(storage, "native-scope")
-    storyboard = storage / "storyboard-only"
-    (storyboard / "plans").mkdir(parents=True)
-    (storyboard / "plans" / "storyboard.json").write_text("{}", encoding="utf-8")
-    _create_db(storage, ("native-scope", "storyboard-only"))
+    unreadable = storage / "unknown-source"
+    (unreadable / "plans" / "composition.json").mkdir(parents=True)
+    _create_db(storage, ("native-scope", "unknown-source"))
 
     subset = batch.run_film_migration_batch(
         storage, apply=False, include_ids=True, project_ids=["native-scope"])
@@ -408,12 +481,30 @@ def test_batch_subset_and_unknown_cannot_claim_global_completion(tmp_path, monke
 
     full = batch.run_film_migration_batch(storage, apply=False, include_ids=True)
     assert full["scope"] == "FULL"
-    unknown = _project(full, "storyboard-only")
+    unknown = _project(full, "unknown-source")
     assert unknown["terminal_status"] == "UNKNOWN"
+    assert unknown["reason_code"] == "SOURCE_READ_UNVERIFIED"
     assert unknown["plan_status"] == "NOT_A_CANDIDATE"
     assert full["terminal_state_counts"]["UNKNOWN"] == 1
     assert full["planned_state_counts"]["NOT_A_CANDIDATE"] == 2
     assert full["terminal_classification_complete"] is False
+
+
+def test_batch_storyboard_only_is_blocked_known_unsupported(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    storyboard = storage / "storyboard-only"
+    (storyboard / "plans").mkdir(parents=True)
+    (storyboard / "plans" / "storyboard.json").write_text("{}", encoding="utf-8")
+    _create_db(storage, ("storyboard-only",))
+
+    result = batch.run_film_migration_batch(storage, apply=False, include_ids=True)
+
+    item = _project(result, "storyboard-only")
+    assert item["terminal_status"] == "BLOCKED"
+    assert item["reason_code"] == "STORYBOARD_ADAPTER_NOT_IN_THIS_BATCH"
+    assert item["plan_status"] == "NOT_A_CANDIDATE"
+    assert result["unknown_count"] == 0
+    assert result["terminal_classification_complete"] is True
 
 
 def test_batch_blocks_unstable_composition_source(tmp_path, monkeypatch):

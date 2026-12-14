@@ -14,11 +14,12 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from video_director import config, project_history
+from video_director import config
 from video_director import editor as vd_editor
 from video_director import film_document as fd
 from video_director.film_dependency_closure import compute_dependency_closure
 from video_director.project_history import HistoryError, _closure_status
+from video_director.project_lock import project_lock
 from video_director.project_version_store import ProjectVersionStore
 
 BATCH_ID = "video-director-film-migration-batch/1"
@@ -150,8 +151,8 @@ def _snapshot_matches(manifest: Mapping[str, Any], revision: str, digest: str) -
             and manifest.get("film_sha256") == digest)
 
 
-def _ensure_history(project_id: str) -> tuple[str, dict[str, Any]]:
-    """Make HEAD a snapshot of the current film, reusing only an exact match.
+def _ensure_history_locked(project_id: str) -> tuple[str, dict[str, Any]]:
+    """Make HEAD a snapshot of the current film; caller holds project_lock.
 
     ``versions()`` is a DAG view sorted by commit id; a non-empty list or its
     first row says nothing about the current HEAD. Compare the real HEAD's
@@ -167,7 +168,10 @@ def _ensure_history(project_id: str) -> tuple[str, dict[str, Any]]:
         if _snapshot_matches(manifest, revision, digest):
             version_id = head
     if not version_id:
-        saved = project_history.save_project_version(project_id, label=BATCH_LABEL)
+        # ProjectVersionStore.save() is the unlocked implementation;
+        # project_history.save_project_version() would re-acquire the
+        # non-reentrant lock this batch transaction already holds.
+        saved = store.save(label=BATCH_LABEL)
         version_id = str(saved.get("version_id") or "")
         store = ProjectVersionStore(project_id)
         if not version_id:
@@ -219,18 +223,21 @@ def _apply_candidate(project_id: str, record: Mapping[str, Any], preview: dict[s
         }
     plan = preview["plan"]
     try:
-        fd.initialize_project_film(
-            project_id, plan["document"], plan["pages"], int(preview["source_version"]),
-            warnings, selected_variant_id=preview.get("selected_variant_id"),
-            expected_source_sha256=preview["source_sha256"],
-            raw_source_bytes=preview["raw"],
-            batch_id=BATCH_ID,
-        )
+        # Initialization and the History snapshot form one project transaction:
+        # no concurrent writer may modify film.html between them.
+        with project_lock(project_id):
+            fd._initialize_project_film_locked(
+                project_id, plan["document"], plan["pages"],
+                int(preview["source_version"]), warnings,
+                selected_variant_id=preview.get("selected_variant_id"),
+                expected_source_sha256=preview["source_sha256"],
+                raw_source_bytes=preview["raw"],
+                batch_id=BATCH_ID,
+            )
+            version_id, verify = _ensure_history_locked(project_id)
     except fd.FilmError as exc:
         return {"status": "BLOCKED", "reason_code": exc.code, "error": str(exc),
                 "warnings": warnings}
-    try:
-        version_id, verify = _ensure_history(project_id)
     except (BatchMigrationError, HistoryError) as exc:
         return {
             "status": "BLOCKED",
@@ -251,7 +258,12 @@ def _apply_candidate(project_id: str, record: Mapping[str, Any], preview: dict[s
 
 def _resume_batch_project(project_id: str, warnings: list[str]) -> dict[str, Any]:
     try:
-        version_id, verify = _ensure_history(project_id)
+        with project_lock(project_id):
+            if not _is_batch_migration(project_id):
+                return {"status": "BLOCKED",
+                        "reason_code": "MIGRATION_RECORD_CHANGED",
+                        "error": "迁移档案在断点续跑前已变化"}
+            version_id, verify = _ensure_history_locked(project_id)
     except (BatchMigrationError, HistoryError) as exc:
         return {"status": "BLOCKED",
                 "reason_code": getattr(exc, "code", "HISTORY_SNAPSHOT_FAILED"),
