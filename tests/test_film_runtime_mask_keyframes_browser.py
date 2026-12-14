@@ -1,6 +1,7 @@
 """Real browser coverage for deterministic, seek-based animated mask rendering."""
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from http.server import ThreadingHTTPServer
@@ -9,8 +10,9 @@ import pytest
 
 
 def test_film_runtime_interpolates_mask_keyframes_on_forward_and_backward_seek():
-    pytest.importorskip("playwright.sync_api")
-    from playwright.sync_api import sync_playwright
+    pytest.importorskip("playwright.async_api")
+    from playwright.async_api import async_playwright
+
     import webui.server as web_server
 
     payload = {
@@ -65,19 +67,19 @@ def test_film_runtime_interpolates_mask_keyframes_on_forward_and_backward_seek()
     server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    try:
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
-            page = browser.new_page(viewport={"width": 500, "height": 500})
+    async def scenario():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            page = await browser.new_page(viewport={"width": 500, "height": 500})
             errors: list[str] = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             try:
-                response = page.goto(
+                response = await page.goto(
                     f"http://127.0.0.1:{server.server_port}/static/film-runtime.html",
                     wait_until="load",
                 )
                 assert response and response.status == 200
-                page.evaluate("""() => {
+                await page.evaluate("""() => {
                   window.__filmRuntimeMessages = [];
                   window.addEventListener('message', event => {
                     if (event.origin === window.location.origin) {
@@ -85,20 +87,20 @@ def test_film_runtime_interpolates_mask_keyframes_on_forward_and_backward_seek()
                     }
                   });
                 }""")
-                page.evaluate(
+                await page.evaluate(
                     "(data) => window.postMessage("
                     "{type:'film-runtime:load',data,rev:'mask-runtime-rev'},"
                     "window.location.origin)",
                     payload,
                 )
-                page.wait_for_function(
+                await page.wait_for_function(
                     "() => window.__filmRuntimeMessages.some("
                     "m => m.type === 'film-runtime:loaded' && m.rev === 'mask-runtime-rev')",
                     timeout=10000,
                 )
 
-                def seek_and_read(time_value: float) -> dict:
-                    page.evaluate(
+                async def seek_and_read(time_value: float) -> dict:
+                    await page.evaluate(
                         """time => {
                           window.__filmRuntimeMessages = [];
                           window.postMessage(
@@ -108,14 +110,14 @@ def test_film_runtime_interpolates_mask_keyframes_on_forward_and_backward_seek()
                         }""",
                         time_value,
                     )
-                    page.wait_for_function(
+                    await page.wait_for_function(
                         """time => window.__filmRuntimeMessages.some(message =>
                           message.type === 'film-runtime:paused'
                           && Math.abs(Number(message.time) - time) < 0.0001)""",
                         arg=time_value,
                         timeout=3000,
                     )
-                    return page.eval_on_selector(
+                    return await page.eval_on_selector(
                         "#mask-clip",
                         r"""el => ({
                           mask: (el.style.clipPath.match(/\d+(?:\.\d+)?%/g) || [])
@@ -125,10 +127,10 @@ def test_film_runtime_interpolates_mask_keyframes_on_forward_and_backward_seek()
                         })""",
                     )
 
-                at_zero = seek_and_read(0)
-                at_one = seek_and_read(1)
-                at_half = seek_and_read(0.5)
-                at_zero_again = seek_and_read(0)
+                at_zero = await seek_and_read(0)
+                at_one = await seek_and_read(1)
+                at_half = await seek_and_read(0.5)
+                at_zero_again = await seek_and_read(0)
 
                 assert at_zero["mask"] == [0, 0, 50, 0, 50, 100, 0, 100], at_zero
                 assert at_one["mask"] == [50, 0, 100, 0, 100, 100, 50, 100], at_one
@@ -140,7 +142,10 @@ def test_film_runtime_interpolates_mask_keyframes_on_forward_and_backward_seek()
                 assert at_zero["width"] == at_half["width"] == at_one["width"] == 20
                 assert not errors, f"runtime JavaScript errors: {errors}"
             finally:
-                browser.close()
+                await browser.close()
+
+    try:
+        asyncio.run(scenario())
     finally:
         server.shutdown()
         server.server_close()
@@ -149,8 +154,9 @@ def test_film_runtime_interpolates_mask_keyframes_on_forward_and_backward_seek()
 
 def test_film_runtime_keeps_composition_mask_stationary_while_clip_transform_moves():
     """A stage-space mask must not be transformed with the media clip."""
-    pytest.importorskip("playwright.sync_api")
-    from playwright.sync_api import sync_playwright
+    pytest.importorskip("playwright.async_api")
+    from playwright.async_api import async_playwright
+
     import webui.server as web_server
 
     payload = {
@@ -212,43 +218,43 @@ def test_film_runtime_keeps_composition_mask_stationary_while_clip_transform_mov
     server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    try:
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
-            page = browser.new_page(viewport={"width": 500, "height": 500})
+    async def scenario():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            page = await browser.new_page(viewport={"width": 500, "height": 500})
             errors: list[str] = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             try:
-                response = page.goto(
+                response = await page.goto(
                     f"http://127.0.0.1:{server.server_port}/static/film-runtime.html",
                     wait_until="load",
                 )
                 assert response and response.status == 200
-                page.evaluate("""() => {
+                await page.evaluate("""() => {
                   window.__filmRuntimeMessages = [];
                   window.addEventListener('message', event => {
                     if (event.origin === window.location.origin) window.__filmRuntimeMessages.push(event.data);
                   });
                 }""")
-                page.evaluate(
+                await page.evaluate(
                     "(data) => window.postMessage({type:'film-runtime:load',data,rev:'composition-mask-rev'},window.location.origin)",
                     payload,
                 )
-                page.wait_for_function(
+                await page.wait_for_function(
                     "() => window.__filmRuntimeMessages.some(m => m.type === 'film-runtime:loaded' && m.rev === 'composition-mask-rev')",
                     timeout=10000,
                 )
 
-                def read_at(time_value: float) -> dict:
-                    page.evaluate("""time => {
+                async def read_at(time_value: float) -> dict:
+                    await page.evaluate("""time => {
                       window.__filmRuntimeMessages = [];
                       window.postMessage({type:'film-runtime:seek-pause',time},window.location.origin);
                     }""", time_value)
-                    page.wait_for_function(
+                    await page.wait_for_function(
                         "(time) => window.__filmRuntimeMessages.some(m => m.type === 'film-runtime:paused' && Math.abs(Number(m.time)-time)<0.0001)",
                         arg=time_value, timeout=3000,
                     )
-                    return page.eval_on_selector("#mask-clip", """el => {
+                    return await page.eval_on_selector("#mask-clip", """el => {
                       const host=el.parentElement;
                       return {
                         mask:(host.style.clipPath.match(/\\d+(?:\\.\\d+)?%/g)||[]).map(v=>Number.parseFloat(v)),
@@ -261,7 +267,9 @@ def test_film_runtime_keeps_composition_mask_stationary_while_clip_transform_mov
                       };
                     }""")
 
-                at_zero, at_half, at_one = read_at(0), read_at(0.5), read_at(1)
+                at_zero = await read_at(0)
+                at_half = await read_at(0.5)
+                at_one = await read_at(1)
                 assert at_zero["mask"] == [0, 0, 50, 0, 50, 100, 0, 100], at_zero
                 assert at_half["mask"] == [25, 0, 75, 0, 75, 100, 25, 100], at_half
                 assert at_one["mask"] == [50, 0, 100, 0, 100, 100, 50, 100], at_one
@@ -273,7 +281,10 @@ def test_film_runtime_keeps_composition_mask_stationary_while_clip_transform_mov
                 assert at_zero["localMask"] == at_half["localMask"] == at_one["localMask"] == ""
                 assert not errors, f"browser JavaScript errors: {errors}"
             finally:
-                browser.close()
+                await browser.close()
+
+    try:
+        asyncio.run(scenario())
     finally:
         server.shutdown()
         server.server_close()
@@ -282,8 +293,9 @@ def test_film_runtime_keeps_composition_mask_stationary_while_clip_transform_mov
 
 def test_film_runtime_applies_visual_keyframes_without_explicit_transform_metadata():
     """Ordinary film.html clips can animate without first adding data-film-transform."""
-    pytest.importorskip("playwright.sync_api")
-    from playwright.sync_api import sync_playwright
+    pytest.importorskip("playwright.async_api")
+    from playwright.async_api import async_playwright
+
     import webui.server as web_server
 
     payload = {
@@ -333,55 +345,55 @@ def test_film_runtime_applies_visual_keyframes_without_explicit_transform_metada
     server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    try:
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
-            page = browser.new_page(viewport={"width": 500, "height": 500})
+    async def scenario():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            page = await browser.new_page(viewport={"width": 500, "height": 500})
             errors: list[str] = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             try:
-                response = page.goto(
+                response = await page.goto(
                     f"http://127.0.0.1:{server.server_port}/static/film-runtime.html",
                     wait_until="load",
                 )
                 assert response and response.status == 200
-                page.evaluate("""() => {
+                await page.evaluate("""() => {
                   window.__filmRuntimeMessages = [];
                   window.addEventListener('message', event => {
                     if (event.origin === window.location.origin) window.__filmRuntimeMessages.push(event.data);
                   });
                 }""")
-                page.evaluate(
+                await page.evaluate(
                     "(data) => window.postMessage({type:'film-runtime:load',data,rev:'implicit-keyframe-transform'},window.location.origin)",
                     payload,
                 )
-                page.wait_for_function(
+                await page.wait_for_function(
                     "() => window.__filmRuntimeMessages.some(m => m.type === 'film-runtime:loaded' && m.rev === 'implicit-keyframe-transform')",
                     timeout=10000,
                 )
 
-                def seek(time_value: float) -> dict:
-                    page.evaluate(
+                async def seek(time_value: float) -> dict:
+                    await page.evaluate(
                         """time => {
                           window.__filmRuntimeMessages = [];
                           window.postMessage({type:'film-runtime:seek-pause',time},window.location.origin);
                         }""",
                         time_value,
                     )
-                    page.wait_for_function(
+                    await page.wait_for_function(
                         """time => window.__filmRuntimeMessages.some(m =>
                           m.type === 'film-runtime:paused' && Math.abs(Number(m.time)-time)<0.0001)""",
                         arg=time_value,
                         timeout=3000,
                     )
-                    return page.evaluate("""() => ({
+                    return await page.evaluate("""() => ({
                       opacity:Number(document.getElementById('opacity-clip').style.opacity),
                       left:Number.parseFloat(document.getElementById('position-clip').style.left)
                     })""")
 
-                start = seek(0)
-                middle = seek(0.5)
-                end = seek(1)
+                start = await seek(0)
+                middle = await seek(0.5)
+                end = await seek(1)
                 assert start["opacity"] == pytest.approx(1)
                 assert middle["opacity"] == pytest.approx(0.5)
                 assert end["opacity"] == pytest.approx(0)
@@ -390,7 +402,10 @@ def test_film_runtime_applies_visual_keyframes_without_explicit_transform_metada
                 assert end["left"] == pytest.approx(65)
                 assert not errors, f"runtime JavaScript errors: {errors}"
             finally:
-                browser.close()
+                await browser.close()
+
+    try:
+        asyncio.run(scenario())
     finally:
         server.shutdown()
         server.server_close()

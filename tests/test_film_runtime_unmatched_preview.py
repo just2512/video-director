@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
-
+from playwright.async_api import async_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 WEBUI_ROOT = ROOT / "webui"
@@ -77,34 +77,44 @@ def test_real_runtime_renders_source_less_unmatched_slate_and_respects_slot_dura
     server = ThreadingHTTPServer(("127.0.0.1", 0), _RuntimeHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    try:
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
-            page = browser.new_page(viewport={"width": 900, "height": 700})
+
+    async def scenario():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            page = await browser.new_page(viewport={"width": 900, "height": 700})
             try:
-                page.goto(f"http://127.0.0.1:{server.server_port}/", wait_until="domcontentloaded")
-                page.wait_for_function("window.__runtimeDocumentReady===true", timeout=10000)
+                await page.goto(
+                    f"http://127.0.0.1:{server.server_port}/", wait_until="domcontentloaded")
+                await page.wait_for_function(
+                    "window.__runtimeDocumentReady===true", timeout=10000)
                 frame = page.frame_locator("#runtime")
                 slate = frame.locator(".fs-runtime-unmatched[data-clip-id='unmatched-1']")
-                slate.wait_for(state="visible")
-                assert slate.inner_text().find("Close-up of the ceremonial helmet") >= 0
-                assert slate.inner_text().find("NO_CANDIDATE") >= 0
-                assert slate.get_attribute("src") is None
-                assert slate.get_attribute("data-asset-id") is None
-                assert slate.get_attribute("aria-label") == (
+                await slate.wait_for(state="visible")
+                assert (await slate.inner_text()).find("Close-up of the ceremonial helmet") >= 0
+                assert (await slate.inner_text()).find("NO_CANDIDATE") >= 0
+                assert await slate.get_attribute("src") is None
+                assert await slate.get_attribute("data-asset-id") is None
+                assert await slate.get_attribute("aria-label") == (
                     "\u672a\u5339\u914d\u7d20\u6750\uff1aClose-up of the ceremonial helmet"
                 )
-                style = slate.evaluate("element => getComputedStyle(element)")
+                style = await slate.evaluate("element => getComputedStyle(element)")
                 assert style["display"] == "flex"
                 assert "repeating-linear-gradient" in style["backgroundImage"]
                 assert style["opacity"] == "1"
                 assert style["clipPath"] != "inset(50%)"
 
-                page.locator("#runtime").evaluate("frame => frame.contentWindow.postMessage({type:'film-runtime:seek',time:3.5,seekId:1},location.origin)")
-                page.wait_for_function("document.querySelector('#runtime').contentWindow.document.querySelector('.fs-runtime-unmatched').style.display==='none'", timeout=5000)
+                await page.locator("#runtime").evaluate(
+                    "frame => frame.contentWindow.postMessage("
+                    "{type:'film-runtime:seek',time:3.5,seekId:1},location.origin)")
+                await page.wait_for_function(
+                    "document.querySelector('#runtime').contentWindow.document"
+                    ".querySelector('.fs-runtime-unmatched').style.display==='none'", timeout=5000)
             finally:
-                page.close()
-                browser.close()
+                await page.close()
+                await browser.close()
+
+    try:
+        asyncio.run(scenario())
     finally:
         server.shutdown()
         server.server_close()
