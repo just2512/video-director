@@ -1073,8 +1073,84 @@ const FilmKeyframePlayheadLine: React.FC<{clipAt:number;clipDuration:number}> = 
   return <line x1={x} x2={x} y1="4" y2="84" className="fs-keyframe-playhead" />;
 };
 
-const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; emptyMessage?: string}> = ({clip, emptyMessage}) => {
+interface FilmGradeDraft {
+  exposure_ev: string;
+  contrast: string;
+  temperature_shift: string;
+  tint_shift: string;
+  saturation: string;
+  lutAssetId: string;
+  lutStrength: string;
+}
+interface FilmGradeLutOption {
+  id: string;
+  file: string;
+  name?: string;
+}
+const GRADE_DRAFT_DEFAULTS: FilmGradeDraft = {
+  exposure_ev: "0", contrast: "1", temperature_shift: "0",
+  tint_shift: "0", saturation: "1", lutAssetId: "", lutStrength: "1",
+};
+const parseFilmGradeDraft = (raw: string): FilmGradeDraft => {
+  if (!raw) return { ...GRADE_DRAFT_DEFAULTS };
+  try {
+    const value = JSON.parse(raw) as Record<string, unknown>;
+    const basic = (value.basic || {}) as Record<string, unknown>;
+    const lut = value.lut && typeof value.lut === "object"
+      ? value.lut as Record<string, unknown> : null;
+    return {
+      exposure_ev: String(basic.exposure_ev ?? 0),
+      contrast: String(basic.contrast ?? 1),
+      temperature_shift: String(basic.temperature_shift ?? 0),
+      tint_shift: String(basic.tint_shift ?? 0),
+      saturation: String(basic.saturation ?? 1),
+      lutAssetId: lut && typeof lut.asset_id === "string" ? lut.asset_id : "",
+      lutStrength: String(lut && lut.strength != null ? lut.strength : 1),
+    };
+  } catch {
+    return { ...GRADE_DRAFT_DEFAULTS };
+  }
+};
+const gradeDraftNumbers = (draft: FilmGradeDraft) => ({
+  exposure_ev: Number(draft.exposure_ev),
+  contrast: Number(draft.contrast),
+  temperature_shift: Number(draft.temperature_shift),
+  tint_shift: Number(draft.tint_shift),
+  saturation: Number(draft.saturation),
+  lutStrength: Number(draft.lutStrength),
+});
+const gradeDraftIsValid = (draft: FilmGradeDraft): boolean =>
+  Object.values(gradeDraftNumbers(draft)).every(Number.isFinite);
+const filmGradeValueFromDraft = (draft: FilmGradeDraft): Record<string, unknown> | null => {
+  const numbers = gradeDraftNumbers(draft);
+  if (!Object.values(numbers).every(Number.isFinite)) return null;
+  const lut = draft.lutAssetId
+    ? { asset_id: draft.lutAssetId, strength: numbers.lutStrength } : null;
+  const neutral = !lut && numbers.exposure_ev === 0 && numbers.contrast === 1
+    && numbers.temperature_shift === 0 && numbers.tint_shift === 0
+    && numbers.saturation === 1;
+  if (neutral) return null;
+  return {
+    version: 1,
+    space: "rec709",
+    basic: {
+      exposure_ev: numbers.exposure_ev,
+      contrast: numbers.contrast,
+      temperature_shift: numbers.temperature_shift,
+      tint_shift: numbers.tint_shift,
+      saturation: numbers.saturation,
+    },
+    lut,
+  };
+};
+
+const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: string; emptyMessage?: string}> = ({clip, projectId, emptyMessage}) => {
   const [feedback, setFeedback] = useState("");
+  const [gradeDraft,setGradeDraft] = useState<FilmGradeDraft>(()=>parseFilmGradeDraft(String(clip?.attrs?.["data-film-grade"]||"")));
+  const [gradeDirty,setGradeDirty] = useState(false);
+  const [gradeFeedback,setGradeFeedback] = useState("");
+  const [lutOptions,setLutOptions] = useState<FilmGradeLutOption[]>([]);
+  const [lutPending,setLutPending] = useState(false);
   const keyframesAttribute = clip?.attrs?.["data-film-keyframes"] || "";
   const currentAttrs = clip?.attrs || {};
   const currentFade = String(currentAttrs.fade || "0,0").split(",");
@@ -1123,6 +1199,45 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; emptyMessage
     setNewKeyframeEasing("linear");setNewBezierCurve({...DEFAULT_FILM_BEZIER});
     setDraggingBezier(null);
   },[clip?.id,clipFormSignature,keyframesAttribute]);
+  useEffect(()=>{
+    if(!projectId) return undefined;
+    let cancelled=false;
+    void fetch("/api/editor/film/grade-luts?project_id="+encodeURIComponent(projectId))
+      .then(response=>response.json())
+      .then((data: unknown)=>{
+        if(cancelled) return;
+        const payload=data as {ok?: boolean; luts?: unknown};
+        if(payload && payload.ok && Array.isArray(payload.luts)){
+          setLutOptions(payload.luts.filter((item): item is FilmGradeLutOption =>
+            !!item && typeof item==="object"
+            && typeof (item as FilmGradeLutOption).id==="string"
+            && typeof (item as FilmGradeLutOption).file==="string"));
+        }
+      })
+      .catch(()=>undefined);
+    return ()=>{cancelled=true;};
+  },[projectId,clip?.id]);
+  const importGradeLut = (file: File) => {
+    if(!projectId){setGradeFeedback("缺少项目，无法导入 LUT");return;}
+    const body=new FormData();
+    body.append("project_id",projectId);
+    body.append("file",file);
+    setLutPending(true);setGradeFeedback("");
+    void fetch("/api/editor/film/grade-lut",{method:"POST",body})
+      .then(async response=>{
+        const data=await response.json().catch(()=>({})) as Record<string, unknown>;
+        if(!response.ok||data.ok!==true) throw new Error(String(data.error||"LUT 导入失败"));
+        const imported:FilmGradeLutOption={id:String(data.asset_id||""),file:String(data.file||""),name:file.name};
+        setLutOptions(current=>[...current.filter(item=>item.id!==imported.id),imported]);
+        setGradeDraft(current=>({...current,lutAssetId:imported.id,
+          lutStrength:current.lutStrength||"1"}));
+        setGradeDirty(true);
+      })
+      .catch((error: unknown)=>{
+        setGradeFeedback("LUT 导入失败："+String(error instanceof Error?error.message:error));
+      })
+      .finally(()=>setLutPending(false));
+  };
   if (!clip) {
     return <div className="fs-empty" data-react-clip-inspector-empty="true">{emptyMessage || "选择时间线片段后编辑属性。"}</div>;
   }
@@ -1308,6 +1423,32 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; emptyMessage
             onChange={(event) => update("title", event.currentTarget.value)} />
         </label>
       </div>
+      {clip.tag === "video" || clip.tag === "img" ? <section className="fs-inspector-section fs-grade-editor" data-film-grade-editor="true">
+        <h4>调色 Grade v1</h4>
+        <p className="fs-inspector-description">Basic + .cube LUT。预览、Screening 与导出共用同一 Runtime 帧变换；中性值不写入文档。</p>
+        <label className="fs-inspector-field">曝光（EV）<input id="fs-grade-exposure" type="number" min={-5} max={5} step={0.05} value={gradeDraft.exposure_ev} disabled={readOnly}
+          onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,exposure_ev:value}));setGradeDirty(true);}}/></label>
+        <label className="fs-inspector-field">对比度<input id="fs-grade-contrast" type="number" min={0} max={4} step={0.01} value={gradeDraft.contrast} disabled={readOnly}
+          onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,contrast:value}));setGradeDirty(true);}}/></label>
+        <label className="fs-inspector-field">色温<input id="fs-grade-temperature" type="number" min={-100} max={100} step={1} value={gradeDraft.temperature_shift} disabled={readOnly}
+          onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,temperature_shift:value}));setGradeDirty(true);}}/></label>
+        <label className="fs-inspector-field">Tint<input id="fs-grade-tint" type="number" min={-100} max={100} step={1} value={gradeDraft.tint_shift} disabled={readOnly}
+          onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,tint_shift:value}));setGradeDirty(true);}}/></label>
+        <label className="fs-inspector-field">饱和度<input id="fs-grade-saturation" type="number" min={0} max={4} step={0.01} value={gradeDraft.saturation} disabled={readOnly}
+          onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,saturation:value}));setGradeDirty(true);}}/></label>
+        <label className="fs-inspector-field">LUT<select id="fs-grade-lut" value={gradeDraft.lutAssetId} disabled={readOnly}
+          onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,lutAssetId:value}));setGradeDirty(true);}}>
+          <option value="">无</option>
+          {lutOptions.map(item=><option key={item.id} value={item.id}>{item.name||item.id}</option>)}
+        </select></label>
+        <label className="fs-inspector-field">LUT 强度<input id="fs-grade-lut-strength" type="number" min={0} max={1} step={0.01} value={gradeDraft.lutStrength} disabled={readOnly||!gradeDraft.lutAssetId}
+          onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,lutStrength:value}));setGradeDirty(true);}}/></label>
+        <label className="fs-inspector-field">导入 .cube<input id="fs-grade-lut-file" type="file" accept=".cube" disabled={readOnly||!projectId||lutPending}
+          onChange={event=>{const file=event.currentTarget.files?.[0];if(file) importGradeLut(file);event.currentTarget.value="";}}/></label>
+        <button type="button" id="fs-grade-remove" className="fs-btn" disabled={readOnly}
+          onClick={()=>{setGradeDraft({...GRADE_DRAFT_DEFAULTS});setGradeDirty(true);setGradeFeedback("");}}>移除 Grade</button>
+        {gradeFeedback?<div className="fs-alert fs-visible fs-error" role="status">{gradeFeedback}</div>:null}
+      </section> : null}
       {clip.tag!=="audio" && clip.tag!=="unmatched" && clip.tag!=="gap" ? <section className="fs-inspector-section fs-keyframe-editor" data-film-keyframe-editor="true">
         <h4>视觉关键帧</h4>
         <p className="fs-inspector-description">关键帧使用片段相对时间。拖动曲线节点调整时间和值；缓动由右侧节点决定。修改后点击“应用片段属性”。</p>
@@ -1427,6 +1568,17 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; emptyMessage
                 property:channel.property,keyframes:channel.keyframes.slice().sort((a,b)=>a.at-b.at)
                   .map(point=>({at:Number(point.at.toFixed(6)),value:Number(point.value.toFixed(6)),easing:point.easing}))
               }))):null});
+          }
+          if(gradeDirty && (clip.tag==="video"||clip.tag==="img")){
+            if(!gradeDraftIsValid(gradeDraft)){
+              setGradeFeedback("Grade 数值无效，请检查输入。");
+              return;
+            }
+            const gradeValue=filmGradeValueFromDraft(gradeDraft);
+            const currentGrade=String(attrs["data-film-grade"]||"");
+            if(gradeValue!==null||currentGrade){
+              operations.push({op:"set",clip:clip.id,field:"data-film-grade",value:gradeValue});
+            }
           }
           if (!operations.length) { setFeedback("属性没有变化。"); return; }
           const commit = window.filmStudioCommitInspectorOperations;
@@ -2882,6 +3034,7 @@ const StudioClipInspectorPanel: React.FC = () => {
   const timelineRevision = useFilmStoreField("revision");
   const clipInspectorEmptyMessage = useFilmStoreField("clipInspectorEmptyMessage");
   const clipInspectorSelectedId = useFilmStoreField("selectedId");
+  const projectId = useFilmStoreField("projectId") as string;
   const clip = useMemo(
     () => buildClipInspectorModel(timelineFilm,clipInspectorSelectedId),
     [timelineFilm,timelineRevision,clipInspectorSelectedId],
@@ -2889,7 +3042,7 @@ const StudioClipInspectorPanel: React.FC = () => {
   const clipKey = clip
     ? clip.id + ":" + JSON.stringify(clip.attrs || {})
     : "empty:" + (clipInspectorEmptyMessage || "");
-  return <ClipInspector key={clipKey} clip={clip} emptyMessage={clipInspectorEmptyMessage ?? undefined} />;
+  return <ClipInspector key={clipKey} clip={clip} projectId={projectId || ""} emptyMessage={clipInspectorEmptyMessage ?? undefined} />;
 };
 
 const StudioReactOwner: React.FC = () => {

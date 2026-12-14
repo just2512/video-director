@@ -26067,8 +26067,69 @@
     const x = 8 + ratio * 344;
     return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", { x1: x, x2: x, y1: "4", y2: "84", className: "fs-keyframe-playhead" });
   };
-  var ClipInspector = ({ clip, emptyMessage }) => {
+  var GRADE_DRAFT_DEFAULTS = {
+    exposure_ev: "0",
+    contrast: "1",
+    temperature_shift: "0",
+    tint_shift: "0",
+    saturation: "1",
+    lutAssetId: "",
+    lutStrength: "1"
+  };
+  var parseFilmGradeDraft = (raw) => {
+    if (!raw) return { ...GRADE_DRAFT_DEFAULTS };
+    try {
+      const value = JSON.parse(raw);
+      const basic = value.basic || {};
+      const lut = value.lut && typeof value.lut === "object" ? value.lut : null;
+      return {
+        exposure_ev: String(basic.exposure_ev ?? 0),
+        contrast: String(basic.contrast ?? 1),
+        temperature_shift: String(basic.temperature_shift ?? 0),
+        tint_shift: String(basic.tint_shift ?? 0),
+        saturation: String(basic.saturation ?? 1),
+        lutAssetId: lut && typeof lut.asset_id === "string" ? lut.asset_id : "",
+        lutStrength: String(lut && lut.strength != null ? lut.strength : 1)
+      };
+    } catch {
+      return { ...GRADE_DRAFT_DEFAULTS };
+    }
+  };
+  var gradeDraftNumbers = (draft) => ({
+    exposure_ev: Number(draft.exposure_ev),
+    contrast: Number(draft.contrast),
+    temperature_shift: Number(draft.temperature_shift),
+    tint_shift: Number(draft.tint_shift),
+    saturation: Number(draft.saturation),
+    lutStrength: Number(draft.lutStrength)
+  });
+  var gradeDraftIsValid = (draft) => Object.values(gradeDraftNumbers(draft)).every(Number.isFinite);
+  var filmGradeValueFromDraft = (draft) => {
+    const numbers = gradeDraftNumbers(draft);
+    if (!Object.values(numbers).every(Number.isFinite)) return null;
+    const lut = draft.lutAssetId ? { asset_id: draft.lutAssetId, strength: numbers.lutStrength } : null;
+    const neutral = !lut && numbers.exposure_ev === 0 && numbers.contrast === 1 && numbers.temperature_shift === 0 && numbers.tint_shift === 0 && numbers.saturation === 1;
+    if (neutral) return null;
+    return {
+      version: 1,
+      space: "rec709",
+      basic: {
+        exposure_ev: numbers.exposure_ev,
+        contrast: numbers.contrast,
+        temperature_shift: numbers.temperature_shift,
+        tint_shift: numbers.tint_shift,
+        saturation: numbers.saturation
+      },
+      lut
+    };
+  };
+  var ClipInspector = ({ clip, projectId, emptyMessage }) => {
     const [feedback, setFeedback] = (0, import_react.useState)("");
+    const [gradeDraft, setGradeDraft] = (0, import_react.useState)(() => parseFilmGradeDraft(String(clip?.attrs?.["data-film-grade"] || "")));
+    const [gradeDirty, setGradeDirty] = (0, import_react.useState)(false);
+    const [gradeFeedback, setGradeFeedback] = (0, import_react.useState)("");
+    const [lutOptions, setLutOptions] = (0, import_react.useState)([]);
+    const [lutPending, setLutPending] = (0, import_react.useState)(false);
     const keyframesAttribute = clip?.attrs?.["data-film-keyframes"] || "";
     const currentAttrs = clip?.attrs || {};
     const currentFade = String(currentAttrs.fade || "0,0").split(",");
@@ -26114,6 +26175,45 @@
       setNewBezierCurve({ ...DEFAULT_FILM_BEZIER });
       setDraggingBezier(null);
     }, [clip?.id, clipFormSignature, keyframesAttribute]);
+    (0, import_react.useEffect)(() => {
+      if (!projectId) return void 0;
+      let cancelled = false;
+      void fetch("/api/editor/film/grade-luts?project_id=" + encodeURIComponent(projectId)).then((response) => response.json()).then((data) => {
+        if (cancelled) return;
+        const payload = data;
+        if (payload && payload.ok && Array.isArray(payload.luts)) {
+          setLutOptions(payload.luts.filter((item) => !!item && typeof item === "object" && typeof item.id === "string" && typeof item.file === "string"));
+        }
+      }).catch(() => void 0);
+      return () => {
+        cancelled = true;
+      };
+    }, [projectId, clip?.id]);
+    const importGradeLut = (file) => {
+      if (!projectId) {
+        setGradeFeedback("\u7F3A\u5C11\u9879\u76EE\uFF0C\u65E0\u6CD5\u5BFC\u5165 LUT");
+        return;
+      }
+      const body = new FormData();
+      body.append("project_id", projectId);
+      body.append("file", file);
+      setLutPending(true);
+      setGradeFeedback("");
+      void fetch("/api/editor/film/grade-lut", { method: "POST", body }).then(async (response) => {
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.ok !== true) throw new Error(String(data.error || "LUT \u5BFC\u5165\u5931\u8D25"));
+        const imported = { id: String(data.asset_id || ""), file: String(data.file || ""), name: file.name };
+        setLutOptions((current) => [...current.filter((item) => item.id !== imported.id), imported]);
+        setGradeDraft((current) => ({
+          ...current,
+          lutAssetId: imported.id,
+          lutStrength: current.lutStrength || "1"
+        }));
+        setGradeDirty(true);
+      }).catch((error) => {
+        setGradeFeedback("LUT \u5BFC\u5165\u5931\u8D25\uFF1A" + String(error instanceof Error ? error.message : error));
+      }).finally(() => setLutPending(false));
+    };
     if (!clip) {
       return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-empty", "data-react-clip-inspector-empty": "true", children: emptyMessage || "\u9009\u62E9\u65F6\u95F4\u7EBF\u7247\u6BB5\u540E\u7F16\u8F91\u5C5E\u6027\u3002" });
     }
@@ -26393,6 +26493,183 @@
           )
         ] })
       ] }),
+      clip.tag === "video" || clip.tag === "img" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "fs-inspector-section fs-grade-editor", "data-film-grade-editor": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", { children: "\u8C03\u8272 Grade v1" }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "fs-inspector-description", children: "Basic + .cube LUT\u3002\u9884\u89C8\u3001Screening \u4E0E\u5BFC\u51FA\u5171\u7528\u540C\u4E00 Runtime \u5E27\u53D8\u6362\uFF1B\u4E2D\u6027\u503C\u4E0D\u5199\u5165\u6587\u6863\u3002" }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+          "\u66DD\u5149\uFF08EV\uFF09",
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "input",
+            {
+              id: "fs-grade-exposure",
+              type: "number",
+              min: -5,
+              max: 5,
+              step: 0.05,
+              value: gradeDraft.exposure_ev,
+              disabled: readOnly,
+              onChange: (event) => {
+                const value = event.currentTarget.value;
+                setGradeDraft((current) => ({ ...current, exposure_ev: value }));
+                setGradeDirty(true);
+              }
+            }
+          )
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+          "\u5BF9\u6BD4\u5EA6",
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "input",
+            {
+              id: "fs-grade-contrast",
+              type: "number",
+              min: 0,
+              max: 4,
+              step: 0.01,
+              value: gradeDraft.contrast,
+              disabled: readOnly,
+              onChange: (event) => {
+                const value = event.currentTarget.value;
+                setGradeDraft((current) => ({ ...current, contrast: value }));
+                setGradeDirty(true);
+              }
+            }
+          )
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+          "\u8272\u6E29",
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "input",
+            {
+              id: "fs-grade-temperature",
+              type: "number",
+              min: -100,
+              max: 100,
+              step: 1,
+              value: gradeDraft.temperature_shift,
+              disabled: readOnly,
+              onChange: (event) => {
+                const value = event.currentTarget.value;
+                setGradeDraft((current) => ({ ...current, temperature_shift: value }));
+                setGradeDirty(true);
+              }
+            }
+          )
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+          "Tint",
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "input",
+            {
+              id: "fs-grade-tint",
+              type: "number",
+              min: -100,
+              max: 100,
+              step: 1,
+              value: gradeDraft.tint_shift,
+              disabled: readOnly,
+              onChange: (event) => {
+                const value = event.currentTarget.value;
+                setGradeDraft((current) => ({ ...current, tint_shift: value }));
+                setGradeDirty(true);
+              }
+            }
+          )
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+          "\u9971\u548C\u5EA6",
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "input",
+            {
+              id: "fs-grade-saturation",
+              type: "number",
+              min: 0,
+              max: 4,
+              step: 0.01,
+              value: gradeDraft.saturation,
+              disabled: readOnly,
+              onChange: (event) => {
+                const value = event.currentTarget.value;
+                setGradeDraft((current) => ({ ...current, saturation: value }));
+                setGradeDirty(true);
+              }
+            }
+          )
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+          "LUT",
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+            "select",
+            {
+              id: "fs-grade-lut",
+              value: gradeDraft.lutAssetId,
+              disabled: readOnly,
+              onChange: (event) => {
+                const value = event.currentTarget.value;
+                setGradeDraft((current) => ({ ...current, lutAssetId: value }));
+                setGradeDirty(true);
+              },
+              children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "", children: "\u65E0" }),
+                lutOptions.map((item) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: item.id, children: item.name || item.id }, item.id))
+              ]
+            }
+          )
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+          "LUT \u5F3A\u5EA6",
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "input",
+            {
+              id: "fs-grade-lut-strength",
+              type: "number",
+              min: 0,
+              max: 1,
+              step: 0.01,
+              value: gradeDraft.lutStrength,
+              disabled: readOnly || !gradeDraft.lutAssetId,
+              onChange: (event) => {
+                const value = event.currentTarget.value;
+                setGradeDraft((current) => ({ ...current, lutStrength: value }));
+                setGradeDirty(true);
+              }
+            }
+          )
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+          "\u5BFC\u5165 .cube",
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "input",
+            {
+              id: "fs-grade-lut-file",
+              type: "file",
+              accept: ".cube",
+              disabled: readOnly || !projectId || lutPending,
+              onChange: (event) => {
+                const file = event.currentTarget.files?.[0];
+                if (file) importGradeLut(file);
+                event.currentTarget.value = "";
+              }
+            }
+          )
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          "button",
+          {
+            type: "button",
+            id: "fs-grade-remove",
+            className: "fs-btn",
+            disabled: readOnly,
+            onClick: () => {
+              setGradeDraft({ ...GRADE_DRAFT_DEFAULTS });
+              setGradeDirty(true);
+              setGradeFeedback("");
+            },
+            children: "\u79FB\u9664 Grade"
+          }
+        ),
+        gradeFeedback ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-alert fs-visible fs-error", role: "status", children: gradeFeedback }) : null
+      ] }) : null,
       clip.tag !== "audio" && clip.tag !== "unmatched" && clip.tag !== "gap" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "fs-inspector-section fs-keyframe-editor", "data-film-keyframe-editor": "true", children: [
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", { children: "\u89C6\u89C9\u5173\u952E\u5E27" }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "fs-inspector-description", children: "\u5173\u952E\u5E27\u4F7F\u7528\u7247\u6BB5\u76F8\u5BF9\u65F6\u95F4\u3002\u62D6\u52A8\u66F2\u7EBF\u8282\u70B9\u8C03\u6574\u65F6\u95F4\u548C\u503C\uFF1B\u7F13\u52A8\u7531\u53F3\u4FA7\u8282\u70B9\u51B3\u5B9A\u3002\u4FEE\u6539\u540E\u70B9\u51FB\u201C\u5E94\u7528\u7247\u6BB5\u5C5E\u6027\u201D\u3002" }),
@@ -26719,6 +26996,17 @@
                   keyframes: channel.keyframes.slice().sort((a, b) => a.at - b.at).map((point) => ({ at: Number(point.at.toFixed(6)), value: Number(point.value.toFixed(6)), easing: point.easing }))
                 }))) : null
               });
+            }
+            if (gradeDirty && (clip.tag === "video" || clip.tag === "img")) {
+              if (!gradeDraftIsValid(gradeDraft)) {
+                setGradeFeedback("Grade \u6570\u503C\u65E0\u6548\uFF0C\u8BF7\u68C0\u67E5\u8F93\u5165\u3002");
+                return;
+              }
+              const gradeValue = filmGradeValueFromDraft(gradeDraft);
+              const currentGrade = String(attrs["data-film-grade"] || "");
+              if (gradeValue !== null || currentGrade) {
+                operations.push({ op: "set", clip: clip.id, field: "data-film-grade", value: gradeValue });
+              }
             }
             if (!operations.length) {
               setFeedback("\u5C5E\u6027\u6CA1\u6709\u53D8\u5316\u3002");
@@ -28358,12 +28646,13 @@
     const timelineRevision = useFilmStoreField("revision");
     const clipInspectorEmptyMessage = useFilmStoreField("clipInspectorEmptyMessage");
     const clipInspectorSelectedId = useFilmStoreField("selectedId");
+    const projectId = useFilmStoreField("projectId");
     const clip = (0, import_react.useMemo)(
       () => buildClipInspectorModel(timelineFilm, clipInspectorSelectedId),
       [timelineFilm, timelineRevision, clipInspectorSelectedId]
     );
     const clipKey = clip ? clip.id + ":" + JSON.stringify(clip.attrs || {}) : "empty:" + (clipInspectorEmptyMessage || "");
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ClipInspector, { clip, emptyMessage: clipInspectorEmptyMessage ?? void 0 }, clipKey);
+    return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ClipInspector, { clip, projectId: projectId || "", emptyMessage: clipInspectorEmptyMessage ?? void 0 }, clipKey);
   };
   var StudioReactOwner = () => {
     const assetsModel = useFilmStoreField("assetsModel");

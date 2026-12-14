@@ -23,7 +23,7 @@ HISTORY_NAME = ".film-history.json"
 MIGRATION_NAME = "film-migration.json"
 CLIP_TAGS = {"iframe", "video", "img", "audio", "unmatched", "gap"}
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
-SETTABLE_FIELDS = {"at", "src", "speed", "volume", "volume_envelope", "fade", "style", "class", "overrides", "muted", "title", "alt", "lang", "dir", "size", "data-film-keyframes"}
+SETTABLE_FIELDS = {"at", "src", "speed", "volume", "volume_envelope", "fade", "style", "class", "overrides", "muted", "title", "alt", "lang", "dir", "size", "data-film-keyframes", "data-film-grade"}
 AI_SETTABLE_FIELDS = {"at", "speed", "volume", "volume_envelope", "fade", "style", "class", "muted", "title", "data-film-keyframes"}
 TRACK_FLAGS = {"locked", "hidden", "muted", "sync-lock"}
 MAX_OPERATIONS = 200
@@ -792,6 +792,7 @@ _FILM_CLIP_ATTRIBUTES = _FILM_GLOBAL_ATTRIBUTES | {
     "controls", "autoplay", "loop", "preload", "playsinline", "crossorigin",
     "target", "rel", "sandbox",
     "data-asset-id", "data-clip-id", "data-clip-locked", "data-film-keyframes",
+    "data-film-grade",
     "data-film-mask-keyframes", "data-film-mask-space", "data-film-transform", "data-kind",
     "data-label", "data-motion-instance", "data-motion-recipe-id", "data-motion-recipe-version",
     "data-project-id", "data-render-z-index", "data-role", "data-source-asset-metadata",
@@ -1108,6 +1109,16 @@ def _film_runtime_metadata_issues(clip: dict) -> list[str]:
                 raise FilmError("INVALID_FILM_KEYFRAMES", "；".join(warnings) or "关键帧没有完整映射", 422)
         except (FilmError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
             issues.append("data-film-keyframes 无效：" + str(exc)[:320])
+
+    grade_text = attrs.get("data-film-grade")
+    if grade_text is not None:
+        if clip.get("tag") not in {"video", "img"}:
+            issues.append("data-film-grade 只支持 video/img 片段")
+        else:
+            try:
+                _normalize_grade(grade_text)
+            except FilmError as exc:
+                issues.append(("data-film-grade 无效：" + str(exc))[:320])
 
     mask_text = attrs.get("data-film-mask-keyframes")
     if mask_text is not None:
@@ -2787,6 +2798,14 @@ def apply_ops(
                         raise FilmError("INVALID_FIELD", "data-film-keyframes 必须是 JSON 字符串、数组、对象或 null")
                 if isinstance(value, str) and len(value) > 20000:
                     raise FilmError("FIELD_TOO_LARGE", "data-film-keyframes 太长")
+            elif field == "data-film-grade":
+                if clip["tag"] not in {"video", "img"}:
+                    raise FilmError("FIELD_NOT_SUPPORTED", "只有 video/img 片段支持 Grade")
+                if value is not None and not isinstance(value, (str, dict)):
+                    raise FilmError(
+                        "INVALID_FILM_GRADE",
+                        "data-film-grade 必须是对象、JSON 字符串或 null", 422)
+                value = _normalize_grade(value) if value is not None else None
             elif field in {"class", "title", "alt", "lang", "dir", "size", "style", "overrides"}:
                 if value is not None and not isinstance(value, str):
                     if field == "overrides" and isinstance(value, (list, dict)):
@@ -4568,6 +4587,95 @@ _FILM_ANCHORS = {
     "bottom_left": (0.0, 1.0), "bottom_center": (0.5, 1.0), "bottom_right": (1.0, 1.0),
 }
 _FILM_KEYFRAME_PROPERTIES = {"x", "y", "scale", "scale_x", "scale_y", "rotation", "opacity", "blur", "camera_x", "camera_y", "camera_scale", "offset_x", "offset_y"}
+
+_FILM_GRADE_BASIC_DEFAULTS = {
+    "exposure_ev": 0.0,
+    "contrast": 1.0,
+    "temperature_shift": 0.0,
+    "tint_shift": 0.0,
+    "saturation": 1.0,
+}
+_FILM_GRADE_BASIC_RANGES = {
+    "exposure_ev": (-5.0, 5.0),
+    "contrast": (0.0, 4.0),
+    "temperature_shift": (-100.0, 100.0),
+    "tint_shift": (-100.0, 100.0),
+    "saturation": (0.0, 4.0),
+}
+_FILM_GRADE_ASSET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _normalize_grade(value: Any) -> str | None:
+    """Validate and canonicalize one clip's structured Grade.
+
+    Returns None for the neutral grade (the attribute is removed).  The color
+    math order is fixed and documented for Runtime: exposure (linear gain),
+    temperature/tint channel gains, contrast around 0.5, saturation around
+    Rec.709 luma, then the LUT with its strength.
+    """
+    if isinstance(value, str):
+        if len(value) > 4000:
+            raise FilmError("FIELD_TOO_LARGE", "data-film-grade 太长", 422)
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise FilmError("INVALID_FILM_GRADE", f"data-film-grade 不是合法 JSON：{exc}", 422) from exc
+    if not isinstance(value, dict):
+        raise FilmError("INVALID_FILM_GRADE", "data-film-grade 必须是 JSON 对象", 422)
+    unknown = sorted(set(value) - {"version", "space", "basic", "lut"})
+    if unknown:
+        raise FilmError(
+            "INVALID_FILM_GRADE",
+            "data-film-grade 包含未知字段：" + ", ".join(str(item) for item in unknown[:12]),
+            422,
+        )
+    if value.get("version") != 1:
+        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.version 必须是 1", 422)
+    if str(value.get("space") or "rec709") != "rec709":
+        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.space 只支持 rec709", 422)
+    basic_value = value.get("basic") or {}
+    if not isinstance(basic_value, dict):
+        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.basic 必须是对象", 422)
+    unknown_basic = sorted(set(basic_value) - set(_FILM_GRADE_BASIC_DEFAULTS))
+    if unknown_basic:
+        raise FilmError(
+            "INVALID_FILM_GRADE",
+            "data-film-grade.basic 包含未知字段：" + ", ".join(str(item) for item in unknown_basic[:12]),
+            422,
+        )
+    basic: dict[str, float] = {}
+    for key, default in _FILM_GRADE_BASIC_DEFAULTS.items():
+        low, high = _FILM_GRADE_BASIC_RANGES[key]
+        raw_value = basic_value.get(key, default)
+        number = _number(raw_value, "data-film-grade.basic." + key, low, high)
+        basic[key] = round(number, 6)
+    lut_value = value.get("lut")
+    lut = None
+    if lut_value is not None:
+        if not isinstance(lut_value, dict):
+            raise FilmError("INVALID_FILM_GRADE", "data-film-grade.lut 必须是对象或 null", 422)
+        unknown_lut = sorted(set(lut_value) - {"asset_id", "strength"})
+        if unknown_lut:
+            raise FilmError(
+                "INVALID_FILM_GRADE",
+                "data-film-grade.lut 包含未知字段：" + ", ".join(str(item) for item in unknown_lut[:12]),
+                422,
+            )
+        asset_id = lut_value.get("asset_id")
+        if not isinstance(asset_id, str) or not _FILM_GRADE_ASSET_ID.fullmatch(asset_id):
+            raise FilmError("INVALID_FILM_GRADE", "data-film-grade.lut.asset_id 无效", 422)
+        strength = _number(lut_value.get("strength", 1.0), "data-film-grade.lut.strength", 0, 1)
+        lut = {"asset_id": asset_id, "strength": round(strength, 6)}
+    neutral = lut is None and all(
+        abs(basic[key] - _FILM_GRADE_BASIC_DEFAULTS[key]) <= 1e-9
+        for key in _FILM_GRADE_BASIC_DEFAULTS
+    )
+    if neutral:
+        return None
+    return json.dumps(
+        {"version": 1, "space": "rec709", "basic": basic, "lut": lut},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
 
 
 def _film_transform_metadata(transform: dict | None, stage_width: int, stage_height: int,
@@ -7090,6 +7198,16 @@ def film_payload(project_id: str, state: dict) -> dict:
     if not state.get("exists"):
         return {"ok": True, "exists": False, "project_id": project_id, "rev": state.get("rev")}
     doc = copy.deepcopy(state["doc"])
+    lut_files: dict[str, dict] = {}
+    try:
+        from video_director import project_manifest as manifest_mod
+        for manifest_entry in manifest_mod.read_project_manifest(project_id):
+            if (isinstance(manifest_entry, dict)
+                    and isinstance(manifest_entry.get("id"), str)
+                    and isinstance(manifest_entry.get("file"), str)):
+                lut_files[manifest_entry["id"]] = manifest_entry
+    except Exception:  # noqa: BLE001 - a missing manifest must fail the LUT, not the film
+        lut_files = {}
     tracks = []
     for track in doc["tracks"]:
         clips = []
@@ -7101,9 +7219,43 @@ def film_payload(project_id: str, state: dict) -> dict:
                 media_url += "#" + src.split("#", 1)[1]
             source_less = clip.get("tag") in {"gap", "unmatched"}
             src_in, src_out = (None, None) if source_less else _source_range(src)
+            grade_lut_url = None
+            grade_lut_sha256 = None
+            grade_lut_data = None
+            grade_text = attrs.get("data-film-grade")
+            if grade_text:
+                try:
+                    grade_data = json.loads(str(grade_text))
+                except (TypeError, json.JSONDecodeError):
+                    grade_data = {}
+                lut = grade_data.get("lut") if isinstance(grade_data, dict) else None
+                if isinstance(lut, dict):
+                    lut_entry = lut_files.get(str(lut.get("asset_id") or ""))
+                    lut_file = str(lut_entry.get("file") or "") if lut_entry else ""
+                    if lut_file:
+                        grade_lut_url = (
+                            "/api/editor/film/media?project_id=" + quote(project_id, safe="")
+                            + "&src=" + quote(lut_file, safe="")
+                        )
+                        grade_lut_sha256 = str(lut_entry.get("sha256") or "") or None
+                        if grade_lut_sha256:
+                            try:
+                                lut_path = _project_root(project_id) / lut_file
+                                if (lut_path.is_file() and not lut_path.is_symlink()
+                                        and lut_path.stat().st_size <= 4 * 1024 * 1024):
+                                    lut_bytes = lut_path.read_bytes()
+                                    if hashlib.sha256(lut_bytes).hexdigest() == grade_lut_sha256:
+                                        grade_lut_data = lut_bytes.decode("utf-8")
+                            except (OSError, UnicodeDecodeError, ValueError):
+                                grade_lut_data = None
+                    else:
+                        grade_lut_url = ""
             clips.append({"id": clip["id"], "tag": clip["tag"], "attrs": attrs, "at": float(attrs.get("at", 0) or 0),
                           "duration": clip_duration(clip), "end": clip_end(clip), "src_in": src_in,
-                          "src_out": src_out, "media_url": None if source_less else media_url})
+                          "src_out": src_out, "media_url": None if source_less else media_url,
+                          "grade_lut_url": grade_lut_url,
+                          "grade_lut_sha256": grade_lut_sha256,
+                          "grade_lut_data": grade_lut_data})
         tracks.append({"id": track["id"], "attrs": track["attrs"], "clips": clips})
     metadata_path = _project_root(project_id) / MIGRATION_NAME
     migration = None
