@@ -238,6 +238,7 @@ jobs:
         id: timeline_release_gate
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           status=0
           modules=(
