@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from video_director import color_lut
 from video_director import film_document as fd
 
 FILM = '''<!doctype html>
@@ -70,9 +71,34 @@ def test_neutral_grade_normalizes_to_none():
     }) is None
 
 
+def test_grade_missing_space_and_basic_use_canonical_defaults():
+    assert fd._normalize_grade({"version": 1}) is None
+    normalized = json.loads(fd._normalize_grade({"version": 1, "basic": {"exposure_ev": 0.5}}))
+    assert normalized["version"] == 1
+    assert normalized["space"] == "rec709"
+    assert normalized["basic"] == {
+        "exposure_ev": 0.5, "contrast": 1.0, "temperature_shift": 0.0,
+        "tint_shift": 0.0, "saturation": 1.0,
+    }
+    assert normalized["lut"] is None
+    doc = fd.parse_film(_film({"version": 1, "basic": {"exposure_ev": 0.5}}))
+    assert doc["tracks"][0]["clips"][0]["attrs"]["data-film-grade"] is not None
+
+
 @pytest.mark.parametrize("grade", [
     {"version": 2, "basic": {}},
+    {"version": True, "basic": {}},
+    {"version": 1.0, "basic": {}},
     {"version": 1, "space": "p3", "basic": {}},
+    {"version": 1, "space": None, "basic": {}},
+    {"version": 1, "space": "", "basic": {}},
+    {"version": 1, "space": 0, "basic": {}},
+    {"version": 1, "space": False, "basic": {}},
+    {"version": 1, "basic": []},
+    {"version": 1, "basic": ""},
+    {"version": 1, "basic": 0},
+    {"version": 1, "basic": False},
+    {"version": 1, "basic": None},
     {"version": 1, "basic": {"unknown": 1}},
     {"version": 1, "basic": {"exposure_ev": 99}},
     {"version": 1, "basic": {"contrast": -1}},
@@ -144,3 +170,29 @@ def test_film_payload_resolves_lut_asset_and_sha(tmp_path, monkeypatch):
     clip = next(c for track in payload["tracks"] for c in track["clips"] if c["id"] == "v1")
     assert "assets%2Fluts%2Flook.cube" in clip["grade_lut_url"]
     assert clip["grade_lut_sha256"] == digest
+
+
+def test_cube_domain_bounds_input_not_output_rows():
+    parsed = color_lut.parse_cube(
+        "LUT_1D_SIZE 2\n"
+        "DOMAIN_MIN 0.25 0.25 0.25\n"
+        "DOMAIN_MAX 0.75 0.75 0.75\n"
+        "0 0 0\n"
+        "1 1 1\n"
+    )
+    assert parsed["domain_min"] == [0.25, 0.25, 0.25]
+    assert parsed["domain_max"] == [0.75, 0.75, 0.75]
+    assert parsed["data"] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+
+
+@pytest.mark.parametrize("domain", [
+    ("DOMAIN_MIN 0.75 0.0 0.0\nDOMAIN_MAX 0.25 1.0 1.0\n"),
+    ("DOMAIN_MIN 0.5 0.0 0.0\nDOMAIN_MAX 0.5 1.0 1.0\n"),
+    ("DOMAIN_MIN 0.0 0.8 0.0\nDOMAIN_MAX 1.0 0.2 1.0\n"),
+])
+def test_cube_rejects_reversed_or_empty_domain(domain):
+    with pytest.raises(color_lut.LutError) as raised:
+        color_lut.parse_cube(
+            "LUT_1D_SIZE 2\n" + domain + "0 0 0\n1 1 1\n"
+        )
+    assert raised.value.code == "LUT_INVALID_DOMAIN"

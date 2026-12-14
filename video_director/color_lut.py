@@ -3,8 +3,9 @@
 The parser accepts the interoperable subset used by Resolve/OpenFilm-style
 files: one LUT_3D_SIZE or LUT_1D_SIZE header, optional DOMAIN_MIN/MAX, then
 exactly size^3 (3D) or size (1D) RGB rows.  Unknown rows, duplicate size
-headers, non-finite numbers, size mismatches and out-of-domain values fail
-closed.
+headers, non-finite numbers, size mismatches and reversed or non-finite
+DOMAIN bounds fail closed.  DOMAIN bounds the sampled input coordinates, not
+the output rows, so LUT rows may legitimately leave the 0..1 range.
 """
 from __future__ import annotations
 
@@ -89,12 +90,15 @@ def parse_cube(text: str) -> dict:
             raise LutError("LUT_INVALID_ROW", f"第 {line_number} 行必须恰好 3 个数字")
         if not all(math.isfinite(value) for value in values):
             raise LutError("LUT_NON_FINITE", f"第 {line_number} 行含非有限数字")
-        for axis, value in enumerate(values):
-            if value < domain_min[axis] - 1e-9 or value > domain_max[axis] + 1e-9:
-                raise LutError("LUT_VALUE_OUT_OF_DOMAIN", f"第 {line_number} 行数值超出 DOMAIN")
         data.extend(values)
     if size_3d is None and size_1d is None:
         raise LutError("LUT_MISSING_SIZE", "缺少 LUT_3D_SIZE 或 LUT_1D_SIZE")
+    for axis in range(3):
+        if not domain_min[axis] < domain_max[axis]:
+            raise LutError(
+                "LUT_INVALID_DOMAIN",
+                f"DOMAIN_MIN 通道 {axis + 1} 必须小于 DOMAIN_MAX",
+            )
     kind = "3d" if size_3d is not None else "1d"
     size = size_3d if size_3d is not None else size_1d
     expected = (size ** 3) if kind == "3d" else size

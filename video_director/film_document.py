@@ -4608,10 +4608,13 @@ _FILM_GRADE_ASSET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 def _normalize_grade(value: Any) -> str | None:
     """Validate and canonicalize one clip's structured Grade.
 
-    Returns None for the neutral grade (the attribute is removed).  The color
-    math order is fixed and documented for Runtime: exposure (linear gain),
-    temperature/tint channel gains, contrast around 0.5, saturation around
-    Rec.709 luma, then the LUT with its strength.
+    Returns None for the neutral grade (the attribute is removed).  Grade v1 is
+    display-referred: every control operates on sRGB/Rec.709-encoded 0..1 values,
+    not linear light.  The Runtime order is fixed: exposure (encoded-domain gain
+    of 2^EV), temperature/tint channel gains, contrast around 0.5, saturation
+    around encoded Rec.709 luma, then the LUT with its strength.  The ``space``
+    field records the delivery space (``rec709``); it does not promise a
+    transfer-function conversion in v1.
     """
     if isinstance(value, str):
         if len(value) > 4000:
@@ -4629,11 +4632,14 @@ def _normalize_grade(value: Any) -> str | None:
             "data-film-grade 包含未知字段：" + ", ".join(str(item) for item in unknown[:12]),
             422,
         )
-    if value.get("version") != 1:
+    version = value.get("version")
+    if type(version) is not int or version != 1:
         raise FilmError("INVALID_FILM_GRADE", "data-film-grade.version 必须是 1", 422)
-    if str(value.get("space") or "rec709") != "rec709":
-        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.space 只支持 rec709", 422)
-    basic_value = value.get("basic") or {}
+    if "space" in value:
+        space = value["space"]
+        if type(space) is not str or space != "rec709":
+            raise FilmError("INVALID_FILM_GRADE", "data-film-grade.space 只支持 rec709", 422)
+    basic_value = value.get("basic", {})
     if not isinstance(basic_value, dict):
         raise FilmError("INVALID_FILM_GRADE", "data-film-grade.basic 必须是对象", 422)
     unknown_basic = sorted(set(basic_value) - set(_FILM_GRADE_BASIC_DEFAULTS))

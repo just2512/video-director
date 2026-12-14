@@ -37,10 +37,16 @@
     for (const key of Object.keys(value)) {
       if (!['version', 'space', 'basic', 'lut'].includes(key)) throw fail('INVALID_GRADE', '未知 Grade 字段：' + key);
     }
-    if (value.version !== 1) throw fail('INVALID_GRADE', 'Grade version 必须是 1');
-    if ((value.space || 'rec709') !== 'rec709') throw fail('INVALID_GRADE', '只支持 rec709');
-    const basicValue = value.basic || {};
-    if (typeof basicValue !== 'object' || Array.isArray(basicValue)) throw fail('INVALID_GRADE', 'basic 必须是对象');
+    if (typeof value.version !== 'number' || value.version !== 1) {
+      throw fail('INVALID_GRADE', 'Grade version 必须是数字 1');
+    }
+    if (value.space !== undefined && value.space !== 'rec709') {
+      throw fail('INVALID_GRADE', '只支持 rec709');
+    }
+    const basicValue = value.basic === undefined ? {} : value.basic;
+    if (basicValue === null || typeof basicValue !== 'object' || Array.isArray(basicValue)) {
+      throw fail('INVALID_GRADE', 'basic 必须是对象');
+    }
     for (const key of Object.keys(basicValue)) {
       if (!(key in BASIC_DEFAULTS)) throw fail('INVALID_GRADE', '未知 basic 字段：' + key);
     }
@@ -108,11 +114,8 @@
       if (parts.length !== 3) throw fail('LUT_INVALID_ROW', '第 ' + (index + 1) + ' 行必须是 3 个数字');
       const triple = parts.map(Number);
       if (triple.some((item) => !Number.isFinite(item))) throw fail('LUT_NON_FINITE', 'LUT 含非有限数字');
-      for (let axis = 0; axis < 3; axis += 1) {
-        if (triple[axis] < domainMin[axis] - 1e-9 || triple[axis] > domainMax[axis] + 1e-9) {
-          throw fail('LUT_VALUE_OUT_OF_DOMAIN', 'LUT 数值超出 DOMAIN');
-        }
-      }
+      // DOMAIN_MIN/MAX bound the sampled input coordinates, not the output rows,
+      // so a valid LUT may emit 0..1 while its domain is e.g. 0.25..0.75.
       rows.push(triple[0], triple[1], triple[2]);
     }
     if (size3d === null && size1d === null) throw fail('LUT_MISSING_SIZE', '缺少 LUT 尺寸');
@@ -121,6 +124,11 @@
     const expected = kind === '3d' ? size * size * size : size;
     if (rows.length / 3 !== expected) {
       throw fail('LUT_ROW_COUNT_MISMATCH', kind + ' LUT 需要 ' + expected + ' 行，实际 ' + rows.length / 3 + ' 行');
+    }
+    for (let axis = 0; axis < 3; axis += 1) {
+      if (!(domainMin[axis] < domainMax[axis])) {
+        throw fail('LUT_INVALID_DOMAIN', 'DOMAIN_MIN 必须小于 DOMAIN_MAX');
+      }
     }
     return {
       kind, size, domainMin, domainMax, data: new Float32Array(rows),
@@ -144,7 +152,9 @@
   }
   function lerp(a, b, t) { return a + (b - a) * t; }
   function sample1d(lut, value, channel) {
-    const position = Math.max(0, Math.min(1, value)) * (lut.size - 1);
+    const span = Math.max(lut.domainMax[channel] - lut.domainMin[channel], 1e-6);
+    const normalized = Math.max(0, Math.min(1, (value - lut.domainMin[channel]) / span));
+    const position = normalized * (lut.size - 1);
     const low = Math.floor(position), high = Math.min(lut.size - 1, low + 1);
     const t = position - low;
     return lerp(lut.data[low * 3 + channel], lut.data[high * 3 + channel], t);
@@ -185,7 +195,7 @@
       canvas.width = 1; canvas.height = 1;
       try {
         gl = canvas.getContext('webgl2', {
-          antialias: false, alpha: false, depth: false, stencil: false,
+          antialias: false, alpha: true, depth: false, stencil: false,
           premultipliedAlpha: false, preserveDrawingBuffer: false,
         });
       } catch (_) { gl = null; }
@@ -222,9 +232,10 @@
         return vec3(r, g, b);
       }
       void main(){
-        vec3 c = basic(texture(uSource, vUv).rgb);
+        vec4 source = texture(uSource, vUv);
+        vec3 c = basic(source.rgb);
         if (uLutKind > 0) c = mix(c, sampleLut(c), uLutStrength);
-        outColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+        outColor = vec4(clamp(c, 0.0, 1.0), source.a);
       }`;
       function compile(type, text) {
         const shader = gl.createShader(type);
@@ -272,9 +283,11 @@
 
     function uploadLut(lut, key) {
       if (lutKey === key) return;
-      const data = new Uint8Array(lut.data.length);
-      for (let index = 0; index < lut.data.length; index += 1) {
-        data[index] = Math.max(0, Math.min(255, Math.round(lut.data[index] * 255)));
+      // Upload as RGB16F/FLOAT: 8-bit RGB clamped LUT outputs above 1.0 and made
+      // the GPU diverge from the CPU float path. Values >1 must survive here.
+      const data = lut.data instanceof Float32Array ? lut.data : new Float32Array(lut.data);
+      for (let index = 0; index < 8 && gl.getError() !== gl.NO_ERROR; index += 1) {
+        /* drain stale errors before upload; bounded in case the context is lost */
       }
       if (lut.kind === '3d') {
         if (!lut3dTex) lut3dTex = gl.createTexture();
@@ -286,8 +299,8 @@
           gl.texParameteri(gl.TEXTURE_3D, axis, gl.CLAMP_TO_EDGE);
         }
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-        gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB8, lut.size, lut.size, lut.size, 0,
-          gl.RGB, gl.UNSIGNED_BYTE, data);
+        gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB16F, lut.size, lut.size, lut.size, 0,
+          gl.RGB, gl.FLOAT, data);
         gl.uniform1i(uniforms.uLut3D, 1);
       } else {
         if (!lut2dTex) lut2dTex = gl.createTexture();
@@ -298,8 +311,12 @@
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB8, lut.size, 1, 0, gl.RGB, gl.UNSIGNED_BYTE, data);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB16F, lut.size, 1, 0, gl.RGB, gl.FLOAT, data);
         gl.uniform1i(uniforms.uLut2D, 2);
+      }
+      const error = gl.getError();
+      if (error !== gl.NO_ERROR) {
+        throw fail('GRADE_GL_FAILED', 'LUT 纹理上传失败（WebGL error ' + error + '）');
       }
       lutKey = key;
       lutTextureInfo = lut;
@@ -505,6 +522,12 @@
     entry.gradeCanvas=canvas;
     return canvas;
   }
+  function gradeLutKey(entry){
+    if(!entry||!entry.grade||!entry.grade.lut)return '';
+    // GPU textures are cached by this key; the asset id alone would reuse a stale
+    // texture when the same asset id is re-imported with new bytes.
+    return String(entry.clip&&entry.clip.grade_lut_sha256||'')||entry.grade.lut.asset_id;
+  }
   function drawGraded(entry,source,frameNumber){
     if(!entry.grade)return false;
     if(entry.gradeError)throw entry.gradeError;
@@ -521,7 +544,12 @@
     if(canvas.height!==height)canvas.height=height;
     copyGradeStyles(entry.el,canvas);
     gradeEngine.apply(source,entry.grade,entry.gradeLut,canvas,width,height,
-      entry.grade.lut?entry.grade.lut.asset_id:'');
+      gradeLutKey(entry));
+    // The graded canvas is the single visual layer. Keep the source element
+    // attached for decode/drawImage but stop it painting underneath, otherwise
+    // semi-transparent samples composite twice (content-visibility is not part
+    // of GRADE_VISUAL_PROPERTIES, so it is not copied onto the canvas).
+    entry.el.style.setProperty('content-visibility','hidden','important');
     if(Number.isFinite(frameNumber))entry.gradeFrameNumber=frameNumber;
     return true;
   }
@@ -1634,7 +1662,8 @@
         copyGradeStyles(el,imageCanvas);
         gradeEngine.apply(el,entry.grade,entry.gradeLut,imageCanvas,
           imageCanvas.width,imageCanvas.height,
-          entry.grade.lut?entry.grade.lut.asset_id:'');
+          gradeLutKey(entry));
+        el.style.setProperty('content-visibility','hidden','important');
       }
     }else if(tag==='iframe'){
       var localTime=mediaTime(clip,t);
@@ -1828,7 +1857,7 @@
       }
       copyGradeStyles(video,canvas);
       gradeEngine.apply(video,entry.grade,entry.gradeLut,canvas,canvas.width,canvas.height,
-        entry.grade.lut?entry.grade.lut.asset_id:'');
+        gradeLutKey(entry));
     }else{
       if(!context)throw new Error('视频片段 '+String(entry.clip.id||'(unknown)')+' 无法创建离线帧捕获 canvas');
       context.clearRect(0,0,canvas.width,canvas.height);

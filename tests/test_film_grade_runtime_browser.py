@@ -60,6 +60,363 @@ def _pixel(screenshot: bytes) -> tuple[int, int, int]:
         return image.getpixel((image.width // 2, image.height // 2))
 
 
+def _alpha_band_png_data_uri() -> str:
+    """32x32 RGBA PNG: alpha 0, 128 and 255 vertical bands over RGB (128,0,0)."""
+    image = Image.new("RGBA", (32, 32), (128, 0, 0, 255))
+    for x in range(11):
+        for y in range(32):
+            image.putpixel((x, y), (128, 0, 0, 0))
+    for x in range(11, 22):
+        for y in range(32):
+            image.putpixel((x, y), (128, 0, 0, 128))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def _single_clip_payload(media_url: str, grade: dict | None, revision: str,
+                         render_css: str = "", lut_url: str = "",
+                         lut_sha: str = "") -> dict:
+    attrs = {
+        "id": "grade-img",
+        "at": "0",
+        "style": "left:0px;top:0px;width:32px;height:32px;object-fit:fill",
+        "alt": "grade",
+    }
+    if grade is not None:
+        attrs["data-film-grade"] = json.dumps(grade, separators=(",", ":"))
+    return {
+        "exists": True,
+        "rev": revision,
+        "stage": {"width": 32, "height": 32},
+        "duration": 1,
+        "render_css": render_css,
+        "tracks": [{
+            "id": "grade-track",
+            "attrs": {},
+            "clips": [{
+                "id": "grade-img",
+                "tag": "img",
+                "at": 0,
+                "end": 1,
+                "duration": 1,
+                "attrs": attrs,
+                "src_in": 0,
+                "src_out": 1,
+                "media_url": media_url,
+                "grade_lut_url": lut_url,
+                "grade_lut_sha256": lut_sha,
+            }],
+        }],
+    }
+
+
+async def _render_stage(page, payload: dict, revision: str) -> bytes:
+    await page.evaluate(
+        "(args) => window.postMessage({type:'film-runtime:load',data:args.data,rev:args.rev},"
+        "window.location.origin)",
+        {"data": payload, "rev": revision},
+    )
+    await page.wait_for_function(
+        "(rev) => window.__filmRuntimeMessages.some(m => m.type==='film-runtime:loaded' && m.rev===rev)",
+        arg=revision, timeout=10000,
+    )
+    await page.evaluate(
+        "() => window.postMessage({type:'film-runtime:render-frame',time:0,frame:1},"
+        "window.location.origin)"
+    )
+    await page.wait_for_function(
+        "() => window.__filmRuntimeMessages.some(m => m.type==='film-runtime:frame-ready'"
+        " && m.frame===1 && !m.error)",
+        timeout=15000,
+    )
+    return await page.locator("#stage").screenshot()
+
+
+def _band_pixels(screenshot: bytes) -> dict[str, tuple[int, int, int]]:
+    with Image.open(io.BytesIO(screenshot)) as image:
+        frame = image.convert("RGB").resize((32, 32), Image.NEAREST)
+    return {
+        "alpha0": frame.getpixel((5, 16)),
+        "alpha128": frame.getpixel((16, 16)),
+        "alpha255": frame.getpixel((27, 16)),
+    }
+
+
+def _capture_payload(payload: dict, revision: str, args: list[str]) -> dict[str, tuple[int, int, int]]:
+    from playwright.async_api import async_playwright
+
+    import webui.server as web_server
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    async def scenario():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, args=args)
+            page = await browser.new_page(viewport={"width": 320, "height": 320})
+            errors: list[str] = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            try:
+                response = await page.goto(
+                    f"http://127.0.0.1:{server.server_port}/static/film-runtime.html",
+                    wait_until="load",
+                )
+                assert response and response.status == 200
+                await page.evaluate("""() => {
+                  window.__filmRuntimeMessages = [];
+                  window.addEventListener('message', event => {
+                    if (event.origin === window.location.origin) window.__filmRuntimeMessages.push(event.data);
+                  });
+                }""")
+                screenshot = await _render_stage(page, payload, revision)
+            finally:
+                await browser.close()
+        assert not errors, errors
+        return _band_pixels(screenshot)
+
+    try:
+        return asyncio.run(scenario())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_grade_runtime_preserves_source_alpha_on_webgl_and_cpu():
+    pytest.importorskip("playwright.async_api")
+
+    payload = _single_clip_payload(
+        _alpha_band_png_data_uri(),
+        {"version": 1, "basic": {"exposure_ev": 1.0}},
+        "grade-alpha-rev",
+        render_css="#stage{background:#000000}",
+    )
+    webgl = _capture_payload(payload, "grade-alpha-rev", ["--no-sandbox"])
+    cpu = _capture_payload(
+        payload, "grade-alpha-rev", ["--no-sandbox", "--disable-webgl", "--disable-gpu"],
+    )
+
+    for bands in (webgl, cpu):
+        assert bands["alpha0"] == pytest.approx((0, 0, 0), abs=8), bands
+        assert bands["alpha128"] == pytest.approx((128, 0, 0), abs=10), bands
+        assert bands["alpha255"] == pytest.approx((255, 0, 0), abs=10), bands
+    for band in ("alpha0", "alpha128", "alpha255"):
+        assert webgl[band] == pytest.approx(cpu[band], abs=6), (band, webgl, cpu)
+
+
+def _capture_center_pixels(requests: list[tuple[dict, str]],
+                           args: list[str]) -> list[tuple[int, int, int]]:
+    from playwright.async_api import async_playwright
+
+    import webui.server as web_server
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    async def scenario():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, args=args)
+            page = await browser.new_page(viewport={"width": 320, "height": 320})
+            errors: list[str] = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            try:
+                await page.goto(
+                    f"http://127.0.0.1:{server.server_port}/static/film-runtime.html",
+                    wait_until="load",
+                )
+                await page.evaluate("""() => {
+                  window.__filmRuntimeMessages = [];
+                  window.addEventListener('message', event => {
+                    if (event.origin === window.location.origin) window.__filmRuntimeMessages.push(event.data);
+                  });
+                }""")
+                screenshots = [await _render_stage(page, payload, revision)
+                               for payload, revision in requests]
+            finally:
+                await browser.close()
+        assert not errors, errors
+        return [_pixel(screenshot) for screenshot in screenshots]
+
+    try:
+        return asyncio.run(scenario())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+DOMAIN_LUT_TEXT = (
+    "LUT_1D_SIZE 2\n"
+    "DOMAIN_MIN 0.25 0.25 0.25\n"
+    "DOMAIN_MAX 0.75 0.75 0.75\n"
+    "0 0 0\n"
+    "1 1 1\n"
+)
+
+
+def test_grade_runtime_1d_lut_domain_matches_between_webgl_and_cpu():
+    pytest.importorskip("playwright.async_api")
+
+    lut_url = "data:text/plain," + DOMAIN_LUT_TEXT.replace("\n", "%0A").replace(" ", "%20")
+    lut_sha = hashlib.sha256(DOMAIN_LUT_TEXT.encode("utf-8")).hexdigest()
+    grade = {
+        "version": 1,
+        "basic": {"exposure_ev": 0.0},
+        "lut": {"asset_id": "lut-domain", "strength": 1.0},
+    }
+    bright = _single_clip_payload(
+        _png_data_uri((192, 192, 192)), grade, "grade-domain-bright", lut_url=lut_url, lut_sha=lut_sha,
+    )
+    dark = _single_clip_payload(
+        _png_data_uri((32, 32, 32)), grade, "grade-domain-dark", lut_url=lut_url, lut_sha=lut_sha,
+    )
+
+    requests = [(bright, "grade-domain-bright"), (dark, "grade-domain-dark")]
+    webgl = _capture_center_pixels(requests, ["--no-sandbox"])
+    cpu = _capture_center_pixels(
+        requests, ["--no-sandbox", "--disable-webgl", "--disable-gpu"])
+    webgl = {"bright": webgl[0], "dark": webgl[1]}
+    cpu = {"bright": cpu[0], "dark": cpu[1]}
+
+    for result in (webgl, cpu):
+        assert result["bright"] == pytest.approx((255, 255, 255), abs=5), result
+        assert result["dark"] == pytest.approx((0, 0, 0), abs=5), result
+    for layer in ("bright", "dark"):
+        assert webgl[layer] == pytest.approx(cpu[layer], abs=5), (layer, webgl, cpu)
+
+
+FLOAT_LUT_TEXT = "LUT_1D_SIZE 2\n0 0 0\n2 2 2\n"
+
+
+def test_grade_runtime_preserves_lut_values_above_one_on_webgl_and_cpu():
+    pytest.importorskip("playwright.async_api")
+
+    lut_url = "data:text/plain," + FLOAT_LUT_TEXT.replace("\n", "%0A").replace(" ", "%20")
+    lut_sha = hashlib.sha256(FLOAT_LUT_TEXT.encode("utf-8")).hexdigest()
+    grade = {
+        "version": 1,
+        "basic": {"exposure_ev": 0.0},
+        "lut": {"asset_id": "lut-float", "strength": 0.5},
+    }
+    payload = _single_clip_payload(
+        _png_data_uri((192, 192, 192)), grade, "grade-float-rev", lut_url=lut_url, lut_sha=lut_sha,
+    )
+    requests = [(payload, "grade-float-rev")]
+    webgl = _capture_center_pixels(requests, ["--no-sandbox"])[0]
+    cpu = _capture_center_pixels(
+        requests, ["--no-sandbox", "--disable-webgl", "--disable-gpu"])[0]
+
+    # The 0 -> 2 LUT row at ~0.75 input maps to ~1.5; strength 0.5 pushes the
+    # result above 1.0. RGB8 GPU uploads used to clamp that value to ~192.
+    assert webgl == pytest.approx((255, 255, 255), abs=5), webgl
+    assert cpu == pytest.approx((255, 255, 255), abs=5), cpu
+    assert webgl == pytest.approx(cpu, abs=5), (webgl, cpu)
+
+
+def test_grade_runtime_parse_grade_matches_document_contract():
+    pytest.importorskip("playwright.async_api")
+    from playwright.async_api import async_playwright
+
+    import webui.server as web_server
+
+    cases = {
+        "version_true": '{"version": true}',
+        "version_float": '{"version": 1.5}',
+        "version_other": '{"version": 2}',
+        "version_string": '{"version": "1"}',
+        "space_null": '{"version": 1, "space": null}',
+        "space_empty": '{"version": 1, "space": ""}',
+        "space_zero": '{"version": 1, "space": 0}',
+        "space_false": '{"version": 1, "space": false}',
+        "basic_false": '{"version": 1, "basic": false}',
+        "basic_zero": '{"version": 1, "basic": 0}',
+        "basic_empty": '{"version": 1, "basic": ""}',
+        "basic_null": '{"version": 1, "basic": null}',
+    }
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    async def scenario():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            page = await browser.new_page()
+            try:
+                await page.goto(
+                    f"http://127.0.0.1:{server.server_port}/static/film-runtime.html",
+                    wait_until="load",
+                )
+                return await page.evaluate("""(cases) => {
+                  const rejected = {};
+                  for (const [name, text] of Object.entries(cases)) {
+                    try { window.FilmGrade.parseGrade(text); rejected[name] = 'accepted'; }
+                    catch (error) { rejected[name] = error.code; }
+                  }
+                  return {rejected, defaults: window.FilmGrade.parseGrade('{"version":1}')};
+                }""", cases)
+            finally:
+                await browser.close()
+
+    try:
+        result = asyncio.run(scenario())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    for name in cases:
+        assert result["rejected"][name] == "INVALID_GRADE", result
+    defaults = result["defaults"]
+    assert defaults["space"] == "rec709" and defaults["lut"] is None, defaults
+    assert defaults["basic"] == {
+        "exposure_ev": 0, "contrast": 1, "temperature_shift": 0, "tint_shift": 0, "saturation": 1,
+    }, defaults
+
+
+def test_grade_runtime_rejects_reversed_or_equal_lut_domain():
+    pytest.importorskip("playwright.async_api")
+    from playwright.async_api import async_playwright
+
+    import webui.server as web_server
+
+    cases = {
+        "reversed": "LUT_1D_SIZE 2\nDOMAIN_MIN 0.75 0.25 0.25\nDOMAIN_MAX 0.25 0.75 0.75\n0 0 0\n1 1 1\n",
+        "equal": "LUT_1D_SIZE 2\nDOMAIN_MIN 0.5 0.25 0.25\nDOMAIN_MAX 0.5 0.75 0.75\n0 0 0\n1 1 1\n",
+    }
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    async def scenario():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            page = await browser.new_page()
+            try:
+                await page.goto(
+                    f"http://127.0.0.1:{server.server_port}/static/film-runtime.html",
+                    wait_until="load",
+                )
+                return await page.evaluate(
+                    "(cases) => Object.fromEntries(Object.entries(cases).map(([name, text]) => {"
+                    " try { window.FilmGrade.parseCube(text); return [name, 'accepted']; }"
+                    " catch (error) { return [name, error.code]; } }))",
+                    cases,
+                )
+            finally:
+                await browser.close()
+
+    try:
+        result = asyncio.run(scenario())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert result == {"reversed": "LUT_INVALID_DOMAIN", "equal": "LUT_INVALID_DOMAIN"}, result
+
+
 def test_grade_runtime_applies_basic_and_lut_in_one_frame_transform():
     pytest.importorskip("playwright.async_api")
     from playwright.async_api import async_playwright
