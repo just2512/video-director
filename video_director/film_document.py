@@ -3347,6 +3347,22 @@ def _history_path(project_id: str) -> Path:
     return _project_root(project_id) / HISTORY_NAME
 
 
+def _replace_with_retry(tmp: Path, path: Path) -> None:
+    last_error = None
+    for attempt in range(8):
+        try:
+            os.replace(tmp, path)
+            last_error = None
+            break
+        except OSError as exc:
+            last_error = exc
+            if os.name != "nt" or attempt == 7:
+                raise
+            time.sleep(0.02 * (2 ** attempt))
+    if last_error is not None:
+        raise last_error
+
+
 def _write_atomic(path: Path, text: str):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + f".{os.getpid()}.{time.time_ns()}.tmp")
@@ -3355,19 +3371,23 @@ def _write_atomic(path: Path, text: str):
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        last_error = None
-        for attempt in range(8):
-            try:
-                os.replace(tmp, path)
-                last_error = None
-                break
-            except OSError as exc:
-                last_error = exc
-                if os.name != "nt" or attempt == 7:
-                    raise
-                time.sleep(0.02 * (2 ** attempt))
-        if last_error is not None:
-            raise last_error
+        _replace_with_retry(tmp, path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _write_atomic_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        with tmp.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _replace_with_retry(tmp, path)
     finally:
         try:
             tmp.unlink(missing_ok=True)
@@ -6952,51 +6972,117 @@ def build_film_from_composition(project_id: str, ir, selected_variant_id: str | 
             }}
 
 
-def initialize_project_film(project_id: str, document: dict, pages: dict[str, str], source_version: int, warnings: list[str], selected_variant_id: str | None = None) -> dict:
+def _read_composition_source_snapshot(project_id: str) -> tuple[bytes, str]:
+    """Read plans/composition.json with the census tool's safe-read contract.
+
+    A migration commit must not trust a path that became a link or NTFS
+    reparse point after preview, or bytes that changed while being read.
+    """
+    from tools.audit_film_project_migrations import _read_snapshot
+
+    snapshot = _read_snapshot(_project_root(project_id), "plans/composition.json")
+    state = snapshot.get("state")
+    if state == "REGULAR" and isinstance(snapshot.get("data"), bytes):
+        return snapshot["data"], str(snapshot.get("sha256") or "")
+    if state == "ABSENT":
+        raise FilmError("SOURCE_COMPOSITION_MISSING", "迁移源 Composition 不存在", 409)
+    if state == "UNSAFE_PATH":
+        raise FilmError(
+            "SOURCE_COMPOSITION_UNSAFE",
+            "迁移源 Composition 是链接、reparse point 或非普通文件", 409)
+    raise FilmError(
+        "SOURCE_COMPOSITION_UNVERIFIED",
+        f"迁移源 Composition 无法稳定读取：{snapshot.get('code') or state}", 409)
+
+
+def initialize_project_film(project_id: str, document: dict, pages: dict[str, str], source_version: int, warnings: list[str], selected_variant_id: str | None = None,
+                            *, expected_source_sha256: str | None = None,
+                            raw_source_bytes: bytes | None = None,
+                            batch_id: str | None = None) -> dict:
     pid = validate_project_id(project_id)
+    with project_lock(pid):
+        return _initialize_project_film_locked(
+            pid, document, pages, source_version, warnings,
+            selected_variant_id=selected_variant_id,
+            expected_source_sha256=expected_source_sha256,
+            raw_source_bytes=raw_source_bytes,
+            batch_id=batch_id)
+
+
+def _initialize_project_film_locked(
+        pid: str, document: dict, pages: dict[str, str], source_version: int,
+        warnings: list[str], *, selected_variant_id: str | None = None,
+        expected_source_sha256: str | None = None,
+        raw_source_bytes: bytes | None = None,
+        batch_id: str | None = None) -> dict:
+    """Initialize one project film. The caller must already hold project_lock."""
     text = serialize_film(document)
     parse_film(text)
-    with project_lock(pid):
-        _recover_film_transaction(pid)
-        path = _film_path(pid)
+    _recover_film_transaction(pid)
+    path = _film_path(pid)
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise FilmError("PROJECT_AUTHORITY_UNKNOWN", f"无法确认 film.html 状态：{exc}", 503) from exc
+    else:
+        raise FilmError("FILM_ALREADY_INITIALIZED", "film.html 路径已存在，不会覆盖已有影片文档", 409)
+    # This initialization transaction already owns project_lock. Calling
+    # the public composition_version() would re-enter the non-reentrant lock;
+    # read the version through the lock-aware internal helper instead.
+    from video_director.editor import _read_legacy_composition_version
+    if _read_legacy_composition_version(pid) != int(source_version):
+        raise FilmError("COMPOSITION_CHANGED", "初始化期间旧 Composition 已变化，请重新载入迁移预览", 409)
+    if expected_source_sha256 is not None:
+        _source_bytes, source_sha256 = _read_composition_source_snapshot(pid)
+        if source_sha256 != expected_source_sha256:
+            raise FilmError(
+                "SOURCE_COMPOSITION_CHANGED",
+                "迁移预览后原始 Composition 字节已变化；拒绝提交旧预览", 409)
+    if raw_source_bytes is not None and not isinstance(raw_source_bytes, (bytes, bytearray)):
+        raise FilmError("INVALID_SOURCE_ARCHIVE", "原始 Composition 归档必须是字节", 422)
+    root = _project_root(pid)
+    for relative, page in pages.items():
+        if raw_source_bytes is not None and relative == "migration/source-composition.json":
+            continue
+        dest = (root / relative).resolve()
         try:
-            path.lstat()
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise FilmError("PROJECT_AUTHORITY_UNKNOWN", f"无法确认 film.html 状态：{exc}", 503) from exc
-        else:
-            raise FilmError("FILM_ALREADY_INITIALIZED", "film.html 路径已存在，不会覆盖已有影片文档", 409)
-        # This initialization transaction already owns project_lock. Calling
-        # the public composition_version() would re-enter the non-reentrant lock;
-        # read the version through the lock-aware internal helper instead.
-        from video_director.editor import _read_legacy_composition_version
-        if _read_legacy_composition_version(pid) != int(source_version):
-            raise FilmError("COMPOSITION_CHANGED", "初始化期间旧 Composition 已变化，请重新载入迁移预览", 409)
-        root = _project_root(pid)
-        for relative, page in pages.items():
-            dest = (root / relative).resolve()
-            try:
-                dest.relative_to(root)
-            except ValueError:
-                raise FilmError("INVALID_PAGE_PATH", f"生成页面路径非法：{relative}", 422) from None
-            _write_atomic(dest, page)
-        source_snapshot = pages.get("migration/source-composition.json")
-        migration = {"format": "video-director-film-migration/1", "source_composition_version": int(source_version),
-                     "selected_variant_id": selected_variant_id,
-                     "warnings": list(warnings), "document_revision": revision_of(text)}
-        if isinstance(source_snapshot, str):
-            source_snapshot_sha256 = hashlib.sha256(source_snapshot.encode("utf-8")).hexdigest()
-            migration["source_snapshot_path"] = "migration/source-composition.json"
-            migration["source_snapshot_sha256"] = source_snapshot_sha256
-            migration["source_archive"] = {
-                "path": "migration/source-composition.json",
-                "sha256": source_snapshot_sha256,
-                "status": "written",
-            }
-        _write_atomic(root / MIGRATION_NAME, json.dumps(migration, ensure_ascii=False, indent=2))
-        _write_atomic(path, text)
-        _history_write(pid, {"past": [], "future": []})
+            dest.relative_to(root)
+        except ValueError:
+            raise FilmError("INVALID_PAGE_PATH", f"生成页面路径非法：{relative}", 422) from None
+        _write_atomic(dest, page)
+    source_snapshot = pages.get("migration/source-composition.json")
+    migration = {"format": "video-director-film-migration/1", "source_composition_version": int(source_version),
+                 "selected_variant_id": selected_variant_id,
+                 "warnings": list(warnings), "document_revision": revision_of(text)}
+    if batch_id is not None:
+        migration["batch"] = str(batch_id)
+    if raw_source_bytes is not None:
+        archive_bytes = bytes(raw_source_bytes)
+        archive_path = root / "migration" / "source-composition.json"
+        _write_atomic_bytes(archive_path, archive_bytes)
+        source_snapshot_sha256 = hashlib.sha256(archive_bytes).hexdigest()
+        migration["source_snapshot_path"] = "migration/source-composition.json"
+        migration["source_snapshot_sha256"] = source_snapshot_sha256
+        migration["source_archive"] = {
+            "path": "migration/source-composition.json",
+            "sha256": source_snapshot_sha256,
+            "status": "written",
+            "raw_bytes": True,
+        }
+    elif isinstance(source_snapshot, str):
+        source_snapshot_sha256 = hashlib.sha256(source_snapshot.encode("utf-8")).hexdigest()
+        migration["source_snapshot_path"] = "migration/source-composition.json"
+        migration["source_snapshot_sha256"] = source_snapshot_sha256
+        migration["source_archive"] = {
+            "path": "migration/source-composition.json",
+            "sha256": source_snapshot_sha256,
+            "status": "written",
+        }
+    _write_atomic(root / MIGRATION_NAME, json.dumps(migration, ensure_ascii=False, indent=2))
+    _write_atomic(path, text)
+    _history_write(pid, {"past": [], "future": []})
     return {"ok": True, "project_id": pid, "rev": revision_of(text), "document": parse_film(text), "warnings": warnings, "migration": migration}
 
 
