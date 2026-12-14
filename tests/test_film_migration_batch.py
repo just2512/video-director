@@ -274,6 +274,44 @@ def test_batch_resumes_after_history_failure_without_reinitializing(tmp_path, mo
     assert ProjectVersionStore("legacy-resume").versions()
 
 
+def test_batch_resume_refuses_user_edited_film(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _write_composition_project(storage, "legacy-user-edit")
+    _create_db(storage, ("legacy-user-edit",))
+    original_ensure = batch._ensure_history_locked
+
+    def fail_history(project_id):
+        raise batch.BatchMigrationError("HISTORY_SNAPSHOT_FAILED", "injected")
+
+    monkeypatch.setattr(batch, "_ensure_history_locked", fail_history)
+    first = batch.run_film_migration_batch(
+        storage, apply=True, accept_warnings=True, include_ids=True)
+    assert _project(first, "legacy-user-edit")["terminal_status"] == "BLOCKED"
+    film_path = project / fd.FILM_NAME
+    marker = json.loads((project / fd.MIGRATION_NAME).read_text(encoding="utf-8"))
+    marker_revision = marker["document_revision"]
+    assert fd.read_project_film("legacy-user-edit")["rev"] == marker_revision
+    assert ProjectVersionStore("legacy-user-edit").versions() == []
+
+    # The user edits film.html after the failed History save, before the retry.
+    _rewrite_film_at(project, "0.25")
+    edited_bytes = film_path.read_bytes()
+    edited_revision = fd.read_project_film("legacy-user-edit")["rev"]
+    assert edited_revision != marker_revision
+
+    monkeypatch.setattr(batch, "_ensure_history_locked", original_ensure)
+    second = batch.run_film_migration_batch(
+        storage, apply=True, accept_warnings=True, include_ids=True)
+    item = _project(second, "legacy-user-edit")
+
+    assert item["terminal_status"] == "BLOCKED"
+    assert item["reason_code"] == "MIGRATION_FILM_REVISION_CHANGED"
+    assert "history_version_id" not in item
+    assert film_path.read_bytes() == edited_bytes
+    assert fd.read_project_film("legacy-user-edit")["rev"] == edited_revision
+    assert ProjectVersionStore("legacy-user-edit").versions() == []
+
+
 def test_batch_isolates_failures_and_reports_missing_assets(tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
     _write_composition_project(storage, "legacy-ok")

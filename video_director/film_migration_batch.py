@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import stat
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -24,6 +25,7 @@ from video_director.project_version_store import ProjectVersionStore
 
 BATCH_ID = "video-director-film-migration-batch/1"
 BATCH_LABEL = "B3 batch FilmDocument migration"
+_FILM_REVISION_RE = re.compile(r"[0-9a-f]{16}")
 
 TERMINAL_STATUSES = frozenset({
     "ALREADY_FILM", "MIGRATED", "MIGRATED_WITH_WARNINGS", "BLOCKED",
@@ -33,7 +35,6 @@ _CANDIDATE_INVENTORY = frozenset({
     "LEGACY_COMPOSITION_CANDIDATE",
     "INCOMPLETE_MIGRATION_TRANSACTION",
 })
-_TERMINAL_RESUME = frozenset({"MIGRATED", "MIGRATED_WITH_WARNINGS"})
 
 
 class BatchMigrationError(RuntimeError):
@@ -73,12 +74,14 @@ def _raw_composition(project_id: str) -> tuple[bytes, str]:
 
 
 def _migration_record(project_id: str) -> dict[str, Any] | None:
+    from tools.audit_film_project_migrations import _is_reparse_point
+
     path = config.project_dir(project_id) / fd.MIGRATION_NAME
     try:
         info = path.lstat()
     except OSError:
         return None
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+    if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
         return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -235,6 +238,9 @@ def _apply_candidate(project_id: str, record: Mapping[str, Any], preview: dict[s
                 batch_id=BATCH_ID,
             )
             version_id, verify = _ensure_history_locked(project_id)
+            # Compute the closure while the lock still pins this migration's
+            # revision, so the reported outcome cannot describe a later edit.
+            outcome = _closure_outcome(project_id, warnings)
     except fd.FilmError as exc:
         return {"status": "BLOCKED", "reason_code": exc.code, "error": str(exc),
                 "warnings": warnings}
@@ -244,7 +250,6 @@ def _apply_candidate(project_id: str, record: Mapping[str, Any], preview: dict[s
             "reason_code": getattr(exc, "code", "HISTORY_SNAPSHOT_FAILED"),
             "error": str(exc), "warnings": warnings,
         }
-    outcome = _closure_outcome(project_id, warnings)
     outcome.update({
         "warnings": warnings,
         "source_sha256": preview.get("source_sha256"),
@@ -256,21 +261,46 @@ def _apply_candidate(project_id: str, record: Mapping[str, Any], preview: dict[s
     return outcome
 
 
+def _resume_revision_guard_locked(project_id: str) -> str:
+    """Validate the migration marker against the current film under the lock.
+
+    A History failure leaves the initialized film plus the batch marker. If the
+    user edits film.html before the retry, that edit must never be saved as the
+    migration snapshot: only the exact marker revision may be resumed.
+    """
+    record = _migration_record(project_id)
+    if record is None or record.get("batch") != BATCH_ID:
+        raise BatchMigrationError(
+            "MIGRATION_RECORD_CHANGED", "迁移档案缺失、不可信或不属于本批次")
+    marker_revision = record.get("document_revision")
+    if (not isinstance(marker_revision, str)
+            or not _FILM_REVISION_RE.fullmatch(marker_revision)):
+        raise BatchMigrationError(
+            "MIGRATION_RECORD_INVALID", "迁移档案的 document_revision 缺失或格式无效")
+    state = fd.read_project_film(project_id)
+    if not state.get("exists"):
+        raise BatchMigrationError(
+            "MIGRATION_FILM_MISSING", "迁移档案存在但 film.html 不存在")
+    if str(state.get("rev") or "") != marker_revision:
+        raise BatchMigrationError(
+            "MIGRATION_FILM_REVISION_CHANGED",
+            "film.html 已被迁移后编辑；拒绝把用户版本保存为迁移快照")
+    return marker_revision
+
+
 def _resume_batch_project(project_id: str, warnings: list[str]) -> dict[str, Any]:
     try:
         with project_lock(project_id):
-            if not _is_batch_migration(project_id):
-                return {"status": "BLOCKED",
-                        "reason_code": "MIGRATION_RECORD_CHANGED",
-                        "error": "迁移档案在断点续跑前已变化"}
+            marker_revision = _resume_revision_guard_locked(project_id)
             version_id, verify = _ensure_history_locked(project_id)
+            outcome = _closure_outcome(project_id, warnings)
     except (BatchMigrationError, HistoryError) as exc:
         return {"status": "BLOCKED",
                 "reason_code": getattr(exc, "code", "HISTORY_SNAPSHOT_FAILED"),
                 "error": str(exc)}
-    outcome = _closure_outcome(project_id, warnings)
     outcome.update({"history_version_id": version_id,
                     "history_checked_objects": verify.get("checked_objects", 0),
+                    "film_revision": marker_revision,
                     "resumed": True})
     return outcome
 
@@ -287,7 +317,10 @@ def _process_project(project_id: str, record: Mapping[str, Any], *, apply: bool,
     }
     if apply and census_terminal == "ALREADY_FILM":
         return {**base, "status": "ALREADY_FILM", "reason_code": None}
-    if apply and census_terminal in _TERMINAL_RESUME and _is_batch_migration(project_id):
+    if apply and _is_batch_migration(project_id):
+        # Any project carrying this batch's marker enters the resume guard:
+        # only the exact migration revision may be snapshotted, and a later
+        # user edit must be reported instead of mistaken for the migration.
         record_payload = _migration_record(project_id) or {}
         resume_warnings = [item for item in record_payload.get("warnings") or []
                            if isinstance(item, str)]
