@@ -29,6 +29,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from video_director import film_document as fd
+from video_director import project_review_state as review_state
 from video_director.film_scene_runtime import (
     _ATTR_RE,
     _CSS_IMPORT_RE,
@@ -79,6 +80,7 @@ _STATUS_INVALID = "INVALID"
 # its documented ``file`` field is a resource reference; no other field is
 # guessed and no project-wide directory scan is performed.
 MANIFEST_REF = "assets/manifest.json"
+REVIEW_STATE_REF = ".video-director/reviews/review-state.json"
 
 
 def _is_reparse_point(info: os.stat_result) -> bool:
@@ -448,6 +450,21 @@ def compute_dependency_closure(
             "reason": manifest_reason or "MANIFEST_NOT_REGULAR",
         }
 
+    review_exists, _review_screenshots, review_error = (
+        review_state.review_state_dependencies(pid)
+    )
+    if review_error:
+        nodes[REVIEW_STATE_REF] = {
+            "ref": REVIEW_STATE_REF,
+            "kind": "invalid",
+            "status": _STATUS_INVALID,
+            "size_bytes": None,
+            "sha256": None,
+            "reason": review_error,
+        }
+    elif review_exists:
+        queue.append((REVIEW_STATE_REF, "seed", None))
+
     duplicate_bytes: dict[str, list[str]] = {}
 
     while queue:
@@ -562,6 +579,22 @@ def compute_dependency_closure(
                     queue.append((child, "manifest", key))
                 else:
                     edges.append({"from": key, "to": child, "relation": "manifest"})
+            continue
+        if key == REVIEW_STATE_REF:
+            if not stable:
+                continue
+            _exists, screenshots, review_parse_error = (
+                review_state.review_state_dependencies(pid)
+            )
+            if review_parse_error:
+                nodes[key]["status"] = _STATUS_INVALID
+                nodes[key]["reason"] = review_parse_error
+                continue
+            for child in screenshots:
+                if child not in nodes:
+                    queue.append((child, "review", key))
+                else:
+                    edges.append({"from": key, "to": child, "relation": "review"})
             continue
         suffix = path.suffix.lower()
         # Only a stable snapshot may contribute dependency edges: hashing one
