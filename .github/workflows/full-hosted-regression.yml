@@ -29,12 +29,17 @@ on:
         required: false
         type: boolean
         default: false
+      run_studio_teardown_diagnostic:
+        description: "Run only the Studio teardown isolation and GDB diagnostic (skips full regression, Studio gate and NVIDIA)."
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: full-hosted-regression-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && inputs.run_shotcraft_diagnostic && '-shotcraft-diagnostic' || '' }}
+  group: full-hosted-regression-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && inputs.run_shotcraft_diagnostic && '-shotcraft-diagnostic' || '' }}${{ github.event_name == 'workflow_dispatch' && inputs.run_studio_teardown_diagnostic && '-studio-teardown-diagnostic' || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -45,6 +50,7 @@ jobs:
     if: >-
       ${{
         !(github.event_name == 'workflow_dispatch' && inputs.run_shotcraft_diagnostic) &&
+        !(github.event_name == 'workflow_dispatch' && inputs.run_studio_teardown_diagnostic) &&
         (
           github.event_name != 'pull_request' ||
           (
@@ -232,7 +238,7 @@ jobs:
           retention-days: 7
 
   studio_release_gate:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.run_shotcraft_diagnostic) && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.run_shotcraft_diagnostic) && !(github.event_name == 'workflow_dispatch' && inputs.run_studio_teardown_diagnostic) && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     name: Studio build, timeline, lifecycle, export and QC release gate
     runs-on: ubuntu-24.04
     timeout-minutes: 55
@@ -348,56 +354,6 @@ jobs:
           for file in webui/static/js/*.js; do node --check "$file"; done
           for file in $(find third_party/huashu-art-motion/clip -name '*.js'); do node --check "$file"; done
           node --check third_party/huashu/huashu_motion_bundle.js
-      - name: W6 teardown isolation diagnostic
-        if: always()
-        shell: bash
-        run: |
-          set +e
-          files=(
-            tests/test_film_studio_react_timeline_toolbar.py
-            tests/test_film_runtime_unmatched_preview.py
-            tests/test_film_unmatched_replacement_browser.py
-            tests/test_studio_build_contract.py
-          )
-          run_subset() {
-            label="$1"
-            shift
-            echo "::group::W6 ${label}: $*"
-            env -u VD_LLM_API_KEY -u VD_LLM_BASE_URL -u VD_LLM_MODEL \
-              -u VD_LLM_LIVE_STREAM_TEST -u VIDEO_DIRECTOR_STORAGE_ROOT \
-              -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
-              timeout --signal=TERM --kill-after=10s 8m python -m pytest -q --tb=short "$@"
-            echo "W6_EXIT_${label}=$?"
-            echo "::endgroup::"
-          }
-          run_subset FILE3_ONLY tests/test_film_unmatched_replacement_browser.py
-          run_subset FILE2_ONLY tests/test_film_runtime_unmatched_preview.py
-          run_subset FILE2_FILE3 tests/test_film_runtime_unmatched_preview.py tests/test_film_unmatched_replacement_browser.py
-          run_subset FILE1_FILE3 tests/test_film_studio_react_timeline_toolbar.py tests/test_film_unmatched_replacement_browser.py
-          for count in 1 2 3 4; do
-            subset=("${files[@]:0:$count}")
-            run_subset "CUMULATIVE_${count}" "${subset[@]}"
-          done
-      - name: W6 gdb native backtrace for FILE3 teardown
-        if: always()
-        shell: bash
-        run: |
-          set +e
-          if ! command -v gdb >/dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq gdb
-          fi
-          env -u VD_LLM_API_KEY -u VD_LLM_BASE_URL -u VD_LLM_MODEL \
-            -u VD_LLM_LIVE_STREAM_TEST -u VIDEO_DIRECTOR_STORAGE_ROOT \
-            -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
-            timeout --signal=TERM --kill-after=10s 10m \
-            gdb -batch -ex "set pagination off" -ex "set print thread-events off" \
-              -ex "handle SIGPIPE nostop noprint pass" \
-              -ex "handle SIGCHLD nostop noprint pass" \
-              -ex run -ex "thread apply all bt 25" \
-              --args python -m pytest -q --tb=short \
-              tests/test_film_unmatched_replacement_browser.py
-          echo "W6_GDB_EXIT=$?"
       - name: Retain Studio release-gate diagnostics
         if: always()
         uses: actions/upload-artifact@v7
@@ -511,6 +467,123 @@ jobs:
         with:
           name: shotcraft-gdb-manual-${{ github.sha }}
           path: shotcraft-diagnostic/**
+          if-no-files-found: warn
+          retention-days: 30
+
+  studio_teardown_diagnostic:
+    name: Studio teardown isolation diagnostic (manual, isolated)
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.run_studio_teardown_diagnostic &&
+      !inputs.run_live_nvidia
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      VIDEO_DIRECTOR_REQUIRE_REACT_STUDIO: "1"
+      PYTHONFAULTHANDLER: "1"
+    steps:
+      - name: Check out exact source revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Set up Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: studio_ui/package-lock.json
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install Python runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+      - name: Install native media dependencies
+        timeout-minutes: 15
+        run: |
+          bash .github/scripts/install-ubuntu-media-deps.sh
+      - name: Build React 19 Studio and Tailwind 4
+        working-directory: studio_ui
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm run build:studio
+          npm run build:studio:css
+          test -s ../webui/static/js/film-studio-react.js
+          test -s ../webui/static/css/film-studio-tailwind.css
+      - name: Install Remotion runtime dependencies
+        working-directory: remotion_runtime
+        run: npm install --no-package-lock --no-audit --no-fund --fetch-retries=2
+      - name: Install Chromium and GDB dependencies
+        timeout-minutes: 15
+        run: |
+          python -m playwright install chromium
+          if ! command -v gdb >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq gdb
+          fi
+          gdb --version | head -1
+      - name: W6 teardown isolation diagnostic
+        shell: bash
+        run: |
+          set +e
+          mkdir -p studio-teardown-diagnostic
+          files=(
+            tests/test_film_studio_react_timeline_toolbar.py
+            tests/test_film_runtime_unmatched_preview.py
+            tests/test_film_unmatched_replacement_browser.py
+            tests/test_studio_build_contract.py
+          )
+          run_subset() {
+            label="$1"
+            shift
+            log="studio-teardown-diagnostic/${label}.log"
+            echo "::group::W6 ${label}: $*"
+            env -u VD_LLM_API_KEY -u VD_LLM_BASE_URL -u VD_LLM_MODEL \
+              -u VD_LLM_LIVE_STREAM_TEST -u VIDEO_DIRECTOR_STORAGE_ROOT \
+              -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
+              timeout --signal=TERM --kill-after=10s 8m python -m pytest -q --tb=short "$@" \
+              > "${log}" 2>&1
+            echo "W6_EXIT_${label}=$?"
+            tail -40 "${log}" || true
+            echo "::endgroup::"
+          }
+          run_subset FILE3_ONLY tests/test_film_unmatched_replacement_browser.py
+          run_subset FILE2_ONLY tests/test_film_runtime_unmatched_preview.py
+          run_subset FILE2_FILE3 tests/test_film_runtime_unmatched_preview.py tests/test_film_unmatched_replacement_browser.py
+          run_subset FILE1_FILE3 tests/test_film_studio_react_timeline_toolbar.py tests/test_film_unmatched_replacement_browser.py
+          for count in 1 2 3 4; do
+            subset=("${files[@]:0:$count}")
+            run_subset "CUMULATIVE_${count}" "${subset[@]}"
+          done
+      - name: W6 gdb native backtrace for FILE3 teardown
+        shell: bash
+        run: |
+          set +e
+          mkdir -p studio-teardown-diagnostic
+          env -u VD_LLM_API_KEY -u VD_LLM_BASE_URL -u VD_LLM_MODEL \
+            -u VD_LLM_LIVE_STREAM_TEST -u VIDEO_DIRECTOR_STORAGE_ROOT \
+            -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
+            timeout --signal=TERM --kill-after=10s 10m \
+            gdb -batch -ex "set pagination off" -ex "set print thread-events off" \
+              -ex "handle SIGPIPE nostop noprint pass" \
+              -ex "handle SIGCHLD nostop noprint pass" \
+              -ex run -ex "thread apply all bt 25" \
+              --args python -m pytest -q --tb=short \
+              tests/test_film_unmatched_replacement_browser.py \
+            > studio-teardown-diagnostic/gdb-FILE3.log 2>&1
+          echo "W6_GDB_EXIT=$?"
+          tail -80 studio-teardown-diagnostic/gdb-FILE3.log || true
+      - name: Retain Studio teardown diagnostic
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: studio-teardown-diagnostic-${{ github.sha }}
+          path: studio-teardown-diagnostic/**
           if-no-files-found: warn
           retention-days: 30
 
