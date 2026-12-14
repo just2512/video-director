@@ -404,6 +404,59 @@ def read_review_state(project_id: str) -> dict:
         return _load_review_state_unlocked(pid)
 
 
+def read_review_snapshot(project_id: str) -> dict:
+    """Return the film revision and review state from one locked snapshot."""
+    pid = fd.validate_project_id(project_id)
+    _validated_project_root(pid)
+    with project_lock(pid):
+        _validated_project_root(pid)
+        film_state = fd.read_project_film(pid)
+        revision = film_state.get("rev") if film_state.get("exists") else None
+        return {"revision": revision, "state": _load_review_state_unlocked(pid)}
+
+
+def append_review_item_for_revision(project_id: str, expected_revision: str,
+                                    item: dict) -> dict:
+    """Check the film revision and append one item inside the same lock.
+
+    The old server flow read the revision before taking the lock, so a legal
+    FilmDocument write could land in between and an old-revision item would be
+    persisted while the API returned a conflict.  Both actions now share one
+    project_lock critical section.
+    """
+    pid = fd.validate_project_id(project_id)
+    _validated_project_root(pid)
+    with project_lock(pid):
+        _validated_project_root(pid)
+        film_state = fd.read_project_film(pid)
+        if not film_state.get("exists"):
+            raise ReviewStateError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html")
+        current_revision = str(film_state.get("rev") or "")
+        if current_revision != str(expected_revision):
+            raise ReviewStateError(
+                "REVISION_CONFLICT", "影片文档已变化；审看记录未写入，请重新载入。")
+        path = review_state_path(pid, create=True)
+        if path is None:
+            raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看目录不可用")
+        current = _load_review_state_unlocked(pid)
+        merged = {
+            "schema": current["schema"],
+            "items": list(current["items"]) + [item],
+        }
+        return {"revision": current_revision,
+                "state": _write_review_state_locked(pid, path, merged)}
+
+
+def _write_review_state_locked(pid: str, path: Path, state: dict) -> dict:
+    normalized = validate_review_state(pid, state)
+    from video_director.project_history import _write_atomic_bytes
+    _write_atomic_bytes(
+        path,
+        json.dumps(normalized, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8"),
+    )
+    return normalized
+
+
 def save_review_state(project_id: str, state: dict) -> dict:
     pid = fd.validate_project_id(project_id)
     _validated_project_root(pid)
@@ -412,13 +465,24 @@ def save_review_state(project_id: str, state: dict) -> dict:
         path = review_state_path(pid, create=True)
         if path is None:
             raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看目录不可用")
-        normalized = validate_review_state(pid, state)
-        from video_director.project_history import _write_atomic_bytes
-        _write_atomic_bytes(
-            path,
-            json.dumps(normalized, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8"),
-        )
-        return normalized
+        return _write_review_state_locked(pid, path, state)
+
+
+def append_review_item(project_id: str, item: dict) -> dict:
+    """Read, merge and write one item under a single project lock."""
+    pid = fd.validate_project_id(project_id)
+    _validated_project_root(pid)
+    with project_lock(pid):
+        _validated_project_root(pid)
+        path = review_state_path(pid, create=True)
+        if path is None:
+            raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看目录不可用")
+        current = _load_review_state_unlocked(pid)
+        merged = {
+            "schema": current["schema"],
+            "items": list(current["items"]) + [item],
+        }
+        return _write_review_state_locked(pid, path, merged)
 
 
 def review_state_dependencies(project_id: str) -> tuple[bool, list[str], str | None]:
