@@ -1248,12 +1248,7 @@ class Handler(BaseHTTPRequestHandler):
                     }, 422)
                     return True
                 try:
-                    current_state = review_state.read_review_state(pid)
-                    merged = {
-                        "schema": current_state["schema"],
-                        "items": list(current_state["items"]) + [new_item],
-                    }
-                    saved = review_state.save_review_state(pid, merged)
+                    saved = review_state.append_review_item(pid, new_item)
                 except review_state.ReviewStateError as exc:
                     status = 422 if exc.code == "INVALID_REVIEW_STATE" else (
                         409 if exc.code in {"REVIEW_STATE_UNSAFE", "REVIEW_PATH_UNSAFE"} else 500

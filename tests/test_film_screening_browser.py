@@ -6,6 +6,7 @@ import importlib
 import json
 import math
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 from io import BytesIO
@@ -628,6 +629,52 @@ def _run_async_studio(tmp_path, monkeypatch, films: dict[str, str], scenario) ->
         thread.join(timeout=5)
 
 
+def _run_review_api(tmp_path, monkeypatch, films: dict[str, str], scenario) -> None:
+    storage = tmp_path / "composer"
+    storage.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    import webui.server as web_server
+    web_server = importlib.reload(web_server)
+    web_server.COMPOSER_ROOT = storage
+    web_server.STORAGE = storage.parent
+    for project_id, film in films.items():
+        project = storage / project_id
+        (project / "img").mkdir(parents=True, exist_ok=True)
+        (project / "film.html").write_text(film, encoding="utf-8")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        scenario(server.server_port, storage)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_review_state_concurrent_posts_preserve_all_items(tmp_path, monkeypatch):
+    def scenario(port, storage):
+        revision = fd.read_project_film("review-atomic")["rev"]
+        items = [{
+            "id": f"concurrent-{index}",
+            "type": "annotation",
+            "film_revision": revision,
+            "time": 0.1 * index,
+            "geometry": {"kind": "point", "x": 0.01 * index, "y": 0.5},
+        } for index in range(16)]
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            results = list(pool.map(
+                lambda item: _post_review_item(
+                    port, "review-atomic", revision, item), items))
+        assert [status for status, _payload in results] == [200] * 16, results
+        persisted = _get_review_state(port, "review-atomic")
+        persisted_ids = {item["id"] for item in persisted["state"]["items"]}
+        assert persisted_ids == {item["id"] for item in items}
+        assert len(persisted["state"]["items"]) == 16
+
+    _run_review_api(tmp_path, monkeypatch, {"review-atomic": FILM_IMAGE}, scenario)
+
+
 def test_review_ui_annotations_comments_and_reload(tmp_path, monkeypatch):
     async def scenario(page, storage, port):
         project = storage / "review-a"
@@ -700,6 +747,12 @@ def test_review_ui_annotations_comments_and_reload(tmp_path, monkeypatch):
         assert await runtime.locator("#fs-review-overlay rect").count() == 1
         assert await runtime.locator("#fs-review-overlay polyline").count() == 1
         assert await runtime.locator("#fs-review-overlay line").count() == 2
+        review_list = await page.locator("#fs-review-list").inner_text()
+        assert "需要复核这一帧" in review_list
+        assert "这个镜头是否符合脚本？" in review_list
+        assert "评论" in review_list and "问题" in review_list
+        assert "clip i1" in review_list
+        assert "历史" not in review_list
 
     _run_async_studio(tmp_path, monkeypatch, {"review-a": FILM_IMAGE}, scenario)
 
@@ -729,6 +782,14 @@ def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, m
         overlay = runtime.locator("#fs-review-overlay")
         await overlay.wait_for(state="attached", timeout=15000)
         await _draw_annotation(page, overlay, "rect", (0.25, 0.25), (0.55, 0.6), 1)
+        await page.evaluate("window.filmStudioSeek(1)")
+        await page.locator("#fs-review-range-start").click()
+        await page.evaluate("window.filmStudioSeek(2)")
+        await page.locator("#fs-review-range-end").click()
+        await page.locator("#fs-review-text").fill("历史评论")
+        await page.locator('[data-review-add="comment"]').click()
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().items.length === 2")
 
         baseline_fraction = await _review_shape_fraction(runtime)
         assert abs(baseline_fraction[0] - 0.4) < 0.03
@@ -781,7 +842,7 @@ def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, m
         await page.wait_for_function(
             "() => window.filmStudioReviewState().projectId === 'review-a'")
         await page.wait_for_function(
-            "() => window.filmStudioReviewState().items.length === 1")
+            "() => window.filmStudioReviewState().items.length === 2")
         runtime = _runtime_frame(page)
         await runtime.locator("#fs-review-overlay").wait_for(
             state="attached", timeout=15000)
@@ -801,11 +862,14 @@ def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, m
             "(rev) => window.filmStudioReviewState().revision === rev",
             arg=changed["rev"])
         await page.wait_for_function(
-            "() => window.filmStudioReviewState().items.length === 1")
+            "() => window.filmStudioReviewState().items.length === 2")
         runtime = _runtime_frame(page)
         await runtime.locator("#fs-review-overlay").wait_for(
             state="attached", timeout=15000)
         assert await runtime.locator("#fs-review-overlay rect").count() == 0
+        history_list = await page.locator("#fs-review-list").inner_text()
+        assert "历史评论" in history_list
+        assert "历史" in history_list
 
         stale_status, stale_payload = _post_review_item(
             port, "review-a", revision,
@@ -815,7 +879,7 @@ def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, m
         assert stale_status == 409
         assert stale_payload["code"] == "REVISION_CONFLICT"
         unchanged = _get_review_state(port, "review-a")
-        assert len(unchanged["state"]["items"]) == 1
+        assert len(unchanged["state"]["items"]) == 2
 
         mismatch_status, mismatch_payload = _post_review_item(
             port, "review-a", changed["rev"],
@@ -824,7 +888,7 @@ def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, m
         )
         assert mismatch_status == 422
         assert mismatch_payload["code"] == "ITEM_REVISION_MISMATCH"
-        assert len(_get_review_state(port, "review-a")["state"]["items"]) == 1
+        assert len(_get_review_state(port, "review-a")["state"]["items"]) == 2
 
         saved_status, saved_payload = _post_review_item(
             port, "review-a", changed["rev"],
@@ -833,7 +897,105 @@ def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, m
              "geometry": {"kind": "point", "x": 0.25, "y": 0.75}},
         )
         assert saved_status == 200
-        assert len(saved_payload["items"]) == 2
+        assert len(saved_payload["items"]) == 3
         assert _film_bytes(project) == film_after_edit
 
     _run_async_studio(tmp_path, monkeypatch, films, scenario)
+
+
+def test_review_ui_freehand_over_limit_is_simplified_and_saved(tmp_path, monkeypatch):
+    async def scenario(page, storage, port):
+        revision = fd.read_project_film("review-a")["rev"]
+        await _open_studio_async(page, port, "review-a")
+        runtime = _runtime_frame(page)
+        overlay = runtime.locator("#fs-review-overlay")
+        await overlay.wait_for(state="attached", timeout=15000)
+        await page.locator('[data-review-tool="freehand"]').click()
+        await runtime.evaluate("""() => {
+          const svg=document.querySelector('#fs-review-overlay');
+          const rect=svg.getBoundingClientRect();
+          const fire=(type,x,y)=>svg.dispatchEvent(new PointerEvent(type,{
+            bubbles:true,cancelable:true,clientX:rect.left+x*rect.width,
+            clientY:rect.top+y*rect.height,pointerId:1,pointerType:'mouse',
+            button:0,buttons:type==='pointerup'?0:1}));
+          fire('pointerdown',0.1,0.5);
+          for(let i=0;i<1200;i++){
+            fire('pointermove',0.1+0.8*i/1199,(i%2===0)?0.2:0.8);
+          }
+          fire('pointerup',0.9,0.5);
+        }""")
+        await page.locator("#fs-review-save").click()
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().items.length === 1")
+        state = await page.evaluate("window.filmStudioReviewState()")
+        item = state["items"][0]
+        assert item["film_revision"] == revision
+        assert item["clip_id"] == "i1"
+        points = item["geometry"]["points"]
+        assert len(points) == 1000
+        assert points[0] == [0.1, 0.5]
+        assert points[-1] == [0.9, 0.8]
+        persisted = _get_review_state(port, "review-a")
+        assert len(persisted["state"]["items"][0]["geometry"]["points"]) == 1000
+
+    _run_async_studio(tmp_path, monkeypatch, {"review-a": FILM_IMAGE}, scenario)
+
+
+def test_review_ui_rejects_mismatched_get_revision(tmp_path, monkeypatch):
+    async def scenario(page, storage, port):
+        old_revision = fd.read_project_film("review-a")["rev"]
+        await _open_studio_async(page, port, "review-a")
+        runtime = _runtime_frame(page)
+        await runtime.locator("#fs-review-overlay").wait_for(
+            state="attached", timeout=15000)
+        await page.wait_for_function(
+            "(rev) => window.filmStudioReviewState().loadedRevision === rev",
+            arg=old_revision)
+        changed = fd.edit_project_film(
+            "review-a", old_revision,
+            [{"op": "set", "clip": "i1", "field": "at", "value": "0.5"}],
+            require_base=True, source="w2-review-guard-test",
+        )
+        assert changed.get("ok") is True
+        calls = {"count": 0}
+
+        async def handler(route):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                await route.fulfill(
+                    status=200, content_type="application/json",
+                    body=json.dumps({
+                        "ok": True,
+                        "project_id": "review-a",
+                        "revision": old_revision,
+                        "state": {
+                            "schema": "video-director-review-state/1",
+                            "items": [{
+                                "id": "stale-render",
+                                "type": "comment",
+                                "film_revision": old_revision,
+                                "time": 1,
+                                "time_range": [1, 2],
+                                "text": "STALE-RENDER",
+                            }],
+                        },
+                    }))
+            else:
+                await route.continue_()
+
+        await page.route("**/api/editor/film/review-state*", handler)
+        await page.evaluate("window.filmStudioLoad(true)")
+        await page.wait_for_function(
+            "(rev) => window.filmStudioReviewState().revision === rev",
+            arg=changed["rev"])
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().error === ''")
+        assert calls["count"] >= 2, await page.evaluate(
+            "window.filmStudioReviewState()")
+        state = await page.evaluate("window.filmStudioReviewState()")
+        assert all(item.get("text") != "STALE-RENDER" for item in state["items"])
+        assert "STALE-RENDER" not in await page.locator("#fs-review-list").inner_text()
+        assert await runtime.locator("#fs-review-overlay rect").count() == 0
+        await page.unroute("**/api/editor/film/review-state*")
+
+    _run_async_studio(tmp_path, monkeypatch, {"review-a": FILM_IMAGE}, scenario)

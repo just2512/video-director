@@ -404,6 +404,16 @@ def read_review_state(project_id: str) -> dict:
         return _load_review_state_unlocked(pid)
 
 
+def _write_review_state_locked(pid: str, path: Path, state: dict) -> dict:
+    normalized = validate_review_state(pid, state)
+    from video_director.project_history import _write_atomic_bytes
+    _write_atomic_bytes(
+        path,
+        json.dumps(normalized, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8"),
+    )
+    return normalized
+
+
 def save_review_state(project_id: str, state: dict) -> dict:
     pid = fd.validate_project_id(project_id)
     _validated_project_root(pid)
@@ -412,13 +422,24 @@ def save_review_state(project_id: str, state: dict) -> dict:
         path = review_state_path(pid, create=True)
         if path is None:
             raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看目录不可用")
-        normalized = validate_review_state(pid, state)
-        from video_director.project_history import _write_atomic_bytes
-        _write_atomic_bytes(
-            path,
-            json.dumps(normalized, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8"),
-        )
-        return normalized
+        return _write_review_state_locked(pid, path, state)
+
+
+def append_review_item(project_id: str, item: dict) -> dict:
+    """Read, merge and write one item under a single project lock."""
+    pid = fd.validate_project_id(project_id)
+    _validated_project_root(pid)
+    with project_lock(pid):
+        _validated_project_root(pid)
+        path = review_state_path(pid, create=True)
+        if path is None:
+            raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看目录不可用")
+        current = _load_review_state_unlocked(pid)
+        merged = {
+            "schema": current["schema"],
+            "items": list(current["items"]) + [item],
+        }
+        return _write_review_state_locked(pid, path, merged)
 
 
 def review_state_dependencies(project_id: str) -> tuple[bool, list[str], str | None]:

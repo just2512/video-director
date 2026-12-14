@@ -446,3 +446,8 @@ html.fs-studio-open,html.fs-studio-open body{overflow:hidden!important}
 .fs-review-text:focus{outline:1px solid #45c2b4;outline-offset:0}
 .fs-review-status{flex:1 1 100%;min-width:0;color:#9bb0be;overflow-wrap:anywhere}
 .fs-review-toolbar #fs-review-range-label{font-variant-numeric:tabular-nums;color:#d5e2ea;white-space:nowrap}
+.fs-review-list{flex:1 1 100%;max-height:130px;overflow:auto;display:flex;flex-direction:column;gap:3px;padding-top:2px}
+.fs-review-entry{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px;padding:3px 6px;border-left:2px solid #3a4a55;background:#0d1318;border-radius:3px}
+.fs-review-entry-head{color:#8fd7e8;white-space:nowrap}
+.fs-review-entry-text{flex:1 1 160px;min-width:0;color:#e8eef2;overflow-wrap:anywhere}
+.fs-review-entry-meta{color:#8fa3b2;font-variant-numeric:tabular-nums;white-space:nowrap}
