@@ -704,6 +704,16 @@ def test_review_ui_annotations_comments_and_reload(tmp_path, monkeypatch):
     _run_async_studio(tmp_path, monkeypatch, {"review-a": FILM_IMAGE}, scenario)
 
 
+async def _review_shape_fraction(runtime):
+    stage_box = await runtime.locator("#stage").bounding_box()
+    shape_box = await runtime.locator("#fs-review-overlay rect").first.bounding_box()
+    assert stage_box and shape_box
+    return (
+        (shape_box["x"] + shape_box["width"] / 2 - stage_box["x"]) / stage_box["width"],
+        (shape_box["y"] + shape_box["height"] / 2 - stage_box["y"]) / stage_box["height"],
+    )
+
+
 def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, monkeypatch):
     films = {
         "review-a": FILM_IMAGE,
@@ -720,20 +730,16 @@ def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, m
         await overlay.wait_for(state="attached", timeout=15000)
         await _draw_annotation(page, overlay, "rect", (0.25, 0.25), (0.55, 0.6), 1)
 
-        stage = runtime.locator("#stage")
-        stage_box = await stage.bounding_box()
-        overlay_box = await overlay.bounding_box()
-        assert stage_box and overlay_box
-        assert abs(stage_box["width"] - overlay_box["width"]) < 1.5
-        assert abs(stage_box["height"] - overlay_box["height"]) < 1.5
+        baseline_fraction = await _review_shape_fraction(runtime)
+        assert abs(baseline_fraction[0] - 0.4) < 0.03
+        assert abs(baseline_fraction[1] - 0.425) < 0.03
 
         await page.locator('[data-monitor-view="in"]').click()
         await page.wait_for_function(
             "() => document.querySelector('#fs-monitor-zoom-label').textContent === '125%'")
-        zoomed_stage = await stage.bounding_box()
-        zoomed_overlay = await overlay.bounding_box()
-        assert abs(zoomed_stage["width"] - zoomed_overlay["width"]) < 1.5
-        assert abs(zoomed_stage["height"] - zoomed_overlay["height"]) < 1.5
+        zoomed_fraction = await _review_shape_fraction(runtime)
+        assert abs(zoomed_fraction[0] - baseline_fraction[0]) < 0.02
+        assert abs(zoomed_fraction[1] - baseline_fraction[1]) < 0.02
 
         await page.locator('[data-monitor-view="reset"]').click()
         await page.wait_for_function(
@@ -747,18 +753,16 @@ def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, m
         await page.mouse.move(viewport_box["x"] + viewport_box["width"] / 2 + 24,
                               viewport_box["y"] + viewport_box["height"] / 2 + 16, steps=4)
         await page.mouse.up()
-        panned_stage = await stage.bounding_box()
-        panned_overlay = await overlay.bounding_box()
-        assert abs(panned_stage["width"] - panned_overlay["width"]) < 1.5
-        assert abs(panned_stage["height"] - panned_overlay["height"]) < 1.5
+        panned_fraction = await _review_shape_fraction(runtime)
+        assert abs(panned_fraction[0] - baseline_fraction[0]) < 0.02
+        assert abs(panned_fraction[1] - baseline_fraction[1]) < 0.02
 
         await page.locator('[data-film-action="monitor-fullscreen"]').click()
         await page.wait_for_function(
             "() => !!document.fullscreenElement", timeout=5000)
-        fullscreen_stage = await stage.bounding_box()
-        fullscreen_overlay = await overlay.bounding_box()
-        assert abs(fullscreen_stage["width"] - fullscreen_overlay["width"]) < 1.5
-        assert abs(fullscreen_stage["height"] - fullscreen_overlay["height"]) < 1.5
+        fullscreen_fraction = await _review_shape_fraction(runtime)
+        assert abs(fullscreen_fraction[0] - baseline_fraction[0]) < 0.02
+        assert abs(fullscreen_fraction[1] - baseline_fraction[1]) < 0.02
         await page.evaluate("document.exitFullscreen()")
         await page.wait_for_function(
             "() => !document.fullscreenElement", timeout=5000)
