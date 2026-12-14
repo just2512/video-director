@@ -139,6 +139,137 @@ def test_grade_runtime_applies_basic_and_lut_in_one_frame_transform():
         thread.join(timeout=5)
 
 
+def _layout_payload(track_id: str, clips: list[dict]) -> dict:
+    return {
+        "exists": True,
+        "rev": track_id,
+        "stage": {"width": 64, "height": 64},
+        "duration": 1,
+        "render_css": "",
+        "tracks": [{"id": track_id, "attrs": {}, "clips": clips}],
+    }
+
+
+def _layout_clip(clip_id: str, color: tuple[int, int, int], style: str,
+                 grade: dict | None = None) -> dict:
+    attrs = {"id": clip_id, "at": "0", "style": style}
+    if grade is not None:
+        attrs["data-film-grade"] = json.dumps(grade, separators=(",", ":"))
+    return {
+        "id": clip_id,
+        "tag": "img",
+        "at": 0, "end": 1, "duration": 1,
+        "attrs": attrs,
+        "src_in": 0, "src_out": 1,
+        "media_url": _png_data_uri(color),
+    }
+
+
+def _split_png_data_uri(left: tuple[int, int, int], right: tuple[int, int, int]) -> str:
+    image = Image.new("RGB", (64, 64), left)
+    for x in range(32, 64):
+        for y in range(64):
+            image.putpixel((x, y), right)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def test_grade_runtime_preserves_overlap_mask_and_rotate():
+    pytest.importorskip("playwright.async_api")
+    from playwright.async_api import async_playwright
+
+    import webui.server as web_server
+
+    full = "left:0px;top:0px;width:64px;height:64px;object-fit:fill"
+    exposure = {"version": 1, "basic": {"exposure_ev": 1.0}}
+    overlap = _layout_payload("layout-overlap", [
+        _layout_clip("overlap-bottom", (200, 40, 40), full),
+        _layout_clip("overlap-top", (40, 40, 200), full, exposure),
+    ])
+    masked = _layout_payload("layout-mask", [
+        _layout_clip("mask-bottom", (200, 40, 40), full),
+        _layout_clip("mask-top", (40, 40, 200), full + ";clip-path:inset(0% 0% 0% 50%)", exposure),
+    ])
+    rotated = _layout_payload("layout-rotate", [
+        _layout_clip("rotate-bottom", (200, 40, 200), full),
+        {
+            "id": "rotate-top", "tag": "img", "at": 0, "end": 1, "duration": 1,
+            "attrs": {"id": "rotate-top", "at": "0",
+                      "style": full + ";rotate:90deg",
+                      "data-film-grade": json.dumps(exposure, separators=(",", ":"))},
+            "src_in": 0, "src_out": 1,
+            "media_url": _split_png_data_uri((100, 20, 20), (20, 100, 20)),
+        },
+    ])
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    async def capture():
+        screenshots: dict[str, bytes] = {}
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            page = await browser.new_page(viewport={"width": 200, "height": 200})
+            errors: list[str] = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            try:
+                await page.goto(
+                    f"http://127.0.0.1:{server.server_port}/static/film-runtime.html",
+                    wait_until="load",
+                )
+                await page.evaluate("""() => {
+                  window.__filmRuntimeMessages = [];
+                  window.addEventListener('message', event => {
+                    if (event.origin === window.location.origin) window.__filmRuntimeMessages.push(event.data);
+                  });
+                }""")
+                for index, payload in enumerate((overlap, masked, rotated), start=1):
+                    revision = payload["rev"]
+                    await page.evaluate(
+                        "(args) => window.postMessage({type:'film-runtime:load',data:args.data,rev:args.rev},"
+                        "window.location.origin)",
+                        {"data": payload, "rev": revision},
+                    )
+                    await page.wait_for_function(
+                        "(rev) => window.__filmRuntimeMessages.some(m => m.type==='film-runtime:loaded'"
+                        " && m.rev===rev)",
+                        arg=revision, timeout=15000,
+                    )
+                    await page.evaluate(
+                        "(frame) => window.postMessage({type:'film-runtime:render-frame',time:0,"
+                        "frame:frame}, window.location.origin)", index,
+                    )
+                    await page.wait_for_function(
+                        "(frame) => window.__filmRuntimeMessages.some(m => m.type==='film-runtime:frame-ready'"
+                        " && m.frame===frame && !m.error)",
+                        arg=index, timeout=20000,
+                    )
+                    screenshots[revision] = await page.locator("#stage").screenshot()
+            finally:
+                await browser.close()
+        assert not errors, errors
+        return screenshots
+
+    def pixel(screenshots: dict[str, bytes], revision: str, x: int, y: int) -> tuple[int, int, int]:
+        with Image.open(io.BytesIO(screenshots[revision])) as image:
+            frame = image.convert("RGB").resize((64, 64), Image.NEAREST)
+            return frame.getpixel((x, y))
+
+    try:
+        screenshots = asyncio.run(capture())
+        assert pixel(screenshots, "layout-overlap", 32, 32) == pytest.approx((80, 80, 255), abs=8)
+        assert pixel(screenshots, "layout-mask", 8, 32) == pytest.approx((200, 40, 40), abs=8)
+        assert pixel(screenshots, "layout-mask", 56, 32) == pytest.approx((80, 80, 255), abs=8)
+        assert pixel(screenshots, "layout-rotate", 40, 8) == pytest.approx((200, 40, 40), abs=8)
+        assert pixel(screenshots, "layout-rotate", 24, 56) == pytest.approx((40, 200, 40), abs=8)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def _video_data_uri(tmp_path) -> str:
     import shutil
     import subprocess
