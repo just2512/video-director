@@ -6972,6 +6972,29 @@ def build_film_from_composition(project_id: str, ir, selected_variant_id: str | 
             }}
 
 
+def _read_composition_source_snapshot(project_id: str) -> tuple[bytes, str]:
+    """Read plans/composition.json with the census tool's safe-read contract.
+
+    A migration commit must not trust a path that became a link or NTFS
+    reparse point after preview, or bytes that changed while being read.
+    """
+    from tools.audit_film_project_migrations import _read_snapshot
+
+    snapshot = _read_snapshot(_project_root(project_id), "plans/composition.json")
+    state = snapshot.get("state")
+    if state == "REGULAR" and isinstance(snapshot.get("data"), bytes):
+        return snapshot["data"], str(snapshot.get("sha256") or "")
+    if state == "ABSENT":
+        raise FilmError("SOURCE_COMPOSITION_MISSING", "迁移源 Composition 不存在", 409)
+    if state == "UNSAFE_PATH":
+        raise FilmError(
+            "SOURCE_COMPOSITION_UNSAFE",
+            "迁移源 Composition 是链接、reparse point 或非普通文件", 409)
+    raise FilmError(
+        "SOURCE_COMPOSITION_UNVERIFIED",
+        f"迁移源 Composition 无法稳定读取：{snapshot.get('code') or state}", 409)
+
+
 def initialize_project_film(project_id: str, document: dict, pages: dict[str, str], source_version: int, warnings: list[str], selected_variant_id: str | None = None,
                             *, expected_source_sha256: str | None = None,
                             raw_source_bytes: bytes | None = None,
@@ -6997,14 +7020,8 @@ def initialize_project_film(project_id: str, document: dict, pages: dict[str, st
         if _read_legacy_composition_version(pid) != int(source_version):
             raise FilmError("COMPOSITION_CHANGED", "初始化期间旧 Composition 已变化，请重新载入迁移预览", 409)
         if expected_source_sha256 is not None:
-            source_path = config.project_dir(pid) / "plans" / "composition.json"
-            try:
-                source_bytes = source_path.read_bytes()
-            except OSError as exc:
-                raise FilmError(
-                    "SOURCE_COMPOSITION_UNREADABLE",
-                    f"无法读取迁移源 Composition：{exc}", 409) from exc
-            if hashlib.sha256(source_bytes).hexdigest() != expected_source_sha256:
+            _source_bytes, source_sha256 = _read_composition_source_snapshot(pid)
+            if source_sha256 != expected_source_sha256:
                 raise FilmError(
                     "SOURCE_COMPOSITION_CHANGED",
                     "迁移预览后原始 Composition 字节已变化；拒绝提交旧预览", 409)

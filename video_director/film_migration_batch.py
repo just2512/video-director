@@ -45,20 +45,30 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _composition_snapshot(project_id: str) -> dict[str, Any]:
+    """Read plans/composition.json with the census tool's safe-read contract."""
+    from tools.audit_film_project_migrations import _read_snapshot
+
+    return _read_snapshot(config.project_dir(project_id), "plans/composition.json")
+
+
 def _raw_composition(project_id: str) -> tuple[bytes, str]:
-    path = config.project_dir(project_id) / "plans" / "composition.json"
-    try:
-        info = path.lstat()
-    except OSError as exc:
-        raise BatchMigrationError("SOURCE_COMPOSITION_MISSING", str(exc)) from exc
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+    snapshot = _composition_snapshot(project_id)
+    state = snapshot.get("state")
+    if state == "REGULAR":
+        data = snapshot.get("data")
+        digest = snapshot.get("sha256")
+        if isinstance(data, bytes) and isinstance(digest, str):
+            return data, digest
+    if state == "ABSENT":
+        raise BatchMigrationError("SOURCE_COMPOSITION_MISSING", "composition.json 不存在")
+    if state == "UNSAFE_PATH":
         raise BatchMigrationError(
-            "SOURCE_COMPOSITION_UNSAFE", "composition.json 不是普通文件")
-    try:
-        data = path.read_bytes()
-    except OSError as exc:
-        raise BatchMigrationError("SOURCE_COMPOSITION_UNREADABLE", str(exc)) from exc
-    return data, _sha256(data)
+            "SOURCE_COMPOSITION_UNSAFE", "composition.json 是链接、reparse point 或非普通文件")
+    raise BatchMigrationError(
+        "SOURCE_COMPOSITION_UNSTABLE",
+        f"composition.json 无法稳定读取：{snapshot.get('code') or state}")
+
 
 
 def _migration_record(project_id: str) -> dict[str, Any] | None:
@@ -93,7 +103,13 @@ def _allowed_terminal(value: Any) -> str:
 
 
 def _preview(project_id: str, selected_variant_id: str | None) -> dict[str, Any]:
-    raw, raw_sha = _raw_composition(project_id)
+    try:
+        raw, raw_sha = _raw_composition(project_id)
+    except BatchMigrationError as exc:
+        return {
+            "status": "BLOCKED", "reason_code": exc.code, "error": str(exc),
+            "warnings": [],
+        }
     try:
         ir, version, _revisions = vd_editor.load_composition_snapshot(project_id)
     except Exception as exc:  # noqa: BLE001 - mapped to INVALID_SOURCE per project
@@ -121,23 +137,50 @@ def _preview(project_id: str, selected_variant_id: str | None) -> dict[str, Any]
     }
 
 
+def _current_film_identity(project_id: str) -> tuple[str, str]:
+    state = fd.read_project_film(project_id)
+    if not state.get("exists"):
+        raise BatchMigrationError("FILM_MISSING", "迁移后没有 film.html，不能保存工程历史")
+    text = str(state.get("text") or "")
+    return str(state.get("rev") or ""), _sha256(text.encode("utf-8"))
+
+
+def _snapshot_matches(manifest: Mapping[str, Any], revision: str, digest: str) -> bool:
+    return (manifest.get("film_revision") == revision
+            and manifest.get("film_sha256") == digest)
+
+
 def _ensure_history(project_id: str) -> tuple[str, dict[str, Any]]:
+    """Make HEAD a snapshot of the current film, reusing only an exact match.
+
+    ``versions()`` is a DAG view sorted by commit id; a non-empty list or its
+    first row says nothing about the current HEAD. Compare the real HEAD's
+    manifest with the current FilmDocument instead, and save a new version when
+    they differ.
+    """
     store = ProjectVersionStore(project_id)
-    versions = store.versions()
-    if not versions:
+    revision, digest = _current_film_identity(project_id)
+    head = store.head()
+    version_id = ""
+    if head is not None:
+        manifest = store.load(head)
+        if _snapshot_matches(manifest, revision, digest):
+            version_id = head
+    if not version_id:
         saved = project_history.save_project_version(project_id, label=BATCH_LABEL)
         version_id = str(saved.get("version_id") or "")
         store = ProjectVersionStore(project_id)
-    else:
-        version_id = str(versions[0].get("version_id") or "")
+        if not version_id:
+            version_id = store.head() or ""
+        if not version_id:
+            raise BatchMigrationError("HISTORY_SNAPSHOT_MISSING", "工程历史没有可恢复快照")
+        manifest = store.load(version_id)
+        if not _snapshot_matches(manifest, revision, digest):
+            raise BatchMigrationError(
+                "HISTORY_SNAPSHOT_MISMATCH", "最新工程历史快照与当前 FilmDocument 不一致")
     report = store.verify()
     if report.get("problems") or report.get("git_problems"):
         raise BatchMigrationError("HISTORY_VERIFY_FAILED", "工程历史快照校验失败")
-    if not version_id:
-        latest = store.versions()
-        if not latest:
-            raise BatchMigrationError("HISTORY_SNAPSHOT_MISSING", "工程历史没有可恢复快照")
-        version_id = str(latest[0].get("version_id") or "")
     return version_id, report
 
 
@@ -288,8 +331,36 @@ def run_film_migration_batch(
     storage_root = Path(storage_root).resolve(strict=True)
     if not storage_root.is_dir():
         raise BatchMigrationError("STORAGE_ROOT_UNSAFE", "storage root 不是目录")
-    census, _exit_code = run_audit(storage_root)
     selected = None if project_ids is None else set(project_ids)
+    scope = "FULL" if selected is None else "PARTIAL"
+    try:
+        census, census_exit = run_audit(storage_root)
+    except Exception:  # noqa: BLE001 - an audit failure must never start writes
+        census, census_exit = {}, 2
+    if census_exit != 0 or not census.get("inventory_complete"):
+        # A partial census cannot prove which projects exist; applying to the
+        # discovered subset would silently skip the rest. Fail closed instead.
+        errors = list(census.get("error_codes") or [])
+        if census_exit != 0 and not errors:
+            errors = ["CENSUS_INCOMPLETE"]
+        return {
+            "schema_version": 1,
+            "batch_id": BATCH_ID,
+            "status": "CENSUS_INCOMPLETE",
+            "read_only": not apply,
+            "storage_root_token": census.get("storage_root_token"),
+            "inventory_complete": False,
+            "terminal_classification_complete": False,
+            "scope": scope,
+            "project_count": 0,
+            "census_project_count": census.get("project_count"),
+            "terminal_state_counts": {state: 0 for state in sorted(TERMINAL_STATUSES)},
+            "planned_state_counts": {},
+            "unknown_count": census.get("unknown_count"),
+            "census_exit_code": census_exit,
+            "error_codes": errors,
+            "projects": [],
+        }
     results: list[dict[str, Any]] = []
     for record in census.get("projects", []):
         # The real project id never leaves the local report unless explicitly requested.
@@ -322,14 +393,23 @@ def run_film_migration_batch(
         plan_status = str(item.get("plan_status") or "")
         planned_counts[plan_status] = planned_counts.get(plan_status, 0) + 1
     processed = len(results)
-    terminal_complete = sum(terminal_counts.values()) == processed and terminal_counts["UNKNOWN"] == 0
+    census_complete = census_exit == 0 and bool(census.get("inventory_complete"))
+    terminal_complete = (
+        census_complete
+        and selected is None
+        and processed == int(census.get("project_count") or 0)
+        and sum(terminal_counts.values()) == processed
+        and terminal_counts["UNKNOWN"] == 0
+    )
     return {
         "schema_version": 1,
         "batch_id": BATCH_ID,
         "read_only": not apply,
         "storage_root_token": census.get("storage_root_token"),
-        "inventory_complete": bool(census.get("inventory_complete")),
+        "inventory_complete": census_complete,
         "terminal_classification_complete": terminal_complete,
+        "scope": scope,
+        "census_exit_code": census_exit,
         "project_count": processed,
         "census_project_count": census.get("project_count"),
         "terminal_state_counts": terminal_counts,

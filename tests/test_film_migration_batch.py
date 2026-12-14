@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import importlib
 import json
 import sqlite3
 from pathlib import Path
+
+import pytest
 
 from video_director import film_document as fd
 from video_director import film_migration_batch as batch
@@ -122,7 +126,7 @@ def test_batch_migrates_raw_bytes_history_and_restores(tmp_path, monkeypatch):
     project = _write_composition_project(storage, "legacy-raw", raw=raw)
     source_path = project / "plans" / "composition.json"
     _create_db(storage, ("legacy-raw",))
-    before_sha = __import__("hashlib").sha256(source_path.read_bytes()).hexdigest()
+    before_sha = hashlib.sha256(source_path.read_bytes()).hexdigest()
 
     result = batch.run_film_migration_batch(
         storage, apply=True, accept_warnings=True, include_ids=True)
@@ -132,15 +136,22 @@ def test_batch_migrates_raw_bytes_history_and_restores(tmp_path, monkeypatch):
     assert migrated["source_sha256"] == before_sha
     archive = project / "migration" / "source-composition.json"
     assert archive.read_bytes() == raw
-    assert __import__("hashlib").sha256(archive.read_bytes()).hexdigest() == before_sha
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() == before_sha
     assert source_path.read_bytes() == raw
     migration = json.loads((project / fd.MIGRATION_NAME).read_text(encoding="utf-8"))
     assert migration["batch"] == batch.BATCH_ID
     assert migration["source_snapshot_sha256"] == before_sha
     assert fd.read_project_film("legacy-raw")["exists"] is True
-    versions = ProjectVersionStore("legacy-raw").versions()
-    assert versions
-    verify = ProjectVersionStore("legacy-raw").verify()
+    store = ProjectVersionStore("legacy-raw")
+    assert store.versions()
+    head = store.head()
+    assert head and head == migrated["history_version_id"]
+    manifest = store.load(head)
+    current = fd.read_project_film("legacy-raw")
+    assert manifest["film_revision"] == current["rev"]
+    assert manifest["film_sha256"] == hashlib.sha256(
+        (project / fd.FILM_NAME).read_bytes()).hexdigest()
+    verify = store.verify()
     assert verify["problems"] == [] and verify["git_problems"] == []
     film_before_restore = (project / fd.FILM_NAME).read_bytes()
     _original = project / "film.html"
@@ -148,8 +159,7 @@ def test_batch_migrates_raw_bytes_history_and_restores(tmp_path, monkeypatch):
         '<!doctype html><html><body><section id="video-main" data-label="x">'
         '<img id="c" src="assets/still.png#t=0,1" at="0"></section></body></html>',
         encoding="utf-8")
-    restored = project_history.restore_project_version(
-        "legacy-raw", versions[0]["version_id"])
+    restored = project_history.restore_project_version("legacy-raw", head)
     assert restored["restore_status"] == "COMPLETE"
     assert (project / fd.FILM_NAME).read_bytes() == film_before_restore
     assert archive.read_bytes() == raw
@@ -293,3 +303,170 @@ def test_batch_report_hides_project_ids_by_default(tmp_path, monkeypatch):
     assert result["projects"]
     assert all("project_id" not in item for item in result["projects"])
     assert all(item.get("project_token") for item in result["projects"])
+
+
+def _tree_bytes(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in sorted(root.rglob("*")) if path.is_file()
+    }
+
+
+def _rewrite_film_at(project: Path, value: str) -> None:
+    document = fd.read_project_film(project.name)["doc"]
+    for track in document["tracks"]:
+        for clip in track["clips"]:
+            if "at" in clip.get("attrs", {}):
+                clip["attrs"]["at"] = value
+                (project / fd.FILM_NAME).write_text(
+                    fd.serialize_film(document), encoding="utf-8")
+                return
+    raise AssertionError("generated film has no clip with an at attribute")
+
+
+def test_batch_history_head_tracks_current_film_and_reuses_exact_snapshot(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _write_composition_project(storage, "legacy-head")
+    _create_db(storage, ("legacy-head",))
+
+    first = batch.run_film_migration_batch(
+        storage, apply=True, accept_warnings=True, include_ids=True)
+    first_head = _project(first, "legacy-head")["history_version_id"]
+    store = ProjectVersionStore("legacy-head")
+    assert store.head() == first_head
+
+    _rewrite_film_at(project, "0.25")
+    manual = project_history.save_project_version("legacy-head", label="manual edit")
+    assert manual["version_id"] != first_head
+    versions_after_manual = len(ProjectVersionStore("legacy-head").versions())
+
+    # The film changes again without a History save: HEAD no longer represents
+    # the current FilmDocument, so _ensure_history must create a new version.
+    _rewrite_film_at(project, "0.5")
+    current = fd.read_project_film("legacy-head")
+    current_sha = hashlib.sha256((project / fd.FILM_NAME).read_bytes()).hexdigest()
+    version_id, verify = batch._ensure_history("legacy-head")
+
+    assert version_id != manual["version_id"]
+    assert version_id == ProjectVersionStore("legacy-head").head()
+    manifest = ProjectVersionStore("legacy-head").load(version_id)
+    assert manifest["film_revision"] == current["rev"]
+    assert manifest["film_sha256"] == current_sha
+    assert verify["problems"] == [] and verify["git_problems"] == []
+    assert len(ProjectVersionStore("legacy-head").versions()) == versions_after_manual + 1
+
+    reused, _ = batch._ensure_history("legacy-head")
+    assert reused == version_id
+    assert len(ProjectVersionStore("legacy-head").versions()) == versions_after_manual + 1
+
+
+def test_batch_fails_closed_when_census_is_incomplete(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    _write_composition_project(storage, "legacy-partial")
+    _create_db(storage, ("legacy-partial",))
+    audit = importlib.import_module("tools.audit_film_project_migrations")
+    real_run_audit = audit.run_audit
+
+    def fake_census(exit_code):
+        def run(storage_root):
+            payload, _ = real_run_audit(storage_root)
+            payload = dict(payload)
+            payload["inventory_complete"] = False
+            payload["error_codes"] = ["DATABASE_READ_FAILED"]
+            return payload, exit_code
+        return run
+
+    before = _tree_bytes(storage)
+    for exit_code in (2, 0):
+        monkeypatch.setattr(audit, "run_audit", fake_census(exit_code))
+        result = batch.run_film_migration_batch(
+            storage, apply=True, accept_warnings=True, include_ids=True)
+        assert result["status"] == "CENSUS_INCOMPLETE"
+        assert result["inventory_complete"] is False
+        assert result["terminal_classification_complete"] is False
+        assert result["project_count"] == 0
+        assert result["projects"] == []
+        assert result["census_exit_code"] == exit_code
+        assert result["error_codes"] == ["DATABASE_READ_FAILED"]
+        assert _tree_bytes(storage) == before
+
+
+def test_batch_subset_and_unknown_cannot_claim_global_completion(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    _write_native_film(storage, "native-scope")
+    storyboard = storage / "storyboard-only"
+    (storyboard / "plans").mkdir(parents=True)
+    (storyboard / "plans" / "storyboard.json").write_text("{}", encoding="utf-8")
+    _create_db(storage, ("native-scope", "storyboard-only"))
+
+    subset = batch.run_film_migration_batch(
+        storage, apply=False, include_ids=True, project_ids=["native-scope"])
+    assert subset["scope"] == "PARTIAL"
+    assert subset["project_count"] == 1
+    assert subset["terminal_classification_complete"] is False
+
+    full = batch.run_film_migration_batch(storage, apply=False, include_ids=True)
+    assert full["scope"] == "FULL"
+    unknown = _project(full, "storyboard-only")
+    assert unknown["terminal_status"] == "UNKNOWN"
+    assert unknown["plan_status"] == "NOT_A_CANDIDATE"
+    assert full["terminal_state_counts"]["UNKNOWN"] == 1
+    assert full["planned_state_counts"]["NOT_A_CANDIDATE"] == 2
+    assert full["terminal_classification_complete"] is False
+
+
+def test_batch_blocks_unstable_composition_source(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _write_composition_project(storage, "legacy-unstable-source")
+    _create_db(storage, ("legacy-unstable-source",))
+    monkeypatch.setattr(
+        batch, "_composition_snapshot",
+        lambda _project_id: {"state": "UNKNOWN", "code": "FILE_CHANGED_DURING_READ"})
+
+    result = batch.run_film_migration_batch(
+        storage, apply=True, accept_warnings=True, include_ids=True)
+
+    item = _project(result, "legacy-unstable-source")
+    assert item["terminal_status"] == "BLOCKED"
+    assert item["reason_code"] == "SOURCE_COMPOSITION_UNSTABLE"
+    assert not (project / fd.FILM_NAME).exists()
+    assert not (project / "migration").exists()
+
+
+def test_batch_rejects_reparse_point_composition(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _write_composition_project(storage, "legacy-reparse")
+    composition = project / "plans" / "composition.json"
+    audit = importlib.import_module("tools.audit_film_project_migrations")
+    real_is_reparse = audit._is_reparse_point
+    target_inode = composition.stat().st_ino
+
+    def reparse_only_for_composition(info):
+        return real_is_reparse(info) or info.st_ino == target_inode
+
+    monkeypatch.setattr(audit, "_is_reparse_point", reparse_only_for_composition)
+    with pytest.raises(batch.BatchMigrationError) as excinfo:
+        batch._raw_composition("legacy-reparse")
+    assert excinfo.value.code == "SOURCE_COMPOSITION_UNSAFE"
+    assert not (project / fd.FILM_NAME).exists()
+
+
+def test_initialize_source_reread_rejects_unsafe_and_unstable(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    _write_composition_project(storage, "legacy-reread")
+    audit = importlib.import_module("tools.audit_film_project_migrations")
+
+    cases = [
+        ("UNSAFE_PATH", "NOT_REGULAR_FILE", "SOURCE_COMPOSITION_UNSAFE"),
+        ("UNKNOWN", "FILE_CHANGED_DURING_READ", "SOURCE_COMPOSITION_UNVERIFIED"),
+        ("ABSENT", None, "SOURCE_COMPOSITION_MISSING"),
+    ]
+    for state, code, expected in cases:
+        monkeypatch.setattr(
+            audit, "_read_snapshot",
+            lambda _root, _relative, _state=state, _code=code: {
+                "state": _state, "code": _code})
+        with pytest.raises(fd.FilmError) as excinfo:
+            fd._read_composition_source_snapshot("legacy-reread")
+        assert excinfo.value.code == expected
