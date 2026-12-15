@@ -14,9 +14,11 @@ The engine lives in ``video_director/project_history.py`` and its helpers
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -377,6 +379,160 @@ def test_restore_rejects_windows_path_syntax_in_manifest(tmp_path, monkeypatch, 
     monkeypatch.setattr(store, "load", lambda _vid: dict(forged, version_id="v"))
     with pytest.raises(history.HistoryError):
         store.restore("v")
+
+
+def _link_directory(link: Path, target: Path) -> None:
+    """Create a real Windows directory junction, or a POSIX dir symlink."""
+    if sys.platform == "win32":
+        completed = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True, text=True, check=False,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def _unlink_directory_link(link: Path) -> None:
+    """Remove a junction/symlink without letting rmtree traverse it."""
+    try:
+        os.rmdir(link)
+    except NotADirectoryError:
+        link.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _saved_project(tmp_path, monkeypatch) -> tuple[Path, object, dict]:
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene-v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+    return root, store, store.save()
+
+
+def test_restore_rejects_file_symlink_inside_project(tmp_path, monkeypatch):
+    """A file link to another project file must fail before the journal exists."""
+    root, store, saved = _saved_project(tmp_path, monkeypatch)
+    head = store.head()
+    scene = root / "scenes" / "a.html"
+    target = root / "media" / "clip.mp4"
+    film_before = (root / "film.html").read_bytes()
+    target_before = target.read_bytes()
+    scene.unlink()
+    try:
+        os.symlink(target, scene)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314 or exc.errno in (
+                errno.EPERM, errno.EACCES):
+            pytest.skip(f"OS denies file symlink creation: {exc}")
+        raise
+
+    with pytest.raises(history.HistoryError):
+        store.restore(saved["version_id"])
+
+    assert (root / "film.html").read_bytes() == film_before
+    assert target.read_bytes() == target_before
+    assert store.head() == head
+    assert journal.list_records("p1") == []
+
+
+def test_restore_rejects_directory_link_inside_project(tmp_path, monkeypatch):
+    """A directory junction/symlink is an internal redirection and is refused."""
+    root, store, saved = _saved_project(tmp_path, monkeypatch)
+    head = store.head()
+    scenes = root / "scenes"
+    real = root / "scenes-real"
+    scenes.rename(real)
+    _link_directory(scenes, real)
+    try:
+        if sys.platform == "win32":
+            attributes = int(getattr(scenes.lstat(), "st_file_attributes", 0))
+            assert attributes & 0x400, "the junction must be a reparse point"
+        film_before = (root / "film.html").read_bytes()
+        scene_before = (real / "a.html").read_bytes()
+
+        with pytest.raises(history.HistoryError):
+            store.restore(saved["version_id"])
+
+        assert (root / "film.html").read_bytes() == film_before
+        assert (real / "a.html").read_bytes() == scene_before
+        assert store.head() == head
+        assert journal.list_records("p1") == []
+    finally:
+        _unlink_directory_link(scenes)
+
+
+def test_restore_rejects_directory_link_pointing_outside_project(tmp_path, monkeypatch):
+    """A link to an outside directory must never redirect the restore."""
+    root, store, saved = _saved_project(tmp_path, monkeypatch)
+    head = store.head()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "a.html"
+    outside_file.write_bytes(b"outside-must-not-change")
+    scenes = root / "scenes"
+    real = root / "scenes-real"
+    scenes.rename(real)
+    _link_directory(scenes, outside)
+    try:
+        if sys.platform == "win32":
+            attributes = int(getattr(scenes.lstat(), "st_file_attributes", 0))
+            assert attributes & 0x400, "the junction must be a reparse point"
+        film_before = (root / "film.html").read_bytes()
+        scene_before = (real / "a.html").read_bytes()
+
+        with pytest.raises(history.HistoryError):
+            store.restore(saved["version_id"])
+
+        assert outside_file.read_bytes() == b"outside-must-not-change"
+        assert (root / "film.html").read_bytes() == film_before
+        assert (real / "a.html").read_bytes() == scene_before
+        assert store.head() == head
+        assert journal.list_records("p1") == []
+    finally:
+        _unlink_directory_link(scenes)
+
+
+def test_restore_rejects_hard_link_between_project_files(tmp_path, monkeypatch):
+    """A hard link is internal redirection and is refused before the journal."""
+    root, store, saved = _saved_project(tmp_path, monkeypatch)
+    head = store.head()
+    scene = root / "scenes" / "a.html"
+    target = root / "media" / "clip.mp4"
+    film_before = (root / "film.html").read_bytes()
+    target_before = target.read_bytes()
+    scene.unlink()
+    os.link(target, scene)
+    assert scene.stat().st_nlink > 1
+
+    with pytest.raises(history.HistoryError):
+        store.restore(saved["version_id"])
+
+    assert (root / "film.html").read_bytes() == film_before
+    assert target.read_bytes() == target_before
+    assert store.head() == head
+    assert journal.list_records("p1") == []
+
+
+def test_restore_recreates_missing_nested_parent_directories(tmp_path, monkeypatch):
+    """First/nested restore over missing parents is still legal and complete."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    _write(root, "input/videos/local.mp4", b"local-v1")
+    _write_manifest(root, [
+        {"id": "local", "type": "video", "file": "input/videos/local.mp4"},
+    ])
+    store = history.ProjectVersionStore("p1")
+    saved = store.save()
+    shutil.rmtree(root / "input")
+
+    result = store.restore(saved["version_id"])
+
+    assert result["restore_status"] == "COMPLETE"
+    assert (root / "input/videos/local.mp4").read_bytes() == b"local-v1"
+    assert journal.list_records("p1") == []
 
 
 def test_restore_reports_missing_dependency_status(tmp_path, monkeypatch):

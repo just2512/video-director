@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -472,29 +473,58 @@ class ProjectVersionStore:
         """Derive a safe in-project restore destination from a relative ref.
 
         Validation is syntactic first (no backslash, no drive/UNC/URI, no
-        traversal segment), then the resolved path must stay inside *this*
-        project root.  Shared asset-library roots are intentionally not allowed
-        here: a restore only ever writes back into the project it came from.
+        traversal segment), then every path component below *this* project root
+        is inspected with ``lstat``.  The lexical path is returned -- never a
+        resolved one -- because ``.resolve()`` follows symlinks/junctions: a
+        link inside the project that points at another project file would then
+        pass a resolved boundary check and the write would land on the target.
+
+        A component that is a symlink or Windows reparse point/junction is
+        refused, existing parents must be directories, an existing final
+        component must be a regular file, and a hard-linked final file is an
+        internal redirection and is refused too.  The first missing component
+        allows the rest of the (not yet created) path, which is the legal first
+        or nested restore.  Shared asset-library roots are intentionally not
+        allowed here: a restore only ever writes back into the project it came
+        from.
         """
         try:
             raw = journal.validate_ref(ref)
         except journal.TransactionError as exc:
             raise HistoryError(f"工程版本引用不是合法的项目相对路径：{ref}") from exc
         root = _project_root(self.project_id)
+        destination = root / raw
         try:
-            resolved = (root / raw).resolve()
-        except OSError as exc:
-            raise HistoryError(f"工程版本引用无法解析：{ref}") from exc
-        try:
-            resolved.relative_to(root)
+            destination.relative_to(root)
         except ValueError:
             raise HistoryError(f"工程版本引用解析到项目之外：{ref}") from None
+
+        parts = raw.split("/")
+        cursor = root
+        for index, part in enumerate(parts):
+            cursor = cursor / part
+            try:
+                info = cursor.lstat()
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                raise HistoryError(f"工程版本引用无法解析：{ref}") from exc
+            if _is_reparse_point(info):
+                raise HistoryError(f"恢复目标是链接或重解析点，拒绝恢复：{ref}")
+            if index == len(parts) - 1:
+                if not stat.S_ISREG(info.st_mode):
+                    raise HistoryError(f"恢复目标不是普通文件：{ref}")
+                if info.st_nlink > 1:
+                    raise HistoryError(f"恢复目标是硬链接，拒绝恢复：{ref}")
+            elif not stat.S_ISDIR(info.st_mode):
+                raise HistoryError(f"恢复目标的父路径不是目录：{ref}")
+
         if raw != fd.FILM_NAME:
             try:
-                fd._assert_media_path_allowed(self.project_id, resolved)
+                fd._assert_media_path_allowed(self.project_id, destination)
             except fd.FilmError as exc:
                 raise HistoryError(f"工程版本引用不在允许范围内：{ref}: {exc}") from exc
-        return resolved
+        return destination
 
     def restore(self, version_id: str) -> dict:
         """Restore a version with a durable, crash-safe transaction.
@@ -582,6 +612,13 @@ class ProjectVersionStore:
 
 
 _40_HEX = None
+
+
+def _is_reparse_point(info: Any) -> bool:
+    """A symlink or Windows reparse point/junction is never a legal target."""
+    mask = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(info.st_mode) or bool(
+        int(getattr(info, "st_file_attributes", 0) or 0) & mask)
 
 
 def _commit_id(value: str) -> bool:
