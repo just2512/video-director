@@ -985,7 +985,8 @@ class Handler(BaseHTTPRequestHandler):
                        "/api/editor/film/undo", "/api/editor/film/redo",
                        "/api/editor/film/command", "/api/editor/film/command/cancel",
                        "/api/editor/film/apply-proposal", "/api/editor/film/render",
-                       "/api/editor/film/look", "/api/editor/film/review-state"}
+                       "/api/editor/film/look", "/api/editor/film/scopes",
+                       "/api/editor/film/review-state"}
         if method in {"GET", "HEAD"} and route not in get_routes:
             return False
         if method == "HEAD" and route != "/api/editor/film/media":
@@ -1257,6 +1258,50 @@ class Handler(BaseHTTPRequestHandler):
                     "revision": outcome["revision"],
                     "items": outcome["state"]["items"],
                 })
+                return True
+            if route == "/api/editor/film/scopes":
+                from video_director import film_render as film_render_mod
+                expected_revision = str(payload.get("expected_revision") or "").strip()
+                if not expected_revision:
+                    self._send_json({"ok": False, "code": "EXPECTED_REVISION_REQUIRED",
+                                     "error": "缺少 expected_revision"}, 400)
+                    return True
+                raw_time = payload.get("time")
+                if isinstance(raw_time, bool):
+                    self._send_json({"ok": False, "code": "INVALID_SCOPE_TIME",
+                                     "error": "time 必须是有限数字"}, 422)
+                    return True
+                try:
+                    scope_time = float(raw_time)
+                except (TypeError, ValueError):
+                    self._send_json({"ok": False, "code": "INVALID_SCOPE_TIME",
+                                     "error": "time 必须是有限数字"}, 422)
+                    return True
+                import math as _math
+                if not _math.isfinite(scope_time) or scope_time < 0:
+                    self._send_json({"ok": False, "code": "INVALID_SCOPE_TIME",
+                                     "error": "time 必须是非负有限数字"}, 422)
+                    return True
+                try:
+                    scope_result = film_render_mod.look_project_film(
+                        pid,
+                        expected_revision=expected_revision,
+                        times=[scope_time],
+                        include_scopes=True,
+                        publish_sheet=False,
+                    )
+                except film_render_mod.FilmRenderError as exc:
+                    self._send_json({"ok": False, "code": exc.code, "error": str(exc)}, exc.status)
+                    return True
+                self._send_json({
+                    "ok": True,
+                    "project_id": pid,
+                    "revision": expected_revision,
+                    "time": scope_time,
+                    "scopes": scope_result.get("scopes"),
+                    "resource_snapshot": scope_result.get("resource_snapshot") or {},
+                    "determinism_status": scope_result.get("determinism_status"),
+                }, 200)
                 return True
             if route == "/api/editor/film/look":
                 from video_director import film_render as film_render_mod
