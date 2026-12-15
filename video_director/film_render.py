@@ -2136,13 +2136,17 @@ def plan_film_look_frames(payload: dict, *, max_samples: int = MAX_LOOK_SAMPLES)
 
 
 def look_project_film(project_id: str, expected_revision: str | None = None,
-                      times: list[float] | None = None) -> dict:
+                      times: list[float] | None = None, *,
+                      include_scopes: bool = False,
+                      publish_sheet: bool = True) -> dict:
     """Render a visual contact sheet and re-check sample timestamps in reverse order.
 
     This is the agent-facing fast feedback loop. It renders the authoritative
     film.html through the same browser runtime as MP4 export, but does not encode
     a complete video or touch CompositionIR.
     """
+    if not isinstance(include_scopes, bool) or not isinstance(publish_sheet, bool):
+        raise FilmRenderError("INVALID_LOOK_OPTIONS", "look 选项必须是布尔值。", 422)
     pid = fd.validate_project_id(project_id)
     _validated_project_root(pid)
     state = fd.read_project_film(pid)
@@ -2187,10 +2191,13 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
     samples = sorted(set(round(value, 6) for value in candidates))
     if not samples or len(samples) > MAX_LOOK_SAMPLES:
         raise FilmRenderError("INVALID_LOOK_TIMES", "look 至少需要 1 个、至多 24 个检查时刻。", 422)
+    if include_scopes and len(samples) != 1:
+        raise FilmRenderError("INVALID_SCOPE_TIMES", "Scopes 一次只分析一个明确时间点。", 422)
     if any(not math.isfinite(value) or value < 0 or value >= duration for value in samples):
         raise FilmRenderError("INVALID_LOOK_TIMES", f"look 检查时刻必须位于 [0, {duration:.3f}) 秒内。", 422)
 
-    _look_cache_dir(pid, create=True)
+    if publish_sheet:
+        _look_cache_dir(pid, create=True)
 
     media_server = None
     browser = None
@@ -2533,6 +2540,11 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
             browser.close()
             browser = None
 
+        scopes_result = None
+        if include_scopes:
+            from video_director.film_scopes import analyze_png
+            scopes_result = analyze_png(frame_pngs[samples[0]])
+
         from PIL import ImageDraw
         from PIL import ImageOps
         cell_width, image_height, label_height = (
@@ -2570,14 +2582,15 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
                     "look 检查期间影片文档已变化；旧 revision 的预览接触表未发布。请重新载入最新版本后再检查。",
                     409,
                 )
-            output = _publish_contact_sheet_locked(pid, sheet, revision)
+            output = _publish_contact_sheet_locked(pid, sheet, revision) if publish_sheet else None
         return {
             "ok": True,
             "project_id": pid,
             "revision": revision,
             "duration": duration,
             "sample_times": samples,
-            "image_path": str(output),
+            "image_path": str(output) if output is not None else None,
+            "scopes": scopes_result,
             "resource_snapshot": resource_snapshot.report(),
             "determinism_status": "PASS",
             "determinism_samples": len(samples),
