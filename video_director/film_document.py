@@ -4602,7 +4602,158 @@ _FILM_GRADE_BASIC_RANGES = {
     "tint_shift": (-100.0, 100.0),
     "saturation": (0.0, 4.0),
 }
+_FILM_GRADE_V2_ONLY_DEFAULTS = {
+    "vibrance": 0.0,
+    "highlights": 0.0,
+    "shadows": 0.0,
+    "whites": 0.0,
+    "blacks": 0.0,
+}
+_FILM_GRADE_V2_BASIC_DEFAULTS = {
+    **_FILM_GRADE_BASIC_DEFAULTS,
+    **_FILM_GRADE_V2_ONLY_DEFAULTS,
+}
+_FILM_GRADE_V2_BASIC_RANGES = {
+    **_FILM_GRADE_BASIC_RANGES,
+    **{key: (-100.0, 100.0) for key in _FILM_GRADE_V2_ONLY_DEFAULTS},
+}
+_FILM_GRADE_EXPOSURE_DOMAINS = {"display", "linear"}
+_FILM_GRADE_MAX_LENGTH_V1 = 4000
+_FILM_GRADE_MAX_LENGTH_V2 = 20000
 _FILM_GRADE_ASSET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _normalize_grade_basic(basic_value: Any, defaults: dict[str, float],
+                           ranges: dict[str, tuple[float, float]], *,
+                           require_all: bool) -> dict[str, float]:
+    if not isinstance(basic_value, dict):
+        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.basic 必须是对象", 422)
+    unknown_basic = sorted(set(basic_value) - set(defaults))
+    if unknown_basic:
+        raise FilmError(
+            "INVALID_FILM_GRADE",
+            "data-film-grade.basic 包含未知字段：" + ", ".join(str(item) for item in unknown_basic[:12]),
+            422,
+        )
+    if require_all:
+        missing = sorted(set(defaults) - set(basic_value))
+        if missing:
+            raise FilmError(
+                "INVALID_FILM_GRADE",
+                "data-film-grade.basic 缺少字段：" + ", ".join(missing[:12]),
+                422,
+            )
+    basic: dict[str, float] = {}
+    for key, default in defaults.items():
+        low, high = ranges[key]
+        number = _number(basic_value.get(key, default), "data-film-grade.basic." + key, low, high)
+        basic[key] = round(number, 6)
+    return basic
+
+
+def _normalize_grade_lut(value: dict) -> dict | None:
+    lut_value = value.get("lut")
+    if lut_value is None:
+        return None
+    if not isinstance(lut_value, dict):
+        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.lut 必须是对象或 null", 422)
+    unknown_lut = sorted(set(lut_value) - {"asset_id", "strength"})
+    if unknown_lut:
+        raise FilmError(
+            "INVALID_FILM_GRADE",
+            "data-film-grade.lut 包含未知字段：" + ", ".join(str(item) for item in unknown_lut[:12]),
+            422,
+        )
+    asset_id = lut_value.get("asset_id")
+    if not isinstance(asset_id, str) or not _FILM_GRADE_ASSET_ID.fullmatch(asset_id):
+        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.lut.asset_id 无效", 422)
+    strength = _number(lut_value.get("strength", 1.0), "data-film-grade.lut.strength", 0, 1)
+    return {"asset_id": asset_id, "strength": round(strength, 6)}
+
+
+def _normalize_grade_v1(value: dict) -> str | None:
+    unknown = sorted(set(value) - {"version", "space", "basic", "lut"})
+    if unknown:
+        raise FilmError(
+            "INVALID_FILM_GRADE",
+            "data-film-grade 包含未知字段：" + ", ".join(str(item) for item in unknown[:12]),
+            422,
+        )
+    if "space" in value:
+        space = value["space"]
+        if type(space) is not str or space != "rec709":
+            raise FilmError("INVALID_FILM_GRADE", "data-film-grade.space 只支持 rec709", 422)
+    basic = _normalize_grade_basic(
+        value.get("basic", {}), _FILM_GRADE_BASIC_DEFAULTS, _FILM_GRADE_BASIC_RANGES,
+        require_all=False,
+    )
+    lut = _normalize_grade_lut(value)
+    neutral = lut is None and all(
+        abs(basic[key] - _FILM_GRADE_BASIC_DEFAULTS[key]) <= 1e-9
+        for key in _FILM_GRADE_BASIC_DEFAULTS
+    )
+    if neutral:
+        return None
+    return json.dumps(
+        {"version": 1, "space": "rec709", "basic": basic, "lut": lut},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+
+
+def _normalize_grade_v2(value: dict) -> str | None:
+    unknown = sorted(set(value) - {"version", "space", "exposure_domain", "basic", "lut"})
+    if unknown:
+        raise FilmError(
+            "INVALID_FILM_GRADE",
+            "data-film-grade 包含未知字段：" + ", ".join(str(item) for item in unknown[:12]),
+            422,
+        )
+    if "space" in value:
+        space = value["space"]
+        if type(space) is not str or space != "rec709":
+            raise FilmError("INVALID_FILM_GRADE", "data-film-grade.space 只支持 rec709", 422)
+    domain = value.get("exposure_domain", "display")
+    if type(domain) is not str or domain not in _FILM_GRADE_EXPOSURE_DOMAINS:
+        raise FilmError(
+            "INVALID_FILM_GRADE",
+            "data-film-grade.exposure_domain 只支持 display 或 linear",
+            422,
+        )
+    # v2 has no partial form: callers must send the complete ten-key Basic object.
+    # This keeps the wire format unambiguous and makes a v1-era parser reject v2
+    # instead of silently filling defaults.
+    basic = _normalize_grade_basic(
+        value.get("basic"), _FILM_GRADE_V2_BASIC_DEFAULTS, _FILM_GRADE_V2_BASIC_RANGES,
+        require_all=True,
+    )
+    lut = _normalize_grade_lut(value)
+    v2_only_neutral = all(
+        abs(basic[key] - default) <= 1e-9
+        for key, default in _FILM_GRADE_V2_ONLY_DEFAULTS.items()
+    )
+    linear_exposure = domain == "linear" and abs(basic["exposure_ev"]) > 1e-9
+    if v2_only_neutral and not linear_exposure:
+        # Content-driven lazy upgrade: without a v2-only control or a non-zero
+        # linear exposure the pixels are exactly the v1 result, so write v1 (or
+        # remove the neutral attribute) instead of a version-2 document.
+        v1_basic = {key: basic[key] for key in _FILM_GRADE_BASIC_DEFAULTS}
+        neutral = lut is None and all(
+            abs(v1_basic[key] - _FILM_GRADE_BASIC_DEFAULTS[key]) <= 1e-9
+            for key in _FILM_GRADE_BASIC_DEFAULTS
+        )
+        if neutral:
+            return None
+        return json.dumps(
+            {"version": 1, "space": "rec709", "basic": v1_basic, "lut": lut},
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        )
+    canonical = json.dumps(
+        {"version": 2, "space": "rec709", "exposure_domain": domain, "basic": basic, "lut": lut},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    if len(canonical) > _FILM_GRADE_MAX_LENGTH_V2:
+        raise FilmError("FIELD_TOO_LARGE", "data-film-grade 太长", 422)
+    return canonical
 
 
 def _normalize_grade(value: Any) -> str | None:
@@ -4615,9 +4766,18 @@ def _normalize_grade(value: Any) -> str | None:
     around encoded Rec.709 luma, then the LUT with its strength.  The ``space``
     field records the delivery space (``rec709``); it does not promise a
     transfer-function conversion in v1.
+
+    Grade v2 adds an optional ``exposure_domain`` (``display`` by default, or
+    ``linear`` for a true sRGB EOTF/OETF exposure stage) and five tone/vibrance
+    controls.  A v2 input must carry the complete ten-key ``basic`` object;
+    canonical v2 output always writes ``space``, ``exposure_domain`` and all ten
+    keys.  When no v2-only control is engaged and no non-zero linear exposure is
+    requested, the canonical output falls back to the byte-identical v1 form.
     """
+    raw_length = None
     if isinstance(value, str):
-        if len(value) > 4000:
+        raw_length = len(value)
+        if raw_length > _FILM_GRADE_MAX_LENGTH_V2:
             raise FilmError("FIELD_TOO_LARGE", "data-film-grade 太长", 422)
         try:
             value = json.loads(value)
@@ -4625,63 +4785,16 @@ def _normalize_grade(value: Any) -> str | None:
             raise FilmError("INVALID_FILM_GRADE", f"data-film-grade 不是合法 JSON：{exc}", 422) from exc
     if not isinstance(value, dict):
         raise FilmError("INVALID_FILM_GRADE", "data-film-grade 必须是 JSON 对象", 422)
-    unknown = sorted(set(value) - {"version", "space", "basic", "lut"})
-    if unknown:
-        raise FilmError(
-            "INVALID_FILM_GRADE",
-            "data-film-grade 包含未知字段：" + ", ".join(str(item) for item in unknown[:12]),
-            422,
-        )
     version = value.get("version")
-    if type(version) is not int or version != 1:
-        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.version 必须是 1", 422)
-    if "space" in value:
-        space = value["space"]
-        if type(space) is not str or space != "rec709":
-            raise FilmError("INVALID_FILM_GRADE", "data-film-grade.space 只支持 rec709", 422)
-    basic_value = value.get("basic", {})
-    if not isinstance(basic_value, dict):
-        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.basic 必须是对象", 422)
-    unknown_basic = sorted(set(basic_value) - set(_FILM_GRADE_BASIC_DEFAULTS))
-    if unknown_basic:
-        raise FilmError(
-            "INVALID_FILM_GRADE",
-            "data-film-grade.basic 包含未知字段：" + ", ".join(str(item) for item in unknown_basic[:12]),
-            422,
-        )
-    basic: dict[str, float] = {}
-    for key, default in _FILM_GRADE_BASIC_DEFAULTS.items():
-        low, high = _FILM_GRADE_BASIC_RANGES[key]
-        raw_value = basic_value.get(key, default)
-        number = _number(raw_value, "data-film-grade.basic." + key, low, high)
-        basic[key] = round(number, 6)
-    lut_value = value.get("lut")
-    lut = None
-    if lut_value is not None:
-        if not isinstance(lut_value, dict):
-            raise FilmError("INVALID_FILM_GRADE", "data-film-grade.lut 必须是对象或 null", 422)
-        unknown_lut = sorted(set(lut_value) - {"asset_id", "strength"})
-        if unknown_lut:
-            raise FilmError(
-                "INVALID_FILM_GRADE",
-                "data-film-grade.lut 包含未知字段：" + ", ".join(str(item) for item in unknown_lut[:12]),
-                422,
-            )
-        asset_id = lut_value.get("asset_id")
-        if not isinstance(asset_id, str) or not _FILM_GRADE_ASSET_ID.fullmatch(asset_id):
-            raise FilmError("INVALID_FILM_GRADE", "data-film-grade.lut.asset_id 无效", 422)
-        strength = _number(lut_value.get("strength", 1.0), "data-film-grade.lut.strength", 0, 1)
-        lut = {"asset_id": asset_id, "strength": round(strength, 6)}
-    neutral = lut is None and all(
-        abs(basic[key] - _FILM_GRADE_BASIC_DEFAULTS[key]) <= 1e-9
-        for key in _FILM_GRADE_BASIC_DEFAULTS
-    )
-    if neutral:
-        return None
-    return json.dumps(
-        {"version": 1, "space": "rec709", "basic": basic, "lut": lut},
-        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-    )
+    if type(version) is not int or version not in {1, 2}:
+        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.version 必须是 1 或 2", 422)
+    if version == 1:
+        if raw_length is not None and raw_length > _FILM_GRADE_MAX_LENGTH_V1:
+            raise FilmError("FIELD_TOO_LARGE", "data-film-grade 太长", 422)
+        # A v1 document must not carry v2 fields; the v1 unknown-field check below
+        # rejects them explicitly rather than letting a parser guess.
+        return _normalize_grade_v1(value)
+    return _normalize_grade_v2(value)
 
 
 def _film_transform_metadata(transform: dict | None, stage_width: int, stage_height: int,
