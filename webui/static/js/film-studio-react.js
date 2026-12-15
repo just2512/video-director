@@ -1089,7 +1089,7 @@
           return dispatcher;
         }
         "undefined" !== typeof __REACT_DEVTOOLS_GLOBAL_HOOK__ && "function" === typeof __REACT_DEVTOOLS_GLOBAL_HOOK__.registerInternalModuleStart && __REACT_DEVTOOLS_GLOBAL_HOOK__.registerInternalModuleStart(Error());
-        var React2 = require_react(), Internals = {
+        var React3 = require_react(), Internals = {
           d: {
             f: noop,
             r: function() {
@@ -1107,7 +1107,7 @@
           },
           p: 0,
           findDOMNode: null
-        }, REACT_PORTAL_TYPE = Symbol.for("react.portal"), REACT_RECOVERABLE_TYPE = Symbol.for("react.recoverable"), REACT_OPTIMISTIC_KEY = Symbol.for("react.optimistic_key"), ReactSharedInternals = React2.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+        }, REACT_PORTAL_TYPE = Symbol.for("react.portal"), REACT_RECOVERABLE_TYPE = Symbol.for("react.recoverable"), REACT_OPTIMISTIC_KEY = Symbol.for("react.optimistic_key"), ReactSharedInternals = React3.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
         "function" === typeof Map && null != Map.prototype && "function" === typeof Map.prototype.forEach && "function" === typeof Set && null != Set.prototype && "function" === typeof Set.prototype.clear && "function" === typeof Set.prototype.forEach || console.error(
           "React depends on Map and Set built-in types. Make sure that you load a polyfill in older browsers. https://reactjs.org/link/react-polyfills"
         );
@@ -3064,7 +3064,7 @@
           node.defaultValue !== "" + value && (node.defaultValue = "" + value);
         }
         function validateOptionProps(element, props) {
-          null == props.value && ("object" === typeof props.children && null !== props.children ? React2.Children.forEach(props.children, function(child) {
+          null == props.value && ("object" === typeof props.children && null !== props.children ? React3.Children.forEach(props.children, function(child) {
             null == child || "string" === typeof child || "number" === typeof child || "bigint" === typeof child || didWarnInvalidChild || (didWarnInvalidChild = true, console.error(
               "Cannot infer the option value of complex children. Pass a `value` prop or use a plain string as children to <option>."
             ));
@@ -20212,11 +20212,11 @@
           ));
         }
         "undefined" !== typeof __REACT_DEVTOOLS_GLOBAL_HOOK__ && "function" === typeof __REACT_DEVTOOLS_GLOBAL_HOOK__.registerInternalModuleStart && __REACT_DEVTOOLS_GLOBAL_HOOK__.registerInternalModuleStart(Error());
-        var Scheduler = require_scheduler(), React2 = require_react(), ReactDOM = require_react_dom(), searchTarget = null, searchBoundary = null, assign = Object.assign, REACT_LEGACY_ELEMENT_TYPE = Symbol.for("react.element"), REACT_ELEMENT_TYPE = Symbol.for("react.transitional.element"), REACT_PORTAL_TYPE = Symbol.for("react.portal"), REACT_FRAGMENT_TYPE = Symbol.for("react.fragment"), REACT_STRICT_MODE_TYPE = Symbol.for("react.strict_mode"), REACT_PROFILER_TYPE = Symbol.for("react.profiler"), REACT_CONSUMER_TYPE = Symbol.for("react.consumer"), REACT_CONTEXT_TYPE = Symbol.for("react.context"), REACT_FORWARD_REF_TYPE = Symbol.for("react.forward_ref"), REACT_SUSPENSE_TYPE = Symbol.for("react.suspense"), REACT_SUSPENSE_LIST_TYPE = Symbol.for("react.suspense_list"), REACT_MEMO_TYPE = Symbol.for("react.memo"), REACT_LAZY_TYPE = Symbol.for("react.lazy");
+        var Scheduler = require_scheduler(), React3 = require_react(), ReactDOM = require_react_dom(), searchTarget = null, searchBoundary = null, assign = Object.assign, REACT_LEGACY_ELEMENT_TYPE = Symbol.for("react.element"), REACT_ELEMENT_TYPE = Symbol.for("react.transitional.element"), REACT_PORTAL_TYPE = Symbol.for("react.portal"), REACT_FRAGMENT_TYPE = Symbol.for("react.fragment"), REACT_STRICT_MODE_TYPE = Symbol.for("react.strict_mode"), REACT_PROFILER_TYPE = Symbol.for("react.profiler"), REACT_CONSUMER_TYPE = Symbol.for("react.consumer"), REACT_CONTEXT_TYPE = Symbol.for("react.context"), REACT_FORWARD_REF_TYPE = Symbol.for("react.forward_ref"), REACT_SUSPENSE_TYPE = Symbol.for("react.suspense"), REACT_SUSPENSE_LIST_TYPE = Symbol.for("react.suspense_list"), REACT_MEMO_TYPE = Symbol.for("react.memo"), REACT_LAZY_TYPE = Symbol.for("react.lazy");
         Symbol.for("react.scope");
         var REACT_ACTIVITY_TYPE = Symbol.for("react.activity"), REACT_LEGACY_HIDDEN_TYPE = Symbol.for("react.legacy_hidden");
         Symbol.for("react.tracing_marker");
-        var REACT_MEMO_CACHE_SENTINEL = Symbol.for("react.memo_cache_sentinel"), REACT_VIEW_TRANSITION_TYPE = Symbol.for("react.view_transition"), REACT_RECOVERABLE_TYPE = Symbol.for("react.recoverable"), MAYBE_ITERATOR_SYMBOL = Symbol.iterator, REACT_CLIENT_REFERENCE = Symbol.for("react.client.reference"), isArrayImpl = Array.isArray, ReactSharedInternals = React2.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE, ReactDOMSharedInternals = ReactDOM.__DOM_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE, NotPending = Object.freeze({
+        var REACT_MEMO_CACHE_SENTINEL = Symbol.for("react.memo_cache_sentinel"), REACT_VIEW_TRANSITION_TYPE = Symbol.for("react.view_transition"), REACT_RECOVERABLE_TYPE = Symbol.for("react.recoverable"), MAYBE_ITERATOR_SYMBOL = Symbol.iterator, REACT_CLIENT_REFERENCE = Symbol.for("react.client.reference"), isArrayImpl = Array.isArray, ReactSharedInternals = React3.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE, ReactDOMSharedInternals = ReactDOM.__DOM_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE, NotPending = Object.freeze({
           pending: false,
           data: null,
           method: null,
@@ -23408,7 +23408,7 @@
           }
         };
         (function() {
-          var isomorphicReactPackageVersion = React2.version;
+          var isomorphicReactPackageVersion = React3.version;
           if ("19.3.1" !== isomorphicReactPackageVersion)
             throw Error(
               'Incompatible React versions: The "react" and "react-dom" packages must have the exact same version. Instead got:\n  - react:      ' + (isomorphicReactPackageVersion + "\n  - react-dom:  19.3.1\nLearn more: https://react.dev/warnings/version-mismatch")
@@ -23764,18 +23764,18 @@
         function isValidElement(object) {
           return "object" === typeof object && null !== object && object.$$typeof === REACT_ELEMENT_TYPE;
         }
-        var React2 = require_react(), REACT_ELEMENT_TYPE = Symbol.for("react.transitional.element"), REACT_PORTAL_TYPE = Symbol.for("react.portal"), REACT_FRAGMENT_TYPE = Symbol.for("react.fragment"), REACT_STRICT_MODE_TYPE = Symbol.for("react.strict_mode"), REACT_PROFILER_TYPE = Symbol.for("react.profiler"), REACT_CONSUMER_TYPE = Symbol.for("react.consumer"), REACT_CONTEXT_TYPE = Symbol.for("react.context"), REACT_FORWARD_REF_TYPE = Symbol.for("react.forward_ref"), REACT_SUSPENSE_TYPE = Symbol.for("react.suspense"), REACT_SUSPENSE_LIST_TYPE = Symbol.for("react.suspense_list"), REACT_MEMO_TYPE = Symbol.for("react.memo"), REACT_LAZY_TYPE = Symbol.for("react.lazy"), REACT_ACTIVITY_TYPE = Symbol.for("react.activity"), REACT_VIEW_TRANSITION_TYPE = Symbol.for("react.view_transition"), REACT_CLIENT_REFERENCE = Symbol.for("react.client.reference"), ReactSharedInternals = React2.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE, hasOwnProperty = Object.prototype.hasOwnProperty, isArrayImpl = Array.isArray, createTask = console.createTask ? console.createTask : function() {
+        var React3 = require_react(), REACT_ELEMENT_TYPE = Symbol.for("react.transitional.element"), REACT_PORTAL_TYPE = Symbol.for("react.portal"), REACT_FRAGMENT_TYPE = Symbol.for("react.fragment"), REACT_STRICT_MODE_TYPE = Symbol.for("react.strict_mode"), REACT_PROFILER_TYPE = Symbol.for("react.profiler"), REACT_CONSUMER_TYPE = Symbol.for("react.consumer"), REACT_CONTEXT_TYPE = Symbol.for("react.context"), REACT_FORWARD_REF_TYPE = Symbol.for("react.forward_ref"), REACT_SUSPENSE_TYPE = Symbol.for("react.suspense"), REACT_SUSPENSE_LIST_TYPE = Symbol.for("react.suspense_list"), REACT_MEMO_TYPE = Symbol.for("react.memo"), REACT_LAZY_TYPE = Symbol.for("react.lazy"), REACT_ACTIVITY_TYPE = Symbol.for("react.activity"), REACT_VIEW_TRANSITION_TYPE = Symbol.for("react.view_transition"), REACT_CLIENT_REFERENCE = Symbol.for("react.client.reference"), ReactSharedInternals = React3.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE, hasOwnProperty = Object.prototype.hasOwnProperty, isArrayImpl = Array.isArray, createTask = console.createTask ? console.createTask : function() {
           return null;
         };
-        React2 = {
+        React3 = {
           react_stack_bottom_frame: function(callStackForError) {
             return callStackForError();
           }
         };
         var specialPropKeyWarningShown;
         var didWarnAboutElementRef = {};
-        var unknownOwnerDebugStack = React2.react_stack_bottom_frame.bind(
-          React2,
+        var unknownOwnerDebugStack = React3.react_stack_bottom_frame.bind(
+          React3,
           UnknownOwner
         )();
         var unknownOwnerDebugTask = createTask(getTaskName(UnknownOwner));
@@ -23832,7 +23832,7 @@
   });
 
   // ../remotion_runtime/src/StudioCanvasInspector.tsx
-  var import_react = __toESM(require_react(), 1);
+  var import_react2 = __toESM(require_react(), 1);
 
   // ../remotion_runtime/src/film-timeline-math.ts
   var finiteOr = (value, fallback) => typeof value === "number" && Number.isFinite(value) ? value : fallback;
@@ -25294,7 +25294,478 @@
   // ../remotion_runtime/src/StudioCanvasInspector.tsx
   var import_react_dom = __toESM(require_react_dom(), 1);
   var import_client = __toESM(require_client(), 1);
+
+  // ../remotion_runtime/src/FilmScopesPanel.tsx
+  var import_react = __toESM(require_react(), 1);
   var import_jsx_runtime = __toESM(require_jsx_runtime(), 1);
+  var WAVEFORM_ROWS = 96;
+  var WAVEFORM_COLS = 192;
+  var PARADE_SIZE = 96;
+  var HISTOGRAM_BINS = 256;
+  var VECTORSCOPE_SIZE = 128;
+  var TIME_EPSILON = 1e-6;
+  var isFiniteNumber = (value) => typeof value === "number" && Number.isFinite(value);
+  var isMatrix = (value, rows, cols) => {
+    if (!Array.isArray(value) || value.length !== rows) return false;
+    return value.every(
+      (row) => Array.isArray(row) && row.length === cols && row.every(isFiniteNumber)
+    );
+  };
+  var isHistogramChannel = (value) => Array.isArray(value) && value.length === HISTOGRAM_BINS && value.every(isFiniteNumber);
+  var isValidScopes = (scopes) => {
+    if (!scopes || typeof scopes !== "object") return false;
+    const value = scopes;
+    const waveform = value.waveform;
+    const parade = value.rgb_parade;
+    const histogram = value.histogram;
+    const vectorscope = value.vectorscope;
+    return !!(waveform && isMatrix(waveform.values, WAVEFORM_ROWS, WAVEFORM_COLS) && parade && isMatrix(parade.red, PARADE_SIZE, PARADE_SIZE) && isMatrix(parade.green, PARADE_SIZE, PARADE_SIZE) && isMatrix(parade.blue, PARADE_SIZE, PARADE_SIZE) && histogram && isHistogramChannel(histogram.red) && isHistogramChannel(histogram.green) && isHistogramChannel(histogram.blue) && isHistogramChannel(histogram.luma) && vectorscope && isMatrix(vectorscope.values, VECTORSCOPE_SIZE, VECTORSCOPE_SIZE));
+  };
+  var errorMessage = (data) => {
+    const candidate = data.error ?? data.message ?? data.detail;
+    const code = typeof data.code === "string" ? data.code : "";
+    let message = "";
+    if (typeof candidate === "string" && candidate.trim()) {
+      message = candidate;
+    } else if (candidate && typeof candidate === "object") {
+      const value = candidate;
+      if (typeof value.message === "string" && value.message.trim()) message = value.message;
+      else if (typeof value.code === "string" && value.code.trim()) message = value.code;
+    }
+    if (code && message && code !== message) return `${code}: ${message}`;
+    return code || message || "\u793A\u6CE2\u5668 API \u8FD4\u56DE\u5931\u8D25";
+  };
+  var matrixScale = (matrix) => {
+    let peak = 0;
+    for (const row of matrix) {
+      for (const value of row) peak = Math.max(peak, Math.abs(value));
+    }
+    return Math.max(1, peak);
+  };
+  var channelScale = (values) => {
+    let peak = 0;
+    for (const value of values) peak = Math.max(peak, Math.abs(value));
+    return Math.max(1, peak);
+  };
+  var peakIndex = (values) => {
+    let best = 0;
+    for (let index = 1; index < values.length; index += 1) {
+      if (values[index] > values[best]) best = index;
+    }
+    return best;
+  };
+  var formatDimensions = (value) => {
+    if (Array.isArray(value) && value.length >= 2) {
+      return `${String(value[0])} \xD7 ${String(value[1])}`;
+    }
+    if (value && typeof value === "object") {
+      const object = value;
+      if (isFiniteNumber(object.width) && isFiniteNumber(object.height)) {
+        return `${object.width} \xD7 ${object.height}`;
+      }
+    }
+    if (typeof value === "string" && value.trim()) return value;
+    return "\u2014";
+  };
+  var formatPlayhead = (value) => {
+    const time = Math.max(0, Number(value) || 0);
+    const minutes = Math.floor(time / 60);
+    const seconds = time - minutes * 60;
+    return `${String(minutes).padStart(2, "0")}:${seconds.toFixed(3).padStart(6, "0")}`;
+  };
+  var drawWaveform = (canvas, scope) => {
+    if (!canvas) return;
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    const rows = WAVEFORM_ROWS;
+    const cols = WAVEFORM_COLS;
+    canvas.width = cols;
+    canvas.height = rows;
+    const scale = matrixScale(scope.values);
+    const image = context.createImageData(cols, rows);
+    for (let y = 0; y < rows; y += 1) {
+      for (let x = 0; x < cols; x += 1) {
+        const value = Math.max(0, Math.min(1, scope.values[y][x] / scale));
+        const offset = (y * cols + x) * 4;
+        const level = Math.round(255 * value);
+        image.data[offset] = level;
+        image.data[offset + 1] = level;
+        image.data[offset + 2] = level;
+        image.data[offset + 3] = 255;
+      }
+    }
+    context.putImageData(image, 0, 0);
+  };
+  var drawParade = (canvas, scope) => {
+    if (!canvas) return;
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    const size = PARADE_SIZE;
+    canvas.width = size * 3;
+    canvas.height = size;
+    const channels = [
+      [0, scope.red, [0, 1, 2]],
+      [1, scope.green, [1, 0, 2]],
+      [2, scope.blue, [2, 1, 0]]
+    ];
+    const image = context.createImageData(size * 3, size);
+    for (const [channel, matrix, order] of channels) {
+      const scale = matrixScale(matrix);
+      for (let y = 0; y < size; y += 1) {
+        for (let x = 0; x < size; x += 1) {
+          const value = Math.max(0, Math.min(1, matrix[y][x] / scale));
+          const offset = (y * size * 3 + channel * size + x) * 4;
+          image.data[offset + order[0]] = Math.round(255 * value);
+          image.data[offset + order[1]] = Math.round(128 * value);
+          image.data[offset + order[2]] = Math.round(96 * value);
+          image.data[offset + 3] = 255;
+        }
+      }
+    }
+    context.putImageData(image, 0, 0);
+  };
+  var drawHistogram = (canvas, scope) => {
+    if (!canvas) return;
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    const width = HISTOGRAM_BINS * 2;
+    const height = 128;
+    canvas.width = width;
+    canvas.height = height;
+    context.clearRect(0, 0, width, height);
+    context.fillStyle = "#101418";
+    context.fillRect(0, 0, width, height);
+    const peak = Math.max(
+      channelScale(scope.red),
+      channelScale(scope.green),
+      channelScale(scope.blue),
+      channelScale(scope.luma)
+    );
+    const channels = [
+      [scope.luma, "rgba(230,236,240,0.55)"],
+      [scope.red, "rgba(255,72,72,0.9)"],
+      [scope.green, "rgba(72,255,120,0.9)"],
+      [scope.blue, "rgba(72,140,255,0.9)"]
+    ];
+    for (const [values, color] of channels) {
+      context.fillStyle = color;
+      for (let index = 0; index < HISTOGRAM_BINS; index += 1) {
+        const value = Math.max(0, Math.min(1, values[index] / peak));
+        const bar = Math.round(value * (height - 1));
+        if (bar > 0) context.fillRect(index * 2, height - bar, 2, bar);
+      }
+    }
+  };
+  var drawVectorscope = (canvas, scope) => {
+    if (!canvas) return;
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    const size = VECTORSCOPE_SIZE;
+    canvas.width = size;
+    canvas.height = size;
+    const scale = matrixScale(scope.values);
+    const image = context.createImageData(size, size);
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const value = Math.max(0, Math.min(1, scope.values[y][x] / scale));
+        const offset = (y * size + x) * 4;
+        image.data[offset] = Math.round(32 * value);
+        image.data[offset + 1] = Math.round(255 * value);
+        image.data[offset + 2] = Math.round(150 * value);
+        image.data[offset + 3] = 255;
+      }
+    }
+    context.putImageData(image, 0, 0);
+  };
+  var clearCanvas = (canvas) => {
+    if (!canvas) return;
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.clearRect(0, 0, canvas.width, canvas.height);
+  };
+  var FilmScopesPanel = () => {
+    const snapshot = (0, import_react.useSyncExternalStore)(
+      filmStore.subscribe,
+      filmStore.getSnapshot,
+      filmStore.getSnapshot
+    );
+    const [state, setState] = (0, import_react.useState)({ kind: "idle" });
+    const requestToken = (0, import_react.useRef)(0);
+    const waveformRef = (0, import_react.useRef)(null);
+    const paradeRef = (0, import_react.useRef)(null);
+    const histogramRef = (0, import_react.useRef)(null);
+    const vectorscopeRef = (0, import_react.useRef)(null);
+    const projectId = snapshot.projectId;
+    const revision = snapshot.revision;
+    const playhead = Number(snapshot.playhead) || 0;
+    const loading = state.kind === "loading";
+    const refresh = (0, import_react.useCallback)(async () => {
+      const live = filmStore.getSnapshot();
+      const request = {
+        project_id: String(live.projectId || ""),
+        expected_revision: String(live.revision || ""),
+        time: Number(live.playhead) || 0
+      };
+      if (!request.project_id || !request.expected_revision) {
+        setState({ kind: "error", message: "\u5C1A\u672A\u8F7D\u5165\u5F71\u7247\u6587\u6863\uFF0C\u65E0\u6CD5\u91C7\u6837\u793A\u6CE2\u5668\u3002" });
+        return;
+      }
+      const token = ++requestToken.current;
+      setState({ kind: "loading" });
+      try {
+        const response = await fetch("/api/editor/film/scopes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(request)
+        });
+        if (token !== requestToken.current) return;
+        if (!response.ok) {
+          let detail = "";
+          try {
+            const body = await response.json();
+            if (body && typeof body === "object") {
+              const code = typeof body.code === "string" ? body.code : "";
+              const message = typeof body.error === "string" ? body.error : typeof body.message === "string" ? body.message : "";
+              detail = [code, message].filter(Boolean).join(": ");
+            }
+          } catch {
+          }
+          const httpStatus = `HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ""}`;
+          setState({ kind: "error", message: detail ? `${httpStatus} \u2014 ${detail}` : httpStatus });
+          return;
+        }
+        let payload;
+        try {
+          payload = await response.json();
+        } catch {
+          setState({ kind: "error", message: "\u793A\u6CE2\u5668\u54CD\u5E94\u4E0D\u662F\u6709\u6548 JSON\u3002" });
+          return;
+        }
+        if (token !== requestToken.current) return;
+        if (!payload || payload.ok !== true) {
+          setState({ kind: "error", message: errorMessage(payload || {}) });
+          return;
+        }
+        const current = filmStore.getSnapshot();
+        const problems = [];
+        if (String(payload.project_id || "") !== request.project_id) {
+          problems.push("project_id \u4E0D\u5339\u914D");
+        }
+        if (String(payload.revision || "") !== request.expected_revision) {
+          problems.push(`revision \u4E0D\u5339\u914D\uFF08\u8BF7\u6C42 ${request.expected_revision}\uFF0C\u8FD4\u56DE ${String(payload.revision || "")}\uFF09`);
+        }
+        if (!isFiniteNumber(payload.time) || Math.abs(payload.time - request.time) > TIME_EPSILON) {
+          problems.push(`time \u4E0D\u5339\u914D\uFF08\u8BF7\u6C42 ${request.time}s\uFF0C\u8FD4\u56DE ${String(payload.time)}\uFF09`);
+        }
+        if (String(current.revision || "") !== request.expected_revision) {
+          problems.push("\u5F53\u524D FilmDocument revision \u5DF2\u53D8\u5316");
+        }
+        if (Math.abs((Number(current.playhead) || 0) - request.time) > TIME_EPSILON) {
+          problems.push("\u5F53\u524D\u64AD\u653E\u5934\u5DF2\u53D8\u5316");
+        }
+        if (problems.length) {
+          setState({
+            kind: "stale",
+            message: `\u793A\u6CE2\u5668\u7ED3\u679C\u5DF2\u8FC7\u671F\u5E76\u4E22\u5F03\uFF1A${problems.join("\uFF1B")}\u3002\u65E7\u6570\u636E\u4E0D\u4F1A\u663E\u793A\u4E3A\u5F53\u524D\u6570\u636E\uFF0C\u8BF7\u91CD\u65B0\u5237\u65B0\u3002`
+          });
+          return;
+        }
+        if (!isValidScopes(payload.scopes)) {
+          setState({ kind: "error", message: "\u793A\u6CE2\u5668\u54CD\u5E94\u7F3A\u5C11\u5B8C\u6574\u7684\u6CE2\u5F62/parade/\u76F4\u65B9\u56FE/\u77E2\u91CF\u56FE\u77E9\u9635\u3002" });
+          return;
+        }
+        setState({ kind: "ready", data: payload, request });
+      } catch (error) {
+        if (token !== requestToken.current) return;
+        setState({
+          kind: "error",
+          message: "\u793A\u6CE2\u5668\u8BF7\u6C42\u5931\u8D25\uFF1A" + String(error instanceof Error ? error.message : error)
+        });
+      }
+    }, []);
+    const liveMismatch = state.kind === "ready" && (state.request.expected_revision !== revision || Math.abs(state.request.time - playhead) > TIME_EPSILON);
+    const data = state.kind === "ready" && !liveMismatch ? state.data : null;
+    const status = state.kind === "ready" && liveMismatch ? "stale" : state.kind;
+    const scopes = data?.scopes;
+    (0, import_react.useEffect)(() => {
+      if (!scopes) {
+        clearCanvas(waveformRef.current);
+        clearCanvas(paradeRef.current);
+        clearCanvas(histogramRef.current);
+        clearCanvas(vectorscopeRef.current);
+        return;
+      }
+      drawWaveform(waveformRef.current, scopes.waveform);
+      drawParade(paradeRef.current, scopes.rgb_parade);
+      drawHistogram(histogramRef.current, scopes.histogram);
+      drawVectorscope(vectorscopeRef.current, scopes.vectorscope);
+    }, [scopes]);
+    if (!projectId && !revision) return null;
+    const histogramPeaks = scopes ? [
+      peakIndex(scopes.histogram.red),
+      peakIndex(scopes.histogram.green),
+      peakIndex(scopes.histogram.blue),
+      peakIndex(scopes.histogram.luma)
+    ].join(",") : "";
+    const statusMessage = (() => {
+      if (state.kind === "loading") return "\u6B63\u5728\u91C7\u6837\u5F53\u524D\u64AD\u653E\u5934\u753B\u9762\u2026";
+      if (state.kind === "error") return state.message;
+      if (state.kind === "stale") return state.message;
+      if (state.kind === "ready" && liveMismatch) {
+        return "\u793A\u6CE2\u5668\u6570\u636E\u5DF2\u8FC7\u671F\uFF1A\u5F53\u524D\u64AD\u653E\u5934\u6216 FilmDocument revision \u5DF2\u53D8\u5316\uFF0C\u65E7\u6570\u636E\u5DF2\u9690\u85CF\u3002\u8BF7\u5237\u65B0\u793A\u6CE2\u5668\u3002";
+      }
+      if (state.kind === "ready") {
+        return `\u793A\u6CE2\u5668\u6570\u636E\u5BF9\u5E94\u5F53\u524D\u64AD\u653E\u5934 ${formatPlayhead(state.request.time)}\uFF08${state.request.time.toFixed(3)} s\uFF09\u4E0E revision ${state.request.expected_revision}\u3002`;
+      }
+      return "\u5C1A\u672A\u91C7\u6837\u3002\u70B9\u51FB\u201C\u5237\u65B0\u793A\u6CE2\u5668\u201D\u751F\u6210\u5F53\u524D\u64AD\u653E\u5934\u753B\u9762\u7684\u793A\u6CE2\u5668\u3002";
+    })();
+    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+      "section",
+      {
+        id: "fs-scopes-panel",
+        className: "fs-inspector-section fs-scopes-panel",
+        "data-film-scopes-panel": "true",
+        "data-scopes-status": status,
+        "data-scopes-time": String(playhead),
+        "data-scopes-revision": revision,
+        "data-scopes-loaded-time": data ? String(data.time) : "",
+        "data-scopes-loaded-revision": data ? String(data.revision || "") : "",
+        "data-scopes-source": data ? String(scopes?.source || "") : "",
+        "data-scopes-color-domain": data ? String(scopes?.color_domain || "") : "",
+        "data-scopes-source-dimensions": data ? formatDimensions(scopes?.source_dimensions) : "",
+        "data-scopes-sample-dimensions": data ? formatDimensions(scopes?.sample_dimensions) : "",
+        "data-scopes-sample-pixels": data && isFiniteNumber(scopes?.sample_pixels) ? String(scopes?.sample_pixels) : "",
+        "data-scopes-determinism": data ? String(data.determinism_status || "") : "",
+        "aria-label": "\u793A\u6CE2\u5668 Scopes",
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", { children: "\u793A\u6CE2\u5668 Scopes" }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "fs-inspector-description", children: "\u624B\u52A8\u91C7\u6837\u5F53\u524D\u64AD\u653E\u5934\u753B\u9762\u3002\u9759\u6001\u91C7\u6837\u7ED3\u679C\uFF0C\u4E0D\u662F\u5B9E\u65F6\u793A\u6CE2\u5668\uFF0C\u4E5F\u4E0D\u4EE3\u8868\u5168\u5206\u8FA8\u7387\uFF1B\u8272\u5F69\u57DF\u4E3A display-referred sRGB encoded\uFF08\u663E\u793A\u53C2\u8003 sRGB \u7F16\u7801\uFF09\u3002" }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-scopes-meta", style: { display: "grid", gap: "4px", marginBottom: "8px" }, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+              "\u64AD\u653E\u5934\uFF1A",
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { id: "fs-scopes-time", children: formatPlayhead(playhead) }),
+              "\uFF08",
+              playhead.toFixed(3),
+              " s\uFF09"
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { title: revision, children: [
+              "FilmDocument revision\uFF1A",
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { id: "fs-scopes-revision", children: revision || "\u2014" })
+            ] })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "button",
+            {
+              id: "fs-scopes-refresh",
+              className: "fs-btn",
+              type: "button",
+              onClick: () => {
+                void refresh();
+              },
+              disabled: loading || !projectId || !revision,
+              "aria-busy": loading,
+              "data-scopes-pending": loading ? "true" : "false",
+              children: loading ? "\u6B63\u5728\u5237\u65B0\u2026" : "\u5237\u65B0\u793A\u6CE2\u5668"
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "p",
+            {
+              id: "fs-scopes-status",
+              role: "status",
+              className: "fs-inspector-description",
+              "data-scopes-status": status,
+              style: { whiteSpace: "pre-wrap" },
+              children: statusMessage
+            }
+          ),
+          data ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("dl", { className: "fs-scopes-metadata", "data-scopes-metadata": "true", style: { display: "grid", gridTemplateColumns: "auto 1fr", gap: "2px 8px", margin: "8px 0" }, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: "\u6E90 source" }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: String(scopes?.source || "\u2014") }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: "\u8272\u5F69\u57DF" }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: "display-referred sRGB encoded" }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: "\u6E90\u5C3A\u5BF8 source" }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: formatDimensions(scopes?.source_dimensions) }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: "\u91C7\u6837\u5C3A\u5BF8 sample" }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: formatDimensions(scopes?.sample_dimensions) }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: "\u91C7\u6837\u50CF\u7D20" }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: isFiniteNumber(scopes?.sample_pixels) ? String(scopes?.sample_pixels) : "\u2014" }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: "determinism" }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: String(data.determinism_status || "\u2014") })
+          ] }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+            "div",
+            {
+              className: "fs-scopes-grid",
+              style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px", marginTop: "8px" },
+              children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("figure", { style: { margin: 0 }, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)("figcaption", { children: "\u6CE2\u5F62 Waveform" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                    "canvas",
+                    {
+                      ref: waveformRef,
+                      id: "fs-scope-waveform",
+                      "data-scope-canvas": "waveform",
+                      "data-scope-ready": data ? "true" : "false",
+                      "aria-label": "\u6CE2\u5F62\u793A\u6CE2\u5668",
+                      style: { width: "100%", height: "auto", background: "#0b0f12", imageRendering: "pixelated" }
+                    }
+                  )
+                ] }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("figure", { style: { margin: 0 }, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)("figcaption", { children: "RGB Parade" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                    "canvas",
+                    {
+                      ref: paradeRef,
+                      id: "fs-scope-parade",
+                      "data-scope-canvas": "rgb_parade",
+                      "data-scope-ready": data ? "true" : "false",
+                      "aria-label": "RGB Parade \u793A\u6CE2\u5668",
+                      style: { width: "100%", height: "auto", background: "#0b0f12", imageRendering: "pixelated" }
+                    }
+                  )
+                ] }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("figure", { style: { margin: 0, gridColumn: "1 / -1" }, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)("figcaption", { children: "\u76F4\u65B9\u56FE Histogram" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                    "canvas",
+                    {
+                      ref: histogramRef,
+                      id: "fs-scope-histogram",
+                      "data-scope-canvas": "histogram",
+                      "data-scope-ready": data ? "true" : "false",
+                      "data-histogram-peaks": histogramPeaks,
+                      "aria-label": "\u76F4\u65B9\u56FE\u793A\u6CE2\u5668",
+                      style: { width: "100%", height: "auto", background: "#0b0f12", imageRendering: "pixelated" }
+                    }
+                  )
+                ] }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("figure", { style: { margin: 0, gridColumn: "1 / -1", justifySelf: "center", width: "60%" }, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)("figcaption", { children: "\u77E2\u91CF\u56FE Vectorscope" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                    "canvas",
+                    {
+                      ref: vectorscopeRef,
+                      id: "fs-scope-vectorscope",
+                      "data-scope-canvas": "vectorscope",
+                      "data-scope-ready": data ? "true" : "false",
+                      "aria-label": "\u77E2\u91CF\u56FE\u793A\u6CE2\u5668",
+                      style: { width: "100%", height: "auto", background: "#0b0f12", imageRendering: "pixelated" }
+                    }
+                  )
+                ] })
+              ]
+            }
+          )
+        ]
+      }
+    );
+  };
+
+  // ../remotion_runtime/src/StudioCanvasInspector.tsx
+  var import_jsx_runtime2 = __toESM(require_jsx_runtime(), 1);
   var cancelReactClipGesture = (event, reason) => {
     const gesture = filmStore.getField("timelineGestureContext");
     if (!gesture || gesture.pointerId !== event.pointerId) return false;
@@ -25348,9 +25819,9 @@
     }, 500);
   };
   function useFilmStoreField(key) {
-    const subscribe = (0, import_react.useCallback)((listener) => filmStore.subscribeField(key, listener), [key]);
-    const getSnapshot = (0, import_react.useCallback)(() => filmStore.getField(key), [key]);
-    return (0, import_react.useSyncExternalStore)(subscribe, getSnapshot, getSnapshot);
+    const subscribe = (0, import_react2.useCallback)((listener) => filmStore.subscribeField(key, listener), [key]);
+    const getSnapshot = (0, import_react2.useCallback)(() => filmStore.getField(key), [key]);
+    return (0, import_react2.useSyncExternalStore)(subscribe, getSnapshot, getSnapshot);
   }
   var formatFilmTime = (value) => {
     const time = Math.max(0, Number(value) || 0);
@@ -26065,7 +26536,7 @@
     const playhead = useFilmStoreField("playhead");
     const ratio = clipDuration > 0 ? clampKeyframe((playhead - clipAt) / clipDuration, 0, 1) : 0;
     const x = 8 + ratio * 344;
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", { x1: x, x2: x, y1: "4", y2: "84", className: "fs-keyframe-playhead" });
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: x, x2: x, y1: "4", y2: "84", className: "fs-keyframe-playhead" });
   };
   var GRADE_DRAFT_DEFAULTS = {
     exposure_ev: "0",
@@ -26124,12 +26595,12 @@
     };
   };
   var ClipInspector = ({ clip, projectId, emptyMessage }) => {
-    const [feedback, setFeedback] = (0, import_react.useState)("");
-    const [gradeDraft, setGradeDraft] = (0, import_react.useState)(() => parseFilmGradeDraft(String(clip?.attrs?.["data-film-grade"] || "")));
-    const [gradeDirty, setGradeDirty] = (0, import_react.useState)(false);
-    const [gradeFeedback, setGradeFeedback] = (0, import_react.useState)("");
-    const [lutOptions, setLutOptions] = (0, import_react.useState)([]);
-    const [lutPending, setLutPending] = (0, import_react.useState)(false);
+    const [feedback, setFeedback] = (0, import_react2.useState)("");
+    const [gradeDraft, setGradeDraft] = (0, import_react2.useState)(() => parseFilmGradeDraft(String(clip?.attrs?.["data-film-grade"] || "")));
+    const [gradeDirty, setGradeDirty] = (0, import_react2.useState)(false);
+    const [gradeFeedback, setGradeFeedback] = (0, import_react2.useState)("");
+    const [lutOptions, setLutOptions] = (0, import_react2.useState)([]);
+    const [lutPending, setLutPending] = (0, import_react2.useState)(false);
     const keyframesAttribute = clip?.attrs?.["data-film-keyframes"] || "";
     const currentAttrs = clip?.attrs || {};
     const currentFade = String(currentAttrs.fade || "0,0").split(",");
@@ -26143,22 +26614,22 @@
       title: String(currentAttrs.title || "")
     };
     const clipFormSignature = JSON.stringify(clipFormDefaults);
-    const [keyframeChannels, setKeyframeChannels] = (0, import_react.useState)(() => parseFilmKeyframes(keyframesAttribute));
-    const [keyframeDirty, setKeyframeDirty] = (0, import_react.useState)(false);
-    const [animationProperty, setAnimationProperty] = (0, import_react.useState)("opacity");
-    const [newKeyframeAt, setNewKeyframeAt] = (0, import_react.useState)("0");
-    const [newKeyframeValue, setNewKeyframeValue] = (0, import_react.useState)("1");
-    const [newKeyframeEasing, setNewKeyframeEasing] = (0, import_react.useState)("linear");
-    const [newBezierCurve, setNewBezierCurve] = (0, import_react.useState)({ ...DEFAULT_FILM_BEZIER });
-    const [draggingKeyframe, setDraggingKeyframe] = (0, import_react.useState)(null);
-    const [draggingBezier, setDraggingBezier] = (0, import_react.useState)(null);
-    const [keyframeFeedback, setKeyframeFeedback] = (0, import_react.useState)("");
-    const [form, setForm] = (0, import_react.useState)(() => ({ ...clipFormDefaults }));
-    const [formClipId, setFormClipId] = (0, import_react.useState)(clip?.id || "");
+    const [keyframeChannels, setKeyframeChannels] = (0, import_react2.useState)(() => parseFilmKeyframes(keyframesAttribute));
+    const [keyframeDirty, setKeyframeDirty] = (0, import_react2.useState)(false);
+    const [animationProperty, setAnimationProperty] = (0, import_react2.useState)("opacity");
+    const [newKeyframeAt, setNewKeyframeAt] = (0, import_react2.useState)("0");
+    const [newKeyframeValue, setNewKeyframeValue] = (0, import_react2.useState)("1");
+    const [newKeyframeEasing, setNewKeyframeEasing] = (0, import_react2.useState)("linear");
+    const [newBezierCurve, setNewBezierCurve] = (0, import_react2.useState)({ ...DEFAULT_FILM_BEZIER });
+    const [draggingKeyframe, setDraggingKeyframe] = (0, import_react2.useState)(null);
+    const [draggingBezier, setDraggingBezier] = (0, import_react2.useState)(null);
+    const [keyframeFeedback, setKeyframeFeedback] = (0, import_react2.useState)("");
+    const [form, setForm] = (0, import_react2.useState)(() => ({ ...clipFormDefaults }));
+    const [formClipId, setFormClipId] = (0, import_react2.useState)(clip?.id || "");
     const update = (field, value) => {
       setForm((current) => ({ ...current, [field]: value }));
     };
-    (0, import_react.useEffect)(() => {
+    (0, import_react2.useEffect)(() => {
       setForm({ ...clipFormDefaults });
       setFormClipId(clip?.id || "");
       setFeedback("");
@@ -26175,7 +26646,7 @@
       setNewBezierCurve({ ...DEFAULT_FILM_BEZIER });
       setDraggingBezier(null);
     }, [clip?.id, clipFormSignature, keyframesAttribute]);
-    (0, import_react.useEffect)(() => {
+    (0, import_react2.useEffect)(() => {
       if (!projectId) return void 0;
       let cancelled = false;
       void fetch("/api/editor/film/grade-luts?project_id=" + encodeURIComponent(projectId)).then((response) => response.json()).then((data) => {
@@ -26215,7 +26686,7 @@
       }).finally(() => setLutPending(false));
     };
     if (!clip) {
-      return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-empty", "data-react-clip-inspector-empty": "true", children: emptyMessage || "\u9009\u62E9\u65F6\u95F4\u7EBF\u7247\u6BB5\u540E\u7F16\u8F91\u5C5E\u6027\u3002" });
+      return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-empty", "data-react-clip-inspector-empty": "true", children: emptyMessage || "\u9009\u62E9\u65F6\u95F4\u7EBF\u7247\u6BB5\u540E\u7F16\u8F91\u5C5E\u6027\u3002" });
     }
     const attrs = clip.attrs || {};
     const clipLocked = Object.prototype.hasOwnProperty.call(attrs, "data-clip-locked");
@@ -26338,31 +26809,31 @@
       updateBezierControl(draggingBezier.index, draggingBezier.handle, "y", controlY);
       event.preventDefault();
     };
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { "data-react-clip-inspector": "true", "data-clip-form-id": formClipId, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-inspector-description", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: clip.id }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("br", {}),
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { "data-react-clip-inspector": "true", "data-clip-form-id": formClipId, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-inspector-description", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("strong", { children: clip.id }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("br", {}),
         clip.tag,
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("br", {}),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("br", {}),
         clip.tag === "unmatched" || clip.tag === "gap" ? "" : attrs.src || ""
       ] }),
-      clip.tag === "gap" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "fs-inspector-section fs-gap-inspector", "data-gap-inspector": clip.id, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "\u6709\u610F\u7559\u767D \xB7 \u9ED1\u573A\u533A\u95F4" }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: "\u8BE5\u533A\u95F4\u7531\u4E0A\u6E38\u6216\u7528\u6237\u660E\u786E\u7559\u7A7A\u3002\u9884\u89C8\u548C\u5BFC\u51FA\u6309\u4E0D\u900F\u660E\u9ED1\u573A\u5904\u7406\uFF1B\u5B83\u4E0D\u662F\u7F3A\u5931\u7D20\u6750\uFF0C\u4E0D\u4F1A\u89E6\u53D1 UNMATCHED \u963B\u65AD\u3002" })
+      clip.tag === "gap" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("section", { className: "fs-inspector-section fs-gap-inspector", "data-gap-inspector": clip.id, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("strong", { children: "\u6709\u610F\u7559\u767D \xB7 \u9ED1\u573A\u533A\u95F4" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: "\u8BE5\u533A\u95F4\u7531\u4E0A\u6E38\u6216\u7528\u6237\u660E\u786E\u7559\u7A7A\u3002\u9884\u89C8\u548C\u5BFC\u51FA\u6309\u4E0D\u900F\u660E\u9ED1\u573A\u5904\u7406\uFF1B\u5B83\u4E0D\u662F\u7F3A\u5931\u7D20\u6750\uFF0C\u4E0D\u4F1A\u89E6\u53D1 UNMATCHED \u963B\u65AD\u3002" })
       ] }) : null,
-      clip.tag === "unmatched" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "fs-inspector-section fs-unmatched-inspector", "data-unmatched-inspector": clip.id, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "\u672A\u5339\u914D\u7D20\u6750 \xB7 \u5F85\u8865\u955C\u5934" }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "fs-unmatched-requirement", children: String(attrs["data-unmatched-requirement"] || "\u9700\u6C42\u6587\u672C\u7F3A\u5931") }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", { className: "fs-unmatched-reason", children: [
+      clip.tag === "unmatched" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("section", { className: "fs-inspector-section fs-unmatched-inspector", "data-unmatched-inspector": clip.id, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("strong", { children: "\u672A\u5339\u914D\u7D20\u6750 \xB7 \u5F85\u8865\u955C\u5934" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "fs-unmatched-requirement", children: String(attrs["data-unmatched-requirement"] || "\u9700\u6C42\u6587\u672C\u7F3A\u5931") }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("p", { className: "fs-unmatched-reason", children: [
           "\u539F\u56E0\uFF1A",
           String(attrs["data-unmatched-reason"] || "UNSPECIFIED")
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "fs-inspector-description", children: "\u8FD9\u662F\u65F6\u95F4\u7EBF\u5360\u4F4D\uFF0C\u4E0D\u4EE3\u8868\u771F\u5B9E\u7D20\u6750\u3002\u66FF\u6362\u4E3A\u53EF\u8BBF\u95EE\u7D20\u6750\u524D\uFF0C\u6B64\u955C\u5934\u4ECD\u5C5E\u4E8E\u672A\u89E3\u51B3\u72B6\u6001\u3002" })
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "fs-inspector-description", children: "\u8FD9\u662F\u65F6\u95F4\u7EBF\u5360\u4F4D\uFF0C\u4E0D\u4EE3\u8868\u771F\u5B9E\u7D20\u6750\u3002\u66FF\u6362\u4E3A\u53EF\u8BBF\u95EE\u7D20\u6750\u524D\uFF0C\u6B64\u955C\u5934\u4ECD\u5C5E\u4E8E\u672A\u89E3\u51B3\u72B6\u6001\u3002" })
       ] }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-inspector-section", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-inspector-section", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
           "\u65F6\u95F4\u4F4D\u7F6E\uFF08\u79D2\uFF09",
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "input",
             {
               id: "fs-field-at",
@@ -26375,10 +26846,10 @@
             }
           )
         ] }),
-        hasMediaControls && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+        hasMediaControls && /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
             "\u901F\u5EA6",
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
               "input",
               {
                 id: "fs-field-speed",
@@ -26392,9 +26863,9 @@
               }
             )
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-speed-presets", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "\u9884\u8BBE\u500D\u7387" }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { children: [0.5, 1, 1.5, 2, 4].map((value) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-speed-presets", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: "\u9884\u8BBE\u500D\u7387" }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { children: [0.5, 1, 1.5, 2, 4].map((value) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
               "button",
               {
                 type: "button",
@@ -26411,9 +26882,9 @@
               value
             )) })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
             "\u97F3\u91CF",
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
               "input",
               {
                 id: "fs-field-volume",
@@ -26427,9 +26898,9 @@
               }
             )
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
             "\u9759\u97F3",
-            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
               "select",
               {
                 id: "fs-field-muted",
@@ -26437,17 +26908,17 @@
                 disabled: readOnly,
                 onChange: (event) => update("muted", event.currentTarget.value === "true" ? "true" : "false"),
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "false", children: "\u5426" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "true", children: "\u662F" })
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "false", children: "\u5426" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "true", children: "\u662F" })
                 ]
               }
             )
           ] })
         ] }),
-        clip.duration != null && clip.tag !== "unmatched" && clip.tag !== "gap" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+        clip.duration != null && clip.tag !== "unmatched" && clip.tag !== "gap" && /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
             "\u6DE1\u5165\uFF08\u79D2\uFF09",
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
               "input",
               {
                 id: "fs-field-fade-in",
@@ -26461,9 +26932,9 @@
               }
             )
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
             "\u6DE1\u51FA\uFF08\u79D2\uFF09",
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
               "input",
               {
                 id: "fs-field-fade-out",
@@ -26478,9 +26949,9 @@
             )
           ] })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
           "\u7247\u6BB5\u6807\u9898",
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "input",
             {
               id: "fs-field-title",
@@ -26493,12 +26964,12 @@
           )
         ] })
       ] }),
-      clip.tag === "video" || clip.tag === "img" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "fs-inspector-section fs-grade-editor", "data-film-grade-editor": "true", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", { children: "\u8C03\u8272 Grade v1" }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "fs-inspector-description", children: "Basic + .cube LUT\u3002\u9884\u89C8\u3001Screening \u4E0E\u5BFC\u51FA\u5171\u7528\u540C\u4E00 Runtime \u5E27\u53D8\u6362\uFF1B\u4E2D\u6027\u503C\u4E0D\u5199\u5165\u6587\u6863\u3002" }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      clip.tag === "video" || clip.tag === "img" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("section", { className: "fs-inspector-section fs-grade-editor", "data-film-grade-editor": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h4", { children: "\u8C03\u8272 Grade v1" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "fs-inspector-description", children: "Basic + .cube LUT\u3002\u9884\u89C8\u3001Screening \u4E0E\u5BFC\u51FA\u5171\u7528\u540C\u4E00 Runtime \u5E27\u53D8\u6362\uFF1B\u4E2D\u6027\u503C\u4E0D\u5199\u5165\u6587\u6863\u3002" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
           "\u66DD\u5149\uFF08EV\uFF09",
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "input",
             {
               id: "fs-grade-exposure",
@@ -26516,9 +26987,9 @@
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
           "\u5BF9\u6BD4\u5EA6",
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "input",
             {
               id: "fs-grade-contrast",
@@ -26536,9 +27007,9 @@
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
           "\u8272\u6E29",
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "input",
             {
               id: "fs-grade-temperature",
@@ -26556,9 +27027,9 @@
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
           "Tint",
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "input",
             {
               id: "fs-grade-tint",
@@ -26576,9 +27047,9 @@
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
           "\u9971\u548C\u5EA6",
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "input",
             {
               id: "fs-grade-saturation",
@@ -26596,9 +27067,9 @@
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
           "LUT",
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
             "select",
             {
               id: "fs-grade-lut",
@@ -26610,15 +27081,15 @@
                 setGradeDirty(true);
               },
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "", children: "\u65E0" }),
-                lutOptions.map((item) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: item.id, children: item.name || item.id }, item.id))
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "", children: "\u65E0" }),
+                lutOptions.map((item) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: item.id, children: item.name || item.id }, item.id))
               ]
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
           "LUT \u5F3A\u5EA6",
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "input",
             {
               id: "fs-grade-lut-strength",
@@ -26636,9 +27107,9 @@
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
           "\u5BFC\u5165 .cube",
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "input",
             {
               id: "fs-grade-lut-file",
@@ -26653,7 +27124,7 @@
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
           "button",
           {
             type: "button",
@@ -26668,15 +27139,15 @@
             children: "\u79FB\u9664 Grade"
           }
         ),
-        gradeFeedback ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-alert fs-visible fs-error", role: "status", children: gradeFeedback }) : null
+        gradeFeedback ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-alert fs-visible fs-error", role: "status", children: gradeFeedback }) : null
       ] }) : null,
-      clip.tag !== "audio" && clip.tag !== "unmatched" && clip.tag !== "gap" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "fs-inspector-section fs-keyframe-editor", "data-film-keyframe-editor": "true", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", { children: "\u89C6\u89C9\u5173\u952E\u5E27" }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "fs-inspector-description", children: "\u5173\u952E\u5E27\u4F7F\u7528\u7247\u6BB5\u76F8\u5BF9\u65F6\u95F4\u3002\u62D6\u52A8\u66F2\u7EBF\u8282\u70B9\u8C03\u6574\u65F6\u95F4\u548C\u503C\uFF1B\u7F13\u52A8\u7531\u53F3\u4FA7\u8282\u70B9\u51B3\u5B9A\u3002\u4FEE\u6539\u540E\u70B9\u51FB\u201C\u5E94\u7528\u7247\u6BB5\u5C5E\u6027\u201D\u3002" }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { type: "hidden", id: "fs-field-keyframes", readOnly: true, value: keyframeDirty ? JSON.stringify(keyframeChannels) : clip.attrs["data-film-keyframes"] || "" }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      clip.tag !== "audio" && clip.tag !== "unmatched" && clip.tag !== "gap" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("section", { className: "fs-inspector-section fs-keyframe-editor", "data-film-keyframe-editor": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h4", { children: "\u89C6\u89C9\u5173\u952E\u5E27" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "fs-inspector-description", children: "\u5173\u952E\u5E27\u4F7F\u7528\u7247\u6BB5\u76F8\u5BF9\u65F6\u95F4\u3002\u62D6\u52A8\u66F2\u7EBF\u8282\u70B9\u8C03\u6574\u65F6\u95F4\u548C\u503C\uFF1B\u7F13\u52A8\u7531\u53F3\u4FA7\u8282\u70B9\u51B3\u5B9A\u3002\u4FEE\u6539\u540E\u70B9\u51FB\u201C\u5E94\u7528\u7247\u6BB5\u5C5E\u6027\u201D\u3002" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("input", { type: "hidden", id: "fs-field-keyframes", readOnly: true, value: keyframeDirty ? JSON.stringify(keyframeChannels) : clip.attrs["data-film-keyframes"] || "" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
           "\u52A8\u753B\u5C5E\u6027",
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "select",
             {
               id: "fs-keyframe-property",
@@ -26688,19 +27159,19 @@
                 setNewKeyframeValue(String(keyframeInfo(property).initial));
                 setKeyframeFeedback("");
               },
-              children: FILM_KEYFRAME_PROPERTIES.map((item) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: item.value, children: item.label }, item.value))
+              children: FILM_KEYFRAME_PROPERTIES.map((item) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: item.value, children: item.label }, item.value))
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-keyframe-range", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-keyframe-range", children: [
           animationInfo.min,
           " \u81F3 ",
           animationInfo.max,
           " \xB7 ",
           clip.duration == null ? "\u65F6\u957F\u672A\u77E5" : clip.duration.toFixed(3) + " \u79D2"
         ] }),
-        clip.duration != null && clip.duration > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+        clip.duration != null && clip.duration > 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
             "svg",
             {
               className: "fs-keyframe-graph",
@@ -26712,11 +27183,11 @@
               onPointerUp: () => setDraggingKeyframe(null),
               onPointerCancel: () => setDraggingKeyframe(null),
               children: [
-                [0, 0.25, 0.5, 0.75, 1].map((ratio) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", { x1: "8", x2: "352", y1: 8 + ratio * 72, y2: 8 + ratio * 72, className: "fs-keyframe-grid" }, "h" + ratio)),
-                [0, 0.25, 0.5, 0.75, 1].map((ratio) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", { x1: 8 + ratio * 344, x2: 8 + ratio * 344, y1: "8", y2: "80", className: "fs-keyframe-grid" }, "v" + ratio)),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FilmKeyframePlayheadLine, { clipAt: clip.at, clipDuration: clip.duration }),
-                activeChannel && activeChannel.keyframes.length > 1 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", { d: keyframePath(activeChannel, clip.duration, animationInfo.min, animationInfo.max), className: "fs-keyframe-curve", fill: "none" }),
-                activeChannel?.keyframes.map((point, index) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                [0, 0.25, 0.5, 0.75, 1].map((ratio) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "8", x2: "352", y1: 8 + ratio * 72, y2: 8 + ratio * 72, className: "fs-keyframe-grid" }, "h" + ratio)),
+                [0, 0.25, 0.5, 0.75, 1].map((ratio) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: 8 + ratio * 344, x2: 8 + ratio * 344, y1: "8", y2: "80", className: "fs-keyframe-grid" }, "v" + ratio)),
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(FilmKeyframePlayheadLine, { clipAt: clip.at, clipDuration: clip.duration }),
+                activeChannel && activeChannel.keyframes.length > 1 && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: keyframePath(activeChannel, clip.duration, animationInfo.min, animationInfo.max), className: "fs-keyframe-curve", fill: "none" }),
+                activeChannel?.keyframes.map((point, index) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                   "circle",
                   {
                     cx: 8 + clampKeyframe(point.at / clipDuration, 0, 1) * 344,
@@ -26749,22 +27220,22 @@
               ]
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-keyframe-labels", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "0.000s" }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-keyframe-labels", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: "0.000s" }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
               clip.duration.toFixed(3),
               "s"
             ] })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-keyframe-list", children: activeChannel ? activeChannel.keyframes.map((point, index) => {
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-keyframe-list", children: activeChannel ? activeChannel.keyframes.map((point, index) => {
             const bezier = bezierCurveFor(point.easing);
             const pointEasingValue = typeof point.easing === "string" ? point.easing : bezier ? "bezier" : "window";
             const pointWindow = typeof point.easing !== "string" && point.easing.type === "window";
-            return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-keyframe-point-editor", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-keyframe-row", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { children: [
+            return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-keyframe-point-editor", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-keyframe-row", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { children: [
                   "\u65F6\u95F4",
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                     "input",
                     {
                       type: "number",
@@ -26781,9 +27252,9 @@
                     }
                   )
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { children: [
                   "\u6570\u503C",
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                     "input",
                     {
                       type: "number",
@@ -26800,9 +27271,9 @@
                     }
                   )
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { children: [
                   "\u7F13\u52A8",
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
                     "select",
                     {
                       value: pointEasingValue,
@@ -26815,20 +27286,20 @@
                         } else if (selected !== "window") updateKeyframePoint(index, { easing: selected });
                       },
                       children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "linear", children: "\u7EBF\u6027" }),
-                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "ease_in", children: "\u7F13\u5165" }),
-                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "ease_out", children: "\u7F13\u51FA" }),
-                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "ease_in_out", children: "\u7F13\u5165\u7F13\u51FA" }),
-                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "bezier", children: "\u81EA\u5B9A\u4E49\u8D1D\u585E\u5C14" }),
-                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "window", disabled: true, children: "\u88C1\u526A\u4FDD\u771F\u7684\u66F2\u7EBF\u5206\u6BB5" })
+                        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "linear", children: "\u7EBF\u6027" }),
+                        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "ease_in", children: "\u7F13\u5165" }),
+                        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "ease_out", children: "\u7F13\u51FA" }),
+                        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "ease_in_out", children: "\u7F13\u5165\u7F13\u51FA" }),
+                        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "bezier", children: "\u81EA\u5B9A\u4E49\u8D1D\u585E\u5C14" }),
+                        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "window", disabled: true, children: "\u88C1\u526A\u4FDD\u771F\u7684\u66F2\u7EBF\u5206\u6BB5" })
                       ]
                     }
                   )
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", className: "fs-btn", "aria-label": "\u5220\u9664\u5173\u952E\u5E27 " + (index + 1), disabled: readOnly, onClick: () => removeKeyframe(index), children: "\u5220\u9664" })
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", className: "fs-btn", "aria-label": "\u5220\u9664\u5173\u952E\u5E27 " + (index + 1), disabled: readOnly, onClick: () => removeKeyframe(index), children: "\u5220\u9664" })
               ] }),
-              bezier ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-keyframe-bezier-editor", "data-bezier-editor": "keyframe-" + (index + 1), children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+              bezier ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-keyframe-bezier-editor", "data-bezier-editor": "keyframe-" + (index + 1), children: [
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
                   "svg",
                   {
                     className: "fs-keyframe-bezier-graph",
@@ -26840,11 +27311,11 @@
                     onPointerUp: () => setDraggingBezier(null),
                     onPointerCancel: () => setDraggingBezier(null),
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", { x1: "10", y1: "90", x2: "90", y2: "10", className: "fs-keyframe-bezier-diagonal" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", { x1: "10", y1: "90", x2: 10 + 80 * bezier.x1, y2: 90 - 80 * bezier.y1, className: "fs-keyframe-bezier-handle-line" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", { x1: "90", y1: "10", x2: 10 + 80 * bezier.x2, y2: 90 - 80 * bezier.y2, className: "fs-keyframe-bezier-handle-line" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", { d: "M 10 90 C " + (10 + 80 * bezier.x1) + " " + (90 - 80 * bezier.y1) + ", " + (10 + 80 * bezier.x2) + " " + (90 - 80 * bezier.y2) + ", 90 10", className: "fs-keyframe-bezier-curve" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "10", y1: "90", x2: "90", y2: "10", className: "fs-keyframe-bezier-diagonal" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "10", y1: "90", x2: 10 + 80 * bezier.x1, y2: 90 - 80 * bezier.y1, className: "fs-keyframe-bezier-handle-line" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "90", y1: "10", x2: 10 + 80 * bezier.x2, y2: 90 - 80 * bezier.y2, className: "fs-keyframe-bezier-handle-line" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M 10 90 C " + (10 + 80 * bezier.x1) + " " + (90 - 80 * bezier.y1) + ", " + (10 + 80 * bezier.x2) + " " + (90 - 80 * bezier.y2) + ", 90 10", className: "fs-keyframe-bezier-curve" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                         "circle",
                         {
                           "data-bezier-handle": "p1",
@@ -26864,7 +27335,7 @@
                           }
                         }
                       ),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                         "circle",
                         {
                           "data-bezier-handle": "p2",
@@ -26887,9 +27358,9 @@
                     ]
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-keyframe-bezier-values", children: ["x1", "y1", "x2", "y2"].map((field) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-keyframe-bezier-values", children: ["x1", "y1", "x2", "y2"].map((field) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { children: [
                   field,
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                     "input",
                     {
                       type: "number",
@@ -26906,32 +27377,32 @@
                     }
                   )
                 ] }, field)) }),
-                pointWindow ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-keyframe-bezier-note", children: "\u6B64\u66F2\u7EBF\u4FDD\u7559\u4E86\u5206\u5272/\u4FEE\u526A\u524D\u7684\u7A97\u53E3\u533A\u95F4\uFF1B\u8C03\u6574\u63A7\u5236\u67C4\u4F1A\u7EE7\u7EED\u4FDD\u7559\u8BE5\u533A\u95F4\u3002" }) : null
+                pointWindow ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-keyframe-bezier-note", children: "\u6B64\u66F2\u7EBF\u4FDD\u7559\u4E86\u5206\u5272/\u4FEE\u526A\u524D\u7684\u7A97\u53E3\u533A\u95F4\uFF1B\u8C03\u6574\u63A7\u5236\u67C4\u4F1A\u7EE7\u7EED\u4FDD\u7559\u8BE5\u533A\u95F4\u3002" }) : null
               ] }) : null
             ] }, point.at);
-          }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-empty", children: "\u8BE5\u5C5E\u6027\u8FD8\u6CA1\u6709\u5173\u952E\u5E27\u3002" }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-keyframe-add", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+          }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-empty", children: "\u8BE5\u5C5E\u6027\u8FD8\u6CA1\u6709\u5173\u952E\u5E27\u3002" }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-keyframe-add", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
               "\u65F6\u95F4\uFF08\u76F8\u5BF9\u79D2\uFF09",
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { id: "fs-keyframe-new-at", type: "number", min: 0, max: clip.duration, step: frameStep, value: newKeyframeAt, disabled: readOnly, onChange: (event) => setNewKeyframeAt(event.currentTarget.value) })
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("input", { id: "fs-keyframe-new-at", type: "number", min: 0, max: clip.duration, step: frameStep, value: newKeyframeAt, disabled: readOnly, onChange: (event) => setNewKeyframeAt(event.currentTarget.value) })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
               "\u6570\u503C",
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { id: "fs-keyframe-new-value", type: "number", min: animationInfo.min, max: animationInfo.max, step: "0.01", value: newKeyframeValue, disabled: readOnly, onChange: (event) => setNewKeyframeValue(event.currentTarget.value) })
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("input", { id: "fs-keyframe-new-value", type: "number", min: animationInfo.min, max: animationInfo.max, step: "0.01", value: newKeyframeValue, disabled: readOnly, onChange: (event) => setNewKeyframeValue(event.currentTarget.value) })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
               "\u7F13\u52A8",
-              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("select", { id: "fs-keyframe-new-easing", value: newKeyframeEasing, disabled: readOnly, onChange: (event) => setNewKeyframeEasing(event.currentTarget.value), children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "linear", children: "\u7EBF\u6027" }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "ease_in", children: "\u7F13\u5165" }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "ease_out", children: "\u7F13\u51FA" }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "ease_in_out", children: "\u7F13\u5165\u7F13\u51FA" }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "bezier", children: "\u81EA\u5B9A\u4E49\u8D1D\u585E\u5C14" })
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("select", { id: "fs-keyframe-new-easing", value: newKeyframeEasing, disabled: readOnly, onChange: (event) => setNewKeyframeEasing(event.currentTarget.value), children: [
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "linear", children: "\u7EBF\u6027" }),
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "ease_in", children: "\u7F13\u5165" }),
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "ease_out", children: "\u7F13\u51FA" }),
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "ease_in_out", children: "\u7F13\u5165\u7F13\u51FA" }),
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "bezier", children: "\u81EA\u5B9A\u4E49\u8D1D\u585E\u5C14" })
               ] })
             ] }),
-            newKeyframeEasing === "bezier" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-keyframe-bezier-values fs-keyframe-new-bezier", children: ["x1", "y1", "x2", "y2"].map((field) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { children: [
+            newKeyframeEasing === "bezier" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-keyframe-bezier-values fs-keyframe-new-bezier", children: ["x1", "y1", "x2", "y2"].map((field) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { children: [
               field,
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                 "input",
                 {
                   type: "number",
@@ -26948,11 +27419,11 @@
                 }
               )
             ] }, field)) }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", className: "fs-btn", id: "fs-keyframe-add", disabled: readOnly, onClick: addKeyframe, children: "\u6DFB\u52A0\u5173\u952E\u5E27" })
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", className: "fs-btn", id: "fs-keyframe-add", disabled: readOnly, onClick: addKeyframe, children: "\u6DFB\u52A0\u5173\u952E\u5E27" })
           ] })
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-empty", children: "\u8BE5\u7247\u6BB5\u6CA1\u6709\u53EF\u9A8C\u8BC1\u7684\u660E\u786E\u65F6\u957F\uFF0C\u6682\u4E0D\u80FD\u7F16\u8F91\u52A8\u753B\u5173\u952E\u5E27\u3002" }),
-        keyframeFeedback ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-alert fs-visible fs-error", role: "status", children: keyframeFeedback }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-empty", children: "\u8BE5\u7247\u6BB5\u6CA1\u6709\u53EF\u9A8C\u8BC1\u7684\u660E\u786E\u65F6\u957F\uFF0C\u6682\u4E0D\u80FD\u7F16\u8F91\u52A8\u753B\u5173\u952E\u5E27\u3002" }),
+        keyframeFeedback ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-alert fs-visible fs-error", role: "status", children: keyframeFeedback }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
           "button",
           {
             type: "button",
@@ -26968,10 +27439,10 @@
           }
         )
       ] }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-inspector-description fs-inspector-section", children: "\u66F4\u6539\u7ECF\u7EDF\u4E00\u7F16\u8F91 API \u5199\u5165 film.html\u3002\u9501\u5B9A\u8F68\u9053\u4F1A\u62D2\u7EDD\u4FEE\u6539\uFF1B\u540C\u8F68\u7247\u6BB5\u4E0D\u53EF\u91CD\u53E0\u3002" }),
-      trackLocked ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-alert fs-visible fs-error", role: "status", children: "\u6240\u5728\u8F68\u9053\u5DF2\u9501\u5B9A\uFF1B\u89E3\u9501\u8F68\u9053\u540E\u624D\u80FD\u7F16\u8F91\u8BE5\u7247\u6BB5\u3002" }) : clipLocked ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-alert fs-visible fs-error", role: "status", children: "\u8BE5\u7247\u6BB5\u6765\u81EA\u5DF2\u9501\u5B9A\u56FE\u5C42\uFF0C\u53EA\u8BFB\u4FDD\u7559\u5176\u539F\u59CB\u65F6\u95F4\u7EBF\u4F4D\u7F6E\u4E0E\u753B\u9762\u3002" }) : null,
-      feedback ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { id: "fs-clip-inspector-feedback", className: "fs-alert fs-visible fs-error", role: "status", children: feedback }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-inspector-description fs-inspector-section", children: "\u66F4\u6539\u7ECF\u7EDF\u4E00\u7F16\u8F91 API \u5199\u5165 film.html\u3002\u9501\u5B9A\u8F68\u9053\u4F1A\u62D2\u7EDD\u4FEE\u6539\uFF1B\u540C\u8F68\u7247\u6BB5\u4E0D\u53EF\u91CD\u53E0\u3002" }),
+      trackLocked ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-alert fs-visible fs-error", role: "status", children: "\u6240\u5728\u8F68\u9053\u5DF2\u9501\u5B9A\uFF1B\u89E3\u9501\u8F68\u9053\u540E\u624D\u80FD\u7F16\u8F91\u8BE5\u7247\u6BB5\u3002" }) : clipLocked ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-alert fs-visible fs-error", role: "status", children: "\u8BE5\u7247\u6BB5\u6765\u81EA\u5DF2\u9501\u5B9A\u56FE\u5C42\uFF0C\u53EA\u8BFB\u4FDD\u7559\u5176\u539F\u59CB\u65F6\u95F4\u7EBF\u4F4D\u7F6E\u4E0E\u753B\u9762\u3002" }) : null,
+      feedback ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { id: "fs-clip-inspector-feedback", className: "fs-alert fs-visible fs-error", role: "status", children: feedback }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
         "button",
         {
           type: "button",
@@ -27025,7 +27496,7 @@
           children: "\u5E94\u7528\u7247\u6BB5\u5C5E\u6027"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
         "button",
         {
           type: "button",
@@ -27044,59 +27515,59 @@
     const messages = model.messages;
     const proposal = model.proposal;
     const proposalIsStale = !!proposal && (!model.currentRevision || proposal.baseRevision !== model.currentRevision);
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-      proposal ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-proposal-panel", id: "fs-proposal-panel", "data-react-ai-proposal": "true", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { id: "fs-proposal-summary", children: proposal.summary || "AI \u5019\u9009\u4FEE\u6539" }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", { id: "fs-proposal-detail", children: [
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+      proposal ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-proposal-panel", id: "fs-proposal-panel", "data-react-ai-proposal": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("strong", { id: "fs-proposal-summary", children: proposal.summary || "AI \u5019\u9009\u4FEE\u6539" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("p", { id: "fs-proposal-detail", children: [
           proposal.operationCount,
           " \u9879\u64CD\u4F5C \xB7 \u57FA\u4E8E revision ",
           proposal.baseRevision,
           " \xB7 \u5C1A\u672A\u5199\u5165\u6B63\u5F0F\u6587\u6863"
         ] }),
-        proposalIsStale ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", { id: "fs-proposal-stale-warning", className: "fs-proposal-stale-warning", role: "alert", children: [
+        proposalIsStale ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("p", { id: "fs-proposal-stale-warning", className: "fs-proposal-stale-warning", role: "alert", children: [
           "\u5F53\u524D\u5F71\u7247 revision \u5DF2\u53D8\u5316\uFF08\u5F53\u524D\uFF1A",
           model.currentRevision || "\u672A\u77E5",
           "\uFF09\u3002\u6B64\u63D0\u6848\u57FA\u4E8E\u65E7 revision ",
           proposal.baseRevision,
           "\uFF0C\u4E0D\u80FD\u9884\u89C8\u6216\u5E94\u7528\u3002\u8BF7\u91CD\u65B0\u751F\u6210\u63D0\u6848\uFF0C\u6216\u62D2\u7EDD\u6B64\u63D0\u6848\u3002"
         ] }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("details", { className: "fs-proposal-operation-list", "data-react-proposal-details": "true", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("summary", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("details", { className: "fs-proposal-operation-list", "data-react-proposal-details": "true", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("summary", { children: [
             "\u67E5\u770B\u5177\u4F53\u6539\u52A8\uFF08",
             proposal.operationCount,
             " \u9879\uFF09"
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("ol", { children: proposal.operationPreviews.map((item) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: item.action }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("ol", { children: proposal.operationPreviews.map((item) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("li", { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("strong", { children: item.action }),
             " \xB7 ",
             item.target,
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: item.detail }),
-            item.before ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", { className: "fs-proposal-before", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: item.detail }),
+            item.before ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("p", { className: "fs-proposal-before", children: [
               "\u4FEE\u6539\u524D\uFF1A",
               item.before
             ] }) : null,
-            item.after ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", { className: "fs-proposal-after", children: [
+            item.after ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("p", { className: "fs-proposal-after", children: [
               "\u4FEE\u6539\u540E\uFF1A",
               item.after
             ] }) : null
           ] }, item.id)) }),
-          proposal.truncatedCount ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", { children: [
+          proposal.truncatedCount ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("p", { children: [
             "\u53E6\u6709 ",
             proposal.truncatedCount,
             " \u9879\u64CD\u4F5C\u672A\u5728\u6B64\u5C55\u5F00\u3002"
           ] }) : null,
-          proposal.affectedClips.length ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", { className: "fs-proposal-affected", children: [
+          proposal.affectedClips.length ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("p", { className: "fs-proposal-affected", children: [
             "\u5F71\u54CD\u5BF9\u8C61\uFF1A",
             proposal.affectedClips.join("\uFF1B")
           ] }) : null,
-          proposal.affectedTruncatedCount ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", { children: [
+          proposal.affectedTruncatedCount ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("p", { children: [
             "\u53E6\u6709 ",
             proposal.affectedTruncatedCount,
             " \u4E2A\u53D7\u5F71\u54CD\u5BF9\u8C61\u672A\u5217\u51FA\u3002"
           ] }) : null
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-proposal-actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-proposal-actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "button",
             {
               className: "fs-btn",
@@ -27107,8 +27578,8 @@
               children: "\u91CD\u65B0\u9884\u89C8"
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "reject-proposal", children: "\u62D2\u7EDD" }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "reject-proposal", children: "\u62D2\u7EDD" }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "button",
             {
               className: "fs-btn fs-primary",
@@ -27121,7 +27592,7 @@
           )
         ] })
       ] }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { id: "fs-chat-log", className: "fs-chat-log", "aria-live": "polite", "data-react-ai-chat-log": "true", children: messages.map((message, index) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { id: "fs-chat-log", className: "fs-chat-log", "aria-live": "polite", "data-react-ai-chat-log": "true", children: messages.map((message, index) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
         "div",
         {
           className: "fs-chat-message " + (message.role === "user" ? "fs-user" : "fs-assistant"),
@@ -27129,8 +27600,8 @@
         },
         index
       )) }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-chat-input-row", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-chat-input-row", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
           "input",
           {
             id: "fs-chat-input",
@@ -27142,18 +27613,18 @@
             }
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "cancel-ai", title: "\u505C\u6B62\u672C\u8F6E\u751F\u6210\uFF1B\u751F\u6210\u4E2D\u518D\u6B21\u53D1\u9001\u65B0\u6307\u4EE4\u4F1A\u4E2D\u6B62\u5E76\u6309\u65B0\u65B9\u5411\u91CD\u65B0\u89C4\u5212", children: "\u505C\u6B62 / \u8F6C\u5411" }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn fs-primary", type: "button", "data-film-action": "ask", children: "\u53D1\u9001\u6307\u4EE4" })
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "cancel-ai", title: "\u505C\u6B62\u672C\u8F6E\u751F\u6210\uFF1B\u751F\u6210\u4E2D\u518D\u6B21\u53D1\u9001\u65B0\u6307\u4EE4\u4F1A\u4E2D\u6B62\u5E76\u6309\u65B0\u65B9\u5411\u91CD\u65B0\u89C4\u5212", children: "\u505C\u6B62 / \u8F6C\u5411" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn fs-primary", type: "button", "data-film-action": "ask", children: "\u53D1\u9001\u6307\u4EE4" })
       ] })
     ] });
   };
   var StudioTimelineContextMenu = ({ model }) => {
-    const menuRef = (0, import_react.useRef)(null);
-    const [menuPosition, setMenuPosition] = (0, import_react.useState)(() => ({
+    const menuRef = (0, import_react2.useRef)(null);
+    const [menuPosition, setMenuPosition] = (0, import_react2.useState)(() => ({
       left: Math.max(8, Math.min(model.x, window.innerWidth - 300)),
       top: Math.max(8, Math.min(model.y, window.innerHeight - 430))
     }));
-    (0, import_react.useLayoutEffect)(() => {
+    (0, import_react2.useLayoutEffect)(() => {
       const reposition = () => {
         const menu = menuRef.current;
         if (!menu) return;
@@ -27170,8 +27641,8 @@
       window.addEventListener("resize", reposition);
       return () => window.removeEventListener("resize", reposition);
     }, [model.x, model.y]);
-    const [transitionDuration, setTransitionDuration] = (0, import_react.useState)("0.5");
-    const [transitionDurationTouched, setTransitionDurationTouched] = (0, import_react.useState)(false);
+    const [transitionDuration, setTransitionDuration] = (0, import_react2.useState)("0.5");
+    const [transitionDurationTouched, setTransitionDurationTouched] = (0, import_react2.useState)(false);
     const action = (name) => (event) => {
       event.preventDefault();
       event.stopPropagation();
@@ -27183,7 +27654,7 @@
       window.filmStudioContextMenuAction?.(name, model.clipId, transitionDurationTouched ? transitionDuration : void 0);
     };
     return (0, import_react_dom.createPortal)(
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
         "div",
         {
           ref: menuRef,
@@ -27197,15 +27668,15 @@
           },
           onPointerDown: (event) => event.stopPropagation(),
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "copy", onClick: action("copy"), children: "\u590D\u5236\u6240\u9009\u7247\u6BB5" }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "duplicate", onClick: action("duplicate"), children: "\u91CD\u590D\u6240\u9009\u7247\u6BB5" }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "paste", onClick: action("paste"), children: "\u7C98\u8D34\u5230\u64AD\u653E\u5934" }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-context-separator" }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "split", onClick: action("split"), children: "\u5728\u64AD\u653E\u5934\u5207\u5206" }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-context-transition-settings", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { htmlFor: "fs-context-transition-duration", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "copy", onClick: action("copy"), children: "\u590D\u5236\u6240\u9009\u7247\u6BB5" }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "duplicate", onClick: action("duplicate"), children: "\u91CD\u590D\u6240\u9009\u7247\u6BB5" }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "paste", onClick: action("paste"), children: "\u7C98\u8D34\u5230\u64AD\u653E\u5934" }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-context-separator" }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "split", onClick: action("split"), children: "\u5728\u64AD\u653E\u5934\u5207\u5206" }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-context-transition-settings", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { htmlFor: "fs-context-transition-duration", children: [
                 "\u8F6C\u573A\u65F6\u957F\uFF08\u79D2\uFF09",
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                   "input",
                   {
                     id: "fs-context-transition-duration",
@@ -27223,14 +27694,14 @@
                   }
                 )
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("small", { children: "\u672A\u4FEE\u6539\u65F6\u6309\u9ED8\u8BA4\u65F6\u957F\u548C\u73B0\u6709\u6DE1\u5316\u5C5E\u6027\u8BA1\u7B97\uFF1B\u65E0\u91CD\u53E0\u63A5\u7EED\u4FDD\u7559\u4F4D\u7F6E\uFF0C\u4EA4\u53C9\u6DE1\u5316\u4F1A\u5DE6\u79FB\u540E\u7EED\u540C\u8F68\u7247\u6BB5\u3002" })
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("small", { children: "\u672A\u4FEE\u6539\u65F6\u6309\u9ED8\u8BA4\u65F6\u957F\u548C\u73B0\u6709\u6DE1\u5316\u5C5E\u6027\u8BA1\u7B97\uFF1B\u65E0\u91CD\u53E0\u63A5\u7EED\u4FDD\u7559\u4F4D\u7F6E\uFF0C\u4EA4\u53C9\u6DE1\u5316\u4F1A\u5DE6\u79FB\u540E\u7EED\u540C\u8F68\u7247\u6BB5\u3002" })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "fade-transition", onClick: transitionAction("fade-transition"), title: "\u540C\u8F68\u76F8\u90BB\u7247\u6BB5\u6DE1\u51FA/\u6DE1\u5165\uFF1B\u4E0D\u91CD\u53E0\u3001\u4E0D\u6539\u53D8\u4F4D\u7F6E", children: "\u6DE1\u51FA/\u6DE1\u5165\u63A5\u7EED\uFF08\u65E0\u91CD\u53E0\uFF09" }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "crossfade-transition", onClick: transitionAction("crossfade-transition"), title: "\u4EA4\u53C9\u91CD\u53E0\u6DE1\u5316\uFF1B\u4E0B\u4E00\u7247\u6BB5\u63D0\u524D\uFF0C\u540E\u7EED\u540C\u8F68\u7247\u6BB5\u968F\u4E4B\u5DE6\u79FB", children: "\u4EA4\u53C9\u6DE1\u5316\uFF08\u91CD\u53E0\uFF09" }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "delete", onClick: action("delete"), title: "\u53EA\u79FB\u9664\u6240\u9009\u7247\u6BB5\uFF0C\u540E\u7EED\u5185\u5BB9\u65F6\u95F4\u4E0D\u53D8", children: "\u5220\u9664\u5E76\u4FDD\u7559\u7A7A\u9699" }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "ripple", onClick: action("ripple"), title: "\u5220\u9664\u6240\u9009\u65F6\u95F4\u6BB5\uFF0C\u5E76\u6536\u62E2\u6240\u6709\u53D7\u5F71\u54CD\u8F68\u9053", children: "\u6CE2\u7EB9\u5220\u9664\uFF08\u6536\u62E2\u65F6\u95F4\u7EBF\uFF09" }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-context-separator" }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "inspector", onClick: action("inspector"), children: "\u6253\u5F00\u5C5E\u6027\u68C0\u67E5\u5668" })
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "fade-transition", onClick: transitionAction("fade-transition"), title: "\u540C\u8F68\u76F8\u90BB\u7247\u6BB5\u6DE1\u51FA/\u6DE1\u5165\uFF1B\u4E0D\u91CD\u53E0\u3001\u4E0D\u6539\u53D8\u4F4D\u7F6E", children: "\u6DE1\u51FA/\u6DE1\u5165\u63A5\u7EED\uFF08\u65E0\u91CD\u53E0\uFF09" }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "crossfade-transition", onClick: transitionAction("crossfade-transition"), title: "\u4EA4\u53C9\u91CD\u53E0\u6DE1\u5316\uFF1B\u4E0B\u4E00\u7247\u6BB5\u63D0\u524D\uFF0C\u540E\u7EED\u540C\u8F68\u7247\u6BB5\u968F\u4E4B\u5DE6\u79FB", children: "\u4EA4\u53C9\u6DE1\u5316\uFF08\u91CD\u53E0\uFF09" }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "delete", onClick: action("delete"), title: "\u53EA\u79FB\u9664\u6240\u9009\u7247\u6BB5\uFF0C\u540E\u7EED\u5185\u5BB9\u65F6\u95F4\u4E0D\u53D8", children: "\u5220\u9664\u5E76\u4FDD\u7559\u7A7A\u9699" }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "ripple", onClick: action("ripple"), title: "\u5220\u9664\u6240\u9009\u65F6\u95F4\u6BB5\uFF0C\u5E76\u6536\u62E2\u6240\u6709\u53D7\u5F71\u54CD\u8F68\u9053", children: "\u6CE2\u7EB9\u5220\u9664\uFF08\u6536\u62E2\u65F6\u95F4\u7EBF\uFF09" }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-context-separator" }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", role: "menuitem", "data-context-action": "inspector", onClick: action("inspector"), children: "\u6253\u5F00\u5C5E\u6027\u68C0\u67E5\u5668" })
           ]
         }
       ),
@@ -27239,11 +27710,11 @@
   };
   var StudioToolbar = () => {
     const rendering = useFilmStoreField("rendering");
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "undo", children: "\u64A4\u9500" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "redo", children: "\u91CD\u505A" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "reload", children: "\u91CD\u65B0\u8F7D\u5165" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "undo", children: "\u64A4\u9500" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "redo", children: "\u91CD\u505A" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "reload", children: "\u91CD\u65B0\u8F7D\u5165" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
         "button",
         {
           className: "fs-btn fs-primary",
@@ -27255,7 +27726,7 @@
           children: "\u5BFC\u51FA MP4"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "close", title: "\u9000\u51FA\u5168\u5C4F Studio\uFF0C\u4E0D\u5207\u56DE\u65E7\u7F16\u8F91\u72B6\u6001", children: "\u9000\u51FA Studio" })
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "close", title: "\u9000\u51FA\u5168\u5C4F Studio\uFF0C\u4E0D\u5207\u56DE\u65E7\u7F16\u8F91\u72B6\u6001", children: "\u9000\u51FA Studio" })
     ] });
   };
   var AudioWaveformCanvas = ({
@@ -27267,8 +27738,8 @@
     sourceEnd,
     source
   }) => {
-    const canvasRef = (0, import_react.useRef)(null);
-    (0, import_react.useLayoutEffect)(() => {
+    const canvasRef = (0, import_react2.useRef)(null);
+    (0, import_react2.useLayoutEffect)(() => {
       const canvas = canvasRef.current;
       if (!canvas) return;
       delete canvas.dataset.reactWaveformPainted;
@@ -27298,7 +27769,7 @@
       canvas.title = "\u7D20\u6750\u6CE2\u5F62 \xB7 \u6E90\u533A\u95F4 " + start.toFixed(2) + "\u2013" + end.toFixed(2) + " \u79D2";
       canvas.dataset.reactWaveformPainted = "true";
     }, [clipId, waveformKey, duration, pixelsPerSecond, sourceStart, sourceEnd, source]);
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
       "canvas",
       {
         className: "fs-clip-waveform",
@@ -27362,16 +27833,16 @@
     onPointerUp,
     onPointerCancel
   }) => {
-    const canvasRef = (0, import_react.useRef)(null);
+    const canvasRef = (0, import_react2.useRef)(null);
     const isPreview = preview?.clipId === clipId;
     const visiblePoints = isPreview ? preview.points : points;
-    (0, import_react.useLayoutEffect)(() => {
+    (0, import_react2.useLayoutEffect)(() => {
       const canvas = canvasRef.current;
       if (!canvas) return;
       delete canvas.dataset.reactEnvelopePainted;
       drawVolumeEnvelopeCanvas(canvas, duration, pixelsPerSecond, visiblePoints);
     }, [clipId, duration, pixelsPerSecond, visiblePoints]);
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
       "canvas",
       {
         ref: canvasRef,
@@ -27390,7 +27861,7 @@
   };
   var TimelinePlayheadLine = ({ pixelsPerSecond }) => {
     const playhead = useFilmStoreField("playhead");
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
       "div",
       {
         className: "fs-playhead",
@@ -27402,18 +27873,18 @@
   var TimelineScrubRuler = ({ model }) => {
     const playhead = useFilmStoreField("playhead");
     const duration = useFilmStoreField("duration");
-    const activeScrubPointerId = (0, import_react.useRef)(null);
-    const pendingScrubPointer = (0, import_react.useRef)(null);
+    const activeScrubPointerId = (0, import_react2.useRef)(null);
+    const pendingScrubPointer = (0, import_react2.useRef)(null);
     const seekFromRulerPointer = (clientX, body) => {
       const rect = body.getBoundingClientRect();
       const localX = clientX - rect.left;
       const seconds = Math.max(0, Math.min(duration, localX / Math.max(1e-6, model.pixelsPerSecond)));
       window.filmStudioSeek?.(seconds);
     };
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-ruler", style: { width: model.totalWidth }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-ruler-head", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "\u65F6\u7801" }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-ruler", style: { width: model.totalWidth }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-ruler-head", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: "\u65F6\u7801" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
           "button",
           {
             type: "button",
@@ -27428,7 +27899,7 @@
           }
         )
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
         "div",
         {
           className: "fs-ruler-body",
@@ -27499,10 +27970,10 @@
             if (activeScrubPointerId.current !== event.pointerId) return;
             activeScrubPointerId.current = null;
           },
-          children: model.ticks.map((tick) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-ruler-mark", "data-at": tick.at, style: { left: tick.left }, children: tick.label }, tick.at))
+          children: model.ticks.map((tick) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-ruler-mark", "data-at": tick.at, style: { left: tick.left }, children: tick.label }, tick.at))
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-ruler-film-markers-layer", style: { width: model.laneWidth }, role: "group", "aria-label": "\u5F71\u7247\u6807\u8BB0", children: model.markers.map((marker) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-ruler-film-markers-layer", style: { width: model.laneWidth }, role: "group", "aria-label": "\u5F71\u7247\u6807\u8BB0", children: model.markers.map((marker) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
         "button",
         {
           type: "button",
@@ -27528,7 +27999,7 @@
       )) })
     ] });
   };
-  var TimelineSurface = import_react.default.memo(({ model }) => {
+  var TimelineSurface = import_react2.default.memo(({ model }) => {
     const gesturePreview = useFilmStoreField("timelineGesturePreview");
     const snapGuide = useFilmStoreField("timelineSnapGuide");
     const dropTarget = useFilmStoreField("timelineDropTarget");
@@ -27599,7 +28070,7 @@
     const renderProposalTrack = ({ id, preview }) => {
       const additions = proposalAdditionsByTrack.get(id) || [];
       const movedGhosts = crossTrackGhostsByTrack.get(id) || [];
-      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
         "div",
         {
           className: "fs-track fs-track-proposal-added",
@@ -27608,18 +28079,18 @@
           "aria-hidden": "true",
           style: { opacity: 0.92, outline: "2px dashed #65a7dc", outlineOffset: "-2px", background: "rgba(80,145,200,.08)" },
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-track-head", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-track-label", title: String(preview.trackLabel || id), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-track-head", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-track-label", title: String(preview.trackLabel || id), children: [
                 String(preview.trackLabel || id),
                 " \xB7 \u5019\u9009\u65B0\u589E\u8F68\u9053"
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-track-controls", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-proposal-track-state", children: "\u5019\u9009" }) })
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-track-controls", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-proposal-track-state", children: "\u5019\u9009" }) })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-track-body", style: { width: model.laneWidth }, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-track-body", style: { width: model.laneWidth }, children: [
               movedGhosts.map((clip) => {
                 const clipPreview = previewForClip(clip.id);
                 if (!clipPreview) return null;
-                return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+                return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
                   "div",
                   {
                     className: "fs-clip fs-clip-gesture-ghost",
@@ -27637,11 +28108,11 @@
                       background: "rgba(80,145,200,.2)"
                     },
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-clip-title", children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-clip-title", children: [
                         clip.title,
                         " \xB7 \u5019\u9009\u79FB\u52A8"
                       ] }),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-clip-subtitle", children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-clip-subtitle", children: [
                         formatFilmTime(Number(clipPreview.at ?? clip.at)),
                         " \xB7 ",
                         clipPreview.duration == null ? "\u65F6\u957F\u672A\u77E5" : Number(clipPreview.duration ?? clip.duration).toFixed(2) + "s"
@@ -27651,7 +28122,7 @@
                   "proposal-track-moved-" + clip.id
                 );
               }),
-              additions.map(({ id: clipId, preview: clipPreview }) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+              additions.map(({ id: clipId, preview: clipPreview }) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
                 "div",
                 {
                   className: "fs-clip fs-clip-gesture-ghost fs-clip-proposal-added",
@@ -27669,11 +28140,11 @@
                     background: "rgba(80,145,200,.2)"
                   },
                   children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-clip-title", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-clip-title", children: [
                       String(clipPreview.previewTitle || clipId),
                       " \xB7 \u5019\u9009\u65B0\u589E"
                     ] }),
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-clip-subtitle", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-clip-subtitle", children: [
                       formatFilmTime(Number(clipPreview.at || 0)),
                       " \xB7 ",
                       clipPreview.duration == null ? "\u65F6\u957F\u672A\u77E5" : Number(clipPreview.duration).toFixed(2) + "s"
@@ -27682,26 +28153,26 @@
                 },
                 "proposal-track-clip-" + clipId
               )),
-              additions.length === 0 && movedGhosts.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-empty fs-proposal-empty-track", children: "\u5019\u9009\u65B0\u589E\u7A7A\u8F68\u9053" }) : null
+              additions.length === 0 && movedGhosts.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-empty fs-proposal-empty-track", children: "\u5019\u9009\u65B0\u589E\u7A7A\u8F68\u9053" }) : null
             ] })
           ]
         },
         "proposal-track-added-" + id
       );
     };
-    const activePointerId = (0, import_react.useRef)(null);
-    const activeEnvelopePointerId = (0, import_react.useRef)(null);
-    const dragPointerSample = (0, import_react.useRef)(null);
-    const dragAutoScrollFrame = (0, import_react.useRef)(null);
-    const dragAutoScrollLastFrameTime = (0, import_react.useRef)(null);
-    const stopReactDragAutoScroll = (0, import_react.useCallback)(() => {
+    const activePointerId = (0, import_react2.useRef)(null);
+    const activeEnvelopePointerId = (0, import_react2.useRef)(null);
+    const dragPointerSample = (0, import_react2.useRef)(null);
+    const dragAutoScrollFrame = (0, import_react2.useRef)(null);
+    const dragAutoScrollLastFrameTime = (0, import_react2.useRef)(null);
+    const stopReactDragAutoScroll = (0, import_react2.useCallback)(() => {
       if (dragAutoScrollFrame.current !== null) {
         window.cancelAnimationFrame(dragAutoScrollFrame.current);
         dragAutoScrollFrame.current = null;
       }
       dragAutoScrollLastFrameTime.current = null;
     }, []);
-    const startReactDragAutoScroll = (0, import_react.useCallback)(() => {
+    const startReactDragAutoScroll = (0, import_react2.useCallback)(() => {
       if (dragAutoScrollFrame.current !== null) return;
       const clampScroll = (value, max) => Math.max(0, Math.min(max, value));
       const tick = (timestamp) => {
@@ -27755,7 +28226,7 @@
       };
       dragAutoScrollFrame.current = window.requestAnimationFrame(tick);
     }, []);
-    const updateReactDragAutoScroll = (0, import_react.useCallback)((event) => {
+    const updateReactDragAutoScroll = (0, import_react2.useCallback)((event) => {
       dragPointerSample.current = {
         pointerId: event.pointerId,
         clientX: event.clientX,
@@ -27771,7 +28242,7 @@
       if (atEdge) startReactDragAutoScroll();
       else stopReactDragAutoScroll();
     }, [startReactDragAutoScroll, stopReactDragAutoScroll]);
-    const updateReactGestureTarget = (0, import_react.useCallback)((event) => {
+    const updateReactGestureTarget = (0, import_react2.useCallback)((event) => {
       const state = filmStore.getSnapshot();
       const gesture = state.timelineGestureContext;
       if (!gesture || gesture.mode !== "move" || gesture.pointerId !== event.pointerId) return;
@@ -27839,15 +28310,15 @@
         filmStore.setField("timelineDropTarget", nextDropTarget);
       }
     }, []);
-    const finishReactDragAutoScroll = (0, import_react.useCallback)((pointerId) => {
+    const finishReactDragAutoScroll = (0, import_react2.useCallback)((pointerId) => {
       if (dragPointerSample.current?.pointerId === pointerId) dragPointerSample.current = null;
       stopReactDragAutoScroll();
     }, [stopReactDragAutoScroll]);
-    (0, import_react.useEffect)(() => () => {
+    (0, import_react2.useEffect)(() => () => {
       dragPointerSample.current = null;
       stopReactDragAutoScroll();
     }, [stopReactDragAutoScroll]);
-    (0, import_react.useLayoutEffect)(() => {
+    (0, import_react2.useLayoutEffect)(() => {
       const ownsPointer = (pointerId) => activePointerId.current === pointerId;
       window.filmStudioOwnsClipGesturePointer = ownsPointer;
       return () => {
@@ -27856,7 +28327,7 @@
         }
       };
     }, []);
-    (0, import_react.useLayoutEffect)(() => {
+    (0, import_react2.useLayoutEffect)(() => {
       const ownsEnvelopePointer = (pointerId) => activeEnvelopePointerId.current === pointerId;
       window.filmStudioOwnsEnvelopeGesturePointer = ownsEnvelopePointer;
       return () => {
@@ -27865,7 +28336,7 @@
         }
       };
     }, []);
-    (0, import_react.useEffect)(() => {
+    (0, import_react2.useEffect)(() => {
       const scroll = document.getElementById("fs-timeline-scroll");
       if (!scroll) return;
       const onWheel = (event) => {
@@ -27895,7 +28366,7 @@
         delete scroll.dataset.reactZoomReady;
       };
     }, []);
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
       "div",
       {
         className: "fs-react-timeline-surface" + (envelopeMode ? " fs-envelope-mode" : "") + (slideMode ? " fs-slide-mode" : "") + (slipMode ? " fs-slip-mode" : ""),
@@ -27905,12 +28376,12 @@
         "data-slip-mode": slipMode ? "true" : "false",
         style: { width: model.totalWidth, position: "relative" },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TimelineScrubRuler, { model }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(TimelineScrubRuler, { model }),
           candidateTrackRows.map((row) => {
             if (row.kind === "added") return renderProposalTrack(row.item);
             const track = row.track;
             const trackProposal = previewForTrack(track.id);
-            return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+            return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
               "div",
               {
                 className: "fs-track" + (track.locked ? " fs-track-locked" : "") + (track.syncLocked ? " fs-sync-locked" : "") + (track.hidden ? " fs-hidden-track" : "") + (track.muted ? " fs-muted-track" : "") + (trackProposal?.removed ? " fs-track-proposal-removed" : "") + (dropTarget?.trackId === track.id ? dropTarget.invalid ? " fs-track-drop-invalid" : " fs-track-drop-target" : ""),
@@ -27918,13 +28389,13 @@
                 "data-proposal-track-removed": trackProposal?.removed ? track.id : void 0,
                 style: trackProposal?.removed ? { opacity: 0.48, outline: "2px dashed #e5a23d", outlineOffset: "-2px" } : void 0,
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-track-head", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-track-label", title: track.label, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-track-head", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-track-label", title: track.label, children: [
                       track.label,
                       trackProposal?.removed ? " \xB7 \u5019\u9009\u5220\u9664" : ""
                     ] }),
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-track-controls", children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                    /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-track-controls", children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                         "button",
                         {
                           type: "button",
@@ -27938,22 +28409,22 @@
                           children: track.locked ? "\u{1F512}" : "\u9501"
                         }
                       ),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", className: "fs-btn", "data-track-flag": "sync-lock", "data-track-key": track.id, "aria-pressed": track.syncLocked ? "true" : "false", title: track.syncLocked ? "\u53D6\u6D88\u540C\u6B65\u9501\u5B9A" : "\u542F\u7528\u540C\u6B65\u9501\u5B9A", onClick: (event) => {
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", className: "fs-btn", "data-track-flag": "sync-lock", "data-track-key": track.id, "aria-pressed": track.syncLocked ? "true" : "false", title: track.syncLocked ? "\u53D6\u6D88\u540C\u6B65\u9501\u5B9A" : "\u542F\u7528\u540C\u6B65\u9501\u5B9A", onClick: (event) => {
                         event.stopPropagation();
                         void window.filmStudioToggleTrackFlag?.(track.id, "sync-lock");
                       }, children: track.syncLocked ? "\u21C4" : "\u540C\u6B65" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", className: "fs-btn", "data-track-flag": "hidden", "data-track-key": track.id, title: track.hidden ? "\u663E\u793A\u8F68\u9053" : "\u9690\u85CF\u8F68\u9053", onClick: (event) => {
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", className: "fs-btn", "data-track-flag": "hidden", "data-track-key": track.id, title: track.hidden ? "\u663E\u793A\u8F68\u9053" : "\u9690\u85CF\u8F68\u9053", onClick: (event) => {
                         event.stopPropagation();
                         void window.filmStudioToggleTrackFlag?.(track.id, "hidden");
                       }, children: track.hidden ? "\u663E" : "\u9690" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", className: "fs-btn", "data-track-flag": "muted", "data-track-key": track.id, title: track.muted ? "\u53D6\u6D88\u9759\u97F3" : "\u9759\u97F3\u8F68\u9053", onClick: (event) => {
+                      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", className: "fs-btn", "data-track-flag": "muted", "data-track-key": track.id, title: track.muted ? "\u53D6\u6D88\u9759\u97F3" : "\u9759\u97F3\u8F68\u9053", onClick: (event) => {
                         event.stopPropagation();
                         void window.filmStudioToggleTrackFlag?.(track.id, "muted");
                       }, children: track.muted ? "\u{1F50A}" : "\u{1F507}" })
                     ] })
                   ] }),
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-track-body", style: { width: model.laneWidth }, children: [
-                    track.clips.map((clip) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-track-body", style: { width: model.laneWidth }, children: [
+                    track.clips.map((clip) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
                       "div",
                       {
                         className: "fs-clip" + (clip.tag === "unmatched" ? " fs-clip-unmatched" : "") + (clip.tag === "gap" ? " fs-clip-intentional-gap" : "") + (selectedIds.includes(clip.id) ? " fs-clip-selected" : "") + (clip.locked ? " fs-clip-locked" : "") + (activeDragIds?.includes(clip.id) ? " fs-dragging" : "") + (previewForClip(clip.id)?.mode === "roll" ? " fs-rolling" : "") + (previewForClip(clip.id)?.mode === "slide" ? " fs-sliding" : "") + (previewForClip(clip.id)?.mode === "slip" ? " fs-slipping" : "") + (previewForClip(clip.id)?.removed ? " fs-clip-proposal-removed" : ""),
@@ -28052,10 +28523,10 @@
                           });
                         },
                         children: [
-                          clip.thumbnail ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("img", { className: "fs-clip-thumb", src: clip.thumbnail, loading: "lazy", alt: "", onError: (event) => {
+                          clip.thumbnail ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("img", { className: "fs-clip-thumb", src: clip.thumbnail, loading: "lazy", alt: "", onError: (event) => {
                             event.currentTarget.style.display = "none";
                           } }) : null,
-                          clip.waveform ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                          clip.waveform ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                             AudioWaveformCanvas,
                             {
                               clipId: clip.id,
@@ -28067,7 +28538,7 @@
                               source: waveformSources[clip.waveformKey]
                             }
                           ) : null,
-                          clip.envelope ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                          clip.envelope ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                             VolumeEnvelopeCanvas,
                             {
                               clipId: clip.id,
@@ -28133,7 +28604,7 @@
                               }
                             }
                           ) : null,
-                          clip.keyframeMarks.map((mark) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                          clip.keyframeMarks.map((mark) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                             "button",
                             {
                               type: "button",
@@ -28154,7 +28625,7 @@
                             },
                             mark.at
                           )),
-                          previewForClip(clip.id)?.removed ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                          previewForClip(clip.id)?.removed ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                             "span",
                             {
                               "data-proposal-remove-label": clip.id,
@@ -28163,12 +28634,12 @@
                               children: "\u5019\u9009\u5220\u9664"
                             }
                           ) : null,
-                          clip.locked ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-clip-lock-mark", "aria-label": "\u7247\u6BB5\u5DF2\u9501\u5B9A", children: "\u{1F512}" }) : null,
-                          clip.trimHandles ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-                            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-trim-handle fs-trim-left", "data-trim": "start", title: "\u4FEE\u526A\u5165\u70B9" }),
-                            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-trim-handle fs-trim-right", "data-trim": "end", title: "\u4FEE\u526A\u51FA\u70B9" })
+                          clip.locked ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-clip-lock-mark", "aria-label": "\u7247\u6BB5\u5DF2\u9501\u5B9A", children: "\u{1F512}" }) : null,
+                          clip.trimHandles ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+                            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-trim-handle fs-trim-left", "data-trim": "start", title: "\u4FEE\u526A\u5165\u70B9" }),
+                            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-trim-handle fs-trim-right", "data-trim": "end", title: "\u4FEE\u526A\u51FA\u70B9" })
                           ] }) : null,
-                          (previewForClip(clip.id)?.fadeIn ?? 0) > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                          (previewForClip(clip.id)?.fadeIn ?? 0) > 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                             "span",
                             {
                               className: "fs-clip-fade-preview fs-clip-fade-in",
@@ -28188,7 +28659,7 @@
                               }
                             }
                           ) : null,
-                          (previewForClip(clip.id)?.fadeOut ?? 0) > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                          (previewForClip(clip.id)?.fadeOut ?? 0) > 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                             "span",
                             {
                               className: "fs-clip-fade-preview fs-clip-fade-out",
@@ -28208,24 +28679,24 @@
                               }
                             }
                           ) : null,
-                          clip.tag === "unmatched" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-                            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-clip-title", children: "\u672A\u5339\u914D\u7D20\u6750 \xB7 " + (clip.unmatchedRequirement || "\u9700\u6C42\u6587\u672C\u7F3A\u5931") }),
-                            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-clip-subtitle", children: [
+                          clip.tag === "unmatched" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+                            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-clip-title", children: "\u672A\u5339\u914D\u7D20\u6750 \xB7 " + (clip.unmatchedRequirement || "\u9700\u6C42\u6587\u672C\u7F3A\u5931") }),
+                            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-clip-subtitle", children: [
                               clip.atLabel,
                               clip.durationLabel,
                               " \xB7 ",
                               clip.unmatchedReason
                             ] })
-                          ] }) : clip.tag === "gap" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-                            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-clip-title", children: "\u6709\u610F\u7559\u767D \xB7 \u9ED1\u573A" }),
-                            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-clip-subtitle", children: [
+                          ] }) : clip.tag === "gap" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+                            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-clip-title", children: "\u6709\u610F\u7559\u767D \xB7 \u9ED1\u573A" }),
+                            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-clip-subtitle", children: [
                               clip.atLabel,
                               clip.durationLabel,
                               " \xB7 \u4E0D\u4EE3\u8868\u7D20\u6750\u7F3A\u5931"
                             ] })
-                          ] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-                            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-clip-title", children: clip.title }),
-                            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-clip-subtitle", children: [
+                          ] }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+                            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-clip-title", children: clip.title }),
+                            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-clip-subtitle", children: [
                               clip.atLabel,
                               clip.durationLabel
                             ] })
@@ -28237,7 +28708,7 @@
                     (crossTrackGhostsByTrack.get(track.id) || []).map((clip) => {
                       const preview = previewForClip(clip.id);
                       if (!preview) return null;
-                      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+                      return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
                         "div",
                         {
                           className: "fs-clip fs-clip-gesture-ghost",
@@ -28250,8 +28721,8 @@
                             width: preview.duration !== void 0 ? filmTimelineMath.clipWidth(preview.duration ?? null, model.pixelsPerSecond, 24, 2, 0, false) : preview.width ?? filmTimelineMath.clipWidth(clip.duration, model.pixelsPerSecond, 24, 2)
                           },
                           children: [
-                            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-clip-title", children: clip.title }),
-                            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-clip-subtitle", children: [
+                            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-clip-title", children: clip.title }),
+                            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-clip-subtitle", children: [
                               clip.atLabel,
                               clip.durationLabel
                             ] })
@@ -28260,7 +28731,7 @@
                         "gesture-ghost-" + clip.id
                       );
                     }),
-                    (proposalAdditionsByTrack.get(track.id) || []).map(({ id, preview }) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+                    (proposalAdditionsByTrack.get(track.id) || []).map(({ id, preview }) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
                       "div",
                       {
                         className: "fs-clip fs-clip-gesture-ghost fs-clip-proposal-added",
@@ -28278,11 +28749,11 @@
                           background: "rgba(80,145,200,.2)"
                         },
                         children: [
-                          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-clip-title", children: [
+                          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-clip-title", children: [
                             String(preview.previewTitle || id),
                             " \xB7 \u5019\u9009\u65B0\u589E"
                           ] }),
-                          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-clip-subtitle", children: [
+                          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-clip-subtitle", children: [
                             formatFilmTime(Number(preview.at || 0)),
                             " \xB7 ",
                             preview.duration == null ? "\u65F6\u957F\u672A\u77E5" : Number(preview.duration).toFixed(2) + "s"
@@ -28297,7 +28768,7 @@
               track.id
             );
           }),
-          removedTracks.map((track) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          removedTracks.map((track) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
             "div",
             {
               className: "fs-track fs-track-proposal-removed",
@@ -28306,19 +28777,19 @@
               "aria-hidden": "true",
               style: { opacity: 0.48, outline: "2px dashed #e5a23d", outlineOffset: "-2px" },
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-track-head", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-track-label", title: track.label, children: [
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-track-head", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-track-label", title: track.label, children: [
                     track.label,
                     " \xB7 \u5019\u9009\u5220\u9664"
                   ] }),
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-track-controls", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-proposal-track-state", children: "\u5019\u9009" }) })
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-track-controls", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-proposal-track-state", children: "\u5019\u9009" }) })
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-track-body", style: { width: model.laneWidth }, children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-empty fs-proposal-empty-track", children: "\u5E94\u7528\u63D0\u6848\u540E\u5220\u9664\u8FD9\u6761\u7A7A\u8F68\u9053" }) })
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-track-body", style: { width: model.laneWidth }, children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-empty fs-proposal-empty-track", children: "\u5E94\u7528\u63D0\u6848\u540E\u5220\u9664\u8FD9\u6761\u7A7A\u8F68\u9053" }) })
               ]
             },
             "proposal-track-removed-" + track.id
           )),
-          snapGuide ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          snapGuide ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "div",
             {
               id: "fs-snap-guide",
@@ -28328,14 +28799,14 @@
               "data-snap-kind": snapGuide.kind
             }
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TimelinePlayheadLine, { pixelsPerSecond: model.pixelsPerSecond })
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(TimelinePlayheadLine, { pixelsPerSecond: model.pixelsPerSecond })
         ]
       }
     );
   });
   var StudioAssets = ({ model, mode }) => {
     const libraryAssetsSource = useFilmStoreField("libraryAssets");
-    const libraryAssets = (0, import_react.useMemo)(() => libraryAssetsSource.filter((asset) => !!asset && typeof asset === "object" && !Array.isArray(asset)).filter((asset) => ["video", "image", "audio"].includes(String(asset.type || "").toLowerCase())).map((asset) => {
+    const libraryAssets = (0, import_react2.useMemo)(() => libraryAssetsSource.filter((asset) => !!asset && typeof asset === "object" && !Array.isArray(asset)).filter((asset) => ["video", "image", "audio"].includes(String(asset.type || "").toLowerCase())).map((asset) => {
       const id = String(asset.asset_id || asset.id || "");
       const kind = String(asset.type || "").toLowerCase();
       const label = String(asset.description || asset.name || asset.filename || id);
@@ -28351,15 +28822,15 @@
     if (mode === "director") return null;
     if (mode === "library") {
       if (!libraryAssets.length) {
-        return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-react-asset-items", "data-react-asset-list": "true", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-empty", children: "\u7D20\u6750\u5E93\u6CA1\u6709\u53EF\u76F4\u63A5\u52A0\u5165\u65F6\u95F4\u7EBF\u7684\u89C6\u9891\u6216\u56FE\u7247\u3002\u5DF2\u4E0A\u4F20\u7684\u9879\u76EE\u7D20\u6750\u548C\u5168\u5C40\u7D20\u6750\u4F1A\u5728\u6B64\u663E\u793A\u3002" }) });
+        return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-react-asset-items", "data-react-asset-list": "true", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-empty", children: "\u7D20\u6750\u5E93\u6CA1\u6709\u53EF\u76F4\u63A5\u52A0\u5165\u65F6\u95F4\u7EBF\u7684\u89C6\u9891\u6216\u56FE\u7247\u3002\u5DF2\u4E0A\u4F20\u7684\u9879\u76EE\u7D20\u6750\u548C\u5168\u5C40\u7D20\u6750\u4F1A\u5728\u6B64\u663E\u793A\u3002" }) });
       }
-      return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-react-asset-items", "data-react-asset-list": "true", children: libraryAssets.map((asset) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-asset-item", "data-react-library-asset": asset.id, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-asset-icon", children: asset.kind.toUpperCase() }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-asset-name", title: asset.label, children: [
+      return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-react-asset-items", "data-react-asset-list": "true", children: libraryAssets.map((asset) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-asset-item", "data-react-library-asset": asset.id, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-asset-icon", children: asset.kind.toUpperCase() }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-asset-name", title: asset.label, children: [
           asset.label,
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-asset-meta", children: asset.meta })
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-asset-meta", children: asset.meta })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
           "button",
           {
             type: "button",
@@ -28376,9 +28847,9 @@
       ] }, asset.id)) });
     }
     if (!model.clips.length) {
-      return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-react-asset-items", "data-react-asset-list": "true", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-empty", children: "\u6B64\u5F71\u7247\u6CA1\u6709\u7247\u6BB5\u3002\u53EF\u4ECE\u7D20\u6750\u5E93\u6DFB\u52A0\u89C6\u9891\u6216\u56FE\u7247\u3002" }) });
+      return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-react-asset-items", "data-react-asset-list": "true", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-empty", children: "\u6B64\u5F71\u7247\u6CA1\u6709\u7247\u6BB5\u3002\u53EF\u4ECE\u7D20\u6750\u5E93\u6DFB\u52A0\u89C6\u9891\u6216\u56FE\u7247\u3002" }) });
     }
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "fs-react-asset-items", "data-react-asset-list": "true", children: model.clips.map((clip) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-react-asset-items", "data-react-asset-list": "true", children: model.clips.map((clip) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
       "button",
       {
         type: "button",
@@ -28388,12 +28859,12 @@
         title: clip.title,
         onClick: () => window.filmStudioSelectClip?.(clip.id),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-asset-icon", children: clip.thumbnail ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("img", { className: "fs-asset-thumb", src: clip.thumbnail, loading: "lazy", alt: "", onError: (event) => {
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-asset-icon", children: clip.thumbnail ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("img", { className: "fs-asset-thumb", src: clip.thumbnail, loading: "lazy", alt: "", onError: (event) => {
             event.currentTarget.style.display = "none";
           } }) : clip.tag.toUpperCase() }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "fs-asset-name", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-asset-name", children: [
             clip.title,
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "fs-asset-meta", children: clip.meta })
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-asset-meta", children: clip.meta })
           ] })
         ]
       },
@@ -28404,9 +28875,9 @@
     const playhead = useFilmStoreField("playhead");
     const playing = useFilmStoreField("playing");
     const duration = useFilmStoreField("duration");
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "frame-prev", children: "\u4E0A\u4E00\u5E27" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "frame-prev", children: "\u4E0A\u4E00\u5E27" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
         "button",
         {
           className: "fs-btn",
@@ -28418,7 +28889,7 @@
           children: playing ? "\u6682\u505C" : "\u64AD\u653E"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
         "input",
         {
           id: "fs-playhead",
@@ -28432,9 +28903,9 @@
           "aria-label": "\u64AD\u653E\u5934"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "frame-next", children: "\u4E0B\u4E00\u5E27" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", id: "fs-element-inspect-toggle", type: "button", "data-film-action": "canvas-inspect", "aria-pressed": "false", title: "\u5728\u8282\u76EE\u76D1\u89C6\u5668\u4E2D\u70B9\u9009 HTML \u955C\u5934\u91CC\u7684\u6587\u5B57\u6216\u56FE\u5C42", children: "\u9009\u62E9\u753B\u9762\u5143\u7D20" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { id: "fs-playhead-value", children: formatFilmTime(playhead) })
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "frame-next", children: "\u4E0B\u4E00\u5E27" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", id: "fs-element-inspect-toggle", type: "button", "data-film-action": "canvas-inspect", "aria-pressed": "false", title: "\u5728\u8282\u76EE\u76D1\u89C6\u5668\u4E2D\u70B9\u9009 HTML \u955C\u5934\u91CC\u7684\u6587\u5B57\u6216\u56FE\u5C42", children: "\u9009\u62E9\u753B\u9762\u5143\u7D20" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { id: "fs-playhead-value", children: formatFilmTime(playhead) })
     ] });
   };
   var StudioTimelineToolbar = () => {
@@ -28444,42 +28915,42 @@
     const envelopeMode = useFilmStoreField("envelopeMode");
     const slideMode = useFilmStoreField("slideMode");
     const slipMode = useFilmStoreField("slipMode");
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", { className: "fs-btn" + (insertMode ? " fs-primary" : ""), type: "button", "data-film-action": "insert-mode", "aria-pressed": insertMode, title: "\u5F00\u542F\u540E\uFF0C\u7D20\u6750\u63D2\u5165\u6240\u9009\u8F68\u9053\u5E76\u63A8\u79FB\u540E\u7EED\u7247\u6BB5\u53CA\u540C\u6B65\u9501\u5B9A\u8F68\u9053", children: [
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("button", { className: "fs-btn" + (insertMode ? " fs-primary" : ""), type: "button", "data-film-action": "insert-mode", "aria-pressed": insertMode, title: "\u5F00\u542F\u540E\uFF0C\u7D20\u6750\u63D2\u5165\u6240\u9009\u8F68\u9053\u5E76\u63A8\u79FB\u540E\u7EED\u7247\u6BB5\u53CA\u540C\u6B65\u9501\u5B9A\u8F68\u9053", children: [
         "\u63D2\u5165\u7F16\u8F91\uFF1A",
         insertMode ? "\u5F00" : "\u5173"
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", { className: "fs-btn" + (overwriteMode ? " fs-primary" : ""), type: "button", "data-film-action": "overwrite-mode", "aria-pressed": overwriteMode, title: "\u8986\u76D6\u7F16\u8F91\u53EA\u66FF\u6362\u6240\u9009\u8F68\u9053\u7684\u91CD\u53E0\u533A\u95F4\uFF0C\u4E0D\u63A8\u79FB\u5176\u4ED6\u7247\u6BB5\u6216\u97F3\u9891\u8F68\u9053", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("button", { className: "fs-btn" + (overwriteMode ? " fs-primary" : ""), type: "button", "data-film-action": "overwrite-mode", "aria-pressed": overwriteMode, title: "\u8986\u76D6\u7F16\u8F91\u53EA\u66FF\u6362\u6240\u9009\u8F68\u9053\u7684\u91CD\u53E0\u533A\u95F4\uFF0C\u4E0D\u63A8\u79FB\u5176\u4ED6\u7247\u6BB5\u6216\u97F3\u9891\u8F68\u9053", children: [
         "\u8986\u76D6\u7F16\u8F91\uFF1A",
         overwriteMode ? "\u5F00" : "\u5173"
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", { className: "fs-btn", type: "button", "data-film-action": "toggle-snap", "aria-pressed": snapEnabled, title: "\u5438\u9644\u5230\u64AD\u653E\u5934\u3001\u7247\u5934\u548C\u5176\u4ED6\u7247\u6BB5\u8FB9\u7F18\uFF1B\u5438\u9644\u8DDD\u79BB\u6309\u5C4F\u5E55\u50CF\u7D20\u8BA1\u7B97", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("button", { className: "fs-btn", type: "button", "data-film-action": "toggle-snap", "aria-pressed": snapEnabled, title: "\u5438\u9644\u5230\u64AD\u653E\u5934\u3001\u7247\u5934\u548C\u5176\u4ED6\u7247\u6BB5\u8FB9\u7F18\uFF1B\u5438\u9644\u8DDD\u79BB\u6309\u5C4F\u5E55\u50CF\u7D20\u8BA1\u7B97", children: [
         "\u5438\u9644\uFF1A",
         snapEnabled ? "\u5F00" : "\u5173"
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "split", title: "\u5728\u64AD\u653E\u5934\u5207\u5206\uFF08S\uFF09", children: "\u5728\u64AD\u653E\u5934\u5207\u5206" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "copy-clips", title: "\u590D\u5236\u9009\u4E2D\u7247\u6BB5\uFF08Ctrl/\u2318+C\uFF09", children: "\u590D\u5236" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "paste-clips", title: "\u6309\u539F\u76F8\u5BF9\u5E03\u5C40\u7C98\u8D34\u5230\u64AD\u653E\u5934\u9644\u8FD1\u7684\u53EF\u7528\u533A\u95F4\uFF08Ctrl/\u2318+V\uFF09", children: "\u7C98\u8D34" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "join-cut", title: "\u5408\u5E76\u540C\u8F68\u76F8\u90BB\u3001\u540C\u6E90\u8FDE\u7EED\u4E14\u5C5E\u6027\u4E00\u81F4\u7684\u5207\u5206\u7247\u6BB5", children: "\u6108\u5408\u5207\u53E3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "remove", title: "Lift\uFF1A\u4EC5\u79FB\u9664\u6240\u9009\u7247\u6BB5\uFF0C\u4FDD\u7559\u65F6\u95F4\u7EBF\u7A7A\u9699\uFF1B\u540E\u7EED\u7247\u6BB5\u4E0D\u79FB\u52A8\u3002", children: "\u5220\u9664\u5E76\u4FDD\u7559\u7A7A\u9699" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "ripple-delete", title: "\u6CE2\u7EB9\u5220\u9664\uFF1A\u5220\u9664\u65F6\u95F4\u6BB5\u5E76\u6536\u62E2\u6240\u6709\u53D7\u5F71\u54CD\u8F68\u9053", children: "\u6CE2\u7EB9\u5220\u9664\uFF08\u6536\u62E2\u65F6\u95F4\u7EBF\uFF09" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", { className: "fs-btn" + (envelopeMode ? " fs-envelope-mode-active" : ""), type: "button", "data-film-action": "envelope-mode", "aria-pressed": envelopeMode, title: "\u5207\u6362\u97F3\u91CF\u5173\u952E\u5E27\u7F16\u8F91\u6A21\u5F0F\uFF1B\u666E\u901A\u6A21\u5F0F\u4E0B\u53EF\u6B63\u5E38\u62D6\u52A8\u7247\u6BB5", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "split", title: "\u5728\u64AD\u653E\u5934\u5207\u5206\uFF08S\uFF09", children: "\u5728\u64AD\u653E\u5934\u5207\u5206" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "copy-clips", title: "\u590D\u5236\u9009\u4E2D\u7247\u6BB5\uFF08Ctrl/\u2318+C\uFF09", children: "\u590D\u5236" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "paste-clips", title: "\u6309\u539F\u76F8\u5BF9\u5E03\u5C40\u7C98\u8D34\u5230\u64AD\u653E\u5934\u9644\u8FD1\u7684\u53EF\u7528\u533A\u95F4\uFF08Ctrl/\u2318+V\uFF09", children: "\u7C98\u8D34" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "join-cut", title: "\u5408\u5E76\u540C\u8F68\u76F8\u90BB\u3001\u540C\u6E90\u8FDE\u7EED\u4E14\u5C5E\u6027\u4E00\u81F4\u7684\u5207\u5206\u7247\u6BB5", children: "\u6108\u5408\u5207\u53E3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "remove", title: "Lift\uFF1A\u4EC5\u79FB\u9664\u6240\u9009\u7247\u6BB5\uFF0C\u4FDD\u7559\u65F6\u95F4\u7EBF\u7A7A\u9699\uFF1B\u540E\u7EED\u7247\u6BB5\u4E0D\u79FB\u52A8\u3002", children: "\u5220\u9664\u5E76\u4FDD\u7559\u7A7A\u9699" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "ripple-delete", title: "\u6CE2\u7EB9\u5220\u9664\uFF1A\u5220\u9664\u65F6\u95F4\u6BB5\u5E76\u6536\u62E2\u6240\u6709\u53D7\u5F71\u54CD\u8F68\u9053", children: "\u6CE2\u7EB9\u5220\u9664\uFF08\u6536\u62E2\u65F6\u95F4\u7EBF\uFF09" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("button", { className: "fs-btn" + (envelopeMode ? " fs-envelope-mode-active" : ""), type: "button", "data-film-action": "envelope-mode", "aria-pressed": envelopeMode, title: "\u5207\u6362\u97F3\u91CF\u5173\u952E\u5E27\u7F16\u8F91\u6A21\u5F0F\uFF1B\u666E\u901A\u6A21\u5F0F\u4E0B\u53EF\u6B63\u5E38\u62D6\u52A8\u7247\u6BB5", children: [
         "\u97F3\u91CF\u66F2\u7EBF\uFF1A",
         envelopeMode ? "\u5F00" : "\u5173"
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", { className: "fs-btn" + (slideMode ? " fs-slide-mode-active" : ""), type: "button", "data-film-action": "slide-mode", "aria-pressed": slideMode, title: "\u5207\u6362\u6ED1\u79FB\u4FEE\u526A\u6A21\u5F0F\uFF1B\u62D6\u52A8\u4E2D\u95F4\u89C6\u9891/\u97F3\u9891\u7247\u6BB5\u4E3B\u4F53\uFF0C\u5916\u4FA7\u65F6\u95F4\u7EBF\u8FB9\u754C\u4FDD\u6301\u4E0D\u53D8", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("button", { className: "fs-btn" + (slideMode ? " fs-slide-mode-active" : ""), type: "button", "data-film-action": "slide-mode", "aria-pressed": slideMode, title: "\u5207\u6362\u6ED1\u79FB\u4FEE\u526A\u6A21\u5F0F\uFF1B\u62D6\u52A8\u4E2D\u95F4\u89C6\u9891/\u97F3\u9891\u7247\u6BB5\u4E3B\u4F53\uFF0C\u5916\u4FA7\u65F6\u95F4\u7EBF\u8FB9\u754C\u4FDD\u6301\u4E0D\u53D8", children: [
         "\u6ED1\u79FB\u4FEE\u526A\uFF1A",
         slideMode ? "\u5F00" : "\u5173"
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", { className: "fs-btn" + (slipMode ? " fs-slip-mode-active" : ""), type: "button", "data-film-action": "slip-mode", "aria-pressed": slipMode, title: "\u5207\u6362\u6E90\u533A\u95F4\u6ED1\u79FB\u6A21\u5F0F\uFF1B\u53EA\u6539\u53D8\u7D20\u6750\u6E90\u8303\u56F4\uFF0C\u7247\u6BB5\u65F6\u95F4\u7EBF\u4F4D\u7F6E\u4E0E\u957F\u5EA6\u4E0D\u53D8", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("button", { className: "fs-btn" + (slipMode ? " fs-slip-mode-active" : ""), type: "button", "data-film-action": "slip-mode", "aria-pressed": slipMode, title: "\u5207\u6362\u6E90\u533A\u95F4\u6ED1\u79FB\u6A21\u5F0F\uFF1B\u53EA\u6539\u53D8\u7D20\u6750\u6E90\u8303\u56F4\uFF0C\u7247\u6BB5\u65F6\u95F4\u7EBF\u4F4D\u7F6E\u4E0E\u957F\u5EA6\u4E0D\u53D8", children: [
         "\u6E90\u533A\u95F4\u6ED1\u79FB\uFF1A",
         slipMode ? "\u5F00" : "\u5173"
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "add-track", children: "\uFF0B\u8F68\u9053" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "remove-empty-track", children: "\u5220\u7A7A\u8F68" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "zoom-out", children: "\u2212" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "zoom-in", children: "\uFF0B" }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { className: "fs-btn fs-primary", type: "button", "data-film-action": "apply-inspector", children: "\u5E94\u7528\u5C5E\u6027" })
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "add-track", children: "\uFF0B\u8F68\u9053" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "remove-empty-track", children: "\u5220\u7A7A\u8F68" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "zoom-out", children: "\u2212" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "zoom-in", children: "\uFF0B" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { className: "fs-btn fs-primary", type: "button", "data-film-action": "apply-inspector", children: "\u5E94\u7528\u5C5E\u6027" })
     ] });
   };
   var editableCssLength = (value) => {
@@ -28491,16 +28962,16 @@
     const styles = element.styles || {};
     const backgroundColor = String(styles.backgroundColor || "transparent");
     const currentTextAlign = ["left", "center", "right", "justify", "start", "end"].includes(String(styles.textAlign || "left")) ? String(styles.textAlign || "left") : "left";
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "fs-inspector-element focus-within:ring-2 focus-within:ring-teal-400", "data-react-canvas-inspector": "true", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h4", { children: [
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("section", { className: "fs-inspector-element focus-within:ring-2 focus-within:ring-teal-400", "data-react-canvas-inspector": "true", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("h4", { children: [
         "\u753B\u5E03\u5143\u7D20 \xB7 ",
         element.tag,
         " \xB7 ",
         element.selector
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
         "\u6587\u672C",
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
           "textarea",
           {
             id: "fs-element-text",
@@ -28511,54 +28982,54 @@
           }
         )
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
         "\u5DE6\u5750\u6807",
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { id: "fs-element-left", type: "number", step: 1, defaultValue: asNumber(rect.x, 0).toFixed(1) })
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("input", { id: "fs-element-left", type: "number", step: 1, defaultValue: asNumber(rect.x, 0).toFixed(1) })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
         "\u4E0A\u5750\u6807",
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { id: "fs-element-top", type: "number", step: 1, defaultValue: asNumber(rect.y, 0).toFixed(1) })
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("input", { id: "fs-element-top", type: "number", step: 1, defaultValue: asNumber(rect.y, 0).toFixed(1) })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
         "\u5BBD\u5EA6",
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { id: "fs-element-width", type: "number", min: 1, max: 1e4, step: 1, defaultValue: asNumber(rect.width, 1).toFixed(1) })
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("input", { id: "fs-element-width", type: "number", min: 1, max: 1e4, step: 1, defaultValue: asNumber(rect.width, 1).toFixed(1) })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
         "\u9AD8\u5EA6",
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { id: "fs-element-height", type: "number", min: 1, max: 1e4, step: 1, defaultValue: asNumber(rect.height, 1).toFixed(1) })
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("input", { id: "fs-element-height", type: "number", min: 1, max: 1e4, step: 1, defaultValue: asNumber(rect.height, 1).toFixed(1) })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
         "\u6587\u5B57\u989C\u8272",
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { id: "fs-element-color", type: "color", defaultValue: toHexColor(styles.color || "#ffffff") })
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("input", { id: "fs-element-color", type: "color", defaultValue: toHexColor(styles.color || "#ffffff") })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "fs-inspector-field", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "\u80CC\u666F\u586B\u8272" }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "flex items-center gap-2", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "inline-flex items-center gap-1", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { id: "fs-element-background-enabled", type: "checkbox", defaultChecked: !isTransparentBackground(backgroundColor) }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-inspector-field", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: "\u80CC\u666F\u586B\u8272" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "flex items-center gap-2", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "inline-flex items-center gap-1", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("input", { id: "fs-element-background-enabled", type: "checkbox", defaultChecked: !isTransparentBackground(backgroundColor) }),
             "\u542F\u7528"
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { id: "fs-element-background-color", type: "color", "aria-label": "\u80CC\u666F\u989C\u8272", defaultValue: toHexColor(backgroundColor) })
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("input", { id: "fs-element-background-color", type: "color", "aria-label": "\u80CC\u666F\u989C\u8272", defaultValue: toHexColor(backgroundColor) })
         ] })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
         "\u4E0D\u900F\u660E\u5EA6\uFF080\u20131\uFF09",
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { id: "fs-element-opacity", type: "number", min: 0, max: 1, step: 0.05, defaultValue: asNumber(styles.opacity, 1) })
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("input", { id: "fs-element-opacity", type: "number", min: 0, max: 1, step: 0.05, defaultValue: asNumber(styles.opacity, 1) })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
         "\u5B57\u91CD",
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", { id: "fs-element-font-weight", defaultValue: String(normalizedFontWeight(styles.fontWeight)), children: [100, 200, 300, 400, 500, 600, 700, 800, 900].map((weight) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", { value: weight, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("select", { id: "fs-element-font-weight", defaultValue: String(normalizedFontWeight(styles.fontWeight)), children: [100, 200, 300, 400, 500, 600, 700, 800, 900].map((weight) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("option", { value: weight, children: [
           weight,
           weight === 400 ? "\uFF08\u5E38\u89C4\uFF09" : weight === 700 ? "\uFF08\u7C97\u4F53\uFF09" : ""
         ] }, weight)) })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
         "\u6587\u5B57\u5BF9\u9F50",
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", { id: "fs-element-text-align", defaultValue: currentTextAlign, children: ["left", "center", "right", "justify", "start", "end"].map((align) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: align, children: { left: "\u5DE6\u5BF9\u9F50", center: "\u5C45\u4E2D", right: "\u53F3\u5BF9\u9F50", justify: "\u4E24\u7AEF\u5BF9\u9F50", start: "\u8D77\u59CB\u5BF9\u9F50", end: "\u672B\u7AEF\u5BF9\u9F50" }[align] }, align)) })
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("select", { id: "fs-element-text-align", defaultValue: currentTextAlign, children: ["left", "center", "right", "justify", "start", "end"].map((align) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: align, children: { left: "\u5DE6\u5BF9\u9F50", center: "\u5C45\u4E2D", right: "\u53F3\u5BF9\u9F50", justify: "\u4E24\u7AEF\u5BF9\u9F50", start: "\u8D77\u59CB\u5BF9\u9F50", end: "\u672B\u7AEF\u5BF9\u9F50" }[align] }, align)) })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
         "\u884C\u9AD8\uFF08CSS \u957F\u5EA6\uFF09",
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
           "input",
           {
             id: "fs-element-line-height",
@@ -28570,9 +29041,9 @@
           }
         )
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
         "\u5B57\u95F4\u8DDD\uFF08CSS \u957F\u5EA6\uFF09",
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
           "input",
           {
             id: "fs-element-letter-spacing",
@@ -28584,15 +29055,15 @@
           }
         )
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
         "\u5B57\u53F7\uFF08px\uFF09",
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { id: "fs-element-font-size", type: "number", min: 1, max: 1e3, step: 1, defaultValue: asNumber(parseFloat(styles.fontSize), 24) })
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("input", { id: "fs-element-font-size", type: "number", min: 1, max: 1e3, step: 1, defaultValue: asNumber(parseFloat(styles.fontSize), 24) })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "fs-inspector-field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
         "\u65CB\u8F6C\uFF08\u5EA6\uFF09",
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", { id: "fs-element-rotate", type: "number", min: -3600, max: 3600, step: 1, defaultValue: rotateDegrees(styles) })
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("input", { id: "fs-element-rotate", type: "number", min: -3600, max: 3600, step: 1, defaultValue: rotateDegrees(styles) })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
         "button",
         {
           type: "button",
@@ -28613,8 +29084,8 @@
     return target ? (0, import_react_dom.createPortal)(child, target, targetId) : null;
   };
   var FilmStoreDiagnostics = () => {
-    const filmSnapshot = (0, import_react.useSyncExternalStore)(filmStore.subscribe, filmStore.getSnapshot, filmStore.getSnapshot);
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+    const filmSnapshot = (0, import_react2.useSyncExternalStore)(filmStore.subscribe, filmStore.getSnapshot, filmStore.getSnapshot);
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
       "div",
       {
         id: "fs-react-film-store-state",
@@ -28647,12 +29118,12 @@
     const clipInspectorEmptyMessage = useFilmStoreField("clipInspectorEmptyMessage");
     const clipInspectorSelectedId = useFilmStoreField("selectedId");
     const projectId = useFilmStoreField("projectId");
-    const clip = (0, import_react.useMemo)(
+    const clip = (0, import_react2.useMemo)(
       () => buildClipInspectorModel(timelineFilm, clipInspectorSelectedId),
       [timelineFilm, timelineRevision, clipInspectorSelectedId]
     );
     const clipKey = clip ? clip.id + ":" + JSON.stringify(clip.attrs || {}) : "empty:" + (clipInspectorEmptyMessage || "");
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ClipInspector, { clip, projectId: projectId || "", emptyMessage: clipInspectorEmptyMessage ?? void 0 }, clipKey);
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(ClipInspector, { clip, projectId: projectId || "", emptyMessage: clipInspectorEmptyMessage ?? void 0 }, clipKey);
   };
   var StudioReactOwner = () => {
     const assetsModel = useFilmStoreField("assetsModel");
@@ -28670,7 +29141,7 @@
     const timelineDuration = useFilmStoreField("duration");
     const timelinePixelsPerSecond = useFilmStoreField("pixelsPerSecond");
     const timelineSelectedIdsVersion = useFilmStoreField("selectedIdsVersion");
-    const timelineSurface = (0, import_react.useMemo)(
+    const timelineSurface = (0, import_react2.useMemo)(
       () => timelineVisible ? buildTimelineSurfaceModel(
         timelineFilm,
         timelineProjectId,
@@ -28683,20 +29154,21 @@
     const timelineContextMenu = useFilmStoreField("timelineContextMenu");
     const canvasElement = useFilmStoreField("canvasElementSelection");
     const element = canvasElement;
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FilmStoreDiagnostics, {}),
-      assetsModel ? studioPortal("fs-assets-list", /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StudioAssets, { model: assetsModel, mode: assetMode })) : null,
-      timelineSurface ? studioPortal("fs-timeline", /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TimelineSurface, { model: timelineSurface })) : null,
-      toolbarVisible ? studioPortal("fs-react-toolbar", /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StudioToolbar, {})) : null,
-      timelineToolbarVisible ? studioPortal("fs-react-timeline-toolbar", /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StudioTimelineToolbar, {})) : null,
-      scrubVisible ? studioPortal("fs-react-scrub-row", /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StudioScrubRow, {})) : null,
-      aiModel ? studioPortal("fs-react-ai-director", /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StudioAiDirector, { model: aiModel }, "ai-director")) : null,
-      clipInspectorVisible ? studioPortal("fs-inspector", /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StudioClipInspectorPanel, {})) : null,
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(FilmStoreDiagnostics, {}),
+      assetsModel ? studioPortal("fs-assets-list", /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(StudioAssets, { model: assetsModel, mode: assetMode })) : null,
+      timelineSurface ? studioPortal("fs-timeline", /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(TimelineSurface, { model: timelineSurface })) : null,
+      toolbarVisible ? studioPortal("fs-react-toolbar", /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(StudioToolbar, {})) : null,
+      timelineToolbarVisible ? studioPortal("fs-react-timeline-toolbar", /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(StudioTimelineToolbar, {})) : null,
+      scrubVisible ? studioPortal("fs-react-scrub-row", /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(StudioScrubRow, {})) : null,
+      aiModel ? studioPortal("fs-react-ai-director", /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(StudioAiDirector, { model: aiModel }, "ai-director")) : null,
+      clipInspectorVisible ? studioPortal("fs-inspector", /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(StudioClipInspectorPanel, {})) : null,
       canvasInspectorVisible ? studioPortal(
         "fs-react-canvas-inspector",
-        element ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CanvasInspector, { element }, element.clipId + "::" + element.selector) : null
+        element ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(CanvasInspector, { element }, element.clipId + "::" + element.selector) : null
       ) : null,
-      timelineContextMenu ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StudioTimelineContextMenu, { model: timelineContextMenu }) : null
+      studioPortal("fs-side-inspector", /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(FilmScopesPanel, {})),
+      timelineContextMenu ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(StudioTimelineContextMenu, { model: timelineContextMenu }) : null
     ] });
   };
   function renderStudioReactOwner() {
@@ -28707,7 +29179,7 @@
       studioRootMount = mount;
     }
     (0, import_react_dom.flushSync)(() => {
-      studioRoot?.render(/* @__PURE__ */ (0, import_jsx_runtime.jsx)(StudioReactOwner, {}));
+      studioRoot?.render(/* @__PURE__ */ (0, import_jsx_runtime2.jsx)(StudioReactOwner, {}));
     });
   }
   window.filmStudioTimelineMath = filmTimelineMath;
