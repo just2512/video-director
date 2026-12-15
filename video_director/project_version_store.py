@@ -409,8 +409,8 @@ class ProjectVersionStore:
         try:
             manifest_codec._cleanup_backups(self.project_id, transaction_id)
         except Exception as exc:  # noqa: BLE001 - a stale backup copy is not a correctness failure
-            logger.warning("history backup cleanup failed for %s: %s",
-                           transaction_id, exc)
+            logger.warning(
+                f"history backup cleanup failed for {transaction_id}: {exc}")
         return True
 
     def _rollback_transaction(self, transaction_id: str, record: dict) -> dict:
@@ -432,8 +432,8 @@ class ProjectVersionStore:
         try:
             manifest_codec._cleanup_backups(self.project_id, transaction_id)
         except Exception as exc:  # noqa: BLE001 - a stale backup copy is not a correctness failure
-            logger.warning("history backup cleanup failed for %s: %s",
-                           transaction_id, exc)
+            logger.warning(
+                f"history backup cleanup failed for {transaction_id}: {exc}")
         return {"transaction_id": transaction_id, "result": "ROLLED_BACK"}
 
     def _rollback_after_failure(self, transaction_id: str,
@@ -472,8 +472,8 @@ class ProjectVersionStore:
                 try:
                     manifest_codec._cleanup_backups(self.project_id, transaction_id)
                 except Exception as exc:  # noqa: BLE001 - stale backup copy only
-                    logger.warning("history backup cleanup failed for %s: %s",
-                                   transaction_id, exc)
+                    logger.warning(
+                        f"history backup cleanup failed for {transaction_id}: {exc}")
                 outcomes.append({"transaction_id": transaction_id,
                                  "result": "CLEARED_TERMINAL"})
                 continue
