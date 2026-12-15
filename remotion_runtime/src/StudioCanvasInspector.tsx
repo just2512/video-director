@@ -747,6 +747,12 @@ declare global {
     filmStudioShowInspectorError?: (message: string) => void;
     filmStudioCommitInspectorOperations?: (ops: FilmOperation[]) => Promise<void> | void;
     filmStudioSetClipLock?: (clipId: string, locked: boolean) => Promise<void> | void;
+    filmStudioCopyGrade?: (clipId?: string) => boolean;
+    filmStudioPasteGrade?: (targetIds?: string[]) => Promise<boolean>;
+    filmStudioApplyGradeToSelected?: (sourceClipId?: string) => Promise<boolean>;
+    filmStudioGradeClipboardState?: () => {
+      projectId: string; hasClipboard: boolean; hasGrade: boolean; grade: string | null;
+    };
     filmStudioSeek?: (value: string | number) => void;
     filmStudioScrub?: (value: string | number) => void;
     filmStudioJumpToKeyframe?: (clipId: string, at: number) => void;
@@ -1074,14 +1080,35 @@ const FilmKeyframePlayheadLine: React.FC<{clipAt:number;clipDuration:number}> = 
   return <line x1={x} x2={x} y1="4" y2="84" className="fs-keyframe-playhead" />;
 };
 
+type FilmGradeExposureDomain = "display" | "linear";
+type FilmGradeV1Key = "exposure_ev" | "contrast" | "temperature_shift" | "tint_shift" | "saturation";
+type FilmGradeV2OnlyKey = "vibrance" | "highlights" | "shadows" | "whites" | "blacks";
+type FilmGradeBasicKey = FilmGradeV1Key | FilmGradeV2OnlyKey;
+const FILM_GRADE_V1_KEYS: FilmGradeV1Key[] = [
+  "exposure_ev", "contrast", "temperature_shift", "tint_shift", "saturation",
+];
+const FILM_GRADE_V2_ONLY_KEYS: FilmGradeV2OnlyKey[] = [
+  "vibrance", "highlights", "shadows", "whites", "blacks",
+];
+const FILM_GRADE_V1_DEFAULTS: Record<FilmGradeV1Key, number> = {
+  exposure_ev: 0, contrast: 1, temperature_shift: 0, tint_shift: 0, saturation: 1,
+};
 interface FilmGradeDraft {
   exposure_ev: string;
   contrast: string;
   temperature_shift: string;
   tint_shift: string;
   saturation: string;
+  vibrance: string;
+  highlights: string;
+  shadows: string;
+  whites: string;
+  blacks: string;
+  exposureDomain: FilmGradeExposureDomain;
   lutAssetId: string;
   lutStrength: string;
+  sourceVersion: 1 | 2;
+  error: string;
 }
 interface FilmGradeLutOption {
   id: string;
@@ -1090,27 +1117,108 @@ interface FilmGradeLutOption {
 }
 const GRADE_DRAFT_DEFAULTS: FilmGradeDraft = {
   exposure_ev: "0", contrast: "1", temperature_shift: "0",
-  tint_shift: "0", saturation: "1", lutAssetId: "", lutStrength: "1",
+  tint_shift: "0", saturation: "1",
+  vibrance: "0", highlights: "0", shadows: "0", whites: "0", blacks: "0",
+  exposureDomain: "display",
+  lutAssetId: "", lutStrength: "1", sourceVersion: 1, error: "",
 };
+const gradeParseError = (message: string): FilmGradeDraft => ({...GRADE_DRAFT_DEFAULTS, error: message});
+const gradeRawNumber = (value: unknown): number =>
+  typeof value === "number" ? value
+    : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
 const parseFilmGradeDraft = (raw: string): FilmGradeDraft => {
   if (!raw) return { ...GRADE_DRAFT_DEFAULTS };
+  let value: unknown;
   try {
-    const value = JSON.parse(raw) as Record<string, unknown>;
-    const basic = (value.basic || {}) as Record<string, unknown>;
-    const lut = value.lut && typeof value.lut === "object"
-      ? value.lut as Record<string, unknown> : null;
-    return {
-      exposure_ev: String(basic.exposure_ev ?? 0),
-      contrast: String(basic.contrast ?? 1),
-      temperature_shift: String(basic.temperature_shift ?? 0),
-      tint_shift: String(basic.tint_shift ?? 0),
-      saturation: String(basic.saturation ?? 1),
-      lutAssetId: lut && typeof lut.asset_id === "string" ? lut.asset_id : "",
-      lutStrength: String(lut && lut.strength != null ? lut.strength : 1),
-    };
+    value = JSON.parse(raw);
   } catch {
-    return { ...GRADE_DRAFT_DEFAULTS };
+    return gradeParseError("Grade 数据损坏：不是合法 JSON。");
   }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return gradeParseError("Grade 数据无效：必须是对象。");
+  }
+  const record = value as Record<string, unknown>;
+  const version = record.version;
+  if (version !== 1 && version !== 2) {
+    return gradeParseError("不支持的 Grade 版本：" + String(version ?? "缺失") + "（仅支持 v1/v2）。");
+  }
+  const allowedTop = version === 2
+    ? ["version", "space", "exposure_domain", "basic", "lut"]
+    : ["version", "space", "basic", "lut"];
+  const unknownTop = Object.keys(record).filter(key => !allowedTop.includes(key));
+  if (unknownTop.length) {
+    return gradeParseError("Grade 包含未知字段：" + unknownTop.join(", ") + "。");
+  }
+  if (record.space !== undefined && record.space !== "rec709") {
+    return gradeParseError("Grade space 只支持 rec709。");
+  }
+  const basicValue = record.basic;
+  if (basicValue !== undefined || version === 2) {
+    if (basicValue === null || typeof basicValue !== "object" || Array.isArray(basicValue)) {
+      return gradeParseError("Grade basic 无效。");
+    }
+  }
+  const basic = (basicValue ?? {}) as Record<string, unknown>;
+  const numbers: Partial<Record<FilmGradeBasicKey, number>> = {};
+  for (const key of FILM_GRADE_V1_KEYS) {
+    if (!(key in basic)) continue;
+    const number = gradeRawNumber(basic[key]);
+    if (!Number.isFinite(number)) return gradeParseError("Grade basic." + key + " 不是有效数值。");
+    numbers[key] = number;
+  }
+  const unknownBasic = Object.keys(basic).filter(key => !(FILM_GRADE_V1_KEYS as string[]).includes(key));
+  if (version === 1) {
+    if (unknownBasic.length) {
+      return gradeParseError("v1 Grade 包含未知字段：" + unknownBasic.join(", ") + "。");
+    }
+  } else {
+    const missing = FILM_GRADE_V2_ONLY_KEYS.filter(key => !(key in basic));
+    if (missing.length) return gradeParseError("v2 Grade 缺少字段：" + missing.join(", ") + "。");
+    for (const key of FILM_GRADE_V2_ONLY_KEYS) {
+      const number = gradeRawNumber(basic[key]);
+      if (!Number.isFinite(number)) return gradeParseError("Grade basic." + key + " 不是有效数值。");
+      numbers[key] = number;
+    }
+  }
+  let exposureDomain: FilmGradeExposureDomain = "display";
+  if (record.exposure_domain !== undefined) {
+    if (record.exposure_domain !== "display" && record.exposure_domain !== "linear") {
+      return gradeParseError("Grade exposure_domain 只支持 display 或 linear。");
+    }
+    exposureDomain = record.exposure_domain;
+  }
+  let lutAssetId = "";
+  let lutStrength = "1";
+  if (record.lut !== undefined && record.lut !== null) {
+    if (typeof record.lut !== "object" || Array.isArray(record.lut)) {
+      return gradeParseError("Grade LUT 无效。");
+    }
+    const lut = record.lut as Record<string, unknown>;
+    if (typeof lut.asset_id !== "string" || !lut.asset_id) {
+      return gradeParseError("Grade LUT asset_id 无效。");
+    }
+    const strength = gradeRawNumber(lut.strength === undefined ? 1 : lut.strength);
+    if (!Number.isFinite(strength)) return gradeParseError("Grade LUT 强度无效。");
+    lutAssetId = lut.asset_id;
+    lutStrength = String(strength);
+  }
+  return {
+    ...GRADE_DRAFT_DEFAULTS,
+    exposure_ev: String(numbers.exposure_ev ?? FILM_GRADE_V1_DEFAULTS.exposure_ev),
+    contrast: String(numbers.contrast ?? FILM_GRADE_V1_DEFAULTS.contrast),
+    temperature_shift: String(numbers.temperature_shift ?? FILM_GRADE_V1_DEFAULTS.temperature_shift),
+    tint_shift: String(numbers.tint_shift ?? FILM_GRADE_V1_DEFAULTS.tint_shift),
+    saturation: String(numbers.saturation ?? FILM_GRADE_V1_DEFAULTS.saturation),
+    vibrance: String(numbers.vibrance ?? 0),
+    highlights: String(numbers.highlights ?? 0),
+    shadows: String(numbers.shadows ?? 0),
+    whites: String(numbers.whites ?? 0),
+    blacks: String(numbers.blacks ?? 0),
+    exposureDomain,
+    lutAssetId,
+    lutStrength,
+    sourceVersion: version,
+  };
 };
 const gradeDraftNumbers = (draft: FilmGradeDraft) => ({
   exposure_ev: Number(draft.exposure_ev),
@@ -1118,18 +1226,45 @@ const gradeDraftNumbers = (draft: FilmGradeDraft) => ({
   temperature_shift: Number(draft.temperature_shift),
   tint_shift: Number(draft.tint_shift),
   saturation: Number(draft.saturation),
+  vibrance: Number(draft.vibrance),
+  highlights: Number(draft.highlights),
+  shadows: Number(draft.shadows),
+  whites: Number(draft.whites),
+  blacks: Number(draft.blacks),
   lutStrength: Number(draft.lutStrength),
 });
 const gradeDraftIsValid = (draft: FilmGradeDraft): boolean =>
-  Object.values(gradeDraftNumbers(draft)).every(Number.isFinite);
+  draft.error === "" && Object.values(gradeDraftNumbers(draft)).every(Number.isFinite);
 const filmGradeValueFromDraft = (draft: FilmGradeDraft): Record<string, unknown> | null => {
+  if (draft.error) return null;
   const numbers = gradeDraftNumbers(draft);
   if (!Object.values(numbers).every(Number.isFinite)) return null;
   const lut = draft.lutAssetId
     ? { asset_id: draft.lutAssetId, strength: numbers.lutStrength } : null;
-  const neutral = !lut && numbers.exposure_ev === 0 && numbers.contrast === 1
-    && numbers.temperature_shift === 0 && numbers.tint_shift === 0
-    && numbers.saturation === 1;
+  const v2OnlyNeutral = FILM_GRADE_V2_ONLY_KEYS.every(key => numbers[key] === 0);
+  const linearExposure = draft.exposureDomain === "linear" && numbers.exposure_ev !== 0;
+  if (!v2OnlyNeutral || linearExposure) {
+    return {
+      version: 2,
+      space: "rec709",
+      exposure_domain: draft.exposureDomain,
+      basic: {
+        exposure_ev: numbers.exposure_ev,
+        contrast: numbers.contrast,
+        temperature_shift: numbers.temperature_shift,
+        tint_shift: numbers.tint_shift,
+        saturation: numbers.saturation,
+        vibrance: numbers.vibrance,
+        highlights: numbers.highlights,
+        shadows: numbers.shadows,
+        whites: numbers.whites,
+        blacks: numbers.blacks,
+      },
+      lut,
+    };
+  }
+  const neutral = !lut && FILM_GRADE_V1_KEYS.every(
+    key => numbers[key] === FILM_GRADE_V1_DEFAULTS[key]);
   if (neutral) return null;
   return {
     version: 1,
@@ -1246,6 +1381,7 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
   const clipLocked = Object.prototype.hasOwnProperty.call(attrs, "data-clip-locked");
   const trackLocked = Boolean(clip.trackLocked);
   const readOnly = clipLocked || trackLocked;
+  const gradeControlsDisabled = readOnly || gradeDraft.error !== "";
   const speed = Number(form.speed || 1);
   const hasMediaControls = clip.tag === "video" || clip.tag === "audio";
   const animationInfo=keyframeInfo(animationProperty);
@@ -1424,30 +1560,75 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
             onChange={(event) => update("title", event.currentTarget.value)} />
         </label>
       </div>
-      {clip.tag === "video" || clip.tag === "img" ? <section className="fs-inspector-section fs-grade-editor" data-film-grade-editor="true">
-        <h4>调色 Grade v1</h4>
-        <p className="fs-inspector-description">Basic + .cube LUT。预览、Screening 与导出共用同一 Runtime 帧变换；中性值不写入文档。</p>
-        <label className="fs-inspector-field">曝光（EV）<input id="fs-grade-exposure" type="number" min={-5} max={5} step={0.05} value={gradeDraft.exposure_ev} disabled={readOnly}
+      {clip.tag === "video" || clip.tag === "img" ? <section className="fs-inspector-section fs-grade-editor" data-film-grade-editor="true"
+        data-grade-version={gradeDraft.error ? "unsupported" : gradeDraft.sourceVersion} data-grade-supported={gradeDraft.error ? "false" : "true"}>
+        <h4>调色 Grade</h4>
+        <p className="fs-inspector-description">Basic + LUT。v1 五个基础控件作用于显示域；v2 增加五个色调控件与曝光域。预览、Screening 与导出共用同一 Runtime 帧变换；中性值不写入文档。</p>
+        {gradeDraft.error ? <div className="fs-alert fs-visible fs-error" role="alert" data-grade-error="true">
+          {gradeDraft.error} 已停止编辑该 Grade；请手动修复片段属性或明确移除，不会自动按 v1 覆盖。
+        </div> : null}
+        <label className="fs-inspector-field">曝光（EV）<input id="fs-grade-exposure" type="number" min={-5} max={5} step={0.05} value={gradeDraft.exposure_ev} disabled={gradeControlsDisabled}
           onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,exposure_ev:value}));setGradeDirty(true);}}/></label>
-        <label className="fs-inspector-field">对比度<input id="fs-grade-contrast" type="number" min={0} max={4} step={0.01} value={gradeDraft.contrast} disabled={readOnly}
+        <label className="fs-inspector-field">对比度<input id="fs-grade-contrast" type="number" min={0} max={4} step={0.01} value={gradeDraft.contrast} disabled={gradeControlsDisabled}
           onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,contrast:value}));setGradeDirty(true);}}/></label>
-        <label className="fs-inspector-field">色温<input id="fs-grade-temperature" type="number" min={-100} max={100} step={1} value={gradeDraft.temperature_shift} disabled={readOnly}
+        <label className="fs-inspector-field">色温<input id="fs-grade-temperature" type="number" min={-100} max={100} step={1} value={gradeDraft.temperature_shift} disabled={gradeControlsDisabled}
           onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,temperature_shift:value}));setGradeDirty(true);}}/></label>
-        <label className="fs-inspector-field">Tint<input id="fs-grade-tint" type="number" min={-100} max={100} step={1} value={gradeDraft.tint_shift} disabled={readOnly}
+        <label className="fs-inspector-field">Tint<input id="fs-grade-tint" type="number" min={-100} max={100} step={1} value={gradeDraft.tint_shift} disabled={gradeControlsDisabled}
           onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,tint_shift:value}));setGradeDirty(true);}}/></label>
-        <label className="fs-inspector-field">饱和度<input id="fs-grade-saturation" type="number" min={0} max={4} step={0.01} value={gradeDraft.saturation} disabled={readOnly}
+        <label className="fs-inspector-field">饱和度<input id="fs-grade-saturation" type="number" min={0} max={4} step={0.01} value={gradeDraft.saturation} disabled={gradeControlsDisabled}
           onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,saturation:value}));setGradeDirty(true);}}/></label>
-        <label className="fs-inspector-field">LUT<select id="fs-grade-lut" value={gradeDraft.lutAssetId} disabled={readOnly}
+        <label className="fs-inspector-field">自然饱和度<input id="fs-grade-vibrance" type="number" min={-100} max={100} step={1} value={gradeDraft.vibrance} disabled={gradeControlsDisabled}
+          onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,vibrance:value}));setGradeDirty(true);}}/></label>
+        <label className="fs-inspector-field">高光<input id="fs-grade-highlights" type="number" min={-100} max={100} step={1} value={gradeDraft.highlights} disabled={gradeControlsDisabled}
+          onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,highlights:value}));setGradeDirty(true);}}/></label>
+        <label className="fs-inspector-field">阴影<input id="fs-grade-shadows" type="number" min={-100} max={100} step={1} value={gradeDraft.shadows} disabled={gradeControlsDisabled}
+          onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,shadows:value}));setGradeDirty(true);}}/></label>
+        <label className="fs-inspector-field">白色<input id="fs-grade-whites" type="number" min={-100} max={100} step={1} value={gradeDraft.whites} disabled={gradeControlsDisabled}
+          onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,whites:value}));setGradeDirty(true);}}/></label>
+        <label className="fs-inspector-field">黑色<input id="fs-grade-blacks" type="number" min={-100} max={100} step={1} value={gradeDraft.blacks} disabled={gradeControlsDisabled}
+          onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,blacks:value}));setGradeDirty(true);}}/></label>
+        <label className="fs-inspector-field">曝光域<select id="fs-grade-exposure-domain" value={gradeDraft.exposureDomain} disabled={gradeControlsDisabled}
+          onChange={event=>{const value=event.currentTarget.value==="linear"?"linear":"display";setGradeDraft(current=>({...current,exposureDomain:value}));setGradeDirty(true);}}>
+          <option value="display">display（显示域，默认）</option>
+          <option value="linear">linear（线性光）</option>
+        </select></label>
+        <p className="fs-inspector-description" data-grade-domain-note="true">linear 仅改变曝光的计算域：先按 sRGB 解码、曝光后再编码；对比度、饱和度、色温、Tint 与五个色调控件仍按显示域处理。曝光为 0 时与 display 等价。</p>
+        <label className="fs-inspector-field">LUT<select id="fs-grade-lut" value={gradeDraft.lutAssetId} disabled={gradeControlsDisabled}
           onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,lutAssetId:value}));setGradeDirty(true);}}>
           <option value="">无</option>
           {lutOptions.map(item=><option key={item.id} value={item.id}>{item.name||item.id}</option>)}
         </select></label>
-        <label className="fs-inspector-field">LUT 强度<input id="fs-grade-lut-strength" type="number" min={0} max={1} step={0.01} value={gradeDraft.lutStrength} disabled={readOnly||!gradeDraft.lutAssetId}
+        <label className="fs-inspector-field">LUT 强度<input id="fs-grade-lut-strength" type="number" min={0} max={1} step={0.01} value={gradeDraft.lutStrength} disabled={gradeControlsDisabled||!gradeDraft.lutAssetId}
           onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,lutStrength:value}));setGradeDirty(true);}}/></label>
-        <label className="fs-inspector-field">导入 .cube<input id="fs-grade-lut-file" type="file" accept=".cube" disabled={readOnly||!projectId||lutPending}
+        <label className="fs-inspector-field">导入 .cube<input id="fs-grade-lut-file" type="file" accept=".cube" disabled={gradeControlsDisabled||!projectId||lutPending}
           onChange={event=>{const file=event.currentTarget.files?.[0];if(file) importGradeLut(file);event.currentTarget.value="";}}/></label>
         <button type="button" id="fs-grade-remove" className="fs-btn" disabled={readOnly}
           onClick={()=>{setGradeDraft({...GRADE_DRAFT_DEFAULTS});setGradeDirty(true);setGradeFeedback("");}}>移除 Grade</button>
+        <div className="fs-grade-batch-actions">
+          <button type="button" id="fs-grade-copy" className="fs-btn"
+            onClick={()=>{
+              const copy=window.filmStudioCopyGrade;
+              if(!copy){setGradeFeedback("批量 Grade 接口不可用。");return;}
+              try{copy(clip.id);}
+              catch(error: unknown){setGradeFeedback("复制调色失败："+String(error instanceof Error?error.message:error));}
+            }}>复制调色</button>
+          <button type="button" id="fs-grade-paste" className="fs-btn"
+            onClick={()=>{
+              const paste=window.filmStudioPasteGrade;
+              if(!paste){setGradeFeedback("批量 Grade 接口不可用。");return;}
+              void Promise.resolve(paste()).catch((error: unknown)=>{
+                setGradeFeedback("粘贴调色失败："+String(error instanceof Error?error.message:error));
+              });
+            }}>粘贴调色</button>
+          <button type="button" id="fs-grade-apply-selected" className="fs-btn"
+            onClick={()=>{
+              const apply=window.filmStudioApplyGradeToSelected;
+              if(!apply){setGradeFeedback("批量 Grade 接口不可用。");return;}
+              void Promise.resolve(apply(clip.id)).catch((error: unknown)=>{
+                setGradeFeedback("应用调色失败："+String(error instanceof Error?error.message:error));
+              });
+            }}>应用到所选片段</button>
+        </div>
         {gradeFeedback?<div className="fs-alert fs-visible fs-error" role="status">{gradeFeedback}</div>:null}
       </section> : null}
       {clip.tag!=="audio" && clip.tag!=="unmatched" && clip.tag!=="gap" ? <section className="fs-inspector-section fs-keyframe-editor" data-film-keyframe-editor="true">
@@ -1571,6 +1752,7 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
               }))):null});
           }
           if(gradeDirty && (clip.tag==="video"||clip.tag==="img")){
+            if(gradeDraft.error){setGradeFeedback(gradeDraft.error);return;}
             if(!gradeDraftIsValid(gradeDraft)){
               setGradeFeedback("Grade 数值无效，请检查输入。");
               return;
