@@ -70,8 +70,12 @@ def test_scopes_api_uses_revision_bound_runtime_frame_without_contact_sheet(tmp_
         assert result["revision"] == state["rev"]
         assert result["time"] == 0.5
         assert result["determinism_status"] == "PASS"
+        assert isinstance(result["resource_snapshot"], dict)
         scopes = result["scopes"]
         assert scopes["source"] == "film-runtime-composited-frame"
+        assert scopes["color_domain"] == "display-referred-srgb-encoded"
+        assert scopes["source_dimensions"] == {"width": 64, "height": 64}
+        assert scopes["sample_dimensions"] == {"width": 64, "height": 64}
         assert sum(scopes["histogram"]["red"]) == scopes["sample_pixels"]
         assert sum(scopes["histogram"]["blue"]) == scopes["sample_pixels"]
         assert not (storage / project_id / ".film" / "cache" / "look").exists()

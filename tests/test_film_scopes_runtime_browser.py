@@ -1,16 +1,15 @@
 from __future__ import annotations
 
+import pytest
 from PIL import Image
 
 from video_director import film_document as fd
-from video_director.film_render import look_project_film
+from video_director import film_scopes
+from video_director.film_render import FilmRenderError, look_project_film
 
 
-def test_scopes_are_captured_from_the_shared_runtime_composite(tmp_path, monkeypatch):
-    storage = tmp_path / "composer"
-    storage.mkdir()
-    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
-    project = storage / "scopes-project"
+def _project(storage, project_id: str):
+    project = storage / project_id
     (project / "images").mkdir(parents=True)
     image = Image.new("RGB", (64, 64))
     image.putdata([
@@ -24,6 +23,14 @@ def test_scopes_are_captured_from_the_shared_runtime_composite(tmp_path, monkeyp
 <img id="scopes-clip" src="images/split.png#t=0,1" at="0"
  style="left:0px;top:0px;width:64px;height:64px;object-fit:fill"></section></body></html>"""
     (project / "film.html").write_text(film, encoding="utf-8")
+    return project
+
+
+def test_scopes_are_captured_from_the_shared_runtime_composite(tmp_path, monkeypatch):
+    storage = tmp_path / "composer"
+    storage.mkdir()
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    _project(storage, "scopes-project")
     state = fd.read_project_film("scopes-project")
     result = look_project_film(
         "scopes-project",
@@ -43,3 +50,33 @@ def test_scopes_are_captured_from_the_shared_runtime_composite(tmp_path, monkeyp
     assert sum(scopes["histogram"]["blue"]) == scopes["sample_pixels"]
     assert scopes["source_dimensions"]["width"] == 64
     assert scopes["source_dimensions"]["height"] == 64
+
+
+def test_scopes_capture_rejects_revision_change_before_publishing(tmp_path, monkeypatch):
+    storage = tmp_path / "composer"
+    storage.mkdir()
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    project = _project(storage, "scopes-race-project")
+    state = fd.read_project_film("scopes-race-project")
+    original = film_scopes.analyze_png
+
+    def racing_analyze(png, **kwargs):
+        result = original(png, **kwargs)
+        film_path = project / "film.html"
+        film_path.write_text(
+            film_path.read_text(encoding="utf-8") + "\n<!-- concurrent edit -->",
+            encoding="utf-8",
+        )
+        return result
+
+    monkeypatch.setattr(film_scopes, "analyze_png", racing_analyze)
+    with pytest.raises(FilmRenderError) as excinfo:
+        look_project_film(
+            "scopes-race-project",
+            expected_revision=state["rev"],
+            times=[0.5],
+            include_scopes=True,
+            publish_sheet=False,
+        )
+    assert excinfo.value.code == "REVISION_CONFLICT"
+    assert not (project / ".film" / "cache" / "look").exists()

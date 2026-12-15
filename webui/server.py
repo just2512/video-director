@@ -985,7 +985,8 @@ class Handler(BaseHTTPRequestHandler):
                        "/api/editor/film/undo", "/api/editor/film/redo",
                        "/api/editor/film/command", "/api/editor/film/command/cancel",
                        "/api/editor/film/apply-proposal", "/api/editor/film/render",
-                       "/api/editor/film/look", "/api/editor/film/review-state"}
+                       "/api/editor/film/look", "/api/editor/film/scopes",
+                       "/api/editor/film/review-state"}
         if method in {"GET", "HEAD"} and route not in get_routes:
             return False
         if method == "HEAD" and route != "/api/editor/film/media":
