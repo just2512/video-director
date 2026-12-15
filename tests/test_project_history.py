@@ -1905,6 +1905,7 @@ def test_rollback_ref_set_preflight_rejects_parent_child_without_side_effects(
     backups = _history_root("p1") / "backups"
     assert not backups.exists() or not any(backups.rglob("*")), (
         "preflight must run before any backup object is written")
+    assert _transaction_backup_dirs("p1") == set()
     assert store.head() == head
     assert _file_hashes(root) == before
 
@@ -1944,6 +1945,121 @@ def test_ref_set_case_rules_follow_platform():
             journal.validate_ref_set(refs)
     else:
         assert journal.validate_ref_set(refs) == refs
+
+
+def test_windows_trailing_dot_and_space_refs_are_rejected(tmp_path, monkeypatch):
+    """Windows strips trailing dots/spaces, so those refs must not validate."""
+    storage = _storage(tmp_path, monkeypatch)
+    _project_with_media("p1", storage, b"clip-bytes")
+    store = history.ProjectVersionStore("p1")
+    if os.name != "nt":
+        # POSIX keeps trailing dots/spaces as literal, distinct file names.
+        assert journal.validate_ref("scenes./a.html") == "scenes./a.html"
+        assert journal.validate_ref("scenes/a.html") == "scenes/a.html"
+        return
+    for ref in (".video-director/history./format.json",
+                "scenes./a.html",
+                "media/clip.mp4 "):
+        with pytest.raises(journal.TransactionError):
+            journal.validate_ref(ref)
+        with pytest.raises(history.HistoryError):
+            store._restore_destination(ref)
+    assert journal.validate_ref("scenes/a.html") == "scenes/a.html"
+    assert store._restore_destination("scenes/a.html") == (
+        fd._project_root("p1") / "scenes" / "a.html")
+
+
+def _transaction_backup_dirs(project_id: str) -> set[str]:
+    root = _history_root(project_id) / "backups"
+    if not root.is_dir():
+        return set()
+    return {path.name for path in root.iterdir() if path.is_dir()}
+
+
+def test_successful_restore_cleans_its_transaction_backups(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+    first, _entry = _restorable_version(store, root)
+    assert _transaction_backup_dirs("p1") == set()
+
+    result = store.restore(first["version_id"])
+
+    assert result["journal_pending"] is False
+    assert journal.list_records("p1") == []
+    assert _transaction_backup_dirs("p1") == set(), (
+        "a committed restore must not leak before-copies")
+    assert _file_hashes(root) == _target_hashes(first)
+
+
+def test_full_rollback_cleans_its_transaction_backups(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+    first, _entry = _restorable_version(store, root)
+    transaction_id = _write_pending_journal("p1", store, first)
+    backups = _history_root("p1") / "backups" / transaction_id
+    assert any(backups.iterdir())
+
+    # A missing CAS object forces the materialization phase to roll back.
+    missing = _object_by_ref(first, "scenes/a.html")
+    history._object_path("p1", missing["kind"], missing["cas"]).unlink()
+
+    outcome = store.recover_interrupted()
+
+    assert outcome["recovered"][0]["result"] == "ROLLED_BACK"
+    assert not backups.exists(), "a full rollback must not leak before-copies"
+    assert _transaction_backup_dirs("p1") == set()
+
+
+def test_cleanup_backups_refuses_a_junction_backups_root(tmp_path, monkeypatch):
+    """A junction at backups/ must never let cleanup delete outside files."""
+    storage = _storage(tmp_path, monkeypatch)
+    _project_with_media("p1", storage, b"clip-bytes")
+    history.ProjectVersionStore("p1").save()
+    backups = _history_root("p1") / "backups"
+    if backups.exists():
+        shutil.rmtree(backups)
+
+    outside = tmp_path / "outside-backups"
+    outside.mkdir()
+    transaction_id = "restore-cleanup-junction"
+    sentinel = outside / transaction_id
+    sentinel.mkdir()
+    (sentinel / "scene.bin").write_bytes(b"must-survive")
+    (outside / "keep.txt").write_bytes(b"keep")
+
+    _link_directory(backups, outside)
+    try:
+        if sys.platform == "win32":
+            attributes = int(getattr(backups.lstat(), "st_file_attributes", 0))
+            assert attributes & 0x400, "the junction must be a reparse point"
+
+        manifest_codec._cleanup_backups("p1", transaction_id)
+
+        assert (sentinel / "scene.bin").read_bytes() == b"must-survive"
+        assert (outside / "keep.txt").read_bytes() == b"keep"
+        assert sentinel.is_dir()
+    finally:
+        _unlink_directory_link(backups)
+
+
+def test_cleanup_backups_rejects_a_trailing_dot_alias_id(tmp_path, monkeypatch):
+    """An id that aliases the real directory name on Windows must not delete it."""
+    storage = _storage(tmp_path, monkeypatch)
+    _project_with_media("p1", storage, b"clip-bytes")
+    history.ProjectVersionStore("p1").save()
+    backups = _history_root("p1") / "backups"
+    real = backups / "restore-alias"
+    real.mkdir(parents=True)
+    (real / "scene.bin").write_bytes(b"before")
+
+    manifest_codec._cleanup_backups("p1", "restore-alias.")
+
+    assert (real / "scene.bin").read_bytes() == b"before"
+    assert real.is_dir()
 
 
 def test_crafted_journal_parent_child_refs_fail_closed(tmp_path, monkeypatch):
@@ -2030,6 +2146,9 @@ def test_partial_rollback_isolates_blocked_link_and_completes_after_repair(
             _journal_path("p1", transaction_id).read_text(encoding="utf-8"))
         assert record["state"] == "IN_PROGRESS"
         assert record["state"] != "ROLLED_BACK"
+        kept = _history_root("p1") / "backups" / transaction_id
+        assert any(kept.iterdir()), (
+            "an incomplete rollback must keep its before-copies for retry")
     finally:
         _unlink_directory_link(scenes)
         if real.exists():
@@ -2039,6 +2158,7 @@ def test_partial_rollback_isolates_blocked_link_and_completes_after_repair(
     outcome = store.recover_interrupted()
     assert outcome["recovered"][0]["result"] == "ROLLED_BACK"
     assert journal.list_records("p1") == []
+    assert not kept.exists(), "a completed rollback must delete its before-copies"
     assert store.head() == pre_head
     now = _file_hashes(root)
     assert now == before, "every restored file must match its recorded before digest"
@@ -2088,6 +2208,8 @@ def test_rollback_continues_after_one_injected_write_failure(
     record = json.loads(
         _journal_path("p1", transaction_id).read_text(encoding="utf-8"))
     assert record["state"] == "IN_PROGRESS"
+    assert any((_history_root("p1") / "backups" / transaction_id).iterdir()), (
+        "an incomplete rollback must keep its before-copies for retry")
     assert store.head() == pre_head
 
 

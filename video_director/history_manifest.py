@@ -3,7 +3,9 @@ CAS reads, backups and the v1→v2 layout migration."""
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import time
 from pathlib import Path
 
@@ -331,6 +333,60 @@ def _restore_report(version_id: str, manifest: dict) -> dict:
         "invalid": invalid,
         "unknown": unknown,
     }
+
+
+def _cleanup_backups(project_id: str, transaction_id: str) -> None:
+    """Delete one transaction's before-copy directory after a terminal state.
+
+    The copies exist only to undo this transaction, so once COMMITTED or
+    ROLLED_BACK is durable they are dead weight.  The directory must be the
+    real ``backups/<transaction_id>`` path and hold only regular files; a
+    symlink, junction or unexpected entry leaves it untouched.  Nothing is
+    removed recursively, so a planted reparse point cannot redirect deletion.
+    """
+    from video_director.project_history import _history_root
+
+    if not re.fullmatch(r"[0-9a-zA-Z._-]{1,128}", str(transaction_id or "")):
+        return
+    backups = _history_root(project_id) / "backups"
+    directory = backups / transaction_id
+    reparse_mask = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    # The parent itself must be a real directory: a junction planted at
+    # ``backups`` would make ``directory.resolve()`` land in an outside tree
+    # while still satisfying a parent comparison against its own resolution.
+    try:
+        parent_info = backups.lstat()
+    except OSError:
+        return
+    if (stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode)
+            or int(getattr(parent_info, "st_file_attributes", 0) or 0) & reparse_mask):
+        return
+    try:
+        info = directory.lstat()
+    except OSError:
+        return
+    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+            or int(getattr(info, "st_file_attributes", 0) or 0) & reparse_mask):
+        return
+    try:
+        resolved = directory.resolve()
+        if resolved.parent != backups.resolve() or resolved.name != transaction_id:
+            return
+        entries = list(os.scandir(resolved))
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                return
+        except OSError:
+            return
+    try:
+        for entry in entries:
+            os.unlink(entry.path)
+        os.rmdir(resolved)
+    except OSError:
+        return
 
 
 def _safe_slug(ref: str) -> str:

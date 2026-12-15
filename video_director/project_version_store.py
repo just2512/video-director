@@ -1,6 +1,7 @@
 """ProjectVersionStore: private-Git-DAG project versions for one project."""
 from __future__ import annotations
 
+import logging
 import os
 import re
 import stat
@@ -33,6 +34,8 @@ from video_director.project_history import (
 # Every saved version is pinned under its own ref so restoring an old version
 # and saving again can never make the discarded tip unreachable.
 VERSION_REF_PREFIX = "refs/heads/version"
+
+logger = logging.getLogger(__name__)
 
 
 class ProjectVersionStore:
@@ -401,9 +404,14 @@ class ProjectVersionStore:
         try:
             journal.mark_state(self.project_id, transaction_id, "COMMITTED")
             journal.clear(self.project_id, transaction_id)
-            return True
         except Exception:  # noqa: BLE001 - terminal bookkeeping keeps journal pending
             return False
+        try:
+            manifest_codec._cleanup_backups(self.project_id, transaction_id)
+        except Exception as exc:  # noqa: BLE001 - a stale backup copy is not a correctness failure
+            logger.warning("history backup cleanup failed for %s: %s",
+                           transaction_id, exc)
+        return True
 
     def _rollback_transaction(self, transaction_id: str, record: dict) -> dict:
         outcome = manifest_codec._rollback_journal(
@@ -421,6 +429,11 @@ class ProjectVersionStore:
             }
         journal.mark_state(self.project_id, transaction_id, "ROLLED_BACK")
         journal.clear(self.project_id, transaction_id)
+        try:
+            manifest_codec._cleanup_backups(self.project_id, transaction_id)
+        except Exception as exc:  # noqa: BLE001 - a stale backup copy is not a correctness failure
+            logger.warning("history backup cleanup failed for %s: %s",
+                           transaction_id, exc)
         return {"transaction_id": transaction_id, "result": "ROLLED_BACK"}
 
     def _rollback_after_failure(self, transaction_id: str,
@@ -456,6 +469,11 @@ class ProjectVersionStore:
             transaction_id = record["transaction_id"]
             if record["state"] in {"COMMITTED", "ROLLED_BACK"}:
                 journal.clear(self.project_id, transaction_id)
+                try:
+                    manifest_codec._cleanup_backups(self.project_id, transaction_id)
+                except Exception as exc:  # noqa: BLE001 - stale backup copy only
+                    logger.warning("history backup cleanup failed for %s: %s",
+                                   transaction_id, exc)
                 outcomes.append({"transaction_id": transaction_id,
                                  "result": "CLEARED_TERMINAL"})
                 continue
@@ -565,6 +583,22 @@ class ProjectVersionStore:
                     raise HistoryError(f"恢复目标不是普通文件：{ref}")
             elif not stat.S_ISDIR(info.st_mode):
                 raise HistoryError(f"恢复目标的父路径不是目录：{ref}")
+
+        # Defense in depth after the walk: Windows also resolves 8.3 short names
+        # (``HISTOR~1``) and case aliases, so the literal comparison above can
+        # miss the metadata tree.  Resolve only now, once every existing
+        # component was proven not to be a link/reparse point.
+        try:
+            resolved = destination.resolve()
+            history_root = (root / HISTORY_DIRNAME).resolve()
+        except OSError as exc:
+            raise HistoryError(f"工程版本引用无法解析：{ref}") from exc
+        try:
+            resolved.relative_to(history_root)
+        except ValueError:
+            pass
+        else:
+            raise HistoryError(f"工程版本引用指向历史元数据目录，拒绝恢复：{ref}")
 
         if raw != fd.FILM_NAME:
             try:

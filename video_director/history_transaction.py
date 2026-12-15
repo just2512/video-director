@@ -55,6 +55,13 @@ def validate_ref(ref: Any) -> str:
     parts = raw.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise TransactionError(f"journal reference contains a traversal segment: {raw!r}")
+    if os.name == "nt" and any(part != part.rstrip(" .") for part in parts):
+        # Windows silently strips trailing dots/spaces when it opens a name, so
+        # ``.video-director/history./format.json`` would reach the real history
+        # metadata and ``scenes./a.html`` would reach ``scenes``.  Reject the
+        # alias instead of validating one name and writing another.
+        raise TransactionError(
+            f"journal reference has a Windows-aliased segment: {raw!r}")
     return raw
 
 
