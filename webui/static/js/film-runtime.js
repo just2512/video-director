@@ -1,4 +1,4 @@
-// Structured Grade v1 execution: Basic + optional 1D/3D .cube LUT.
+// Structured Grade v1/v2 execution: Basic + optional 1D/3D .cube LUT.
 // One shared WebGL2 engine (or a CPU fallback) applies the exact same math in
 // preview, Screening/look and offline frame capture. No second render path.
 (function () {
@@ -11,6 +11,16 @@
     exposure_ev: [-5, 5], contrast: [0, 4], temperature_shift: [-100, 100],
     tint_shift: [-100, 100], saturation: [0, 4],
   };
+  const V2_ONLY_DEFAULTS = Object.freeze({
+    vibrance: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
+  });
+  const V2_BASIC_DEFAULTS = Object.freeze({...BASIC_DEFAULTS, ...V2_ONLY_DEFAULTS});
+  const V2_BASIC_RANGES = {
+    ...BASIC_RANGES,
+    vibrance: [-100, 100], highlights: [-100, 100], shadows: [-100, 100],
+    whites: [-100, 100], blacks: [-100, 100],
+  };
+  const EXPOSURE_DOMAINS = ['display', 'linear'];
   const ASSET_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
   function fail(code, message) {
@@ -26,6 +36,39 @@
     if (number < low || number > high) throw fail('INVALID_GRADE', name + ' 超出范围');
     return number;
   }
+  function parseBasic(basicValue, defaults, ranges, requireAll) {
+    if (basicValue === null || typeof basicValue !== 'object' || Array.isArray(basicValue)) {
+      throw fail('INVALID_GRADE', 'basic 必须是对象');
+    }
+    for (const key of Object.keys(basicValue)) {
+      if (!(key in defaults)) throw fail('INVALID_GRADE', '未知 basic 字段：' + key);
+    }
+    if (requireAll) {
+      const missing = Object.keys(defaults).filter((key) => !(key in basicValue));
+      if (missing.length) throw fail('INVALID_GRADE', 'basic 缺少字段：' + missing.join(','));
+    }
+    const basic = {};
+    for (const key of Object.keys(defaults)) {
+      basic[key] = num(basicValue[key] === undefined ? defaults[key] : basicValue[key],
+        'basic.' + key, ranges[key][0], ranges[key][1]);
+    }
+    return basic;
+  }
+  function parseLut(lutValue) {
+    if (lutValue == null) return null;
+    if (typeof lutValue !== 'object' || Array.isArray(lutValue)) throw fail('INVALID_GRADE', 'lut 必须是对象或 null');
+    for (const key of Object.keys(lutValue)) {
+      if (!['asset_id', 'strength'].includes(key)) throw fail('INVALID_GRADE', '未知 lut 字段：' + key);
+    }
+    if (typeof lutValue.asset_id !== 'string' || !ASSET_ID.test(lutValue.asset_id)) {
+      throw fail('INVALID_GRADE', 'lut.asset_id 无效');
+    }
+    return {
+      asset_id: lutValue.asset_id,
+      strength: num(lutValue.strength === undefined ? 1 : lutValue.strength,
+        'lut.strength', 0, 1),
+    };
+  }
   function parseGrade(text) {
     let value = text;
     if (typeof value === 'string') {
@@ -34,46 +77,51 @@
     }
     if (value == null) return null;
     if (typeof value !== 'object' || Array.isArray(value)) throw fail('INVALID_GRADE', 'Grade 必须是对象');
+    const version = value.version;
+    if (typeof version !== 'number' || (version !== 1 && version !== 2)) {
+      throw fail('INVALID_GRADE', 'Grade version 必须是数字 1 或 2');
+    }
+    if (version === 2) {
+      for (const key of Object.keys(value)) {
+        if (!['version', 'space', 'exposure_domain', 'basic', 'lut'].includes(key)) {
+          throw fail('INVALID_GRADE', '未知 Grade 字段：' + key);
+        }
+      }
+      if (value.space !== undefined && value.space !== 'rec709') throw fail('INVALID_GRADE', '只支持 rec709');
+      const domain = value.exposure_domain === undefined ? 'display' : value.exposure_domain;
+      if (typeof domain !== 'string' || !EXPOSURE_DOMAINS.includes(domain)) {
+        throw fail('INVALID_GRADE', 'exposure_domain 只支持 display 或 linear');
+      }
+      if (value.basic === undefined) throw fail('INVALID_GRADE', 'Grade v2 必须提供十项 basic');
+      return {
+        version: 2,
+        space: 'rec709',
+        exposure_domain: domain,
+        basic: parseBasic(value.basic, V2_BASIC_DEFAULTS, V2_BASIC_RANGES, true),
+        lut: parseLut(value.lut),
+      };
+    }
     for (const key of Object.keys(value)) {
       if (!['version', 'space', 'basic', 'lut'].includes(key)) throw fail('INVALID_GRADE', '未知 Grade 字段：' + key);
-    }
-    if (typeof value.version !== 'number' || value.version !== 1) {
-      throw fail('INVALID_GRADE', 'Grade version 必须是数字 1');
     }
     if (value.space !== undefined && value.space !== 'rec709') {
       throw fail('INVALID_GRADE', '只支持 rec709');
     }
-    const basicValue = value.basic === undefined ? {} : value.basic;
-    if (basicValue === null || typeof basicValue !== 'object' || Array.isArray(basicValue)) {
-      throw fail('INVALID_GRADE', 'basic 必须是对象');
-    }
-    for (const key of Object.keys(basicValue)) {
-      if (!(key in BASIC_DEFAULTS)) throw fail('INVALID_GRADE', '未知 basic 字段：' + key);
-    }
-    const basic = {};
-    for (const key of Object.keys(BASIC_DEFAULTS)) {
-      basic[key] = num(basicValue[key] === undefined ? BASIC_DEFAULTS[key] : basicValue[key],
-        'basic.' + key, BASIC_RANGES[key][0], BASIC_RANGES[key][1]);
-    }
-    let lut = null;
-    if (value.lut != null) {
-      if (typeof value.lut !== 'object' || Array.isArray(value.lut)) throw fail('INVALID_GRADE', 'lut 必须是对象或 null');
-      for (const key of Object.keys(value.lut)) {
-        if (!['asset_id', 'strength'].includes(key)) throw fail('INVALID_GRADE', '未知 lut 字段：' + key);
-      }
-      if (typeof value.lut.asset_id !== 'string' || !ASSET_ID.test(value.lut.asset_id)) {
-        throw fail('INVALID_GRADE', 'lut.asset_id 无效');
-      }
-      lut = {
-        asset_id: value.lut.asset_id,
-        strength: num(value.lut.strength === undefined ? 1 : value.lut.strength,
-          'lut.strength', 0, 1),
-      };
-    }
-    return {version: 1, space: 'rec709', basic, lut};
+    return {
+      version: 1,
+      space: 'rec709',
+      basic: parseBasic(value.basic === undefined ? {} : value.basic, BASIC_DEFAULTS, BASIC_RANGES, false),
+      lut: parseLut(value.lut),
+    };
   }
   function isNeutral(grade) {
-    if (!grade || grade.lut) return !grade;
+    if (!grade) return true;
+    if (grade.lut) return false;
+    if (grade.version === 2) {
+      if (grade.exposure_domain !== 'display') return false;
+      return Object.keys(V2_BASIC_DEFAULTS).every(
+        (key) => Math.abs(grade.basic[key] - V2_BASIC_DEFAULTS[key]) <= 1e-9);
+    }
     return Object.keys(BASIC_DEFAULTS).every((key) => Math.abs(grade.basic[key] - BASIC_DEFAULTS[key]) <= 1e-9);
   }
   function parseCube(text) {
@@ -135,15 +183,60 @@
     };
   }
 
-  function applyBasic(r, g, b, basic) {
+  function clamp01(value) { return Math.max(0, Math.min(1, value)); }
+  function srgbToLinear(value) {
+    const c = clamp01(value);
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  }
+  function linearToSrgb(value) {
+    const c = clamp01(value);
+    return c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+  }
+  function toneOffset(luma, basic) {
+    const blacks = Math.max(0, 1 - luma / 0.25);
+    const shadows = Math.max(0, 1 - Math.abs(luma - 0.25) / 0.25);
+    const highlights = Math.max(0, 1 - Math.abs(luma - 0.75) / 0.25);
+    const whites = Math.max(0, 1 - (1 - luma) / 0.25);
+    return (basic.blacks / 100) * 0.30 * blacks
+      + (basic.shadows / 100) * 0.25 * shadows
+      + (basic.highlights / 100) * 0.25 * highlights
+      + (basic.whites / 100) * 0.30 * whites;
+  }
+  function applyBasic(r, g, b, basic, options) {
+    const v2 = !!(options && options.version === 2);
+    const linear = v2 && options.exposure_domain === 'linear';
     const exposure = Math.pow(2, basic.exposure_ev);
-    let rr = r * exposure, gg = g * exposure, bb = b * exposure;
+    let rr, gg, bb;
+    if (linear) {
+      rr = linearToSrgb(srgbToLinear(r) * exposure);
+      gg = linearToSrgb(srgbToLinear(g) * exposure);
+      bb = linearToSrgb(srgbToLinear(b) * exposure);
+    } else {
+      rr = r * exposure; gg = g * exposure; bb = b * exposure;
+    }
     const temp = basic.temperature_shift / 100, tint = basic.tint_shift / 100;
     rr *= 1 + 0.2 * temp; bb *= 1 - 0.2 * temp;
     gg *= 1 + 0.1 * tint; rr *= 1 - 0.05 * tint; bb *= 1 - 0.05 * tint;
     rr = (rr - 0.5) * basic.contrast + 0.5;
     gg = (gg - 0.5) * basic.contrast + 0.5;
     bb = (bb - 0.5) * basic.contrast + 0.5;
+    if (v2) {
+      let luma = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb;
+      const offset = toneOffset(luma, basic);
+      rr += offset; gg += offset; bb += offset;
+      luma = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb;
+      rr = luma + (rr - luma) * basic.saturation;
+      gg = luma + (gg - luma) * basic.saturation;
+      bb = luma + (bb - luma) * basic.saturation;
+      const chroma = Math.max(rr, gg, bb) - Math.min(rr, gg, bb);
+      const scale = Math.max(0, Math.min(2,
+        1 + (basic.vibrance / 100) * 0.75 * (1 - clamp01(chroma))));
+      luma = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb;
+      rr = luma + (rr - luma) * scale;
+      gg = luma + (gg - luma) * scale;
+      bb = luma + (bb - luma) * scale;
+      return [rr, gg, bb];
+    }
     const luma = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb;
     rr = luma + (rr - luma) * basic.saturation;
     gg = luma + (gg - luma) * basic.saturation;
@@ -208,14 +301,48 @@
       in vec2 vUv; out vec4 outColor;
       uniform sampler2D uSource;
       uniform float uExposure, uContrast, uSaturation, uTemp, uTint;
+      uniform float uVibrance, uHighlights, uShadows, uWhites, uBlacks;
+      uniform float uGradeV2, uLinearExposure;
       uniform int uLutKind; uniform float uLutStrength, uLutSize;
       uniform sampler3D uLut3D; uniform sampler2D uLut2D;
       uniform vec3 uDomainMin, uDomainMax;
+      float srgbToLinear(float c){
+        c = clamp(c, 0.0, 1.0);
+        return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+      }
+      float linearToSrgb(float c){
+        c = clamp(c, 0.0, 1.0);
+        return c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+      }
+      float toneTri(float l, float center){ return max(0.0, 1.0 - abs(l - center) / 0.25); }
       vec3 basic(vec3 c){
-        c *= pow(2.0, uExposure);
+        float e = pow(2.0, uExposure);
+        if (uLinearExposure > 0.5) {
+          c = vec3(linearToSrgb(srgbToLinear(c.r) * e),
+                   linearToSrgb(srgbToLinear(c.g) * e),
+                   linearToSrgb(srgbToLinear(c.b) * e));
+        } else {
+          c *= e;
+        }
         c.r *= 1.0 + 0.2 * uTemp; c.b *= 1.0 - 0.2 * uTemp;
         c.g *= 1.0 + 0.1 * uTint; c.r *= 1.0 - 0.05 * uTint; c.b *= 1.0 - 0.05 * uTint;
         c = (c - 0.5) * uContrast + 0.5;
+        if (uGradeV2 > 0.5) {
+          float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+          float offset = (uBlacks / 100.0) * 0.30 * max(0.0, 1.0 - luma / 0.25)
+            + (uShadows / 100.0) * 0.25 * toneTri(luma, 0.25)
+            + (uHighlights / 100.0) * 0.25 * toneTri(luma, 0.75)
+            + (uWhites / 100.0) * 0.30 * max(0.0, 1.0 - (1.0 - luma) / 0.25);
+          c += vec3(offset);
+          luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+          c = vec3(luma) + (c - vec3(luma)) * uSaturation;
+          float chroma = max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b);
+          float vibrance = clamp(1.0 + (uVibrance / 100.0) * 0.75
+            * (1.0 - clamp(chroma, 0.0, 1.0)), 0.0, 2.0);
+          luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+          c = vec3(luma) + (c - vec3(luma)) * vibrance;
+          return c;
+        }
         float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
         return vec3(luma) + (c - vec3(luma)) * uSaturation;
       }
@@ -261,6 +388,7 @@
         gl.enableVertexAttribArray(position);
         gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
         for (const name of ['uSource', 'uExposure', 'uContrast', 'uSaturation', 'uTemp', 'uTint',
+          'uVibrance', 'uHighlights', 'uShadows', 'uWhites', 'uBlacks', 'uGradeV2', 'uLinearExposure',
           'uLutKind', 'uLutStrength', 'uLutSize', 'uLut3D', 'uLut2D', 'uDomainMin', 'uDomainMax']) {
           uniforms[name] = gl.getUniformLocation(program, name);
         }
@@ -335,6 +463,15 @@
       gl.uniform1f(uniforms.uSaturation, grade.basic.saturation);
       gl.uniform1f(uniforms.uTemp, grade.basic.temperature_shift / 100);
       gl.uniform1f(uniforms.uTint, grade.basic.tint_shift / 100);
+      const v2 = grade.version === 2;
+      gl.uniform1f(uniforms.uGradeV2, v2 ? 1 : 0);
+      gl.uniform1f(uniforms.uLinearExposure,
+        v2 && grade.exposure_domain === 'linear' ? 1 : 0);
+      gl.uniform1f(uniforms.uVibrance, v2 ? grade.basic.vibrance : 0);
+      gl.uniform1f(uniforms.uHighlights, v2 ? grade.basic.highlights : 0);
+      gl.uniform1f(uniforms.uShadows, v2 ? grade.basic.shadows : 0);
+      gl.uniform1f(uniforms.uWhites, v2 ? grade.basic.whites : 0);
+      gl.uniform1f(uniforms.uBlacks, v2 ? grade.basic.blacks : 0);
       if (lut) {
         uploadLut(lut, lutKeyText);
         gl.uniform1i(uniforms.uLutKind, lut.kind === '3d' ? 2 : 1);
@@ -370,7 +507,7 @@
       const pixels = image.data;
       const strength = grade.lut && lut ? grade.lut.strength : 1;
       for (let index = 0; index < pixels.length; index += 4) {
-        let [r, g, b] = applyBasic(pixels[index] / 255, pixels[index + 1] / 255, pixels[index + 2] / 255, grade.basic);
+        let [r, g, b] = applyBasic(pixels[index] / 255, pixels[index + 1] / 255, pixels[index + 2] / 255, grade.basic, grade);
         if (lut) {
           const mapped = lut.kind === '3d'
             ? sample3d(lut, r, g, b)
