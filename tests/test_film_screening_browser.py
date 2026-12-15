@@ -5,6 +5,7 @@ import asyncio
 import importlib
 import json
 import math
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -935,31 +936,109 @@ def test_review_ui_annotations_comments_and_reload(tmp_path, monkeypatch):
     _run_async_studio(tmp_path, monkeypatch, {"review-a": FILM_IMAGE}, scenario)
 
 
+def _matrix_translation(text):
+    """Return the (tx, ty) translation of a computed CSS matrix transform."""
+    if not text or text == "none":
+        return (0.0, 0.0)
+    match = re.search(r"matrix\(([^)]*)\)", text)
+    if not match:
+        return (0.0, 0.0)
+    values = [float(part) for part in match.group(1).split(",")]
+    return (values[4], values[5])
+
+
+async def _review_view_snapshot(runtime):
+    """Read stage, overlay, rect bbox and rect CTM inside ONE JavaScript task.
+
+    Two separate Playwright bounding_box() round-trips can observe different
+    animation states, so every measurement used by the fraction assertions is
+    captured here from the same frame.
+    """
+    return await runtime.evaluate("""() => {
+      const stage = document.getElementById('stage');
+      const viewport = document.getElementById('viewport');
+      const overlay = document.getElementById('fs-review-overlay');
+      const box = (el) => {
+        const b = el.getBoundingClientRect();
+        return [b.x, b.y, b.width, b.height];
+      };
+      const stageBox = stage ? box(stage) : null;
+      const fraction = (clientX, clientY) => [
+        stageBox ? (clientX - stageBox[0]) / Math.max(1e-9, stageBox[2]) : null,
+        stageBox ? (clientY - stageBox[1]) / Math.max(1e-9, stageBox[3]) : null,
+      ];
+      const rects = overlay ? Array.from(overlay.querySelectorAll('rect')) : [];
+      const first = rects[0] || null;
+      let ctm = null;
+      let ctmCenter = null;
+      let ctmFraction = null;
+      if (first) {
+        const matrix = first.getScreenCTM();
+        if (matrix) {
+          ctm = [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f];
+          const cx = Number(first.getAttribute('x') || 0) +
+            Number(first.getAttribute('width') || 0) / 2;
+          const cy = Number(first.getAttribute('y') || 0) +
+            Number(first.getAttribute('height') || 0) / 2;
+          const point = new DOMPoint(cx, cy).matrixTransform(matrix);
+          ctmCenter = [point.x, point.y];
+          ctmFraction = fraction(point.x, point.y);
+        }
+      }
+      let bboxFraction = null;
+      let firstBox = null;
+      if (first) {
+        firstBox = box(first);
+        bboxFraction = fraction(
+          firstBox[0] + firstBox[2] / 2, firstBox[1] + firstBox[3] / 2);
+      }
+      const stageStyle = stage ? getComputedStyle(stage) : null;
+      return {
+        stage: stageBox,
+        viewport: viewport ? box(viewport) : null,
+        svg: overlay ? box(overlay) : null,
+        svgConnected: overlay ? overlay.isConnected : false,
+        svgParentId: overlay && overlay.parentElement ? overlay.parentElement.id : null,
+        rectCount: rects.length,
+        rectIds: rects.map((node) => node.getAttribute('data-review-id')),
+        firstRect: firstBox,
+        ctm: ctm,
+        ctmCenter: ctmCenter,
+        ctmFraction: ctmFraction,
+        bboxFraction: bboxFraction,
+        view: window.filmRuntimeViewState ? window.filmRuntimeViewState() : null,
+        stageStyle: stageStyle ? {
+          transform: stageStyle.transform,
+          width: stageStyle.width,
+          height: stageStyle.height,
+        } : null,
+      };
+    }""")
+
+
 async def _review_shape_fraction(runtime):
-    stage_box = await runtime.locator("#stage").bounding_box()
-    shape_box = await runtime.locator("#fs-review-overlay rect").first.bounding_box()
-    assert stage_box and shape_box
-    return (
-        (shape_box["x"] + shape_box["width"] / 2 - stage_box["x"]) / stage_box["width"],
-        (shape_box["y"] + shape_box["height"] / 2 - stage_box["y"]) / stage_box["height"],
-    )
+    snapshot = await _review_view_snapshot(runtime)
+    assert snapshot["stage"] and snapshot["bboxFraction"], snapshot
+    return (snapshot["bboxFraction"][0], snapshot["bboxFraction"][1])
 
 
 async def _wait_review_view_geometry(
         runtime, *, zoom=None, pan_nonzero=False, viewport_changed_from=None,
-        timeout_ms=5000):
+        pan_x=None, pan_y=None, overlay_parent_stage=False, timeout_ms=5000):
     """Wait for the runtime stage/overlay geometry to settle across animation frames.
 
     The zoom message, the pan pointer events and the fullscreen resize all reach the
     runtime iframe asynchronously, so the parent-side label and document.fullscreenElement
-    can update before the iframe has re-laid out. Sample the stage and review overlay
-    bounding boxes (plus filmRuntimeViewState) every requestAnimationFrame and only
-    accept the view when they move less than 0.25px for three consecutive frames.
+    can update before the iframe has re-laid out. Sample the stage, review overlay and
+    first overlay rect bounding boxes (plus filmRuntimeViewState) every
+    requestAnimationFrame and only accept the view when they move less than 0.25px for
+    three consecutive frames. When pan_x/pan_y are provided the settled view must also
+    match the requested pan within 1px; overlay_parent_stage requires the overlay SVG to
+    be connected under #stage.
     """
     result = await runtime.evaluate("""(options) => new Promise((resolve) => {
       const stage = document.getElementById('stage');
       const viewport = document.getElementById('viewport');
-      const overlay = document.getElementById('fs-review-overlay');
       const startedAt = performance.now();
       const rect = (el) => {
         const box = el.getBoundingClientRect();
@@ -969,17 +1048,32 @@ async def _wait_review_view_geometry(
         Math.abs(a[1] - b[1]) < 0.25 &&
         Math.abs(a[2] - b[2]) < 0.25 &&
         Math.abs(a[3] - b[3]) < 0.25;
-      const read = () => ({
-        stage: rect(stage),
-        overlay: overlay ? rect(overlay) : null,
-        viewport: rect(viewport),
-        view: window.filmRuntimeViewState ? window.filmRuntimeViewState() : null,
-      });
+      const pairSame = (a, b) => (a === null && b === null) ||
+        (a !== null && b !== null && same(a, b));
+      const read = () => {
+        const overlay = document.getElementById('fs-review-overlay');
+        const firstRect = overlay ? overlay.querySelector('rect') : null;
+        return {
+          stage: rect(stage),
+          overlay: overlay ? rect(overlay) : null,
+          rect: firstRect ? rect(firstRect) : null,
+          viewport: rect(viewport),
+          svgConnected: overlay ? overlay.isConnected : false,
+          svgParentId: overlay && overlay.parentElement ? overlay.parentElement.id : null,
+          view: window.filmRuntimeViewState ? window.filmRuntimeViewState() : null,
+        };
+      };
       const matches = (state) => {
         if (options.zoom !== null &&
             (!state.view || state.view.zoom !== options.zoom)) return false;
         if (options.panNonzero &&
             (!state.view || (state.view.panX === 0 && state.view.panY === 0))) return false;
+        if (options.panX !== null &&
+            (!state.view || Math.abs(state.view.panX - options.panX) > 1.0)) return false;
+        if (options.panY !== null &&
+            (!state.view || Math.abs(state.view.panY - options.panY) > 1.0)) return false;
+        if (options.overlayParentStage &&
+            (!state.svgConnected || state.svgParentId !== 'stage')) return false;
         if (options.viewportChangedFrom &&
             same(state.viewport, options.viewportChangedFrom)) return false;
         return true;
@@ -989,9 +1083,8 @@ async def _wait_review_view_geometry(
       const tick = () => {
         const current = read();
         const unchanged = !!previous && same(current.stage, previous.stage) &&
-          ((current.overlay === null && previous.overlay === null) ||
-           (current.overlay !== null && previous.overlay !== null &&
-            same(current.overlay, previous.overlay)));
+          pairSame(current.overlay, previous.overlay) &&
+          pairSame(current.rect, previous.rect);
         stableFrames = matches(current) && unchanged ? stableFrames + 1 : 0;
         previous = current;
         if (stableFrames >= 3) {
@@ -1008,6 +1101,9 @@ async def _wait_review_view_geometry(
     })""", {
         "zoom": zoom,
         "panNonzero": pan_nonzero,
+        "panX": pan_x,
+        "panY": pan_y,
+        "overlayParentStage": overlay_parent_stage,
         "viewportChangedFrom": viewport_changed_from,
         "timeoutMs": timeout_ms,
     })
@@ -1057,8 +1153,15 @@ def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, m
         await page.locator('[data-monitor-view="reset"]').click()
         await page.wait_for_function(
             "() => document.querySelector('#fs-monitor-zoom-label').textContent === '100%'")
-        await _wait_review_view_geometry(runtime, zoom=1)
-        await page.locator('[data-review-tool="rect"]').click()
+        await _wait_review_view_geometry(runtime, zoom=1, pan_x=0, pan_y=0)
+        review_state = await page.evaluate("window.filmStudioReviewState()")
+        if review_state["tool"]:
+            await page.locator(
+                f'[data-review-tool="{review_state["tool"]}"]').click()
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().tool === ''")
+        assert await page.evaluate("window.filmStudioReviewState().draft") is None
+        pre_pan_snapshot = await _review_view_snapshot(runtime)
         viewport_box = await runtime.locator("#viewport").bounding_box()
         assert viewport_box
         await page.mouse.move(viewport_box["x"] + viewport_box["width"] / 2,
@@ -1068,10 +1171,33 @@ def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, m
                               viewport_box["y"] + viewport_box["height"] / 2 + 16, steps=4)
         await page.mouse.up()
         panned_state = await _wait_review_view_geometry(
-            runtime, zoom=1, pan_nonzero=True)
-        panned_fraction = await _review_shape_fraction(runtime)
-        assert abs(panned_fraction[0] - baseline_fraction[0]) < 0.02
-        assert abs(panned_fraction[1] - baseline_fraction[1]) < 0.02
+            runtime, zoom=1, pan_x=24, pan_y=16, overlay_parent_stage=True)
+        snapshot = await _review_view_snapshot(runtime)
+        assert snapshot["rectCount"] == 1, snapshot
+        assert snapshot["ctmFraction"], snapshot
+        pre_matrix = _matrix_translation(
+            pre_pan_snapshot["stageStyle"]["transform"])
+        post_matrix = _matrix_translation(snapshot["stageStyle"]["transform"])
+        rendered_delta = (post_matrix[0] - pre_matrix[0],
+                          post_matrix[1] - pre_matrix[1])
+        assert abs(rendered_delta[0] - 24) <= 1.0, (
+            rendered_delta, pre_matrix, post_matrix, snapshot)
+        assert abs(rendered_delta[1] - 16) <= 1.0, (
+            rendered_delta, pre_matrix, post_matrix, snapshot)
+        for index in range(4):
+            assert abs(snapshot["svg"][index] - snapshot["stage"][index]) <= 0.5, snapshot
+        rect_items = [item for item in review_state["items"]
+                      if (item.get("geometry") or {}).get("kind") == "rect"]
+        assert len(rect_items) == 1, review_state
+        assert snapshot["rectIds"] == [rect_items[0]["id"]], snapshot
+        panned_fraction = (snapshot["bboxFraction"][0], snapshot["bboxFraction"][1])
+        assert abs(panned_fraction[0] - baseline_fraction[0]) < 0.02, snapshot
+        assert abs(panned_fraction[1] - baseline_fraction[1]) < 0.02, snapshot
+        assert snapshot["svgParentId"] == "stage" and snapshot["svgConnected"], snapshot
+        assert abs(snapshot["ctmFraction"][0] - baseline_fraction[0]) < 0.02, snapshot
+        assert abs(snapshot["ctmFraction"][1] - baseline_fraction[1]) < 0.02, snapshot
+        assert abs(snapshot["bboxFraction"][0] - snapshot["ctmFraction"][0]) < 0.001, snapshot
+        assert abs(snapshot["bboxFraction"][1] - snapshot["ctmFraction"][1]) < 0.001, snapshot
 
         await page.locator('[data-film-action="monitor-fullscreen"]').click()
         await page.wait_for_function(
