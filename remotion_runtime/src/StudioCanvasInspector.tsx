@@ -30,6 +30,7 @@ import {
 } from "./film-store";
 import {createPortal, flushSync} from "react-dom";
 import {createRoot, type Root} from "react-dom/client";
+import {FilmScopesPanel} from "./FilmScopesPanel";
 
 type Rect = {x?: number; y?: number; width?: number; height?: number};
 type FilmStudioGesturePointerInput = Pick<PointerEvent,"pointerId"|"clientX"|"clientY"|"preventDefault"> & {
@@ -3090,6 +3091,7 @@ const StudioReactOwner: React.FC = () => {
         "fs-react-canvas-inspector",
         element ? <CanvasInspector key={element.clipId + "::" + element.selector} element={element} /> : null
       ) : null}
+      {studioPortal("fs-side-inspector", <FilmScopesPanel />)}
       {timelineContextMenu ? <StudioTimelineContextMenu model={timelineContextMenu} /> : null}
     </>
   );
