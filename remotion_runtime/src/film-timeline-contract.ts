@@ -46,6 +46,7 @@ export type FilmOperation =
   | { op: "marker_remove"; id: string }
   | { op: "set"; clip: string; field: "at" | "speed" | "volume"; value: number }
   | { op: "set"; clip: string; field: "muted"; value: boolean }
+  | { op: "set"; clip: string; field: "data-film-grade"; value: Record<string, unknown> | null }
   | { op: "set"; clip: string; field: FilmStringField; value: string | null }
   | { op: "move"; clip: string; at: number; track_id?: string }
   | { op: "trim"; clip: string; edge: "start"; at: number }

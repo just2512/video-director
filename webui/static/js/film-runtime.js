@@ -1,3 +1,422 @@
+// Structured Grade v1 execution: Basic + optional 1D/3D .cube LUT.
+// One shared WebGL2 engine (or a CPU fallback) applies the exact same math in
+// preview, Screening/look and offline frame capture. No second render path.
+(function () {
+  'use strict';
+
+  const BASIC_DEFAULTS = Object.freeze({
+    exposure_ev: 0, contrast: 1, temperature_shift: 0, tint_shift: 0, saturation: 1,
+  });
+  const BASIC_RANGES = {
+    exposure_ev: [-5, 5], contrast: [0, 4], temperature_shift: [-100, 100],
+    tint_shift: [-100, 100], saturation: [0, 4],
+  };
+  const ASSET_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+  function fail(code, message) {
+    const error = new Error(message);
+    error.code = code;
+    return error;
+  }
+  function num(value, name, low, high) {
+    if (typeof value === 'boolean' || !Number.isFinite(Number(value))) {
+      throw fail('INVALID_GRADE', name + ' 必须是有限数字');
+    }
+    const number = Number(value);
+    if (number < low || number > high) throw fail('INVALID_GRADE', name + ' 超出范围');
+    return number;
+  }
+  function parseGrade(text) {
+    let value = text;
+    if (typeof value === 'string') {
+      if (!value) return null;
+      try { value = JSON.parse(value); } catch (_) { throw fail('INVALID_GRADE', 'Grade 不是合法 JSON'); }
+    }
+    if (value == null) return null;
+    if (typeof value !== 'object' || Array.isArray(value)) throw fail('INVALID_GRADE', 'Grade 必须是对象');
+    for (const key of Object.keys(value)) {
+      if (!['version', 'space', 'basic', 'lut'].includes(key)) throw fail('INVALID_GRADE', '未知 Grade 字段：' + key);
+    }
+    if (typeof value.version !== 'number' || value.version !== 1) {
+      throw fail('INVALID_GRADE', 'Grade version 必须是数字 1');
+    }
+    if (value.space !== undefined && value.space !== 'rec709') {
+      throw fail('INVALID_GRADE', '只支持 rec709');
+    }
+    const basicValue = value.basic === undefined ? {} : value.basic;
+    if (basicValue === null || typeof basicValue !== 'object' || Array.isArray(basicValue)) {
+      throw fail('INVALID_GRADE', 'basic 必须是对象');
+    }
+    for (const key of Object.keys(basicValue)) {
+      if (!(key in BASIC_DEFAULTS)) throw fail('INVALID_GRADE', '未知 basic 字段：' + key);
+    }
+    const basic = {};
+    for (const key of Object.keys(BASIC_DEFAULTS)) {
+      basic[key] = num(basicValue[key] === undefined ? BASIC_DEFAULTS[key] : basicValue[key],
+        'basic.' + key, BASIC_RANGES[key][0], BASIC_RANGES[key][1]);
+    }
+    let lut = null;
+    if (value.lut != null) {
+      if (typeof value.lut !== 'object' || Array.isArray(value.lut)) throw fail('INVALID_GRADE', 'lut 必须是对象或 null');
+      for (const key of Object.keys(value.lut)) {
+        if (!['asset_id', 'strength'].includes(key)) throw fail('INVALID_GRADE', '未知 lut 字段：' + key);
+      }
+      if (typeof value.lut.asset_id !== 'string' || !ASSET_ID.test(value.lut.asset_id)) {
+        throw fail('INVALID_GRADE', 'lut.asset_id 无效');
+      }
+      lut = {
+        asset_id: value.lut.asset_id,
+        strength: num(value.lut.strength === undefined ? 1 : value.lut.strength,
+          'lut.strength', 0, 1),
+      };
+    }
+    return {version: 1, space: 'rec709', basic, lut};
+  }
+  function isNeutral(grade) {
+    if (!grade || grade.lut) return !grade;
+    return Object.keys(BASIC_DEFAULTS).every((key) => Math.abs(grade.basic[key] - BASIC_DEFAULTS[key]) <= 1e-9);
+  }
+  function parseCube(text) {
+    if (typeof text !== 'string' || !text.trim()) throw fail('LUT_INVALID_FILE', 'LUT 为空');
+    let size3d = null, size1d = null;
+    let domainMin = [0, 0, 0], domainMax = [1, 1, 1];
+    const rows = [];
+    const lines = text.split(/\r?\n/);
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index].split('#', 1)[0].replace(/^\s+|\s+$/g, '');
+      if (!line) continue;
+      const parts = line.split(/\s+/);
+      const keyword = parts[0].toUpperCase();
+      if (keyword === 'TITLE') continue;
+      if (keyword === 'LUT_3D_SIZE' || keyword === 'LUT_1D_SIZE') {
+        if (size3d !== null || size1d !== null || parts.length !== 2 || !/^\d+$/.test(parts[1])) {
+          throw fail('LUT_INVALID_HEADER', 'LUT 尺寸声明无效或重复');
+        }
+        const size = Number(parts[1]);
+        if (keyword === 'LUT_3D_SIZE') {
+          if (size < 2 || size > 64) throw fail('LUT_INVALID_SIZE', '3D LUT 尺寸必须在 2..64');
+          size3d = size;
+        } else {
+          if (size < 2 || size > 4096) throw fail('LUT_INVALID_SIZE', '1D LUT 尺寸必须在 2..4096');
+          size1d = size;
+        }
+        continue;
+      }
+      if (keyword === 'DOMAIN_MIN' || keyword === 'DOMAIN_MAX') {
+        if (parts.length !== 4) throw fail('LUT_INVALID_DOMAIN', keyword + ' 需要 3 个数字');
+        const triple = parts.slice(1).map(Number);
+        if (triple.some((item) => !Number.isFinite(item))) throw fail('LUT_INVALID_DOMAIN', keyword + ' 含非有限数字');
+        if (keyword === 'DOMAIN_MIN') domainMin = triple; else domainMax = triple;
+        continue;
+      }
+      if (keyword.startsWith('LUT_')) throw fail('LUT_UNSUPPORTED', '不支持的 LUT 头：' + keyword);
+      if (size3d === null && size1d === null) throw fail('LUT_MISSING_SIZE', '缺少 LUT 尺寸');
+      if (parts.length !== 3) throw fail('LUT_INVALID_ROW', '第 ' + (index + 1) + ' 行必须是 3 个数字');
+      const triple = parts.map(Number);
+      if (triple.some((item) => !Number.isFinite(item))) throw fail('LUT_NON_FINITE', 'LUT 含非有限数字');
+      // DOMAIN_MIN/MAX bound the sampled input coordinates, not the output rows,
+      // so a valid LUT may emit 0..1 while its domain is e.g. 0.25..0.75.
+      rows.push(triple[0], triple[1], triple[2]);
+    }
+    if (size3d === null && size1d === null) throw fail('LUT_MISSING_SIZE', '缺少 LUT 尺寸');
+    const kind = size3d !== null ? '3d' : '1d';
+    const size = kind === '3d' ? size3d : size1d;
+    const expected = kind === '3d' ? size * size * size : size;
+    if (rows.length / 3 !== expected) {
+      throw fail('LUT_ROW_COUNT_MISMATCH', kind + ' LUT 需要 ' + expected + ' 行，实际 ' + rows.length / 3 + ' 行');
+    }
+    for (let axis = 0; axis < 3; axis += 1) {
+      if (!(domainMin[axis] < domainMax[axis])) {
+        throw fail('LUT_INVALID_DOMAIN', 'DOMAIN_MIN 必须小于 DOMAIN_MAX');
+      }
+    }
+    return {
+      kind, size, domainMin, domainMax, data: new Float32Array(rows),
+    };
+  }
+
+  function applyBasic(r, g, b, basic) {
+    const exposure = Math.pow(2, basic.exposure_ev);
+    let rr = r * exposure, gg = g * exposure, bb = b * exposure;
+    const temp = basic.temperature_shift / 100, tint = basic.tint_shift / 100;
+    rr *= 1 + 0.2 * temp; bb *= 1 - 0.2 * temp;
+    gg *= 1 + 0.1 * tint; rr *= 1 - 0.05 * tint; bb *= 1 - 0.05 * tint;
+    rr = (rr - 0.5) * basic.contrast + 0.5;
+    gg = (gg - 0.5) * basic.contrast + 0.5;
+    bb = (bb - 0.5) * basic.contrast + 0.5;
+    const luma = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb;
+    rr = luma + (rr - luma) * basic.saturation;
+    gg = luma + (gg - luma) * basic.saturation;
+    bb = luma + (bb - luma) * basic.saturation;
+    return [rr, gg, bb];
+  }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function sample1d(lut, value, channel) {
+    const span = Math.max(lut.domainMax[channel] - lut.domainMin[channel], 1e-6);
+    const normalized = Math.max(0, Math.min(1, (value - lut.domainMin[channel]) / span));
+    const position = normalized * (lut.size - 1);
+    const low = Math.floor(position), high = Math.min(lut.size - 1, low + 1);
+    const t = position - low;
+    return lerp(lut.data[low * 3 + channel], lut.data[high * 3 + channel], t);
+  }
+  function sample3d(lut, r, g, b) {
+    const span = [lut.domainMax[0] - lut.domainMin[0], lut.domainMax[1] - lut.domainMin[1],
+      lut.domainMax[2] - lut.domainMin[2]];
+    const tr = Math.max(0, Math.min(1, (r - lut.domainMin[0]) / Math.max(span[0], 1e-6)));
+    const tg = Math.max(0, Math.min(1, (g - lut.domainMin[1]) / Math.max(span[1], 1e-6)));
+    const tb = Math.max(0, Math.min(1, (b - lut.domainMin[2]) / Math.max(span[2], 1e-6)));
+    const size = lut.size;
+    const pr = tr * (size - 1), pg = tg * (size - 1), pb = tb * (size - 1);
+    const r0 = Math.floor(pr), g0 = Math.floor(pg), b0 = Math.floor(pb);
+    const r1 = Math.min(size - 1, r0 + 1), g1 = Math.min(size - 1, g0 + 1), b1 = Math.min(size - 1, b0 + 1);
+    const fr = pr - r0, fg = pg - g0, fb = pb - b0;
+    const out = [0, 0, 0];
+    for (let channel = 0; channel < 3; channel += 1) {
+      const index = (b, g, r) => ((b * size + g) * size + r) * 3 + channel;
+      const c000 = lut.data[index(b0, g0, r0)], c100 = lut.data[index(b0, g0, r1)];
+      const c010 = lut.data[index(b0, g1, r0)], c110 = lut.data[index(b0, g1, r1)];
+      const c001 = lut.data[index(b1, g0, r0)], c101 = lut.data[index(b1, g0, r1)];
+      const c011 = lut.data[index(b1, g1, r0)], c111 = lut.data[index(b1, g1, r1)];
+      const c00 = lerp(c000, c100, fr), c10 = lerp(c010, c110, fr);
+      const c01 = lerp(c001, c101, fr), c11 = lerp(c011, c111, fr);
+      out[channel] = lerp(lerp(c00, c10, fg), lerp(c01, c11, fg), fb);
+    }
+    return out;
+  }
+
+  function createEngine() {
+    let gl = null, canvas = null, program = null, uniforms = {}, sourceTex = null;
+    let lut3dTex = null, lut2dTex = null, lutKey = '', lutTextureInfo = null;
+    let disabled = false;
+
+    function initGl() {
+      if (gl || disabled) return gl;
+      canvas = document.createElement('canvas');
+      canvas.width = 1; canvas.height = 1;
+      try {
+        gl = canvas.getContext('webgl2', {
+          antialias: false, alpha: true, depth: false, stencil: false,
+          premultipliedAlpha: false, preserveDrawingBuffer: false,
+        });
+      } catch (_) { gl = null; }
+      if (!gl) { disabled = true; return null; }
+      const vertex = `#version 300 es
+      in vec2 aPos; out vec2 vUv;
+      void main(){ vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+      const fragment = `#version 300 es
+      precision highp float;
+      in vec2 vUv; out vec4 outColor;
+      uniform sampler2D uSource;
+      uniform float uExposure, uContrast, uSaturation, uTemp, uTint;
+      uniform int uLutKind; uniform float uLutStrength, uLutSize;
+      uniform sampler3D uLut3D; uniform sampler2D uLut2D;
+      uniform vec3 uDomainMin, uDomainMax;
+      vec3 basic(vec3 c){
+        c *= pow(2.0, uExposure);
+        c.r *= 1.0 + 0.2 * uTemp; c.b *= 1.0 - 0.2 * uTemp;
+        c.g *= 1.0 + 0.1 * uTint; c.r *= 1.0 - 0.05 * uTint; c.b *= 1.0 - 0.05 * uTint;
+        c = (c - 0.5) * uContrast + 0.5;
+        float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        return vec3(luma) + (c - vec3(luma)) * uSaturation;
+      }
+      vec3 sampleLut(vec3 c){
+        vec3 span = max(uDomainMax - uDomainMin, vec3(1e-6));
+        vec3 t = clamp((c - uDomainMin) / span, 0.0, 1.0);
+        if (uLutKind == 2) {
+          vec3 coord = (t * (uLutSize - 1.0) + 0.5) / uLutSize;
+          return texture(uLut3D, coord).rgb;
+        }
+        float r = texture(uLut2D, vec2((t.r * (uLutSize - 1.0) + 0.5) / uLutSize, 0.5)).r;
+        float g = texture(uLut2D, vec2((t.g * (uLutSize - 1.0) + 0.5) / uLutSize, 0.5)).g;
+        float b = texture(uLut2D, vec2((t.b * (uLutSize - 1.0) + 0.5) / uLutSize, 0.5)).b;
+        return vec3(r, g, b);
+      }
+      void main(){
+        vec4 source = texture(uSource, vUv);
+        vec3 c = basic(source.rgb);
+        if (uLutKind > 0) c = mix(c, sampleLut(c), uLutStrength);
+        outColor = vec4(clamp(c, 0.0, 1.0), source.a);
+      }`;
+      function compile(type, text) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, text); gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+          throw fail('GRADE_GL_FAILED', '调色 shader 编译失败：' + gl.getShaderInfoLog(shader));
+        }
+        return shader;
+      }
+      try {
+        program = gl.createProgram();
+        gl.attachShader(program, compile(gl.VERTEX_SHADER, vertex));
+        gl.attachShader(program, compile(gl.FRAGMENT_SHADER, fragment));
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+          throw fail('GRADE_GL_FAILED', '调色 program 链接失败');
+        }
+        gl.useProgram(program);
+        const buffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+        const position = gl.getAttribLocation(program, 'aPos');
+        gl.enableVertexAttribArray(position);
+        gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
+        for (const name of ['uSource', 'uExposure', 'uContrast', 'uSaturation', 'uTemp', 'uTint',
+          'uLutKind', 'uLutStrength', 'uLutSize', 'uLut3D', 'uLut2D', 'uDomainMin', 'uDomainMax']) {
+          uniforms[name] = gl.getUniformLocation(program, name);
+        }
+        sourceTex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, sourceTex);
+        for (const [key, value] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
+          [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) {
+          gl.texParameteri(gl.TEXTURE_2D, key, value);
+        }
+        gl.uniform1i(uniforms.uSource, 0);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        canvas.addEventListener('webglcontextlost', () => { disabled = true; gl = null; });
+        return gl;
+      } catch (error) {
+        disabled = true; gl = null;
+        throw error;
+      }
+    }
+
+    function uploadLut(lut, key) {
+      if (lutKey === key) return;
+      // Upload as RGB16F/FLOAT: 8-bit RGB clamped LUT outputs above 1.0 and made
+      // the GPU diverge from the CPU float path. Values >1 must survive here.
+      const data = lut.data instanceof Float32Array ? lut.data : new Float32Array(lut.data);
+      for (let index = 0; index < 8 && gl.getError() !== gl.NO_ERROR; index += 1) {
+        /* drain stale errors before upload; bounded in case the context is lost */
+      }
+      if (lut.kind === '3d') {
+        if (!lut3dTex) lut3dTex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_3D, lut3dTex);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        for (const axis of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R]) {
+          gl.texParameteri(gl.TEXTURE_3D, axis, gl.CLAMP_TO_EDGE);
+        }
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB16F, lut.size, lut.size, lut.size, 0,
+          gl.RGB, gl.FLOAT, data);
+        gl.uniform1i(uniforms.uLut3D, 1);
+      } else {
+        if (!lut2dTex) lut2dTex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, lut2dTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB16F, lut.size, 1, 0, gl.RGB, gl.FLOAT, data);
+        gl.uniform1i(uniforms.uLut2D, 2);
+      }
+      const error = gl.getError();
+      if (error !== gl.NO_ERROR) {
+        throw fail('GRADE_GL_FAILED', 'LUT 纹理上传失败（WebGL error ' + error + '）');
+      }
+      lutKey = key;
+      lutTextureInfo = lut;
+    }
+
+    function applyGl(source, grade, lut, target, width, height, lutKeyText) {
+      if (!initGl()) return false;
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+      gl.viewport(0, 0, width, height);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, sourceTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      gl.uniform1f(uniforms.uExposure, grade.basic.exposure_ev);
+      gl.uniform1f(uniforms.uContrast, grade.basic.contrast);
+      gl.uniform1f(uniforms.uSaturation, grade.basic.saturation);
+      gl.uniform1f(uniforms.uTemp, grade.basic.temperature_shift / 100);
+      gl.uniform1f(uniforms.uTint, grade.basic.tint_shift / 100);
+      if (lut) {
+        uploadLut(lut, lutKeyText);
+        gl.uniform1i(uniforms.uLutKind, lut.kind === '3d' ? 2 : 1);
+        gl.uniform1f(uniforms.uLutStrength, grade.lut ? grade.lut.strength : 1);
+        gl.uniform1f(uniforms.uLutSize, lut.size);
+        gl.uniform3f(uniforms.uDomainMin, lut.domainMin[0], lut.domainMin[1], lut.domainMin[2]);
+        gl.uniform3f(uniforms.uDomainMax, lut.domainMax[0], lut.domainMax[1], lut.domainMax[2]);
+      } else {
+        gl.uniform1i(uniforms.uLutKind, 0);
+        gl.uniform1f(uniforms.uLutStrength, 0);
+      }
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      const context = target.getContext('2d');
+      if (!context) throw fail('GRADE_TARGET_FAILED', '无法创建调色目标 canvas');
+      context.clearRect(0, 0, width, height);
+      context.drawImage(canvas, 0, 0, width, height);
+      return true;
+    }
+
+    function applyCpu(source, grade, lut, target, width, height) {
+      if (!target.__filmGradeScratch) {
+        target.__filmGradeScratch = document.createElement('canvas');
+      }
+      const scratch = target.__filmGradeScratch;
+      if (scratch.width !== width) scratch.width = width;
+      if (scratch.height !== height) scratch.height = height;
+      const context = scratch.getContext('2d', {willReadFrequently: true});
+      const targetContext = target.getContext('2d');
+      if (!context || !targetContext) throw fail('GRADE_TARGET_FAILED', '无法创建调色 scratch canvas');
+      context.clearRect(0, 0, width, height);
+      context.drawImage(source, 0, 0, width, height);
+      const image = context.getImageData(0, 0, width, height);
+      const pixels = image.data;
+      const strength = grade.lut && lut ? grade.lut.strength : 1;
+      for (let index = 0; index < pixels.length; index += 4) {
+        let [r, g, b] = applyBasic(pixels[index] / 255, pixels[index + 1] / 255, pixels[index + 2] / 255, grade.basic);
+        if (lut) {
+          const mapped = lut.kind === '3d'
+            ? sample3d(lut, r, g, b)
+            : [sample1d(lut, r, 0), sample1d(lut, g, 1), sample1d(lut, b, 2)];
+          r = lerp(r, mapped[0], strength);
+          g = lerp(g, mapped[1], strength);
+          b = lerp(b, mapped[2], strength);
+        }
+        pixels[index] = Math.max(0, Math.min(255, Math.round(r * 255)));
+        pixels[index + 1] = Math.max(0, Math.min(255, Math.round(g * 255)));
+        pixels[index + 2] = Math.max(0, Math.min(255, Math.round(b * 255)));
+      }
+      target.width = width; target.height = height;
+      targetContext.putImageData(image, 0, 0);
+    }
+
+    return {
+      apply(source, grade, lut, target, width, height, lutKeyText) {
+        if (!source || !grade || !target || width < 1 || height < 1) {
+          throw fail('GRADE_INVALID_ARGUMENT', '调色参数无效');
+        }
+        if (!isNeutral(grade)) {
+          try {
+            if (applyGl(source, grade, lut, target, width, height, lutKeyText || '')) return;
+          } catch (error) {
+            // Fall through to CPU only when WebGL itself is unavailable; a
+            // shader/LUT upload error would silently produce different pixels.
+            if (disabled) { /* CPU fallback */ } else { throw error; }
+          }
+        }
+        applyCpu(source, grade, lut, target, width, height);
+      },
+      dispose() {
+        if (gl) {
+          try { gl.getExtension('WEBGL_lose_context').loseContext(); } catch (_) {}
+        }
+        gl = null; disabled = true;
+      },
+    };
+  }
+
+  window.FilmGrade = {
+    parseGrade, parseCube, isNeutral, createEngine, applyBasic,
+  };
+})();
+
 /* Multi-track browser preview from the authoritative film.html projection. */
 (function(){
   'use strict';
@@ -9,6 +428,151 @@
   function sourceBase(src){return String(src||'').split('#',1)[0];}
   function has(attrs,name){return !!attrs&&Object.prototype.hasOwnProperty.call(attrs,name);}
   function post(message){try{parent.postMessage(message,window.location.origin);}catch(_){}}
+  var gradeEngine=(window.FilmGrade&&typeof window.FilmGrade.createEngine==='function')
+    ?window.FilmGrade.createEngine():null;
+  var gradeLutCache=Object.create(null);
+  var GRADE_VISUAL_PROPERTIES=[
+    'position','left','top','right','bottom','width','height','box-sizing',
+    'margin-top','margin-right','margin-bottom','margin-left',
+    'padding-top','padding-right','padding-bottom','padding-left',
+    'border-top-width','border-right-width','border-bottom-width','border-left-width',
+    'border-top-style','border-right-style','border-bottom-style','border-left-style',
+    'border-top-color','border-right-color','border-bottom-color','border-left-color',
+    'border-top-left-radius','border-top-right-radius','border-bottom-right-radius','border-bottom-left-radius',
+    'object-fit','object-position','opacity','transform','transform-origin','transform-box',
+    'rotate','translate','scale','filter','clip-path','clip-rule','z-index',
+    'visibility','mix-blend-mode','isolation','will-change','contain',
+    'overflow-x','overflow-y','box-shadow',
+    'outline-width','outline-style','outline-color','outline-offset',
+    'mask-image','mask-clip','mask-mode','mask-origin','mask-position','mask-repeat','mask-size','mask-composite',
+    'backdrop-filter','perspective','perspective-origin','transform-style','backface-visibility'
+  ];
+  function gradeForClip(clip){
+    var text=clip&&clip.attrs&&clip.attrs['data-film-grade'];
+    if(!text||!window.FilmGrade)return null;
+    try{return window.FilmGrade.parseGrade(text);}catch(error){return {error:error};}
+  }
+  function verifyGradeLut(buffer,sha){
+    var check=sha?crypto.subtle.digest('SHA-256',buffer).then(function(digest){
+      var hex=Array.prototype.map.call(new Uint8Array(digest),function(byte){
+        return byte.toString(16).padStart(2,'0');
+      }).join('');
+      if(hex!==sha)throw new Error('LUT 哈希不匹配');
+    }):Promise.resolve();
+    return check.then(function(){
+      return window.FilmGrade.parseCube(new TextDecoder('utf-8').decode(buffer));
+    });
+  }
+  function loadGradeLut(clip){
+    var url=String(clip&&clip.grade_lut_url||'');
+    var sha=String(clip&&clip.grade_lut_sha256||'');
+    var inline=clip&&clip.grade_lut_data;
+    if(!url&&typeof inline!=='string'){
+      return Promise.reject(new Error('LUT 资产缺失：'+String(clip&&clip.id||'')));
+    }
+    var key=sha||url||'inline';
+    if(gradeLutCache[key])return gradeLutCache[key];
+    var source;
+    if(typeof inline==='string'&&inline){
+      // The offline renderer snapshots clip sources only; inline LUT bytes keep
+      // preview, look and MP4 on exactly the same validated asset.
+      source=verifyGradeLut(new TextEncoder().encode(inline),sha);
+    }else{
+      source=fetch(url).then(function(response){
+        if(response.ok)return response;
+        if(response.status===404){
+          // Offline render serves project bytes from /media instead of the
+          // Studio /api/editor/film/media route; retry against the page origin.
+          var parsed=new URL(url,window.location.href);
+          return fetch(window.location.origin+"/media"+(parsed.search||"")).then(function(fallback){
+            if(!fallback.ok)throw new Error('LUT 读取失败：HTTP '+fallback.status);
+            return fallback;
+          });
+        }
+        throw new Error('LUT 读取失败：HTTP '+response.status);
+      }).then(function(response){
+        return response.arrayBuffer();
+      }).then(function(buffer){
+        return verifyGradeLut(buffer,sha);
+      });
+    }
+    gradeLutCache[key]=source.then(function(lut){lut.cacheKey=key;return lut;}).catch(function(error){
+      delete gradeLutCache[key];
+      throw error;
+    });
+    return gradeLutCache[key];
+  }
+  function copyGradeStyles(source,target){
+    var computed=window.getComputedStyle(source);
+    target.style.cssText='';
+    GRADE_VISUAL_PROPERTIES.forEach(function(name){
+      var value=computed.getPropertyValue(name);
+      if(value)target.style.setProperty(name,value);
+    });
+    target.style.setProperty('display','block','important');
+    target.style.setProperty('pointer-events','none','important');
+    target.style.setProperty('overflow','hidden');
+  }
+  function ensureGradeCanvas(entry){
+    if(entry.renderCaptureCanvas)return entry.renderCaptureCanvas;
+    var canvas=document.createElement('canvas');
+    canvas.setAttribute('aria-hidden','true');
+    canvas.setAttribute('data-grade-for',String(entry.clip&&entry.clip.id||''));
+    entry.renderCaptureCanvas=canvas;
+    entry.gradeCanvas=canvas;
+    return canvas;
+  }
+  function gradeLutKey(entry){
+    if(!entry||!entry.grade||!entry.grade.lut)return '';
+    // GPU textures are cached by this key; the asset id alone would reuse a stale
+    // texture when the same asset id is re-imported with new bytes.
+    return String(entry.clip&&entry.clip.grade_lut_sha256||'')||entry.grade.lut.asset_id;
+  }
+  function drawGraded(entry,source,frameNumber){
+    if(!entry.grade)return false;
+    if(entry.gradeError)throw entry.gradeError;
+    if(!gradeEngine)throw new Error('Grade runtime 不可用');
+    if(entry.grade.lut&&!entry.gradeLut)return false;
+    var width=Number(source.videoWidth||source.naturalWidth||source.width||0);
+    var height=Number(source.videoHeight||source.naturalHeight||source.height||0);
+    if(!(width>0&&height>0))return false;
+    var canvas=ensureGradeCanvas(entry);
+    if(canvas.parentNode!==entry.el.parentNode||canvas.previousElementSibling!==entry.el){
+      entry.el.parentNode.insertBefore(canvas,entry.el.nextSibling);
+    }
+    if(canvas.width!==width)canvas.width=width;
+    if(canvas.height!==height)canvas.height=height;
+    copyGradeStyles(entry.el,canvas);
+    gradeEngine.apply(source,entry.grade,entry.gradeLut,canvas,width,height,
+      gradeLutKey(entry));
+    // The graded canvas is the single visual layer. Keep the source element
+    // attached for decode/drawImage but stop it painting underneath, otherwise
+    // semi-transparent samples composite twice (content-visibility is not part
+    // of GRADE_VISUAL_PROPERTIES, so it is not copied onto the canvas).
+    entry.el.style.setProperty('content-visibility','hidden','important');
+    if(Number.isFinite(frameNumber))entry.gradeFrameNumber=frameNumber;
+    return true;
+  }
+  var gradePreviewLast=0;
+  function gradePreviewTick(now){
+    if(!state.renderMode&&state.data&&now-gradePreviewLast>=33){
+      gradePreviewLast=now;
+      state.tracks.forEach(function(track){
+        track.clips.forEach(function(entry){
+          if(!entry.grade||entry.gradeError||!entry.active||entry.el.style.display==='none')return;
+          try{
+            if(entry.clip.tag==='video'&&entry.el.readyState>=2&&!entry.el.seeking){
+              drawGraded(entry,entry.el,NaN);
+            }else if(entry.clip.tag==='img'&&entry.el.complete&&entry.el.naturalWidth){
+              drawGraded(entry,entry.el,NaN);
+            }
+          }catch(_){}
+        });
+      });
+    }
+    requestAnimationFrame(gradePreviewTick);
+  }
+  requestAnimationFrame(gradePreviewTick);
   function fitStage(){
     if(!state.data||!state.data.stage)return;
     var w=Math.max(1,finite(state.data.stage.width,1920)),h=Math.max(1,finite(state.data.stage.height,1080));
@@ -252,8 +816,18 @@
       maskHost:maskHost,hostElement:maskHost,
       fade:parseClipFade(clip.attrs&&clip.attrs.fade),baseOpacity:clamp(finite(clip.attrs&&clip.attrs.opacity,finite(el.style.opacity||1,1)),0,1),
       renderCaptureCanvas:null,
+      grade:null,gradeLut:null,gradeLutPromise:null,gradeError:null,gradeCanvas:null,gradeFrameNumber:null,
       lastPresentedFrames:NaN,lastPresentedMediaTime:NaN,renderCaptureFrameNumber:null,initialFrameCallbackId:null,initialFramePromise:null,initialFrameResolve:null};
     byId[clip.id]=entry;
+    var grade=gradeForClip(clip);
+    if(grade&&grade.error){
+      entry.gradeError=grade.error;
+    }else if(grade&&(clip.tag==='video'||clip.tag==='img')){
+      entry.grade=grade;
+      entry.gradeLutPromise=grade.lut?loadGradeLut(clip).then(function(lut){
+        entry.gradeLut=lut;return lut;
+      }).catch(function(error){entry.gradeError=error;return null;}):Promise.resolve(null);
+    }
     // Register before assigning src; this captures the first frame even when it
     // arrives before prepareFrameEntry begins its exact-time seek.
     if(clip.tag==='video')startInitialVideoFrameWait(entry);
@@ -984,6 +1558,9 @@
   function nextFrame(){return new Promise(function(resolve){requestAnimationFrame(function(){resolve();});});}
   async function prepareFrameEntry(entry,t,frameNumber){
     var clip=entry.clip,el=entry.el,tag=clip.tag;
+    if(entry.gradeError)throw entry.gradeError;
+    if(entry.gradeLutPromise)await entry.gradeLutPromise;
+    if(entry.gradeError)throw entry.gradeError;
     var at=finite(clip.at,0),end=clip.end;
     // Offline export uses half-open clip intervals [at, end); the incoming clip owns the cut timestamp.
     if(!(at<=t&&(end==null||t<end)))return;
@@ -1074,6 +1651,20 @@
         throw new Error('图片素材未成功解码：'+clip.id+' '+String(el.currentSrc||el.src||''));
       }
       if(typeof el.decode==='function')await el.decode();
+      if(entry.grade){
+        if(entry.gradeError)throw entry.gradeError;
+        if(entry.grade.lut&&!entry.gradeLut)throw new Error('LUT 尚未加载：'+clip.id);
+        var imageCanvas=ensureGradeCanvas(entry);
+        if(imageCanvas.parentNode!==el.parentNode||imageCanvas.previousElementSibling!==el){
+          el.parentNode.insertBefore(imageCanvas,el.nextSibling);
+        }
+        imageCanvas.width=el.naturalWidth;imageCanvas.height=el.naturalHeight;
+        copyGradeStyles(el,imageCanvas);
+        gradeEngine.apply(el,entry.grade,entry.gradeLut,imageCanvas,
+          imageCanvas.width,imageCanvas.height,
+          gradeLutKey(entry));
+        el.style.setProperty('content-visibility','hidden','important');
+      }
     }else if(tag==='iframe'){
       var localTime=mediaTime(clip,t);
       if(entry.iframeLoadError)throw new Error('HTML 镜头加载失败：'+clip.id);
@@ -1259,10 +1850,20 @@
     if(canvas.width!==frameWidth)canvas.width=frameWidth;
     if(canvas.height!==frameHeight)canvas.height=frameHeight;
     var context=canvas.getContext('2d');
-    if(!context)throw new Error('视频片段 '+String(entry.clip.id||'(unknown)')+' 无法创建离线帧捕获 canvas');
-    context.clearRect(0,0,canvas.width,canvas.height);
-    try{context.drawImage(video,0,0,canvas.width,canvas.height);}
-    catch(error){throw new Error('视频片段 '+String(entry.clip.id||'(unknown)')+' 无法将已确认的视频帧绘制到离线 canvas：'+String(error&&error.message||error));}
+    if(entry.grade){
+      if(entry.gradeError)throw entry.gradeError;
+      if(entry.grade.lut&&!entry.gradeLut){
+        throw new Error('LUT 尚未加载：'+String(entry.clip.id||'(unknown)'));
+      }
+      copyGradeStyles(video,canvas);
+      gradeEngine.apply(video,entry.grade,entry.gradeLut,canvas,canvas.width,canvas.height,
+        gradeLutKey(entry));
+    }else{
+      if(!context)throw new Error('视频片段 '+String(entry.clip.id||'(unknown)')+' 无法创建离线帧捕获 canvas');
+      context.clearRect(0,0,canvas.width,canvas.height);
+      try{context.drawImage(video,0,0,canvas.width,canvas.height);}
+      catch(error){throw new Error('视频片段 '+String(entry.clip.id||'(unknown)')+' 无法将已确认的视频帧绘制到离线 canvas：'+String(error&&error.message||error));}
+    }
 
     // Chromium may expose the decoded frame to drawImage(video) while its
     // composited video layer is still black in page screenshots. During offline

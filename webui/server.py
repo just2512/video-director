@@ -2389,6 +2389,30 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(detail)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 500)
+        elif route == "/api/editor/film/grade-luts":
+            qs = parse_qs(parsed.query)
+            pid = (qs.get("project_id", [""])[0] or "").strip()
+            if not pid:
+                self._send_json({"ok": False, "code": "PROJECT_ID_REQUIRED",
+                                 "error": "缺少 project_id"}, 400)
+                return True
+            try:
+                from video_director import film_document as fd_mod
+                from video_director import project_manifest
+                pid = fd_mod.validate_project_id(pid)
+                luts = []
+                for entry in project_manifest.read_project_manifest(pid):
+                    if not isinstance(entry, dict) or entry.get("type") != "lut":
+                        continue
+                    luts.append({
+                        key: entry[key] for key in ("id", "file", "name", "sha256")
+                        if entry.get(key) is not None
+                    })
+                self._send_json({"ok": True, "project_id": pid, "luts": luts})
+            except Exception as exc:  # noqa: BLE001
+                self._send_json({"ok": False, "code": "LUT_LIST_FAILED",
+                                 "error": f"LUT 列表读取失败：{exc}"}, 500)
+            return True
         elif route == "/api/assets_library":
             # §26 Asset Library：storage/assets 全局台账 + 各项目 manifest 合并视图
             try:
@@ -3219,6 +3243,76 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, 500)
             return
+
+        if parsed.path == "/api/editor/film/grade-lut":
+            mp = _parse_multipart(self)
+            fields, uploads_all = mp["fields"], mp["files"]
+            project_id = str(fields.get("project_id") or "").strip()
+            uploads = [item for item in uploads_all if item["name"] in {"file", "files"}]
+            if not project_id:
+                self._send_json({"ok": False, "code": "PROJECT_ID_REQUIRED",
+                                 "error": "缺少 project_id"}, 400)
+                return
+            if not uploads:
+                self._send_json({"ok": False, "code": "LUT_FILE_REQUIRED",
+                                 "error": "请选择 .cube 文件"}, 400)
+                return
+            try:
+                from video_director import color_lut
+                from video_director import film_document as fd_mod
+                from video_director import project_manifest
+                pid = fd_mod.validate_project_id(project_id)
+                upload = uploads[0]
+                filename = Path(str(upload.get("filename") or "")).name
+                if not filename.lower().endswith(".cube"):
+                    raise color_lut.LutError(
+                        "LUT_UNSUPPORTED_FORMAT", "只支持 .cube LUT")
+                raw = upload.get("data") or b""
+                if not isinstance(raw, (bytes, bytearray)):
+                    raise color_lut.LutError("LUT_INVALID_FILE", "上传内容不是字节")
+                try:
+                    text = bytes(raw).decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise color_lut.LutError(
+                        "LUT_INVALID_UTF8", "LUT 必须是 UTF-8 文本") from exc
+                parsed = color_lut.parse_cube(text)
+                digest = parsed["sha256"]
+                stem = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(filename).stem)[:48].strip(".-") or "look"
+                asset_id = "lut-" + digest[:12]
+                relative = f"assets/luts/{digest[:12]}-{stem}.cube"
+                project_root = vd_config.project_dir(pid)
+                luts_dir = project_root / "assets" / "luts"
+                if luts_dir.exists() and (luts_dir.is_symlink() or not luts_dir.is_dir()):
+                    raise color_lut.LutError("LUT_PATH_UNSAFE", "LUT 目录不可信")
+                luts_dir.mkdir(parents=True, exist_ok=True)
+                target = luts_dir / Path(relative).name
+                if target.exists() and (target.is_symlink() or not target.is_file()):
+                    raise color_lut.LutError("LUT_PATH_UNSAFE", "LUT 目标路径不可信")
+                temporary = target.with_name("." + target.name + f".{os.getpid()}.tmp")
+                try:
+                    temporary.write_bytes(bytes(raw))
+                    os.replace(temporary, target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                project_manifest.merge_project_manifest_entries(pid, [{
+                    "id": asset_id,
+                    "file": relative,
+                    "type": "lut",
+                    "name": Path(filename).stem,
+                    "sha256": digest,
+                }])
+                self._send_json({"ok": True, "asset_id": asset_id, "file": relative,
+                                 "sha256": digest, "kind": parsed["kind"],
+                                 "size": parsed["size"],
+                                 "row_count": parsed["row_count"]})
+                return
+            except color_lut.LutError as exc:
+                self._send_json({"ok": False, "code": exc.code, "error": str(exc)}, 422)
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._send_json({"ok": False, "code": "LUT_IMPORT_FAILED",
+                                 "error": f"LUT 导入失败：{exc}"}, 500)
+                return
 
         if parsed.path == "/api/asset_semantics":
             # 写入/清空素材语义（description/tags）。此前系统没有任何入口能设置
