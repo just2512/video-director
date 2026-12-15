@@ -177,7 +177,9 @@ jobs:
             tests/test_embedding_cache_verified_read.py \
             tests/test_embedding_provider_request_scope.py \
             tests/test_film_screening_browser.py \
-            tests/test_film_scopes_inspector_browser.py
+            tests/test_film_scopes_inspector_browser.py \
+            tests/test_film_grade_batch_browser.py \
+            tests/test_film_grade_v2_inspector_browser.py
 
   lifecycle-export:
     if: startsWith(github.ref, 'refs/heads/work/w3-')
@@ -217,6 +219,8 @@ jobs:
             tests/test_film_grade_runtime_browser.py \
             tests/test_film_grade_parity_browser.py \
             tests/test_film_grade_inspector_browser.py \
+            tests/test_film_grade_v2_contract.py \
+            tests/test_film_grade_v2_runtime_browser.py \
             tests/test_film_studio_generated_asset_adoption_browser.py \
             tests/test_asset_catalog.py \
             tests/test_film_variant_migration_api.py \
