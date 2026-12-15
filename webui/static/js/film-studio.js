@@ -4531,6 +4531,157 @@ window.filmStudioCopyClips=function(){
     finally{S.playhead=originalPlayhead;setPlayheadVisual();}
     return result;
   };
+  // Grade clipboard bridge. Session memory only, bound to the source project.
+  // Grade payloads stay opaque structured objects owned by FilmDocument.
+  var gradeClipboard=null;
+  var GRADE_FIELD='data-film-grade';
+  function gradeClipboardIds(targetIds){
+    var raw=Array.isArray(targetIds)?targetIds:null;
+    if(raw===null){
+      raw=(S.selectedIds||[]).length?(S.selectedIds||[]):(S.selectedId?[S.selectedId]:[]);
+    }
+    var ids=[],seen=Object.create(null);
+    for(var i=0;i<raw.length;i++){
+      var id=String(raw[i]==null?'':raw[i]);
+      if(!id||seen[id])continue;
+      seen[id]=true;ids.push(id);
+    }
+    return ids;
+  }
+  function gradeLutReference(grade){
+    if(!grade||typeof grade!=='object'||!grade.lut||typeof grade.lut!=='object')return null;
+    var assetId=String(grade.lut.asset_id||'').trim();
+    if(!assetId)return null;
+    var sha=grade.lut.sha256||grade.lut.sha||grade.lut.hash||'';
+    return {assetId:assetId,sha:typeof sha==='string'?sha.trim():''};
+  }
+  function parseStoredGrade(clip){
+    var raw=clip&&clip.attrs?clip.attrs[GRADE_FIELD]:null;
+    if(raw==null||raw==='')return {raw:null,value:null};
+    if(typeof raw!=='string')return {raw:null,value:null,error:'Grade 属性不是字符串'};
+    try{return {raw:raw,value:JSON.parse(raw)};}
+    catch(_){return {raw:raw,value:null,error:'Grade 不是合法 JSON'};}
+  }
+  function resolveGradeTargets(ids){
+    var targets=[];
+    for(var i=0;i<ids.length;i++){
+      var id=ids[i],clip=findClip(id);
+      if(!clip)return {error:'片段 '+id+' 不存在；整批 Grade 未写入。',targets:[]};
+      if(clip.tag!=='video'&&clip.tag!=='img')
+        return {error:'片段 '+id+' 不是 video/img，不能应用 Grade；整批未写入。',targets:[]};
+      var track=(S.data.tracks||[]).find(function(item){return item.id===clip.track_id;});
+      if(!track)return {error:'片段 '+id+' 所在轨道不存在；整批 Grade 未写入。',targets:[]};
+      if(Object.prototype.hasOwnProperty.call(track.attrs||{},'locked'))
+        return {error:'轨道 '+track.id+' 已锁定；整批 Grade 未写入。',targets:[]};
+      if(Object.prototype.hasOwnProperty.call(clip.attrs||{},'data-clip-locked'))
+        return {error:'片段 '+id+' 已锁定；整批 Grade 未写入。',targets:[]};
+      targets.push(clip);
+    }
+    return {error:'',targets:targets};
+  }
+  function gradeLutListUrl(){
+    return '/api/editor/film/grade-luts?project_id='+encodeURIComponent(S.projectId);
+  }
+  window.filmStudioCopyGrade=function(clipId){
+    if(!S.data||!S.data.exists||!S.projectId){
+      showStatus('请先打开一个有效的 film.html 项目。','error');return false;
+    }
+    var sourceId=String(clipId||S.selectedId||'');
+    var clip=findClip(sourceId);
+    if(!clip){showStatus('来源片段不存在；未复制 Grade。','error');return false;}
+    if(clip.tag!=='video'&&clip.tag!=='img'){
+      showStatus('只有 video/img 片段可以复制 Grade。','error');return false;
+    }
+    var stored=parseStoredGrade(clip);
+    if(stored.error){showStatus('来源片段 '+clip.id+' 的 '+stored.error+'；未复制。','error');return false;}
+    var lut=gradeLutReference(stored.value);
+    if(lut){
+      if(!clip.grade_lut_url){
+        showStatus('来源片段引用的 LUT 素材 '+lut.assetId+' 不在项目素材清单中；未复制。','error');
+        return false;
+      }
+    }
+    gradeClipboard={
+      projectId:S.projectId,
+      grade:stored.raw,
+      lutSha256:lut&&clip.grade_lut_sha256?String(clip.grade_lut_sha256):(lut&&lut.sha?lut.sha:'')||null
+    };
+    showStatus(stored.raw===null
+      ?'已复制片段 '+clip.id+' 的中性 Grade（粘贴后移除目标 Grade）。'
+      :'已复制片段 '+clip.id+' 的完整 Grade。','success');
+    return true;
+  };
+  window.filmStudioPasteGrade=async function(targetIds){
+    if(gradeClipboard&&gradeClipboard.projectId!==S.projectId){
+      showStatus('Grade 剪辑板来自另一个项目；请先在当前项目重新复制。','error');return false;
+    }
+    if(!S.data||!S.data.exists||!S.projectId){
+      showStatus('请先打开一个有效的 film.html 项目。','error');return false;
+    }
+    if(S.busy){showStatus('上一项编辑仍在保存，本次 Grade 未写入；请保存结束后重试。','error');return false;}
+    if(!gradeClipboard){showStatus('Grade 剪辑板为空；请先复制一个片段的 Grade。','error');return false;}
+    var ids=gradeClipboardIds(targetIds);
+    if(!ids.length){showStatus('请先选择需要应用 Grade 的片段。','error');return false;}
+    if(ids.length>200){
+      showStatus('目标片段有 '+ids.length+' 个，超过单事务上限 200；整批 Grade 未写入。','error');
+      return false;
+    }
+    var incoming=gradeClipboard.grade,parsed=null;
+    if(incoming!==null){
+      try{parsed=JSON.parse(incoming);}
+      catch(_){showStatus('Grade 剪辑板内容不是合法 JSON；整批未写入。','error');return false;}
+    }
+    var lut=gradeLutReference(parsed);
+    if(lut){
+      var response=await apiGet(gradeLutListUrl());
+      if(!response||!response.ok||String(response.project_id||'')!==S.projectId){
+        showStatus('无法读取当前项目的 LUT 素材清单；整批 Grade 未写入。','error');return false;
+      }
+      var entries=Array.isArray(response.luts)?response.luts:[];
+      var entry=entries.find(function(item){return item&&String(item.id||'')===lut.assetId;});
+      if(!entry){
+        showStatus('Grade 引用的 LUT 素材 '+lut.assetId+' 不在项目素材清单中；整批未写入。','error');
+        return false;
+      }
+      var expected=[gradeClipboard.lutSha256||'',lut.sha||''].filter(Boolean);
+      if(entry.sha256&&expected.some(function(sha){return String(sha)!==String(entry.sha256);})){
+        showStatus('Grade 引用的 LUT 素材 '+lut.assetId+' sha256 与剪辑板不一致；整批未写入。','error');
+        return false;
+      }
+    }
+    var resolved=resolveGradeTargets(ids);
+    if(resolved.error){showStatus(resolved.error,'error');return false;}
+    var targets=resolved.targets;
+    var unchanged=targets.every(function(clip){
+      var raw=clip.attrs?clip.attrs[GRADE_FIELD]:null;
+      return (raw==null||raw==='')?(incoming===null):(incoming!==null&&raw===incoming);
+    });
+    var ops=targets.map(function(clip){
+      return {op:'set',clip:clip.id,field:GRADE_FIELD,value:incoming};
+    });
+    var committed=await filmStudioCommitExactRevision(ops);
+    if(!committed)return false;
+    if(!unchanged){
+      showStatus('已将 Grade 应用到 '+ops.length+' 个片段；全部修改可一次撤销。','success');
+    }
+    return true;
+  };
+  window.filmStudioApplyGradeToSelected=async function(sourceClipId){
+    if(sourceClipId){
+      if(!window.filmStudioCopyGrade(String(sourceClipId)))return false;
+    }else if(!gradeClipboard){
+      showStatus('Grade 剪辑板为空；请先复制来源片段的 Grade。','error');return false;
+    }
+    return window.filmStudioPasteGrade();
+  };
+  window.filmStudioGradeClipboardState=function(){
+    return {
+      projectId:gradeClipboard?gradeClipboard.projectId:'',
+      hasClipboard:!!gradeClipboard,
+      hasGrade:!!(gradeClipboard&&gradeClipboard.grade!==null),
+      grade:gradeClipboard?gradeClipboard.grade:null
+    };
+  };
   var activeTimelineContextMenu=null;
   function closeTimelineContextMenu(){
     if(activeTimelineContextMenu&&activeTimelineContextMenu.parentNode)activeTimelineContextMenu.parentNode.removeChild(activeTimelineContextMenu);
