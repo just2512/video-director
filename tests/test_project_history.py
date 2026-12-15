@@ -381,6 +381,27 @@ def test_restore_rejects_windows_path_syntax_in_manifest(tmp_path, monkeypatch, 
         store.restore("v")
 
 
+def test_restore_destination_rejects_history_metadata_tree(tmp_path, monkeypatch):
+    """A crafted manifest must not overwrite format.json/transactions/Git DB."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-bytes")
+    store = history.ProjectVersionStore("p1")
+
+    for ref in (".video-director/history",
+                ".video-director/history/format.json",
+                ".video-director/history/transactions/x.json"):
+        with pytest.raises(history.HistoryError):
+            store._restore_destination(ref)
+    if os.name == "nt":
+        # Windows path comparison is case-insensitive; the guard must be too.
+        with pytest.raises(history.HistoryError):
+            store._restore_destination(".VIDEO-DIRECTOR/HISTORY/format.json")
+
+    project_root = fd._project_root("p1")
+    assert store._restore_destination("scenes/a.html") == project_root / "scenes/a.html"
+    assert (root / "scenes/a.html").is_file()
+
+
 def _link_directory(link: Path, target: Path) -> None:
     """Create a real Windows directory junction, or a POSIX dir symlink."""
     if sys.platform == "win32":
@@ -492,27 +513,6 @@ def test_restore_rejects_directory_link_pointing_outside_project(tmp_path, monke
         assert journal.list_records("p1") == []
     finally:
         _unlink_directory_link(scenes)
-
-
-def test_restore_rejects_hard_link_between_project_files(tmp_path, monkeypatch):
-    """A hard link is internal redirection and is refused before the journal."""
-    root, store, saved = _saved_project(tmp_path, monkeypatch)
-    head = store.head()
-    scene = root / "scenes" / "a.html"
-    target = root / "media" / "clip.mp4"
-    film_before = (root / "film.html").read_bytes()
-    target_before = target.read_bytes()
-    scene.unlink()
-    os.link(target, scene)
-    assert scene.stat().st_nlink > 1
-
-    with pytest.raises(history.HistoryError):
-        store.restore(saved["version_id"])
-
-    assert (root / "film.html").read_bytes() == film_before
-    assert target.read_bytes() == target_before
-    assert store.head() == head
-    assert journal.list_records("p1") == []
 
 
 def test_restore_recreates_missing_nested_parent_directories(tmp_path, monkeypatch):
@@ -1813,6 +1813,70 @@ def test_recovery_journal_clear_failure_keeps_files_and_clears_later(
     assert journal.list_records("p1") == []
     assert _file_hashes(root) == _target_hashes(first)
     assert store.head() == first["version_id"]
+
+
+def test_recovery_fails_closed_on_mid_restore_link_and_resumes_after_repair(
+        tmp_path, monkeypatch):
+    """A path swapped to a junction/symlink after journalling blocks recovery.
+
+    The project is at v2 while the pending journal restores v1, so a write
+    through the link would be visible as v2 bytes turning into v1 bytes.  The
+    record must be retained (never silently cleared) and v2 bytes must survive.
+    Once the external change is repaired, the same journal completes and clears.
+    """
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+    first, entry = _restorable_version(store, root)
+    pre_head = store.head()
+    assert pre_head != first["version_id"]
+    v1_scene = _cas_bytes(entry)
+    v2_scene = (root / "scenes" / "a.html").read_bytes()
+    assert v2_scene != v1_scene
+
+    transaction_id = _write_pending_journal("p1", store, first)
+    scenes = root / "scenes"
+    real = root / "scenes-real"
+    film_before = (root / "film.html").read_bytes()
+    scenes.rename(real)
+    _link_directory(scenes, real)
+    try:
+        if sys.platform == "win32":
+            attributes = int(getattr(scenes.lstat(), "st_file_attributes", 0))
+            assert attributes & 0x400, "the junction must be a reparse point"
+
+        with pytest.raises(history.HistoryError):
+            store.recover_interrupted()
+
+        assert (real / "a.html").read_bytes() == v2_scene, (
+            "v1 bytes were written through the junction")
+        assert (root / "film.html").read_bytes() == film_before
+        assert store.head() == pre_head
+        records = journal.list_records("p1")
+        assert len(records) == 1
+        assert records[0]["transaction_id"] == transaction_id
+        assert records[0]["state"] == "IN_PROGRESS"
+        assert _journal_path("p1", transaction_id).is_file()
+    finally:
+        _unlink_directory_link(scenes)
+        if real.exists():
+            real.rename(scenes)
+
+    # External repair: the journal must now be re-applied, never abandoned.
+    outcome = store.recover_interrupted()
+
+    result = outcome["recovered"][0]["result"]
+    assert result in {"RESUMED", "ROLLED_BACK"}
+    assert journal.list_records("p1") == []
+    final = (root / "scenes" / "a.html").read_bytes()
+    if result == "RESUMED":
+        # The journaled v1 target is committed: HEAD moves to v1.
+        assert final == v1_scene
+        assert store.head() == first["version_id"]
+    else:
+        assert final == v2_scene
+        assert store.head() == pre_head
 
 
 def test_missing_film_restore_status_is_not_external_dependencies():

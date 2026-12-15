@@ -1,6 +1,7 @@
 """ProjectVersionStore: private-Git-DAG project versions for one project."""
 from __future__ import annotations
 
+import os
 import re
 import stat
 import time
@@ -14,6 +15,7 @@ from video_director import history_transaction as journal
 from video_director.film_dependency_closure import compute_dependency_closure
 from video_director.project_history import (
     HEAD_REF,
+    HISTORY_DIRNAME,
     HistoryError,
     _closure_status,
     _git_dir,
@@ -480,18 +482,33 @@ class ProjectVersionStore:
         pass a resolved boundary check and the write would land on the target.
 
         A component that is a symlink or Windows reparse point/junction is
-        refused, existing parents must be directories, an existing final
-        component must be a regular file, and a hard-linked final file is an
-        internal redirection and is refused too.  The first missing component
-        allows the rest of the (not yet created) path, which is the legal first
-        or nested restore.  Shared asset-library roots are intentionally not
-        allowed here: a restore only ever writes back into the project it came
-        from.
+        refused, existing parents must be directories, and an existing final
+        component must be a regular file.  Hard links are allowed: an atomic
+        ``os.replace`` rebinds the directory entry instead of writing through
+        the link, and ``save`` accepts hard-linked media, so rejecting them
+        would only create a save/restore asymmetry.  The first missing
+        component allows the rest of the (not yet created) path, which is the
+        legal first or nested restore.  Shared asset-library roots are
+        intentionally not allowed here: a restore only ever writes back into
+        the project it came from.
         """
         try:
             raw = journal.validate_ref(ref)
         except journal.TransactionError as exc:
             raise HistoryError(f"工程版本引用不是合法的项目相对路径：{ref}") from exc
+        if os.name == "nt":
+            # Windows paths compare case-insensitively; do not let
+            # .VIDEO-DIRECTOR/HISTORY slip past the reserved-subtree check.
+            normalized = raw.casefold()
+            blocked = HISTORY_DIRNAME.casefold()
+        else:
+            normalized = raw
+            blocked = HISTORY_DIRNAME
+        if normalized == blocked or normalized.startswith(blocked + "/"):
+            # The history engine's metadata tree (format.json, transactions,
+            # private Git DB) is never a restorable project file.  Only that
+            # subtree is reserved; other .video-director state may live there.
+            raise HistoryError(f"工程版本引用指向历史元数据目录，拒绝恢复：{ref}")
         root = _project_root(self.project_id)
         destination = root / raw
         try:
@@ -514,8 +531,6 @@ class ProjectVersionStore:
             if index == len(parts) - 1:
                 if not stat.S_ISREG(info.st_mode):
                     raise HistoryError(f"恢复目标不是普通文件：{ref}")
-                if info.st_nlink > 1:
-                    raise HistoryError(f"恢复目标是硬链接，拒绝恢复：{ref}")
             elif not stat.S_ISDIR(info.st_mode):
                 raise HistoryError(f"恢复目标的父路径不是目录：{ref}")
 
