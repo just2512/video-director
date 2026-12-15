@@ -181,6 +181,15 @@ const formatDimensions = (value: unknown): string => {
   return "—";
 };
 
+const formatColorDomain = (value: unknown): string => {
+  const raw = typeof value === "string" ? value.trim() : "";
+  if (!raw) return "—";
+  // The W3 analyzer reports display-referred-srgb-encoded; show the readable
+  // form in the UI without silently calling the source scene-linear.
+  if (raw === "display-referred-srgb-encoded") return "display-referred sRGB encoded";
+  return raw;
+};
+
 const formatPlayhead = (value: number): string => {
   const time = Math.max(0, Number(value) || 0);
   const minutes = Math.floor(time / 60);
@@ -468,7 +477,7 @@ export const FilmScopesPanel: React.FC = () => {
       data-scopes-loaded-time={data ? String(data.time) : ""}
       data-scopes-loaded-revision={data ? String(data.revision || "") : ""}
       data-scopes-source={data ? String(scopes?.source || "") : ""}
-      data-scopes-color-domain={data ? String(scopes?.color_domain || "") : ""}
+      data-scopes-color-domain={data ? formatColorDomain(scopes?.color_domain) : ""}
       data-scopes-source-dimensions={data ? formatDimensions(scopes?.source_dimensions) : ""}
       data-scopes-sample-dimensions={data ? formatDimensions(scopes?.sample_dimensions) : ""}
       data-scopes-sample-pixels={data && isFiniteNumber(scopes?.sample_pixels) ? String(scopes?.sample_pixels) : ""}
@@ -510,7 +519,7 @@ export const FilmScopesPanel: React.FC = () => {
       {data ? (
         <dl className="fs-scopes-metadata" data-scopes-metadata="true" style={{display: "grid", gridTemplateColumns: "auto 1fr", gap: "2px 8px", margin: "8px 0"}}>
           <dt>源 source</dt><dd>{String(scopes?.source || "—")}</dd>
-          <dt>色彩域</dt><dd>display-referred sRGB encoded</dd>
+          <dt>色彩域</dt><dd>{formatColorDomain(scopes?.color_domain)}</dd>
           <dt>源尺寸 source</dt><dd>{formatDimensions(scopes?.source_dimensions)}</dd>
           <dt>采样尺寸 sample</dt><dd>{formatDimensions(scopes?.sample_dimensions)}</dd>
           <dt>采样像素</dt><dd>{isFiniteNumber(scopes?.sample_pixels) ? String(scopes?.sample_pixels) : "—"}</dd>

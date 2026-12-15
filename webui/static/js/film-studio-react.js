@@ -25367,6 +25367,12 @@
     if (typeof value === "string" && value.trim()) return value;
     return "\u2014";
   };
+  var formatColorDomain = (value) => {
+    const raw = typeof value === "string" ? value.trim() : "";
+    if (!raw) return "\u2014";
+    if (raw === "display-referred-srgb-encoded") return "display-referred sRGB encoded";
+    return raw;
+  };
   var formatPlayhead = (value) => {
     const time = Math.max(0, Number(value) || 0);
     const minutes = Math.floor(time / 60);
@@ -25631,7 +25637,7 @@
         "data-scopes-loaded-time": data ? String(data.time) : "",
         "data-scopes-loaded-revision": data ? String(data.revision || "") : "",
         "data-scopes-source": data ? String(scopes?.source || "") : "",
-        "data-scopes-color-domain": data ? String(scopes?.color_domain || "") : "",
+        "data-scopes-color-domain": data ? formatColorDomain(scopes?.color_domain) : "",
         "data-scopes-source-dimensions": data ? formatDimensions(scopes?.source_dimensions) : "",
         "data-scopes-sample-dimensions": data ? formatDimensions(scopes?.sample_dimensions) : "",
         "data-scopes-sample-pixels": data && isFiniteNumber(scopes?.sample_pixels) ? String(scopes?.sample_pixels) : "",
@@ -25683,7 +25689,7 @@
             /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: "\u6E90 source" }),
             /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: String(scopes?.source || "\u2014") }),
             /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: "\u8272\u5F69\u57DF" }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: "display-referred sRGB encoded" }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: formatColorDomain(scopes?.color_domain) }),
             /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: "\u6E90\u5C3A\u5BF8 source" }),
             /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: formatDimensions(scopes?.source_dimensions) }),
             /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: "\u91C7\u6837\u5C3A\u5BF8 sample" }),
