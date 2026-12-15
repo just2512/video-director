@@ -31,6 +31,39 @@ OTHER_TEXT = fd._normalize_grade({
 })
 assert SRC_TEXT and OTHER_TEXT
 
+V2_BASIC_DEFAULTS = {
+    "exposure_ev": 0.0, "contrast": 1.0, "temperature_shift": 0.0,
+    "tint_shift": 0.0, "saturation": 1.0, "vibrance": 0.0,
+    "highlights": 0.0, "shadows": 0.0, "whites": 0.0, "blacks": 0.0,
+}
+V2_TEXT = fd._normalize_grade({
+    "version": 2,
+    "space": "rec709",
+    "exposure_domain": "linear",
+    "basic": {
+        **V2_BASIC_DEFAULTS,
+        "exposure_ev": 0.7, "contrast": 1.1, "temperature_shift": 8.0,
+        "tint_shift": -3.0, "saturation": 1.2, "vibrance": 15.0,
+        "highlights": -10.0, "shadows": 12.0, "whites": 5.0, "blacks": -4.0,
+    },
+    "lut": {"asset_id": "lut-look", "strength": 0.4},
+})
+assert V2_TEXT and json.loads(V2_TEXT)["version"] == 2
+assert set(json.loads(V2_TEXT)["basic"]) == set(V2_BASIC_DEFAULTS)
+
+V2_NEUTRAL_RAW = json.dumps({
+    "version": 2, "space": "rec709", "exposure_domain": "display",
+    "basic": V2_BASIC_DEFAULTS, "lut": None,
+}, sort_keys=True, separators=(",", ":"))
+V2_COLLAPSE_RAW = json.dumps({
+    "version": 2, "space": "rec709", "exposure_domain": "display",
+    "basic": {**V2_BASIC_DEFAULTS, "exposure_ev": 0.4}, "lut": None,
+}, sort_keys=True, separators=(",", ":"))
+V1_COLLAPSED_TEXT = fd._normalize_grade({
+    "version": 1, "basic": {"exposure_ev": 0.4},
+})
+assert V1_COLLAPSED_TEXT and json.loads(V1_COLLAPSED_TEXT)["version"] == 1
+
 LUT_TEXT = "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n"
 LUT_OTHER_TEXT = "LUT_1D_SIZE 2\n0 0 0\n0.5 0.5 0.5\n"
 
@@ -42,10 +75,13 @@ FILM = '''<!doctype html>
 <video id="v2" src="media/a.mp4#t=0,4" at="4"{v2}></video>
 <video id="v3" src="media/a.mp4#t=0,4" at="8"></video>
 <video id="v-locked" src="media/a.mp4#t=0,4" at="12" data-clip-locked></video>
+<video id="v2src" src="media/a.mp4#t=0,4" at="16"{v2src}></video>
 </section>
 <section id="image-track" data-label="image">
 <img id="i1" src="img/p.png#t=0,4" at="0"{i1}>
 <img id="i2" src="img/p.png#t=0,4" at="4">
+<img id="v2neutral" src="img/p.png#t=0,4" at="8"{v2neutral}>
+<img id="v2collapse" src="img/p.png#t=0,4" at="12"{v2collapse}>
 </section>
 <section id="audio-track" data-label="audio">
 <audio id="a1" src="media/a.mp4#t=0,4" at="0"></audio>
@@ -61,7 +97,11 @@ def _attr(grade: str | None) -> str:
 
 
 def _film() -> str:
-    return FILM.format(v1=_attr(SRC_TEXT), v2=_attr(OTHER_TEXT), i1=_attr(OTHER_TEXT))
+    return FILM.format(
+        v1=_attr(SRC_TEXT), v2=_attr(OTHER_TEXT), i1=_attr(OTHER_TEXT),
+        v2src=_attr(V2_TEXT), v2neutral=_attr(V2_NEUTRAL_RAW),
+        v2collapse=_attr(V2_COLLAPSE_RAW),
+    )
 
 
 def _lut_entries() -> list[dict]:
@@ -235,6 +275,64 @@ def test_neutral_grade_copy_removes_target_attribute(tmp_path, monkeypatch):
         assert project.joinpath(fd.FILM_NAME).read_bytes() == before
         assert await page.evaluate("() => window.filmStudioRedo()") is None
         assert _clip_grade(project_id, "v2") is None
+
+    asyncio.run(_run(tmp_path, monkeypatch, project_id, scenario))
+
+
+def test_v2_grade_roundtrip_and_neutral_collapse(tmp_path, monkeypatch):
+    project_id = "grade-batch-v2"
+
+    async def scenario(page, project: Path, errors):
+        edit_requests: list[str] = []
+        page.on("request", lambda request: edit_requests.append(request.url)
+                if "/api/editor/film/edit" in request.url else None)
+
+        # Full v2 payload (ten-key Basic + exposure_domain + LUT) roundtrips byte-exact.
+        assert await page.evaluate("() => window.filmStudioCopyGrade('v2src')") is True
+        state = await page.evaluate("() => window.filmStudioGradeClipboardState()")
+        assert state["grade"] == V2_TEXT and state["hasGrade"] is True, state
+
+        await _select(page, ["v2", "i1"])
+        before_rev = _revision(project_id)
+        assert await page.evaluate("() => window.filmStudioPasteGrade()") is True
+        after_rev = _revision(project_id)
+        assert after_rev != before_rev
+        assert len(edit_requests) == 1, edit_requests
+        assert _clip_grade(project_id, "v2") == V2_TEXT
+        assert _clip_grade(project_id, "i1") == V2_TEXT
+        payload = json.loads(V2_TEXT)
+        assert payload["version"] == 2
+        assert payload["exposure_domain"] == "linear"
+        assert set(payload["basic"]) == set(V2_BASIC_DEFAULTS)
+
+        assert await page.evaluate("() => window.filmStudioUndo()") is None
+        assert _revision(project_id) == before_rev
+        assert _clip_grade(project_id, "v2") == OTHER_TEXT
+        assert await page.evaluate("() => window.filmStudioRedo()") is None
+        assert _revision(project_id) == after_rev
+        assert _clip_grade(project_id, "v2") == V2_TEXT
+
+        # Neutral v2 (all v2-only controls neutral, display domain) removes the attribute.
+        assert await page.evaluate("() => window.filmStudioCopyGrade('v2neutral')") is True
+        assert (await page.evaluate(
+            "() => window.filmStudioGradeClipboardState()"))["grade"] == V2_NEUTRAL_RAW
+        await _select(page, ["v2src", "i1"])
+        neutral_rev = _revision(project_id)
+        assert await page.evaluate("() => window.filmStudioPasteGrade()") is True
+        assert _revision(project_id) != neutral_rev
+        assert _clip_grade(project_id, "v2src") is None
+        assert _clip_grade(project_id, "i1") is None
+        assert await page.evaluate("() => window.filmStudioUndo()") is None
+        assert _clip_grade(project_id, "v2src") == V2_TEXT
+        assert _clip_grade(project_id, "i1") == V2_TEXT
+
+        # v2 with neutral v2-only controls but non-neutral v1 Basic collapses to v1.
+        assert await page.evaluate("() => window.filmStudioCopyGrade('v2collapse')") is True
+        await _select(page, ["i2"])
+        neutral = _revision(project_id)
+        assert await page.evaluate("() => window.filmStudioPasteGrade()") is True
+        assert _revision(project_id) != neutral
+        assert _clip_grade(project_id, "i2") == V1_COLLAPSED_TEXT
 
     asyncio.run(_run(tmp_path, monkeypatch, project_id, scenario))
 
