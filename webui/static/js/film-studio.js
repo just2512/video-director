@@ -1187,13 +1187,18 @@
     var response=await apiGet('/api/editor/film/asset-info?project_id='+encodeURIComponent(S.projectId)+'&asset_id='+encodeURIComponent(aid));
     if(generation!==S.sourceRequest)return false;
     if(!response||!response.ok){showStatus((response&&response.error)||'读取源素材失败。','error');return false;}
-    S.source={assetId:aid,kind:response.kind,title:response.title||aid,duration:num(response.duration,0),url:response.url,in:0,out:num(response.duration,0),still:5,playing:false};
+    var stillDefault=5;
+    S.source={assetId:aid,kind:response.kind,title:response.title||aid,duration:num(response.duration,0),url:response.url,in:0,out:num(response.duration,0),still:stillDefault,playing:false};
     var panel=$('fs-source-monitor'),video=$('fs-source-video'),image=$('fs-source-image'),hint=$('fs-source-hint');
     sourcePanelVisible(true);
     $('fs-source-title').textContent=String(S.source.title)+' · '+(S.source.kind==='image'?'图片':'视频');
     $('fs-source-still-row').hidden=S.source.kind!=='image';
     if(S.source.kind==='image'){
-      S.source.out=5;if(video){video.pause();video.hidden=true;video.removeAttribute('src');}
+      // Reset the visible still input with the state so opening another image
+      // cannot leave a stale value that insert would otherwise read.
+      S.source.out=stillDefault;S.source.still=stillDefault;
+      $('fs-source-still').value=String(stillDefault);
+      if(video){video.pause();video.hidden=true;video.removeAttribute('src');}
       if(image){image.hidden=false;image.src=response.url;}
       if(hint)hint.hidden=true;
     }else{

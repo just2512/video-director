@@ -1,6 +1,7 @@
 """Real-Chromium regression for Source Monitor → FilmDocument → Program Monitor."""
 from __future__ import annotations
 
+import base64
 import importlib
 import json
 import shutil
@@ -15,6 +16,9 @@ from playwright.sync_api import sync_playwright
 from video_director import film_document as fd
 
 PROJECT_ID = "film-studio-source-monitor-browser"
+PNG_1PX = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+)
 
 SAMPLE = '''<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=640,height=360"><meta name="film-fps" content="30"></head>
@@ -65,10 +69,15 @@ def source_env(tmp_path, monkeypatch):
     )
     (assets / "a.webm").write_bytes((assets / "source.webm").read_bytes())
     (assets / "music.wav").write_bytes(b"RIFF")
+    (assets / "still.png").write_bytes(PNG_1PX)
     (project_root / fd.FILM_NAME).write_text(SAMPLE, encoding="utf-8")
     (assets / "manifest.json").write_text(json.dumps([
         {"id": "source-video", "type": "video", "file": "assets/source.webm",
          "duration": 2.0, "description": "源视频"},
+        {"id": "source-image-a", "type": "image", "file": "assets/still.png",
+         "description": "源图片 A"},
+        {"id": "source-image-b", "type": "image", "file": "assets/still.png",
+         "description": "源图片 B"},
     ]), encoding="utf-8")
     monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage_root))
     import webui.server as web_server
@@ -128,8 +137,12 @@ def test_source_monitor_marks_and_inserts_into_film_document(source_env):
         page.on("console", lambda message: thread_errors.append(message.text) if message.type == "error" else None)
         page.route("**/api/assets_library*", lambda route: route.fulfill(
             status=200, content_type="application/json",
-            body=json.dumps([{"asset_id": "source-video", "type": "video",
-                              "description": "源视频", "duration": 2.0}]),
+            body=json.dumps([
+                {"asset_id": "source-video", "type": "video",
+                 "description": "源视频", "duration": 2.0},
+                {"asset_id": "source-image-a", "type": "image", "description": "源图片 A"},
+                {"asset_id": "source-image-b", "type": "image", "description": "源图片 B"},
+            ]),
         ))
         try:
             _open_studio(page, source_env)
@@ -237,6 +250,67 @@ def test_source_monitor_marks_and_inserts_into_film_document(source_env):
             }""", arg=[PROJECT_ID, initial["rev"]], timeout=15000)
             assert source_env["film_path"].read_bytes() == initial_bytes
             assert len(fd._history_read(PROJECT_ID)["past"]) == len(initial_history["past"])
+
+            # Image still value is reset with the state on every image open:
+            # opening image B must not keep image A's edited visible value.
+            page.locator('[data-react-library-asset="source-image-a"] .fs-asset-name').click()
+            page.wait_for_function(
+                "() => window.filmStudioSourceState()?.kind === 'image'"
+            )
+            assert float(page.eval_on_selector("#fs-source-still", "el => el.value")) == 5
+            state = page.evaluate("window.filmStudioSourceState()")
+            assert state["still"] == 5 and state["out"] == 5
+            page.eval_on_selector("#fs-source-still", """el => {
+              el.value = '3'; el.dispatchEvent(new Event('input', {bubbles: true}));
+            }""")
+            assert page.evaluate("window.filmStudioSourceState().still") == 3
+
+            page.locator('[data-react-library-asset="source-image-b"] .fs-asset-name').click()
+            page.wait_for_function(
+                "() => document.getElementById('fs-source-title')?.textContent.includes('源图片 B')"
+            )
+            assert float(page.eval_on_selector("#fs-source-still", "el => el.value")) == 5
+            state = page.evaluate("window.filmStudioSourceState()")
+            assert state["still"] == 5 and state["out"] == 5
+
+            # Insert reads the visible still value and one undo restores bytes.
+            page.eval_on_selector("#fs-source-still", """el => {
+              el.value = '2.5'; el.dispatchEvent(new Event('input', {bubbles: true}));
+            }""")
+            assert page.evaluate("window.filmStudioSourceState().still") == 2.5
+            with page.expect_response(
+                lambda response: response.request.method == "POST"
+                and response.url.endswith("/api/editor/film/insert-asset"),
+                timeout=15000,
+            ) as image_insert_response:
+                page.locator("#fs-source-insert").click()
+            image_response = image_insert_response.value
+            image_body = image_response.json()
+            assert image_response.status == 200, image_body
+            assert image_response.request.post_data_json["still_duration"] == 2.5
+            assert image_response.request.post_data_json["source_in"] == 0
+            assert image_response.request.post_data_json["source_out"] == 2.5
+            image_clip = next(
+                clip for track in fd.read_project_film(PROJECT_ID)["doc"]["tracks"]
+                for clip in track["clips"] if clip["id"] == image_body["inserted_clip_id"]
+            )
+            assert image_clip["tag"] == "img"
+            assert image_clip["attrs"]["src"].endswith("#t=0,2.5")
+            with page.expect_response(
+                lambda response: response.request.method == "POST"
+                and response.url.endswith("/api/editor/film/undo"),
+                timeout=15000,
+            ) as image_undo_response:
+                page.evaluate("() => window.filmStudioUndo()")
+            assert image_undo_response.value.status == 200
+            assert source_env["film_path"].read_bytes() == initial_bytes
+
+            # Reopen the video before the invalid/stale cases.
+            page.locator('[data-react-library-asset="source-video"] .fs-asset-name').click()
+            page.wait_for_function(
+                "() => window.filmStudioSourceState()?.kind === 'video' && window.filmStudioSourceState().duration >= 1.9"
+            )
+            page.locator("#fs-source-monitor").wait_for(state="visible")
 
             # Invalid In/Out disables insert and writes nothing.
             _set_source_time(page, 1.6)
