@@ -176,7 +176,8 @@ jobs:
             tests/test_embedding_cache_segment_bounds.py \
             tests/test_embedding_cache_verified_read.py \
             tests/test_embedding_provider_request_scope.py \
-            tests/test_film_screening_browser.py
+            tests/test_film_screening_browser.py \
+            tests/test_film_scopes_inspector_browser.py
 
   lifecycle-export:
     if: startsWith(github.ref, 'refs/heads/work/w3-')
@@ -211,6 +212,11 @@ jobs:
             tests/test_film_scene_runtime.py \
             tests/test_film_runtime_video_frame_wait.py \
             tests/test_film_document_contract.py \
+            tests/test_film_grade_contract.py \
+            tests/test_film_grade_asset_history.py \
+            tests/test_film_grade_runtime_browser.py \
+            tests/test_film_grade_parity_browser.py \
+            tests/test_film_grade_inspector_browser.py \
             tests/test_film_studio_generated_asset_adoption_browser.py \
             tests/test_asset_catalog.py \
             tests/test_film_variant_migration_api.py \
@@ -219,7 +225,10 @@ jobs:
             tests/test_shotcraft_integration.py \
             tests/test_commercial_gate.py \
             tests/test_shot_index.py \
-            tests/test_shot_index_cache_publication.py
+            tests/test_shot_index_cache_publication.py \
+            tests/test_film_scopes.py \
+            tests/test_film_scopes_runtime_browser.py \
+            tests/test_film_scopes_api.py
 
   shotcraft-ui:
     if: startsWith(github.ref, 'refs/heads/work/w8-')
