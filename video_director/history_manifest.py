@@ -335,39 +335,48 @@ def _restore_report(version_id: str, manifest: dict) -> dict:
     }
 
 
+def _is_real_directory(path: Path) -> bool:
+    """True only for an existing directory that is neither a link nor a reparse point."""
+    reparse_mask = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return False
+    return not int(getattr(info, "st_file_attributes", 0) or 0) & reparse_mask
+
+
 def _cleanup_backups(project_id: str, transaction_id: str) -> None:
     """Delete one transaction's before-copy directory after a terminal state.
 
     The copies exist only to undo this transaction, so once COMMITTED or
-    ROLLED_BACK is durable they are dead weight.  The directory must be the
-    real ``backups/<transaction_id>`` path and hold only regular files; a
-    symlink, junction or unexpected entry leaves it untouched.  Nothing is
-    removed recursively, so a planted reparse point cannot redirect deletion.
+    ROLLED_BACK is durable they are dead weight.  Every ancestor from the
+    project root down (``.video-director``, ``history``, ``backups`` and the
+    transaction directory) must be a real directory; a missing ancestor means
+    there is nothing to clean and nothing is created.  A symlink, junction or
+    unexpected entry leaves the whole tree untouched.  Nothing is removed
+    recursively, so a planted reparse point cannot redirect deletion outside
+    the project.
     """
-    from video_director.project_history import _history_root
+    from video_director.project_history import HISTORY_DIRNAME, _project_root
 
     if not re.fullmatch(r"[0-9a-zA-Z._-]{1,128}", str(transaction_id or "")):
         return
-    backups = _history_root(project_id) / "backups"
+    # Build the lexical path without creating any directory.  Every ancestor is
+    # lstat'ed itself: ``.video-director/history`` alone would follow a junction
+    # planted at ``.video-director`` before the final component is inspected.
+    current = _project_root(project_id)
+    directories = []
+    for part in HISTORY_DIRNAME.split("/"):
+        current = current / part
+        directories.append(current)
+    backups = current / "backups"
     directory = backups / transaction_id
-    reparse_mask = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    # The parent itself must be a real directory: a junction planted at
-    # ``backups`` would make ``directory.resolve()`` land in an outside tree
-    # while still satisfying a parent comparison against its own resolution.
-    try:
-        parent_info = backups.lstat()
-    except OSError:
-        return
-    if (stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode)
-            or int(getattr(parent_info, "st_file_attributes", 0) or 0) & reparse_mask):
-        return
-    try:
-        info = directory.lstat()
-    except OSError:
-        return
-    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
-            or int(getattr(info, "st_file_attributes", 0) or 0) & reparse_mask):
-        return
+    directories.extend([backups, directory])
+    for path in directories:
+        if not _is_real_directory(path):
+            return
     try:
         resolved = directory.resolve()
         if resolved.parent != backups.resolve() or resolved.name != transaction_id:

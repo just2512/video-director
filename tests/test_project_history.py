@@ -2046,6 +2046,104 @@ def test_cleanup_backups_refuses_a_junction_backups_root(tmp_path, monkeypatch):
         _unlink_directory_link(backups)
 
 
+def test_cleanup_backups_refuses_a_junction_video_director_ancestor(tmp_path, monkeypatch):
+    """A junction at .video-director must not redirect cleanup into outside files."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-bytes")
+    history.ProjectVersionStore("p1").save()
+    dot = root / ".video-director"
+    real = root / ".video-director-real"
+    dot.rename(real)
+
+    outside = tmp_path / "outside-video-director"
+    transaction_id = "restore-ancestor-vd"
+    sentinel_dir = outside / "history" / "backups" / transaction_id
+    sentinel_dir.mkdir(parents=True)
+    sentinel = sentinel_dir / "scene.bin"
+    sentinel.write_bytes(b"must-survive")
+    keep = outside / "keep.txt"
+    keep.write_bytes(b"keep")
+    _link_directory(dot, outside)
+    try:
+        if sys.platform == "win32":
+            attributes = int(getattr(dot.lstat(), "st_file_attributes", 0))
+            assert attributes & 0x400, "the junction must be a reparse point"
+
+        manifest_codec._cleanup_backups("p1", transaction_id)
+
+        assert sentinel.read_bytes() == b"must-survive"
+        assert keep.read_bytes() == b"keep"
+        assert sentinel_dir.is_dir()
+        assert sorted(p.name for p in (outside / "history" / "backups").iterdir()) == [
+            transaction_id]
+    finally:
+        _unlink_directory_link(dot)
+
+
+def test_cleanup_backups_refuses_a_junction_history_ancestor(tmp_path, monkeypatch):
+    """A junction at .video-director/history must not redirect cleanup either."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-bytes")
+    history.ProjectVersionStore("p1").save()
+    history_dir = root / ".video-director" / "history"
+    real = root / ".video-director" / "history-real"
+    history_dir.rename(real)
+
+    outside = tmp_path / "outside-history"
+    transaction_id = "restore-ancestor-history"
+    sentinel_dir = outside / "backups" / transaction_id
+    sentinel_dir.mkdir(parents=True)
+    sentinel = sentinel_dir / "scene.bin"
+    sentinel.write_bytes(b"must-survive")
+    keep = outside / "keep.txt"
+    keep.write_bytes(b"keep")
+    _link_directory(history_dir, outside)
+    try:
+        if sys.platform == "win32":
+            attributes = int(getattr(history_dir.lstat(), "st_file_attributes", 0))
+            assert attributes & 0x400, "the junction must be a reparse point"
+
+        manifest_codec._cleanup_backups("p1", transaction_id)
+
+        assert sentinel.read_bytes() == b"must-survive"
+        assert keep.read_bytes() == b"keep"
+        assert sentinel_dir.is_dir()
+        assert sorted(p.name for p in (outside / "backups").iterdir()) == [transaction_id]
+    finally:
+        _unlink_directory_link(history_dir)
+
+
+def test_cleanup_backups_creates_nothing_without_history_root(tmp_path, monkeypatch):
+    """No .video-director means nothing to clean; cleanup must not create it."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-bytes")
+    dot = root / ".video-director"
+    assert not dot.exists()
+
+    manifest_codec._cleanup_backups("p1", "restore-absent")
+
+    assert not dot.exists(), "cleanup must not create a history directory"
+
+
+def test_cleanup_backups_removes_only_the_transaction_directory(tmp_path, monkeypatch):
+    """Normal cleanup deletes the intended files and leaves sibling backups alone."""
+    storage = _storage(tmp_path, monkeypatch)
+    _project_with_media("p1", storage, b"clip-bytes")
+    history.ProjectVersionStore("p1").save()
+    backups = _history_root("p1") / "backups"
+    target = backups / "restore-safe"
+    target.mkdir(parents=True)
+    (target / "scenes_a.html.before").write_bytes(b"before")
+    other = backups / "restore-other"
+    other.mkdir(parents=True)
+    (other / "keep.bin").write_bytes(b"other")
+
+    manifest_codec._cleanup_backups("p1", "restore-safe")
+
+    assert not target.exists()
+    assert (other / "keep.bin").read_bytes() == b"other"
+
+
 def test_cleanup_backups_rejects_a_trailing_dot_alias_id(tmp_path, monkeypatch):
     """An id that aliases the real directory name on Windows must not delete it."""
     storage = _storage(tmp_path, monkeypatch)
