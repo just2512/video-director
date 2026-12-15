@@ -232,17 +232,60 @@ def _complete_journal(project_id: str, record: dict,
 
 
 def _rollback_journal(project_id: str, record: dict,
-                      resolve_destination) -> None:
-    """Restore the journaled ``before`` state for every touched destination."""
-    from video_director.project_history import _write_atomic_bytes
+                      resolve_destination) -> dict:
+    """Restore the journaled ``before`` state for every touched destination.
 
+    Every operation is attempted independently, in the exact reverse order of
+    the journal: one blocked or unsafe path must not strand the other already
+    safe files.  A file restored from a backup is re-hashed and a deletion is
+    verified absent, so a partial external repair is detected instead of being
+    reported as a successful rollback.  The caller keeps the journal unless
+    every operation succeeded.
+    """
+    successes: list[str] = []
+    failures: list[dict] = []
     for operation in reversed(list(record.get("operations", []))):
-        destination = resolve_destination(operation["ref"])
-        if operation.get("before_exists") is False:
-            destination.unlink(missing_ok=True)
-            continue
-        backup = _validated_backup(project_id, record, operation)
-        _write_atomic_bytes(destination, backup.read_bytes())
+        ref = str(operation.get("ref") or "")
+        try:
+            _rollback_operation(project_id, record, operation, resolve_destination)
+        except Exception as exc:  # noqa: BLE001 - isolate each operation
+            failures.append({"ref": ref, "error": f"{type(exc).__name__}: {exc}"})
+        else:
+            successes.append(ref)
+    return {
+        "result": "ROLLED_BACK" if not failures else "ROLLBACK_INCOMPLETE",
+        "successes": successes,
+        "failures": failures,
+        "failed_refs": [failure["ref"] for failure in failures],
+    }
+
+
+def _rollback_operation(project_id: str, record: dict, operation: dict,
+                        resolve_destination) -> None:
+    """Restore one destination and prove the recorded before-state holds."""
+    from video_director.project_history import _sha256_bytes, _write_atomic_bytes
+
+    ref = operation["ref"]
+    destination = resolve_destination(ref)
+    if operation.get("before_exists") is False:
+        destination.unlink(missing_ok=True)
+        try:
+            destination.lstat()
+        except FileNotFoundError:
+            return
+        raise RuntimeError(f"回滚后文件仍然存在：{ref}")
+    backup = _validated_backup(project_id, record, operation)
+    data = backup.read_bytes()
+    expected = operation["before_sha"]
+    if _sha256_bytes(data) != expected:
+        raise RuntimeError(f"回滚备份校验失败：{ref}")
+    _write_atomic_bytes(destination, data)
+    try:
+        restored = destination.read_bytes() if destination.is_file() else None
+    except OSError as exc:
+        raise RuntimeError(f"回滚后文件不可读：{ref}: {exc}") from exc
+    if restored is None or _sha256_bytes(restored) != expected:
+        raise RuntimeError(f"回滚后文件校验失败：{ref}")
 
 
 def _restore_report(version_id: str, manifest: dict) -> dict:

@@ -50,12 +50,47 @@ def validate_ref(ref: Any) -> str:
         # ``:`` is rejected outright: on Windows ``name:stream`` addresses an
         # NTFS alternate data stream instead of a normal project file.
         raise TransactionError(f"journal reference contains a forbidden character: {raw!r}")
-    if raw.startswith("/") or raw.startswith("//") or _DRIVE_OR_URI.match(raw):
+    if raw.startswith(("/", "//")) or _DRIVE_OR_URI.match(raw):
         raise TransactionError(f"journal reference is absolute: {raw!r}")
     parts = raw.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise TransactionError(f"journal reference contains a traversal segment: {raw!r}")
     return raw
+
+
+def validate_ref_set(refs: Any, *, case_insensitive: bool | None = None) -> list[str]:
+    """Validate a complete journal reference set and return the validated refs.
+
+    Beyond per-ref syntax (:func:`validate_ref`), a set must not repeat a
+    reference and must not contain a parent/child pair (``media`` together with
+    ``media/clip.mp4``): one restore write would otherwise turn the other ref
+    into an impossible destination mid-transaction.
+
+    Windows compares case-insensitively because its filesystem does, so
+    ``Media`` and ``media/clip.mp4`` conflict there; POSIX stays case-sensitive.
+    ``case_insensitive`` is a test seam; the default follows the platform.
+    """
+    if isinstance(refs, (str, bytes)) or not hasattr(refs, "__iter__"):
+        raise TransactionError("journal reference set must be a list of references")
+    items = [validate_ref(ref) for ref in refs]
+    compare_ci = (os.name == "nt") if case_insensitive is None else case_insensitive
+    seen: dict[str, str] = {}
+    for raw in items:
+        key = raw.casefold() if compare_ci else raw
+        if key in seen:
+            raise TransactionError(
+                f"journal repeats a reference: {seen[key]!r} and {raw!r}")
+        seen[key] = raw
+    for raw in items:
+        key = raw.casefold() if compare_ci else raw
+        parts = key.split("/")
+        for index in range(1, len(parts)):
+            prefix = "/".join(parts[:index])
+            if prefix in seen:
+                raise TransactionError(
+                    "journal references conflict as parent and child: "
+                    f"{seen[prefix]!r} and {raw!r}")
+    return items
 
 
 def _transactions_root(project_id: str) -> Path:
@@ -127,6 +162,9 @@ def _validate_operations(operations: Any) -> list[dict[str, Any]]:
             "before_exists": before_exists,
             "before_backup": before_backup if before_backup else None,
         })
+    # A crafted journal must not bypass the set-level checks either: both
+    # ``begin`` and every read route through this validator.
+    validate_ref_set([operation["ref"] for operation in validated])
     return validated
 
 
