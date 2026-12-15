@@ -945,6 +945,79 @@ async def _review_shape_fraction(runtime):
     )
 
 
+async def _wait_review_view_geometry(
+        runtime, *, zoom=None, pan_nonzero=False, viewport_changed_from=None,
+        timeout_ms=5000):
+    """Wait for the runtime stage/overlay geometry to settle across animation frames.
+
+    The zoom message, the pan pointer events and the fullscreen resize all reach the
+    runtime iframe asynchronously, so the parent-side label and document.fullscreenElement
+    can update before the iframe has re-laid out. Sample the stage and review overlay
+    bounding boxes (plus filmRuntimeViewState) every requestAnimationFrame and only
+    accept the view when they move less than 0.25px for three consecutive frames.
+    """
+    result = await runtime.evaluate("""(options) => new Promise((resolve) => {
+      const stage = document.getElementById('stage');
+      const viewport = document.getElementById('viewport');
+      const overlay = document.getElementById('fs-review-overlay');
+      const startedAt = performance.now();
+      const rect = (el) => {
+        const box = el.getBoundingClientRect();
+        return [box.x, box.y, box.width, box.height];
+      };
+      const same = (a, b) => Math.abs(a[0] - b[0]) < 0.25 &&
+        Math.abs(a[1] - b[1]) < 0.25 &&
+        Math.abs(a[2] - b[2]) < 0.25 &&
+        Math.abs(a[3] - b[3]) < 0.25;
+      const read = () => ({
+        stage: rect(stage),
+        overlay: overlay ? rect(overlay) : null,
+        viewport: rect(viewport),
+        view: window.filmRuntimeViewState ? window.filmRuntimeViewState() : null,
+      });
+      const matches = (state) => {
+        if (options.zoom !== null &&
+            (!state.view || state.view.zoom !== options.zoom)) return false;
+        if (options.panNonzero &&
+            (!state.view || (state.view.panX === 0 && state.view.panY === 0))) return false;
+        if (options.viewportChangedFrom &&
+            same(state.viewport, options.viewportChangedFrom)) return false;
+        return true;
+      };
+      let previous = null;
+      let stableFrames = 0;
+      const tick = () => {
+        const current = read();
+        const unchanged = !!previous && same(current.stage, previous.stage) &&
+          ((current.overlay === null && previous.overlay === null) ||
+           (current.overlay !== null && previous.overlay !== null &&
+            same(current.overlay, previous.overlay)));
+        stableFrames = matches(current) && unchanged ? stableFrames + 1 : 0;
+        previous = current;
+        if (stableFrames >= 3) {
+          resolve({stable: true, state: current});
+          return;
+        }
+        if (performance.now() - startedAt >= options.timeoutMs) {
+          resolve({stable: false, state: current});
+          return;
+        }
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    })""", {
+        "zoom": zoom,
+        "panNonzero": pan_nonzero,
+        "viewportChangedFrom": viewport_changed_from,
+        "timeoutMs": timeout_ms,
+    })
+    if not result["stable"]:
+        raise AssertionError(
+            f"runtime view geometry did not stabilize within {timeout_ms}ms: "
+            f"{result['state']}")
+    return result["state"]
+
+
 def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, monkeypatch):
     films = {
         "review-a": FILM_IMAGE,
@@ -976,6 +1049,7 @@ def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, m
         await page.locator('[data-monitor-view="in"]').click()
         await page.wait_for_function(
             "() => document.querySelector('#fs-monitor-zoom-label').textContent === '125%'")
+        await _wait_review_view_geometry(runtime, zoom=1.25)
         zoomed_fraction = await _review_shape_fraction(runtime)
         assert abs(zoomed_fraction[0] - baseline_fraction[0]) < 0.02
         assert abs(zoomed_fraction[1] - baseline_fraction[1]) < 0.02
@@ -983,6 +1057,7 @@ def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, m
         await page.locator('[data-monitor-view="reset"]').click()
         await page.wait_for_function(
             "() => document.querySelector('#fs-monitor-zoom-label').textContent === '100%'")
+        await _wait_review_view_geometry(runtime, zoom=1)
         await page.locator('[data-review-tool="rect"]').click()
         viewport_box = await runtime.locator("#viewport").bounding_box()
         assert viewport_box
@@ -992,6 +1067,8 @@ def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, m
         await page.mouse.move(viewport_box["x"] + viewport_box["width"] / 2 + 24,
                               viewport_box["y"] + viewport_box["height"] / 2 + 16, steps=4)
         await page.mouse.up()
+        panned_state = await _wait_review_view_geometry(
+            runtime, zoom=1, pan_nonzero=True)
         panned_fraction = await _review_shape_fraction(runtime)
         assert abs(panned_fraction[0] - baseline_fraction[0]) < 0.02
         assert abs(panned_fraction[1] - baseline_fraction[1]) < 0.02
@@ -999,12 +1076,16 @@ def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, m
         await page.locator('[data-film-action="monitor-fullscreen"]').click()
         await page.wait_for_function(
             "() => !!document.fullscreenElement", timeout=5000)
+        fullscreen_state = await _wait_review_view_geometry(
+            runtime, zoom=1, viewport_changed_from=panned_state["viewport"])
         fullscreen_fraction = await _review_shape_fraction(runtime)
         assert abs(fullscreen_fraction[0] - baseline_fraction[0]) < 0.02
         assert abs(fullscreen_fraction[1] - baseline_fraction[1]) < 0.02
         await page.evaluate("document.exitFullscreen()")
         await page.wait_for_function(
             "() => !document.fullscreenElement", timeout=5000)
+        await _wait_review_view_geometry(
+            runtime, zoom=1, viewport_changed_from=fullscreen_state["viewport"])
 
         await _switch_project_async(page, "review-b")
         await page.wait_for_function(
