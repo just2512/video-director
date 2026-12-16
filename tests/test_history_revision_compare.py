@@ -127,15 +127,18 @@ def _mapping_ids(result: dict) -> list[str]:
     return [pair["clip_id"] for pair in result["mapping"]]
 
 
-def _craft_version(pid: str, film_text: str, *, film_revision: str | None = None,
+def _craft_version(pid: str, film, *, film_revision: str | None = None,
                    film_sha256: str | None = None) -> str:
     """A hand-built pinned commit (manifest/tree consistent with the CAS).
 
-    Used to inject manifest-integrity defects that ``ProjectVersionStore.save``
-    would never write, without editing the read-only service.
+    ``film`` may be ``str`` or raw ``bytes`` (for the non-UTF-8 regression).
+    Used to inject manifest-integrity defects that
+    ``ProjectVersionStore.save`` would never write, without editing the
+    read-only service.
     """
     git_dir, work_tree = _git(pid)
-    data = film_text.encode("utf-8")
+    data = film.encode("utf-8") if isinstance(film, str) else bytes(film)
+    default_revision = fd.revision_of(film) if isinstance(film, str) else "0" * 16
     kind, cas = history._store_object(pid, data)
     digest = _sha(data)
     pointer = history._pointer_bytes(kind, digest, len(data))
@@ -145,7 +148,8 @@ def _craft_version(pid: str, film_text: str, *, film_revision: str | None = None
     tree = git_store.build_tree(git_dir, work_tree, tree_entries)
     message = manifest_codec._message_from_manifest({
         "parents": [],
-        "film_revision": film_revision if film_revision is not None else fd.revision_of(film_text),
+        "film_revision": (
+            film_revision if film_revision is not None else default_revision),
         "film_sha256": film_sha256 if film_sha256 is not None else digest,
         "entries": entries,
     })
@@ -315,7 +319,8 @@ def test_speed_changed_is_not_comparable(tmp_path, monkeypatch):
 # --------------------------------------------------------- order / hierarchy
 
 
-def test_track_order_changed_is_not_comparable(tmp_path, monkeypatch):
+def test_document_order_change_without_explicit_z_changes_render_order(
+        tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
     root = _make_project("p1", storage)
     first = _save()["version_id"]
@@ -325,8 +330,54 @@ def test_track_order_changed_is_not_comparable(tmp_path, monkeypatch):
 
     result = compare.plan_revision_comparison("p1", first, second, 0.5)
 
+    # No explicit z: document index is the fallback stack, so it changed.
     assert result["comparable"] is False
-    assert "TRACK_ORDER_CHANGED" in _codes(result)
+    assert "RENDER_ORDER_CHANGED" in _codes(result)
+
+
+def test_document_order_change_with_explicit_z_is_comparable(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage)
+    (root / "film.html").write_text(
+        _film(_scene_track(section_extra=' data-render-z-index="1"')
+              + _clip_track(section_extra=' data-render-z-index="5"')),
+        encoding="utf-8")
+    first = _save()["version_id"]
+    (root / "film.html").write_text(
+        _film(_clip_track(section_extra=' data-render-z-index="5"')
+              + _scene_track(section_extra=' data-render-z-index="1"')),
+        encoding="utf-8")
+    second = _save()["version_id"]
+
+    result = compare.plan_revision_comparison("p1", first, second, 0.5)
+
+    # Explicit z fully determines the stack; moving document order is irrelevant.
+    assert result["comparable"] is True
+    assert result["reasons"] == []
+    assert result["base"]["active_clips"][0]["render_rank"] == 0
+    assert result["target"]["active_clips"][0]["render_rank"] == 0
+
+
+def test_same_z_document_order_swap_is_not_comparable(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage)
+    (root / "film.html").write_text(
+        _film(_scene_track(section_extra=' data-render-z-index="1"')
+              + _clip_track(section_extra=' data-render-z-index="1"')),
+        encoding="utf-8")
+    first = _save()["version_id"]
+    (root / "film.html").write_text(
+        _film(_clip_track(section_extra=' data-render-z-index="1"')
+              + _scene_track(section_extra=' data-render-z-index="1"')),
+        encoding="utf-8")
+    second = _save()["version_id"]
+
+    result = compare.plan_revision_comparison("p1", first, second, 0.5)
+
+    # Equal z: document order is the only tie-break, so the ranks changed.
+    assert result["comparable"] is False
+    assert "RENDER_ORDER_CHANGED" in _codes(result)
 
 
 def test_render_order_changed_is_not_comparable(tmp_path, monkeypatch):
@@ -387,6 +438,119 @@ def test_clamping_changes_effective_order(tmp_path, monkeypatch):
     assert "RENDER_ORDER_CHANGED" in _codes(result)
 
 
+@pytest.mark.parametrize("js_z,decimal_z", [
+    ("0x10", "16"),
+    ("0b10", "2"),
+    ("0o10", "8"),
+    ("1e1", "10"),
+    ("  5  ", "5"),
+])
+def test_js_number_z_grammar_matches_runtime(
+        tmp_path, monkeypatch, js_z, decimal_z):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage)
+    (root / "film.html").write_text(
+        _film(_scene_track(section_extra=f' data-render-z-index="{js_z}"')
+              + _clip_track(section_extra=' data-render-z-index="100"')),
+        encoding="utf-8")
+    first = _save()["version_id"]
+    (root / "film.html").write_text(
+        _film(_scene_track(section_extra=f' data-render-z-index="{decimal_z}"')
+              + _clip_track(section_extra=' data-render-z-index="100"')),
+        encoding="utf-8")
+    second = _save()["version_id"]
+
+    result = compare.plan_revision_comparison("p1", first, second, 0.5)
+
+    assert result["comparable"] is True, result["reasons"]
+    assert result["reasons"] == []
+
+
+def test_js_number_underscore_falls_back_to_document_index(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage)
+    (root / "film.html").write_text(
+        _film(_scene_track(section_extra=' data-render-z-index="1_000"')
+              + _clip_track()), encoding="utf-8")
+    first = _save()["version_id"]
+    # JavaScript Number("1_000") is NaN -> fallback document index 0, which is
+    # exactly what the no-attribute target uses.
+    (root / "film.html").write_text(
+        _film(_scene_track() + _clip_track()), encoding="utf-8")
+    second = _save()["version_id"]
+
+    result = compare.plan_revision_comparison("p1", first, second, 0.5)
+
+    assert result["comparable"] is True, result["reasons"]
+    assert result["base"]["active_clips"][0]["render_z_index"] == 0
+
+
+def _crossfade_track(section_extra: str = "") -> str:
+    # Previous fade-out is 0 and current fade-in equals the 0.2s overlap, the
+    # only same-track visual overlap FilmDocument accepts.
+    return (
+        f'<section id="xfade-track" data-label="xfade"{section_extra}>'
+        f'<video id="xf-a" src="media/clip.mp4#t=0,1" at="0" '
+        f'style="{_STYLE}"></video>'
+        f'<video id="xf-b" src="media/clip.mp4#t=0,1" at="0.8" fade="0.2,0" '
+        f'style="{_STYLE}"></video>'
+        "</section>"
+    )
+
+
+def test_legal_crossfade_same_track_is_comparable_and_ranks_equal(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project("p1", storage, _film(_crossfade_track()))
+    version = _save()["version_id"]
+
+    result = compare.plan_revision_comparison("p1", version, version, 0.9)
+
+    assert result["comparable"] is True, result["reasons"]
+    entries = result["base"]["active_clips"]
+    assert {entry["clip_id"] for entry in entries} == {"xf-a", "xf-b"}
+    # Both active clips belong to one track: one rank, not duplicate activity.
+    assert {entry["render_rank"] for entry in entries} == {0}
+
+
+def test_extra_active_clip_on_same_track_does_not_shift_ranks(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage)
+
+    def film(*, extra_on_a: bool) -> str:
+        extra = (
+            f'<video id="a2" src="media/clip.mp4#t=0,1" at="0.8" fade="0.2,0" '
+            f'style="{_STYLE}"></video>'
+            if extra_on_a else ""
+        )
+        track_a = (
+            '<section id="track-a" data-label="a" data-render-z-index="1">'
+            f'<video id="a1" src="media/clip.mp4#t=0,1" at="0" '
+            f'style="{_STYLE}"></video>{extra}</section>'
+        )
+        track_b = (
+            '<section id="track-b" data-label="b" data-render-z-index="1">'
+            f'<video id="b1" src="media/clip.mp4#t=0,1" at="0" '
+            f'style="{_STYLE}"></video></section>'
+        )
+        return _film(track_a + track_b)
+
+    (root / "film.html").write_text(film(extra_on_a=False), encoding="utf-8")
+    first = _save()["version_id"]
+    (root / "film.html").write_text(film(extra_on_a=True), encoding="utf-8")
+    second = _save()["version_id"]
+
+    result = compare.plan_revision_comparison("p1", first, second, 0.9)
+
+    codes = _codes(result)
+    assert result["comparable"] is False
+    assert "CLIP_ONLY_IN_TARGET" in codes
+    # The extra clip on track A is a mapping change, not a rank shift.
+    assert "RENDER_ORDER_CHANGED" not in codes
+
+
 # ----------------------------------------------------------- stage and time
 
 
@@ -419,7 +583,7 @@ def test_stage_mismatch_is_not_comparable(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("bad_time", [
-    True, False, "0.5", None, math.nan, math.inf, -math.inf, -0.1,
+    True, False, "0.5", None, math.nan, math.inf, -math.inf, -0.1, 10 ** 400,
 ])
 def test_invalid_time_fails_closed(tmp_path, monkeypatch, bad_time):
     storage = _storage(tmp_path, monkeypatch)
@@ -427,6 +591,25 @@ def test_invalid_time_fails_closed(tmp_path, monkeypatch, bad_time):
     version = _save()["version_id"]
     with pytest.raises(compare.RevisionCompareError):
         compare.plan_revision_comparison("p1", version, version, bad_time)
+
+
+def test_invalid_audio_volume_does_not_crash_comparison(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    audio_track = (
+        '<section id="audio-track" data-label="audio">'
+        '<audio id="audio-1" src="media/audio.mp3#t=0,1" at="0" volume="loud">'
+        "</audio></section>"
+    )
+    _make_project("p1", storage,
+                  _film(_scene_track() + _clip_track() + audio_track),
+                  extra_files={"media/audio.mp3": b"audio-bytes"})
+    version = _save()["version_id"]
+
+    result = compare.plan_revision_comparison("p1", version, version, 0.5)
+
+    # Audio is informational: an unparseable volume is None, never a crash.
+    assert result["comparable"] is True, result["reasons"]
+    assert result["base"]["audio_active_clips"][0]["volume"] is None
 
 
 def test_invalid_project_and_version_ids_fail_closed(tmp_path, monkeypatch):
@@ -584,6 +767,27 @@ def test_hidden_in_both_is_comparable_but_visible_vs_hidden_is_not(
 
 
 # ------------------------------------------------------- integrity / fail closed
+
+
+def test_non_utf8_and_malformed_historical_film_fail_closed(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project("p1", storage)
+    _save()  # initialize the history store
+
+    invalid_utf8 = _craft_version(
+        "p1", b"<html><head></head><body>\xff\xfe</body></html>")
+    malformed = _craft_version(
+        "p1", "<html><head></head><body>not a film</body></html>")
+    root = history._project_root("p1")
+    before = _fingerprint(root)
+
+    for version in (invalid_utf8, malformed):
+        with pytest.raises(compare.RevisionCompareError) as excinfo:
+            compare.plan_revision_comparison("p1", version, version, 0.5)
+        assert str(root) not in str(excinfo.value)
+
+    assert _fingerprint(root) == before
 
 
 def test_manifest_revision_and_sha_mismatch_fail_closed(tmp_path, monkeypatch):

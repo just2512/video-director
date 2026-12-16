@@ -22,11 +22,14 @@ visual mapping.
 
 Mapping order
 -------------
-Deterministic: ``render_z_index``, ``track_index``, ``track_id``, ``at``,
+Deterministic: ``render_z_index``, ``render_rank``, ``track_id``, ``at``,
 ``clip_id``.  ``render_z_index`` mirrors the browser runtime: an integer
-``data-render-z-index`` wins and is clamped to +/-1,000,000, otherwise the
-track's document index is used.  Two out-of-range z values that clamp to the
-same effective order are identical, not a render-order change.
+``data-render-z-index`` wins (strict JavaScript ``Number`` grammar, clamped to
++/-1,000,000), otherwise the track's document index is used.  ``render_rank``
+is the document-order position *inside* that effective-z group, so moving a
+track's document position is irrelevant when explicit z fully determines the
+stack.  Only the resulting relative order is compared; absolute document track
+index is informational, never an identity field.
 
 Hidden tracks
 -------------
@@ -36,17 +39,18 @@ take part in the visible mapping.  ``data-source-track-hidden`` is *not*
 consulted: FilmDocument records it as timeline-collapse metadata, explicitly
 not picture visibility.  A track hidden in one version and visible in the
 other therefore changes the visible mapping and is reported, never silently
-dropped.  Hidden-only activity is still "no visible mapping" and is not
-``COMPARABLE``.
+dropped.
 
 Gap/unmatched slots
 -------------------
 ``gap`` is an intentional opaque-black interval and ``unmatched`` is an
 unresolved shot placeholder; neither is a rendered frame.  They are reported
 in ``gap_active_clips``/``unmatched_active_clips`` and produce explicit
-``GAP_ACTIVE``/``UNMATCHED_ACTIVE`` blockers.  They are never mapping entries,
-so an all-gap/unmatched or otherwise empty visible mapping can never be
-``COMPARABLE``.
+``GAP_ACTIVE``/``UNMATCHED_ACTIVE`` blockers.  They are never mapping entries.
+
+Policy: an empty visible mapping is never ``COMPARABLE``.  That includes
+all-gap, all-unmatched, all-hidden and genuinely no-clip instants by design,
+not as an accident of list emptiness: there is no common frame to compare.
 """
 from __future__ import annotations
 
@@ -63,12 +67,15 @@ STATUS_NOT_COMPARABLE = "NOT_COMPARABLE"
 
 _VERSION_ID = re.compile(r"[0-9a-f]{40}")
 _Z_LIMIT = 1_000_000
-_MAPPING_ORDER = ("render_z_index", "track_index", "track_id", "at", "clip_id")
+_JS_DECIMAL = re.compile(
+    r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_JS_RADIX = re.compile(r"0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+")
+_MAPPING_ORDER = ("render_z_index", "render_rank", "track_id", "at", "clip_id")
 _VISUAL_CLIP_TAGS = frozenset({"video", "img", "iframe"})
 _VISUAL_SLOT_TAGS = _VISUAL_CLIP_TAGS | {"gap", "unmatched"}
 _IDENTITY_FIELDS = (
     "track_id",
-    "track_index",
+    "render_rank",
     "render_z_index",
     "tag",
     "source",
@@ -81,7 +88,7 @@ _IDENTITY_FIELDS = (
 )
 _FIELD_REASON = {
     "track_id": "TRACK_ID_CHANGED",
-    "track_index": "TRACK_ORDER_CHANGED",
+    "render_rank": "RENDER_ORDER_CHANGED",
     "render_z_index": "RENDER_ORDER_CHANGED",
     "tag": "TAG_CHANGED",
     "source": "SOURCE_CHANGED",
@@ -117,7 +124,11 @@ def _validate_version(version_id: object, label: str) -> str:
 def _validate_time(time_seconds: object) -> float:
     if isinstance(time_seconds, bool) or not isinstance(time_seconds, (int, float)):
         raise RevisionCompareError("time_seconds 必须是有限数字")
-    value = float(time_seconds)
+    try:
+        value = float(time_seconds)
+    except (TypeError, ValueError, OverflowError):
+        # A huge Python int (e.g. 10**400) overflows the float conversion.
+        raise RevisionCompareError("time_seconds 必须是有限数字") from None
     if not math.isfinite(value):
         raise RevisionCompareError("time_seconds 必须是有限数字")
     if value < 0:
@@ -193,25 +204,45 @@ def _timeline_duration(document: dict) -> float | None:
     return max(ends) if ends else None
 
 
+def _js_number(raw: object) -> float:
+    """Parse a string exactly like the runtime's ``Number(value)``.
+
+    Accepts trimmed empty (0), signed decimal/exponent, and unsigned
+    ``0x``/``0b``/``0o`` integers.  Rejects underscores, Unicode digits, NaN,
+    Infinity, and anything else, returning ``math.nan`` so the caller falls
+    back to the document index.
+    """
+    if raw is None:
+        return 0.0
+    text = str(raw).strip()
+    if text == "":
+        return 0.0
+    if _JS_RADIX.fullmatch(text):
+        base = {"x": 16, "b": 2, "o": 8}[text[1].lower()]
+        try:
+            return float(int(text, base))
+        except (ValueError, OverflowError):
+            return math.nan
+    if not _JS_DECIMAL.fullmatch(text):
+        return math.nan
+    try:
+        return float(text)
+    except (ValueError, OverflowError):
+        return math.nan
+
+
 def _render_order(track: dict, track_index: int) -> int:
     """Effective stacking order, mirroring ``webui/static/js/film-runtime.js``.
 
     ``Number("")`` is 0 in JavaScript, so a valueless ``data-render-z-index``
-    resolves to 0 there; a non-numeric or non-integer value falls back to the
-    track's document index.  An accepted value is clamped to +/-1,000,000.
+    resolves to 0 there; a non-numeric or non-integer value (including
+    ``1_000`` and overflowed values) falls back to the track's document index.
+    An accepted value is clamped to +/-1,000,000.
     """
     attrs = track.get("attrs") or {}
     if "data-render-z-index" not in attrs:
         return track_index
-    raw = attrs.get("data-render-z-index")
-    text = "" if raw is None else str(raw).strip()
-    if text == "":
-        number = 0.0
-    else:
-        try:
-            number = float(text)
-        except ValueError:
-            number = math.nan
+    number = _js_number(attrs.get("data-render-z-index"))
     if math.isfinite(number) and number.is_integer():
         return max(-_Z_LIMIT, min(_Z_LIMIT, int(number)))
     return track_index
@@ -235,6 +266,17 @@ def _clip_speed(tag: str, attrs: dict) -> float:
     return 1.0 if raw in (None, "") else float(raw)
 
 
+def _safe_volume(raw: object) -> float | None:
+    """Informational volume only: invalid input becomes None, never an error."""
+    if raw in (None, ""):
+        return 1.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def _slot_entry(track: dict, track_index: int, render_z: int,
                 clip: dict, at: float, end: float) -> dict:
     attrs = clip.get("attrs") or {}
@@ -253,6 +295,7 @@ def _slot_entry(track: dict, track_index: int, render_z: int,
         "track_id": str(track.get("id") or ""),
         "track_index": track_index,
         "render_z_index": render_z,
+        "render_rank": None,
         "source": source,
         "source_in": source_in,
         "source_out": source_out,
@@ -265,9 +308,12 @@ def _slot_entry(track: dict, track_index: int, render_z: int,
 
 
 def _sort_key(entry: dict) -> tuple:
+    rank = entry.get("render_rank")
+    if rank is None:  # hidden/gap/unmatched: document position orders the report
+        rank = entry["track_index"]
     return (
         entry["render_z_index"],
-        entry["track_index"],
+        rank,
         entry["track_id"],
         entry["at"],
         entry["clip_id"],
@@ -301,6 +347,24 @@ def _active_slots(document: dict, time_seconds: float) -> dict[str, list[dict]]:
                 result["gap"].append(entry)
             else:
                 result["unmatched"].append(entry)
+
+    # ``render_rank`` is the document-order position inside an equal-effective-z
+    # group of visible tracks.  Build each group from *distinct* tracks: a track
+    # with several active clips (legal crossfade) must receive exactly one rank.
+    # Absolute track_index is deliberately not an identity field: explicit z
+    # fully determines the stack.
+    group_tracks: dict[int, dict[str, int]] = {}
+    for entry in result["visible"]:
+        group_tracks.setdefault(entry["render_z_index"], {}).setdefault(
+            entry["track_id"], entry["track_index"])
+    rank_by_track: dict[str, int] = {}
+    for tracks in group_tracks.values():
+        ordered = sorted(tracks, key=lambda track_id: (tracks[track_id], track_id))
+        for position, track_id in enumerate(ordered):
+            rank_by_track[track_id] = position
+    for entry in result["visible"]:
+        entry["render_rank"] = rank_by_track[entry["track_id"]]
+
     for entries in result.values():
         entries.sort(key=_sort_key)
     return result
@@ -330,7 +394,6 @@ def _active_audio_clips(document: dict, time_seconds: float) -> list[dict]:
                 continue
             src = str(clip_attrs.get("src") or "")
             source_in, source_out = fd._source_range(src)
-            volume_raw = clip_attrs.get("volume")
             entries.append({
                 "clip_id": str(clip.get("id") or ""),
                 "track_id": str(track.get("id") or ""),
@@ -342,7 +405,7 @@ def _active_audio_clips(document: dict, time_seconds: float) -> list[dict]:
                 "end": float(end),
                 "duration": fd.clip_duration(clip),
                 "speed": _clip_speed("audio", clip_attrs),
-                "volume": 1.0 if volume_raw in (None, "") else float(volume_raw),
+                "volume": _safe_volume(clip_attrs.get("volume")),
             })
     entries.sort(key=lambda entry: (
         entry["track_index"], entry["track_id"], entry["at"], entry["clip_id"]))
