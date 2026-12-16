@@ -41,6 +41,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from video_director import config
 from video_director import film_document as fd
 from video_director.project_lock import project_lock
 
@@ -71,7 +72,43 @@ class HistoryError(RuntimeError):
 
 
 def _project_root(project_id: str) -> Path:
-    return fd._project_root(fd.validate_project_id(project_id))
+    """Return this project's directory without ever following a linked root.
+
+    ``fd._project_root`` resolves the project directory before returning it, so
+    a junction/symlink planted at ``<storage>/p1`` would silently retarget every
+    History read, write, restore and journal operation at a sibling project.
+    History therefore derives the *lexical* expected directory from the storage
+    root and the validated id, inspects it with ``lstat`` first (rejecting a
+    link, Windows reparse point, non-directory or unreadable/missing entry) and
+    only then confirms that resolving it lands on that same directory.  Global
+    FilmDocument path semantics are intentionally left unchanged.
+
+    TOCTOU (not closed): ``lstat`` then ``resolve`` then later path-based use;
+    a same-user swap between the check and any operation is not blocked.
+    """
+    pid = fd.validate_project_id(project_id)
+    try:
+        storage = config.composer_storage_root().resolve()
+    except OSError as exc:
+        raise HistoryError(
+            f"cannot resolve project storage root: {exc}") from exc
+    expected = storage / pid
+    try:
+        metadata = expected.lstat()
+    except OSError as exc:
+        raise HistoryError(
+            f"project root is missing or unreadable: {pid}: {exc}") from exc
+    if _is_linked_entry(metadata) or not stat.S_ISDIR(metadata.st_mode):
+        raise HistoryError(
+            f"项目目录是符号链接、重解析点或不是目录：{pid}")
+    try:
+        resolved = expected.resolve()
+    except OSError as exc:
+        raise HistoryError(f"project root is unreadable: {pid}: {exc}") from exc
+    if resolved != expected:
+        raise HistoryError(
+            f"项目目录解析后不是自身（可能指向其他项目）：{pid}")
+    return expected
 
 
 def _is_linked_entry(metadata: os.stat_result) -> bool:
@@ -200,6 +237,44 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _read_cas_object(path: Path, expected_sha: str,
+                     expected_size: int | None = None) -> bytes:
+    """Read one content-addressed object, failing closed on a linked leaf.
+
+    A pre-planted file symlink/reparse point at the CAS object leaf is refused
+    by ``lstat`` before a single byte is read, so it can never redirect the
+    read to an outside file — even when that file happens to hold matching
+    bytes.  The SHA-256 is always verified; the recorded length is verified too
+    when the caller's manifest provides it (the restore journal does not record
+    a length, so that path verifies the digest only).
+
+    TOCTOU (not closed): ``lstat`` then ``read_bytes`` by path.  A same-user
+    process can swap the leaf between the two; handle-relative
+    (``O_NOFOLLOW``/dir_fd) reads are not implemented.
+    """
+    try:
+        metadata = path.lstat()
+    except OSError as exc:
+        raise HistoryError(
+            f"CAS object missing or unreadable: {path.name}: {exc}") from exc
+    if _is_linked_entry(metadata) or not stat.S_ISREG(metadata.st_mode):
+        raise HistoryError(
+            f"CAS object is a link or not a regular file: {path.name}")
+    if expected_size is not None and metadata.st_size != expected_size:
+        raise HistoryError(f"CAS object size mismatch: {path.name}")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise HistoryError(
+            f"CAS object unreadable: {path.name}: {exc}") from exc
+    if expected_size is not None and len(data) != expected_size:
+        raise HistoryError(f"CAS object size mismatch: {path.name}")
+    if _sha256_bytes(data) != expected_sha:
+        raise HistoryError(
+            f"content-addressed object corrupted: {path.name}")
+    return data
+
+
 def _is_symlink(path: Path) -> bool:
     try:
         return path.is_symlink()
@@ -215,8 +290,8 @@ def _write_atomic_bytes(path: Path, data: bytes) -> None:
     non-history destinations (project media files) whose parents may be absent.
     It is still check-then-use: a parent swapped to a junction after validation
     is followed by this mkdir/replace.  ``history_git_store.init_repository``
-    keeps its own ``parents=True`` mkdir (outside this module's ownership); its
-    callers pass a pre-validated ``_git_dir`` but the same race remains.
+    now refuses a missing/linked ``git`` directory instead of creating it, but
+    the same race remains for a swap after that check.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -258,9 +333,7 @@ def _store_object(project_id: str, data: bytes, *, verify_existing: bool = True)
     prefix = ".media-" if use_media else ".obj-"
     if path.is_file() and not _is_symlink(path):
         if verify_existing:
-            existing = _sha256_bytes(path.read_bytes())
-            if existing != digest:
-                raise HistoryError(f"content-addressed object failed re-verification: {digest}")
+            _read_cas_object(path, digest)
         return ("media" if use_media else "object"), digest
     handle, temporary = tempfile.mkstemp(prefix=prefix, dir=str(root))
     try:
