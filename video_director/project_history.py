@@ -82,6 +82,35 @@ def _is_linked_entry(metadata: os.stat_result) -> bool:
                 & _REPARSE_POINT_ATTRIBUTE)
 
 
+def _read_regular_text(path: Path, *, missing_ok: bool = False,
+                       errors: str = "strict") -> str | None:
+    """Read a metadata file without ever following a link or reparse point.
+
+    ``lstat`` is inspected first, so a file symlink/reparse point or a
+    non-regular entry fails closed instead of resolving to an outside file.
+    Returns ``None`` when the file is absent and ``missing_ok`` is true;
+    otherwise raises :class:`HistoryError` on absence, a link, a non-regular
+    entry, or an OS/decoding failure so the caller aborts the whole operation.
+    """
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise HistoryError(f"metadata file missing: {path.name}") from None
+    except OSError as exc:
+        raise HistoryError(
+            f"metadata file unreadable: {path.name}: {exc}") from exc
+    if _is_linked_entry(metadata) or not stat.S_ISREG(metadata.st_mode):
+        raise HistoryError(
+            f"metadata file is a link or not a regular file: {path.name}")
+    try:
+        return path.read_text(encoding="utf-8", errors=errors)
+    except (OSError, UnicodeError) as exc:
+        raise HistoryError(
+            f"metadata file unreadable: {path.name}: {exc}") from exc
+
+
 def _safe_directory(project_id: str, *parts: str, create: bool) -> Path | None:
     """Resolve a directory below the project root, validating every component.
 
@@ -92,9 +121,15 @@ def _safe_directory(project_id: str, *parts: str, create: bool) -> Path | None:
     backups or reads outside the project.
 
     A missing component is created one level at a time (never ``parents=True``)
-    when ``create`` is true, then re-inspected: an attacker cannot plant a
-    junction between the "missing" observation and the creation.  With
+    when ``create`` is true, then re-inspected immediately.  With
     ``create=False`` a missing component returns ``None`` and nothing is made.
+
+    TOCTOU (not closed): this is a check-then-use guard.  The returned path is
+    lexical, and every later ``mkdir``/``mkstemp``/``os.replace``/read/git
+    operation reopens it by path.  A same-user process that renames a validated
+    component and substitutes a junction in that window can still redirect the
+    single operation.  Pre-planted links fail closed; handle-relative
+    (``O_NOFOLLOW``/dir_fd) traversal is not implemented.
     """
     current = _project_root(project_id)
     for part in parts:
@@ -178,6 +213,10 @@ def _write_atomic_bytes(path: Path, data: bytes) -> None:
     History metadata callers must pass a parent directory that
     :func:`_safe_directory` already validated; the ``mkdir`` below exists for
     non-history destinations (project media files) whose parents may be absent.
+    It is still check-then-use: a parent swapped to a junction after validation
+    is followed by this mkdir/replace.  ``history_git_store.init_repository``
+    keeps its own ``parents=True`` mkdir (outside this module's ownership); its
+    callers pass a pre-validated ``_git_dir`` but the same race remains.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))

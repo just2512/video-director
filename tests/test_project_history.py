@@ -2871,3 +2871,162 @@ def test_absent_history_root_created_one_level_and_ancestor_junction_refused(
         assert keep.read_bytes() == b"outside-must-survive"
     finally:
         _unlink_directory_link(root2 / ".video-director")
+
+
+def _link_file(link: Path, target: Path) -> None:
+    """Create a file symlink, skipping when the OS denies the privilege."""
+    try:
+        os.symlink(target, link)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314 or exc.errno in (
+                errno.EPERM, errno.EACCES):
+            pytest.skip(f"OS denies file symlink creation: {exc}")
+        raise
+
+
+def test_head_ref_refuses_a_linked_packed_refs(tmp_path, monkeypatch):
+    """A symlinked packed-refs must never supply an outside commit id."""
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project("p1", storage, b"clip-v1",
+                  b"<html><head></head><body>scene</body></html>")
+    store = history.ProjectVersionStore("p1")
+    saved = store.save()
+    git_dir = history._git_dir("p1")
+    (git_dir / "refs" / "heads" / "main").unlink()
+    outside = tmp_path / "outside-packed-refs"
+    outside.write_bytes(f"{saved['version_id']} refs/heads/main\n".encode())
+    before = outside.read_bytes()
+    packed = git_dir / "packed-refs"
+    packed.unlink(missing_ok=True)
+    _link_file(packed, outside)
+    try:
+        assert manifest_codec.read_head_ref("p1") == (None, "corrupt")
+        with pytest.raises(history.HistoryError):
+            store.head()
+        assert outside.read_bytes() == before
+    finally:
+        packed.unlink(missing_ok=True)
+
+
+def test_ensure_format_refuses_a_linked_format_descriptor(tmp_path, monkeypatch):
+    """format.json is never read through a file symlink."""
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project("p1", storage, b"clip-v1",
+                  b"<html><head></head><body>scene</body></html>")
+    store = history.ProjectVersionStore("p1")
+    store.save()
+    format_path = history._history_root("p1") / "format.json"
+    outside = tmp_path / "outside-format.json"
+    outside.write_text(json.dumps({"format_version": history.FORMAT_VERSION}),
+                       encoding="utf-8")
+    before = outside.read_bytes()
+    format_path.unlink()
+    _link_file(format_path, outside)
+    try:
+        with pytest.raises(history.HistoryError, match="format.json"):
+            store.ensure_format()
+        assert outside.read_bytes() == before
+    finally:
+        format_path.unlink(missing_ok=True)
+
+
+def test_v1_migration_refuses_a_linked_migration_journal(tmp_path, monkeypatch):
+    """migration.json is never read through a file symlink."""
+    _root, history_root, _ids = _single_version_project(tmp_path, monkeypatch)
+    outside = tmp_path / "outside-migration.json"
+    outside.write_text(json.dumps({"source_format": 1, "mapping": {}}),
+                       encoding="utf-8")
+    before = outside.read_bytes()
+    migration = history_root / "migration.json"
+    _link_file(migration, outside)
+    try:
+        with pytest.raises(history.HistoryError, match="migration.json"):
+            history.ProjectVersionStore("p1").ensure_format()
+        assert outside.read_bytes() == before
+    finally:
+        migration.unlink(missing_ok=True)
+
+
+def test_v1_migration_refuses_a_linked_head_descriptor(tmp_path, monkeypatch):
+    """head.json is never read through a file symlink."""
+    _root, history_root, ids = _single_version_project(tmp_path, monkeypatch)
+    outside = tmp_path / "outside-head.json"
+    outside.write_text(json.dumps({"version_id": ids[0]}), encoding="utf-8")
+    before = outside.read_bytes()
+    head_path = history_root / "head.json"
+    head_path.unlink()
+    _link_file(head_path, outside)
+    try:
+        with pytest.raises(history.HistoryError, match="head.json"):
+            history.ProjectVersionStore("p1").ensure_format()
+        assert outside.read_bytes() == before
+    finally:
+        head_path.unlink(missing_ok=True)
+
+
+def test_v1_migration_refuses_a_linked_snapshot(tmp_path, monkeypatch):
+    """A snapshots/*.json file symlink is never read."""
+    _root, history_root, ids = _single_version_project(tmp_path, monkeypatch)
+    snapshot = history_root / "snapshots" / f"{ids[0]}.json"
+    outside = tmp_path / "outside-snapshot.json"
+    outside.write_text(snapshot.read_text(encoding="utf-8"), encoding="utf-8")
+    before = outside.read_bytes()
+    snapshot.unlink()
+    _link_file(snapshot, outside)
+    try:
+        with pytest.raises(history.HistoryError, match="metadata file is a link"):
+            history.ProjectVersionStore("p1").ensure_format()
+        assert outside.read_bytes() == before
+    finally:
+        snapshot.unlink(missing_ok=True)
+
+
+def test_v1_migration_refuses_a_junction_snapshots_root(tmp_path, monkeypatch):
+    """A junction at snapshots/ must not read legacy manifests outside."""
+    _root, history_root, ids = _single_version_project(tmp_path, monkeypatch)
+    snapshots = history_root / "snapshots"
+    real = history_root / "snapshots-real"
+    snapshots.rename(real)
+    outside = tmp_path / "outside-snapshots-root"
+    outside.mkdir()
+    forged = outside / f"{ids[0]}.json"
+    forged.write_text((real / f"{ids[0]}.json").read_text(encoding="utf-8"),
+                      encoding="utf-8")
+    keep = outside / "keep.txt"
+    keep.write_bytes(b"outside-must-survive")
+    before = _files_state(outside)
+    _link_directory(snapshots, outside)
+    try:
+        _assert_reparse_point(snapshots)
+        with pytest.raises(history.HistoryError):
+            history.ProjectVersionStore("p1").ensure_format()
+        assert _files_state(outside) == before
+    finally:
+        _unlink_directory_link(snapshots)
+
+
+def test_pending_transactions_refuses_a_linked_journal_file(tmp_path, monkeypatch):
+    """A transactions/*.json file symlink is neither accepted nor cleared."""
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project("p1", storage, b"clip-v1",
+                  b"<html><head></head><body>scene</body></html>")
+    store = history.ProjectVersionStore("p1")
+    store.save()
+    transaction_id = "restore-linked-journal"
+    outside = tmp_path / "outside-journal.json"
+    outside.write_text(json.dumps({
+        "transaction_id": transaction_id, "version_id": "f" * 40,
+        "state": "PENDING", "created_ns": 1, "operations": [],
+    }), encoding="utf-8")
+    before = outside.read_bytes()
+    path = history._history_root("p1") / "transactions" / f"{transaction_id}.json"
+    _link_file(path, outside)
+    try:
+        with pytest.raises(journal.TransactionError):
+            store.pending_transactions()
+        with pytest.raises(journal.TransactionError):
+            journal.read("p1", transaction_id)
+        assert outside.read_bytes() == before
+        assert path.is_symlink()
+    finally:
+        path.unlink(missing_ok=True)

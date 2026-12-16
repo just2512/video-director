@@ -26,17 +26,17 @@ def migrate_format(project_id: str) -> dict:
         _format_path,
         _git_dir,
         _history_root,
+        _read_regular_text,
         _safe_directory,
         _write_atomic_bytes,
     )
 
     path = _format_path(project_id)
-    if path.is_symlink():
-        raise HistoryError("history format file is a symlink; refusing to use it")
-    if path.is_file():
+    raw = _read_regular_text(path, missing_ok=True)
+    if raw is not None:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
             raise HistoryError(f"history format file corrupt: {exc}") from exc
         version = data.get("format_version")
         if not isinstance(version, int):
@@ -77,23 +77,33 @@ def read_head_ref(project_id: str) -> tuple[str | None, str]:
     exists but does not resolve to a commit).
     """
     from video_director import history_git_store as git_store
-    from video_director.project_history import HEAD_REF, _git_dir, _project_root
+    from video_director.project_history import (
+        HEAD_REF,
+        HistoryError,
+        _git_dir,
+        _project_root,
+        _read_regular_text,
+    )
 
     loose = _head_ref_path(project_id)
-    if loose.is_symlink():
+    try:
+        raw = _read_regular_text(loose, missing_ok=True)
+    except HistoryError:
         return None, "corrupt"
-    if not loose.exists():
+    if raw is None:
         packed = _git_dir(project_id) / "packed-refs"
-        if packed.is_file():
-            for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            packed_text = _read_regular_text(
+                packed, missing_ok=True, errors="replace")
+        except HistoryError:
+            return None, "corrupt"
+        if packed_text is not None:
+            for line in packed_text.splitlines():
                 parts = line.split()
                 if len(parts) == 2 and parts[1] == HEAD_REF:
                     return parts[0], "ok"
         return None, "missing"
-    try:
-        raw = loose.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeError):
-        return None, "corrupt"
+    raw = raw.strip()
     if not raw:
         return None, "corrupt"
     commit_id = git_store.read_ref(_git_dir(project_id), _project_root(project_id), HEAD_REF)
@@ -454,6 +464,7 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
         _parse_pointer,
         _pointer_bytes,
         _project_root,
+        _read_regular_text,
         _safe_directory,
         _sha256_bytes,
         _write_atomic_bytes,
@@ -611,8 +622,8 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
     manifests: dict[str, dict] = {}
     for path in sorted(snapshots.glob("*.json")):
         try:
-            manifest = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            manifest = json.loads(_read_regular_text(path))
+        except json.JSONDecodeError as exc:
             raise HistoryError(f"legacy snapshot unreadable: {path.name}: {exc}") from exc
         if not isinstance(manifest, dict):
             raise HistoryError(f"legacy snapshot is not an object: {path.name}")
@@ -650,10 +661,11 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
     # closed instead of being silently dropped or misapplied.
     migration_path = root / "migration.json"
     mapping: dict[str, str] = {}
-    if migration_path.is_file():
+    raw_migration = _read_regular_text(migration_path, missing_ok=True)
+    if raw_migration is not None:
         try:
-            saved = json.loads(migration_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            saved = json.loads(raw_migration)
+        except json.JSONDecodeError as exc:
             raise HistoryError(f"history migration journal unreadable: {exc}") from exc
         if not isinstance(saved, dict) or saved.get("source_format") != 1:
             raise HistoryError("history migration journal has an unsupported format")
@@ -722,10 +734,11 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
     # fall back to the graph, and only when that graph has exactly one tip.
     head_old: str | None = None
     head_path = root / "head.json"
-    if head_path.is_file():
+    raw_head = _read_regular_text(head_path, missing_ok=True)
+    if raw_head is not None:
         try:
-            head_data = json.loads(head_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            head_data = json.loads(raw_head)
+        except json.JSONDecodeError as exc:
             raise HistoryError(f"legacy head unreadable: {exc}") from exc
         if not isinstance(head_data, dict) or not head_data.get("version_id"):
             raise HistoryError("legacy head exists but does not name a version")
