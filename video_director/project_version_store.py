@@ -15,17 +15,20 @@ from video_director import history_manifest as manifest_codec
 from video_director import history_transaction as journal
 from video_director.film_dependency_closure import compute_dependency_closure
 from video_director.project_history import (
+    GIT_DIRNAME,
     HEAD_REF,
     HISTORY_DIRNAME,
     HistoryError,
     _closure_status,
     _git_dir,
+    _is_linked_entry,
     _is_symlink,
     _object_path,
     _parse_pointer,
     _pointer_bytes,
     _project_root,
     _read_stable,
+    _safe_directory,
     _sha256_bytes,
     _store_object,
     _write_atomic_bytes,
@@ -56,6 +59,31 @@ class ProjectVersionStore:
         git_dir = self.git_dir
         if not (git_dir / "HEAD").is_file():
             git_store.init_repository(git_dir, self.work_tree)
+
+    def existing_git_dir(self) -> Path:
+        """Return the private Git database only when it already exists.
+
+        Read-only callers must never use :meth:`_ensure_git`/``git_dir``: those
+        create the directory and may ``git init`` an empty repository.  This
+        method only walks existing components (``create=False``) and validates
+        that ``HEAD`` is a real regular file, so a GET-like read cannot change
+        project state.  A symlink/reparse ``HEAD`` fails closed.
+        """
+        git_dir = _safe_directory(
+            self.project_id, *HISTORY_DIRNAME.split("/"), GIT_DIRNAME,
+            create=False)
+        if git_dir is None:
+            raise HistoryError("history is not initialized")
+        try:
+            metadata = (git_dir / "HEAD").lstat()
+        except FileNotFoundError:
+            raise HistoryError("history is not initialized") from None
+        except OSError as exc:
+            raise HistoryError(
+                f"history git database is unreadable: {exc}") from exc
+        if _is_linked_entry(metadata) or not stat.S_ISREG(metadata.st_mode):
+            raise HistoryError("history git HEAD is a link or not a regular file")
+        return git_dir
 
     # ----------------------------------------------------------------- format
 
@@ -133,14 +161,26 @@ class ProjectVersionStore:
 
     def load(self, version_id: str) -> dict:
         self._ensure_git()
+        return self._load_version(version_id, self.git_dir)
+
+    def load_existing(self, version_id: str) -> dict:
+        """Read one version manifest without initializing the Git database.
+
+        Unlike :meth:`load`, this never creates ``.video-director/history`` and
+        never runs ``git init``; it requires an existing store and is therefore
+        safe for read-only history queries.
+        """
+        return self._load_version(version_id, self.existing_git_dir())
+
+    def _load_version(self, version_id: str, git_dir: Path) -> dict:
         if not _commit_id(version_id):
             raise HistoryError(f"invalid version id: {version_id}")
-        message = git_store.commit_message(self.git_dir, self.work_tree, version_id)
+        message = git_store.commit_message(git_dir, self.work_tree, version_id)
         manifest = manifest_codec._manifest_from_message(message)
         if manifest is None:
             raise HistoryError(f"version manifest is unreadable: {version_id}")
-        tree_id = manifest_codec._require_tree(self.git_dir, self.work_tree, version_id)
-        tree_files = git_store.list_tree_files(self.git_dir, self.work_tree, tree_id)
+        tree_id = manifest_codec._require_tree(git_dir, self.work_tree, version_id)
+        tree_files = git_store.list_tree_files(git_dir, self.work_tree, tree_id)
         # The manifest itself is the version's authoritative entry list; the
         # git tree is the content pointer.  Cross-check them so neither drifts:
         # every ref must exist in both, and every tree blob must be a CAS
@@ -154,7 +194,14 @@ class ProjectVersionStore:
         for ref, blob_id in sorted(tree_files.items()):
             entry = recorded[ref]
             pointer = _parse_pointer(
-                git_store.read_blob(self.git_dir, self.work_tree, blob_id))
+                git_store.read_blob(git_dir, self.work_tree, blob_id))
+            cas = entry.get("cas", pointer["sha256"])
+            # ``cas`` becomes a file name in read-only history queries, so a
+            # forged commit message must not smuggle a path or alias in here.
+            if not isinstance(cas, str) or not re.fullmatch(r"[0-9a-f]{64}", cas):
+                raise HistoryError(
+                    f"version manifest CAS digest is invalid: {version_id}: {ref}"
+                )
             if (pointer["kind"] != entry.get("kind", "object")
                     or pointer["sha256"] != entry.get("sha256", entry.get("cas"))
                     or pointer["size_bytes"] != entry.get("size_bytes")):
@@ -166,13 +213,13 @@ class ProjectVersionStore:
                 "kind": pointer["kind"],
                 "sha256": pointer["sha256"],
                 "size_bytes": pointer["size_bytes"],
-                "cas": entry.get("cas", pointer["sha256"]),
+                "cas": cas,
                 "source": entry.get("source", "closure"),
             })
         manifest = dict(manifest)
         manifest.update({
             "version_id": version_id,
-            "parents": git_store.commit_parents(self.git_dir, self.work_tree, version_id),
+            "parents": git_store.commit_parents(git_dir, self.work_tree, version_id),
             "entries": entries,
         })
         return manifest
@@ -355,13 +402,20 @@ class ProjectVersionStore:
                 continue
             for entry in manifest["entries"]:
                 object_path = _object_path(self.project_id, entry["kind"], entry["cas"])
-                if not object_path.is_file() or _is_symlink(object_path):
+                try:
+                    metadata = object_path.lstat()
+                except OSError:
+                    problems.append({"version_id": version["version_id"], "ref": entry["ref"],
+                                     "problem": "OBJECT_MISSING"})
+                    continue
+                if _is_reparse_point(metadata) or not stat.S_ISREG(metadata.st_mode):
                     problems.append({"version_id": version["version_id"], "ref": entry["ref"],
                                      "problem": "OBJECT_MISSING"})
                     continue
                 data = object_path.read_bytes()
                 checked += 1
-                if _sha256_bytes(data) != entry["sha256"]:
+                if (len(data) != entry["size_bytes"]
+                        or _sha256_bytes(data) != entry["sha256"]):
                     problems.append({"version_id": version["version_id"], "ref": entry["ref"],
                                      "problem": "DIGEST_MISMATCH"})
         fsck_problems = [
@@ -392,6 +446,21 @@ class ProjectVersionStore:
 
     def _head_ref(self) -> str | None:
         return git_store.read_ref(self.git_dir, self.work_tree, HEAD_REF)
+
+    def _validate_journal_objects(self, record: dict) -> None:
+        """Reject a pre-planted link/tampered journaled CAS object.
+
+        ``manifest_codec._complete_journal`` reads the CAS source itself; that
+        helper is owned by another task.  Validating every operation here first
+        makes a pre-planted symlink/reparse leaf or a hash mismatch roll back
+        instead of being followed.  The check-then-use window remains (the
+        helper reopens the path), which only a handle-relative read in that
+        helper can close.
+        """
+        for operation in record.get("operations", []):
+            _read_cas_object(
+                self.project_id, operation["kind"], operation["cas"],
+                sha256=operation["after_sha"])
 
     def _finish_transaction(self, transaction_id: str) -> bool:
         """Mark COMMITTED and clear the journal after HEAD is durable.
@@ -483,6 +552,7 @@ class ProjectVersionStore:
 
             # Phase 1: every destination must hold exactly the recorded bytes.
             try:
+                self._validate_journal_objects(record)
                 manifest_codec._complete_journal(
                     self.project_id, record, self._restore_destination)
             except Exception:  # noqa: BLE001 - materialization failure rolls back
@@ -637,32 +707,30 @@ class ProjectVersionStore:
             destination = self._restore_destination(entry["ref"])
             if _is_symlink(destination):
                 raise HistoryError(f"恢复目标不是普通文件：{entry['ref']}")
-            object_path = _object_path(self.project_id, entry["kind"], entry["cas"])
-            if not object_path.is_file() or _is_symlink(object_path):
-                raise HistoryError(f"工程版本对象缺失：{entry['ref']}")
-            data = object_path.read_bytes()
-            if _sha256_bytes(data) != entry["sha256"]:
-                raise HistoryError(f"工程版本对象校验失败：{entry['ref']}")
+            _read_cas_object(
+                self.project_id, entry["kind"], entry["cas"],
+                sha256=entry["sha256"], size_bytes=entry["size_bytes"])
             before = destination.read_bytes() if destination.is_file() else None
             operations.append({
                 "ref": entry["ref"],
+                "kind": entry["kind"],
+                "cas": entry["cas"],
+                "size_bytes": entry["size_bytes"],
                 "before_sha": _sha256_bytes(before) if before is not None else None,
                 "before_exists": before is not None,
                 "before_backup": manifest_codec._backup_before_bytes(
                     self.project_id, transaction_id, entry["ref"], before),
                 "after_sha": entry["sha256"],
-                "cas": entry["cas"],
-                "kind": entry["kind"],
             })
 
         journal.begin(self.project_id, transaction_id, version_id=version_id,
                       operations=operations)
         try:
             for operation in operations:
-                data = _object_path(
-                    self.project_id, operation["kind"], operation["cas"]).read_bytes()
-                if _sha256_bytes(data) != operation["after_sha"]:
-                    raise HistoryError(f"工程版本对象校验失败：{operation['ref']}")
+                data = _read_cas_object(
+                    self.project_id, operation["kind"], operation["cas"],
+                    sha256=operation["after_sha"],
+                    size_bytes=operation["size_bytes"])
                 _write_atomic_bytes(self._restore_destination(operation["ref"]), data)
             # Verify the complete file set before HEAD moves: a write that
             # silently produced different bytes must roll the whole restore
@@ -708,6 +776,42 @@ def _is_reparse_point(info: Any) -> bool:
     mask = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     return stat.S_ISLNK(info.st_mode) or bool(
         int(getattr(info, "st_file_attributes", 0) or 0) & mask)
+
+
+def _read_cas_object(project_id: str, kind: str, digest: str, *,
+                     sha256: str, size_bytes: int | None = None) -> bytes:
+    """Read one content-addressed object, fail closed on any deviation.
+
+    The leaf is inspected with ``lstat`` first so a symlink, Windows reparse
+    point/junction or non-regular file is rejected *before* its bytes are
+    followed; the manifest size (when recorded) and SHA-256 are then verified.
+    This is the only CAS leaf reader used by restore preflight, restore
+    re-verification, journal recovery and ``verify``.
+    """
+    if kind not in ("object", "media"):
+        raise HistoryError(f"未知的工程版本对象类型：{kind}")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(digest or "")):
+        raise HistoryError("工程版本对象摘要不合法")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(sha256 or "")):
+        raise HistoryError("工程版本对象期望摘要不合法")
+    path = _object_path(project_id, kind, digest)
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        raise HistoryError(f"工程版本对象缺失：{digest}") from None
+    except OSError as exc:
+        raise HistoryError(f"工程版本对象无法读取：{digest}: {exc}") from exc
+    if _is_reparse_point(metadata) or not stat.S_ISREG(metadata.st_mode):
+        raise HistoryError(f"工程版本对象是链接或非普通文件：{digest}")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise HistoryError(f"工程版本对象无法读取：{digest}: {exc}") from exc
+    if size_bytes is not None and len(data) != size_bytes:
+        raise HistoryError(f"工程版本对象大小校验失败：{digest}")
+    if _sha256_bytes(data) != sha256:
+        raise HistoryError(f"工程版本对象校验失败：{digest}")
+    return data
 
 
 def _commit_id(value: str) -> bool:
