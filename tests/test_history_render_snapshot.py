@@ -220,6 +220,54 @@ def _forge_version(project, *, film_revision: str | None = None,
     return forged
 
 
+def _forge_version_without_film(project) -> str:
+    """Re-pin the version with film.html removed from tree and manifest.
+
+    ``read_manifest`` accepts this forged version (tree and manifest still
+    agree); only the snapshot's own render-root guard can reject it.
+    """
+    version_id = project["version_id"]
+    root = history._project_root("p1")
+    git_dir = root / ".video-director/history/git"
+    manifest = read_service.read_manifest("p1", version_id)
+    tree_id = manifest_codec._require_tree(git_dir, root, version_id)
+    listing = subprocess.run(
+        ["git", "--git-dir", os.fspath(git_dir), "ls-tree", tree_id],
+        capture_output=True, check=True,
+    ).stdout.decode("utf-8").splitlines()
+    kept = [line for line in listing if not line.endswith("\tfilm.html")]
+    assert len(kept) == len(listing) - 1
+    # Binary stdin: text-mode newline translation would turn ``\n`` into
+    # ``\r\n`` and git mktree keeps the CR as part of the entry name.
+    tree_without_film = subprocess.run(
+        ["git", "--git-dir", os.fspath(git_dir), "mktree"],
+        input=("\n".join(kept) + "\n").encode("utf-8"),
+        capture_output=True, check=True,
+    ).stdout.decode("utf-8").strip()
+    payload = {
+        "parent": None,
+        "parents": [],
+        "film_revision": manifest["film_revision"],
+        "film_sha256": manifest.get("film_sha256"),
+        "label": None,
+        "created_ns": 0,
+        "entries": [
+            {key: entry[key]
+             for key in ("ref", "kind", "sha256", "size_bytes", "cas")}
+            for entry in manifest["entries"]
+            if entry["ref"] != "film.html"
+        ],
+        "total_bytes": manifest.get("total_bytes"),
+        "closure_status": manifest.get("closure_status"),
+    }
+    message = manifest_codec._message_from_manifest(payload)
+    forged = git_store.commit_tree(
+        git_dir, root, tree_without_film, message=message, parents=[])
+    git_store.update_ref(
+        git_dir, root, f"{history.VERSION_REF_PREFIX}/{forged}", forged)
+    return forged
+
+
 @pytest.fixture()
 def project(tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
@@ -603,6 +651,48 @@ def test_symlinked_temp_root_is_rejected(project, tmp_path):
     assert info.value.code == "UNSAFE_TEMP_ROOT"
 
 
+def test_junction_temp_root_is_rejected(project, tmp_path):
+    if os.name != "nt":
+        pytest.skip("Windows junction evidence only")
+    real = tmp_path / "run-temp-junction-target"
+    real.mkdir()
+    link = tmp_path / "run-temp-junction"
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", os.fspath(link), os.fspath(real)],
+        capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        pytest.skip(f"junction privilege unavailable: {result.stderr.strip()}")
+    try:
+        with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+            snapshot_module.build_history_render_snapshot(
+                "p1", project["version_id"], _SEEDS, link)
+        assert info.value.code == "UNSAFE_TEMP_ROOT"
+        assert _leftovers(real) == []
+    finally:
+        try:
+            os.rmdir(link)
+        except OSError:
+            pass
+
+
+def test_temp_directory_is_removed_when_root_verification_fails(project, monkeypatch):
+    real_is_linked = snapshot_module._is_linked
+    calls = {"count": 0}
+
+    def linked_on_create_only(metadata):
+        calls["count"] += 1
+        # 1st call validates the supplied temp_root; the 2nd verifies the
+        # freshly created snapshot directory. Cleanup must see the real check.
+        return calls["count"] == 2 or real_is_linked(metadata)
+
+    monkeypatch.setattr(snapshot_module, "_is_linked", linked_on_create_only)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, project["run_root"])
+    assert info.value.code == "UNSAFE_TEMP_ROOT"
+    assert _leftovers(project["run_root"]) == []
+
+
 def test_invalid_inputs_fail_closed(project):
     with pytest.raises(snapshot_module.HistoryRenderSnapshotError):
         snapshot_module.build_history_render_snapshot(
@@ -613,6 +703,58 @@ def test_invalid_inputs_fail_closed(project):
     with pytest.raises(snapshot_module.HistoryRenderSnapshotError):
         snapshot_module.build_history_render_snapshot(
             "../p1", project["version_id"], _SEEDS, project["run_root"])
+
+
+def test_dependency_read_error_does_not_leak_absolute_path(project, monkeypatch):
+    secret = r"C:\secret-storage\p1\.video-director\history\objects\ab\cd"
+
+    def failing_read(project_id, manifest, ref):
+        raise read_service.HistoryReadError(
+            f"history object is unreadable: {ref}: PermissionError: {secret}")
+
+    monkeypatch.setattr(snapshot_module.read_service, "_read_version_file",
+                        failing_read)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], ["media/clip.mp4"], project["run_root"])
+    assert secret not in str(info.value)
+    assert str(project["root"]) not in str(info.value)
+    assert info.value.code == "READ_FAILED"
+    assert _leftovers(project["run_root"]) == []
+
+
+def test_manifest_read_error_does_not_leak_absolute_path(project, monkeypatch):
+    secret = r"C:\secret-storage\p1\.video-director\history\git"
+
+    def failing_manifest(project_id, version_id):
+        raise read_service.HistoryReadError(
+            f"history manifest is unreadable: PermissionError: {secret}")
+
+    monkeypatch.setattr(snapshot_module.read_service, "read_manifest",
+                        failing_manifest)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, project["run_root"])
+    assert secret not in str(info.value)
+    assert info.value.code == "VERSION_UNREADABLE"
+    assert _leftovers(project["run_root"]) == []
+
+
+def test_uninitialized_project_creates_no_history_and_no_temp(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage)
+    sentinel = root / ".git"
+    sentinel.mkdir()
+    (sentinel / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    before = _fingerprint(root)
+    run_root = _run_root(tmp_path)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", "a" * 40, ["film.html"], run_root)
+    assert info.value.code == "VERSION_UNREADABLE"
+    assert not (root / ".video-director").exists()
+    assert _fingerprint(root) == before
+    assert _leftovers(run_root) == []
 
 
 def test_run_temp_environment_restricts_temp_root(project, tmp_path, monkeypatch):
@@ -813,3 +955,15 @@ def test_film_html_is_auto_seeded_even_when_not_requested(project):
         snapshot_module.build_history_render_snapshot(
             "p1", forged, ["media/clip.mp4"], project["run_root"])
     assert info.value.code == "FILM_PROVENANCE"
+
+
+def test_version_without_film_html_fails_closed(project):
+    forged = _forge_version_without_film(project)
+    # The read-only service accepts the forged version; the snapshot must not.
+    accepted = read_service.read_manifest("p1", forged)
+    assert "film.html" not in {entry["ref"] for entry in accepted["entries"]}
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", forged, ["media/clip.mp4"], project["run_root"])
+    assert info.value.code == "CORRUPT_MANIFEST"
+    assert _leftovers(project["run_root"]) == []

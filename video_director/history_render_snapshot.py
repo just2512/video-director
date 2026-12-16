@@ -326,9 +326,9 @@ def _validate_temp_root(temp_root: object, project_root: Path) -> Path:
     except TypeError:
         raise HistoryRenderSnapshotError(
             "UNSAFE_TEMP_ROOT", "temp_root must be a filesystem path") from None
-    if not candidate.is_absolute():
-        candidate = candidate.resolve()
     try:
+        if not candidate.is_absolute():
+            candidate = candidate.resolve()
         metadata = candidate.lstat()
     except OSError as exc:
         raise HistoryRenderSnapshotError(
@@ -336,7 +336,11 @@ def _validate_temp_root(temp_root: object, project_root: Path) -> Path:
     if _is_linked(metadata) or not stat.S_ISDIR(metadata.st_mode):
         raise HistoryRenderSnapshotError(
             "UNSAFE_TEMP_ROOT", "temp_root is a link, reparse point or not a directory")
-    resolved = candidate.resolve()
+    try:
+        resolved = candidate.resolve()
+    except OSError as exc:
+        raise HistoryRenderSnapshotError(
+            "UNSAFE_TEMP_ROOT", f"cannot resolve temp_root: {exc}") from exc
     if _within(resolved, _REPO_ROOT):
         raise HistoryRenderSnapshotError(
             "UNSAFE_TEMP_ROOT", "temp_root must not be inside the repository")
@@ -374,9 +378,12 @@ class HistoryRenderSnapshot:
         self.version_id = version_id
         try:
             project_root = fd._project_root(self.project_id)
-        except fd.FilmError as exc:
+        except (fd.FilmError, OSError) as exc:
+            # The cause may embed the absolute storage path; keep the typed
+            # message project-relative and path-free.
             raise HistoryRenderSnapshotError(
-                "VERSION_UNREADABLE", f"cannot resolve the project root: {exc}") from exc
+                "VERSION_UNREADABLE",
+                "cannot resolve the project root for this project") from exc
         self.temp_root = _validate_temp_root(temp_root, project_root)
         self._root: Path | None = None
         self._files: dict[str, Path] = {}
@@ -556,6 +563,10 @@ class HistoryRenderSnapshot:
         except OSError as exc:
             raise HistoryRenderSnapshotError(
                 "TEMP_CREATE_FAILED", f"cannot create snapshot directory: {exc}") from exc
+        # Record ownership before verifying: if verification fails, the build
+        # failure handler's cleanup() must still be able to remove this
+        # just-created directory.
+        self._root = root
         try:
             metadata = root.lstat()
         except OSError as exc:
@@ -564,7 +575,6 @@ class HistoryRenderSnapshot:
         if _is_linked(metadata) or not stat.S_ISDIR(metadata.st_mode):
             raise HistoryRenderSnapshotError(
                 "UNSAFE_TEMP_ROOT", "snapshot directory is a link or not a directory")
-        self._root = root
         return root
 
     def _read(self, ref: str) -> dict:
@@ -594,8 +604,10 @@ class HistoryRenderSnapshot:
                 code = "VERSION_UNREADABLE"
             else:
                 code = "READ_FAILED"
+            # The underlying OSError text can embed the absolute CAS path.
+            # Classify it, but do not echo it into the surfaced message.
             raise HistoryRenderSnapshotError(
-                code, f"cannot read historical render dependency: {message}",
+                code, f"cannot read historical render dependency: {ref}",
                 ref=ref) from exc
 
     def _validate_entry(self, ref: str, entry: dict, file_record: dict) -> bytes:
@@ -675,9 +687,11 @@ class HistoryRenderSnapshot:
         try:
             manifest = read_service.read_manifest(self.project_id, self.version_id)
         except read_service.HistoryReadError as exc:
+            # The cause can carry an absolute History/CAS path; only the version
+            # id (a plain digest) is safe to surface.
             raise HistoryRenderSnapshotError(
                 "VERSION_UNREADABLE",
-                f"cannot read the requested History version: {exc}",
+                "cannot read the requested History version",
                 ref=self.version_id) from exc
         entries = manifest.get("entries") if isinstance(manifest, dict) else None
         if not isinstance(entries, list):
@@ -690,6 +704,14 @@ class HistoryRenderSnapshot:
                     "CORRUPT_MANIFEST", "version manifest has an invalid entry",
                     ref=self.version_id)
         entries_by_ref = {entry["ref"]: entry for entry in entries}
+        if fd.FILM_NAME not in entries_by_ref:
+            # read_manifest validates tree/manifest agreement but does not
+            # require the render root; a version without it cannot be rendered
+            # or provenance-checked, so fail closed here.
+            raise HistoryRenderSnapshotError(
+                "CORRUPT_MANIFEST",
+                "version manifest does not record the render root film.html",
+                ref=fd.FILM_NAME)
         self._manifest = manifest
 
         for item in initial_sources:
