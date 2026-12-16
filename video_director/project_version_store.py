@@ -33,6 +33,9 @@ from video_director.project_history import (
     _store_object,
     _write_atomic_bytes,
 )
+from video_director.project_history import (
+    _read_cas_object as _read_cas_leaf,
+)
 
 # Every saved version is pinned under its own ref so restoring an old version
 # and saving again can never make the discarded tip unreachable.
@@ -450,12 +453,13 @@ class ProjectVersionStore:
     def _validate_journal_objects(self, record: dict) -> None:
         """Reject a pre-planted link/tampered journaled CAS object.
 
-        ``manifest_codec._complete_journal`` reads the CAS source itself; that
-        helper is owned by another task.  Validating every operation here first
-        makes a pre-planted symlink/reparse leaf or a hash mismatch roll back
-        instead of being followed.  The check-then-use window remains (the
-        helper reopens the path), which only a handle-relative read in that
-        helper can close.
+        A journal operation records the SHA-256 but no distinct length, so this
+        verifies exactly what the journal records: regular-file/no-link leaf
+        plus digest.  ``history_manifest._complete_journal`` re-reads the source
+        through the same safe leaf reader; validating here first lets recovery
+        roll back before any destination is touched.  The check-then-use window
+        remains (the journal helper reopens the path), which only a
+        handle-relative read there could close.
         """
         for operation in record.get("operations", []):
             _read_cas_object(
@@ -703,6 +707,10 @@ class ProjectVersionStore:
 
         transaction_id = journal.new_transaction_id()
         operations: list[dict[str, Any]] = []
+        # Sizes are kept in memory for the immediate write/re-verify only.  The
+        # restore journal format records SHA-256 but no length, and this batch
+        # must not change that persisted shape.
+        sizes: dict[str, int] = {}
         for entry in manifest["entries"]:
             destination = self._restore_destination(entry["ref"])
             if _is_symlink(destination):
@@ -711,11 +719,11 @@ class ProjectVersionStore:
                 self.project_id, entry["kind"], entry["cas"],
                 sha256=entry["sha256"], size_bytes=entry["size_bytes"])
             before = destination.read_bytes() if destination.is_file() else None
+            sizes[entry["ref"]] = entry["size_bytes"]
             operations.append({
                 "ref": entry["ref"],
                 "kind": entry["kind"],
                 "cas": entry["cas"],
-                "size_bytes": entry["size_bytes"],
                 "before_sha": _sha256_bytes(before) if before is not None else None,
                 "before_exists": before is not None,
                 "before_backup": manifest_codec._backup_before_bytes(
@@ -730,7 +738,7 @@ class ProjectVersionStore:
                 data = _read_cas_object(
                     self.project_id, operation["kind"], operation["cas"],
                     sha256=operation["after_sha"],
-                    size_bytes=operation["size_bytes"])
+                    size_bytes=sizes[operation["ref"]])
                 _write_atomic_bytes(self._restore_destination(operation["ref"]), data)
             # Verify the complete file set before HEAD moves: a write that
             # silently produced different bytes must roll the whole restore
@@ -780,13 +788,15 @@ def _is_reparse_point(info: Any) -> bool:
 
 def _read_cas_object(project_id: str, kind: str, digest: str, *,
                      sha256: str, size_bytes: int | None = None) -> bytes:
-    """Read one content-addressed object, fail closed on any deviation.
+    """Read one content-addressed object through the shared safe leaf reader.
 
-    The leaf is inspected with ``lstat`` first so a symlink, Windows reparse
-    point/junction or non-regular file is rejected *before* its bytes are
-    followed; the manifest size (when recorded) and SHA-256 are then verified.
-    This is the only CAS leaf reader used by restore preflight, restore
-    re-verification, journal recovery and ``verify``.
+    The path is derived from the validated project id + kind + digest; the leaf
+    itself is read by ``project_history._read_cas_object``, which inspects it
+    with ``lstat`` first (symlink/reparse/non-regular fails closed) and verifies
+    the size (when the manifest records one) and SHA-256.  Restore preflight and
+    immediate re-verification pass the manifest size; a restore journal records
+    no size, so recovery verifies only the digest and regular/no-link, exactly
+    as ``history_manifest._complete_journal`` does.
     """
     if kind not in ("object", "media"):
         raise HistoryError(f"未知的工程版本对象类型：{kind}")
@@ -794,24 +804,8 @@ def _read_cas_object(project_id: str, kind: str, digest: str, *,
         raise HistoryError("工程版本对象摘要不合法")
     if not re.fullmatch(r"[0-9a-f]{64}", str(sha256 or "")):
         raise HistoryError("工程版本对象期望摘要不合法")
-    path = _object_path(project_id, kind, digest)
-    try:
-        metadata = path.lstat()
-    except FileNotFoundError:
-        raise HistoryError(f"工程版本对象缺失：{digest}") from None
-    except OSError as exc:
-        raise HistoryError(f"工程版本对象无法读取：{digest}: {exc}") from exc
-    if _is_reparse_point(metadata) or not stat.S_ISREG(metadata.st_mode):
-        raise HistoryError(f"工程版本对象是链接或非普通文件：{digest}")
-    try:
-        data = path.read_bytes()
-    except OSError as exc:
-        raise HistoryError(f"工程版本对象无法读取：{digest}: {exc}") from exc
-    if size_bytes is not None and len(data) != size_bytes:
-        raise HistoryError(f"工程版本对象大小校验失败：{digest}")
-    if _sha256_bytes(data) != sha256:
-        raise HistoryError(f"工程版本对象校验失败：{digest}")
-    return data
+    return _read_cas_leaf(
+        _object_path(project_id, kind, digest), sha256, size_bytes)
 
 
 def _commit_id(value: str) -> bool:

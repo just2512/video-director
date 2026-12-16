@@ -557,3 +557,40 @@ def test_recover_rejects_linked_journal_cas_leaf(tmp_path, monkeypatch):
         _remove_leaf(history._object_path("p1", film_entry["kind"],
                                           film_entry["cas"]))
 
+
+def test_restore_journal_shape_unchanged_and_recovery_works(
+        tmp_path, monkeypatch):
+    """The restore journal keeps its original keys: SHA-256, never a length."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage)
+    store = store_module.ProjectVersionStore("p1")
+    saved = store.save()
+    saved_film = (root / "film.html").read_bytes()
+    (root / "film.html").write_bytes(_LIVE_FILM)
+
+    seen: dict = {}
+    original_begin = journal.begin
+
+    def capture(project_id, transaction_id, *, version_id, operations):
+        path = original_begin(project_id, transaction_id,
+                              version_id=version_id, operations=operations)
+        seen["raw"] = json.loads(
+            (root / ".video-director/history/transactions"
+             / f"{transaction_id}.json").read_text(encoding="utf-8"))
+        return path
+
+    monkeypatch.setattr(journal, "begin", capture)
+    report = store.restore(saved["version_id"])
+
+    assert report["restore_status"] == "COMPLETE"
+    assert (root / "film.html").read_bytes() == saved_film
+    assert seen["raw"]["operations"]
+    for operation in seen["raw"]["operations"]:
+        assert "size_bytes" not in operation
+        assert set(operation) == {
+            "ref", "kind", "cas", "after_sha",
+            "before_sha", "before_exists", "before_backup",
+        }
+    # A completed restore leaves no pending journal to recover.
+    assert store.recover_interrupted()["recovered"] == []
+
