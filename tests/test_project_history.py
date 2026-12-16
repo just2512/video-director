@@ -2639,3 +2639,235 @@ def test_restore_report_reads_legacy_manifest_without_new_summary_keys():
     assert legacy_unresolved["restore_status"] == "PARTIAL_UNRESOLVED_DEPENDENCIES"
     assert legacy_unresolved["external"] == ["e"]
     assert legacy_unresolved["unresolved"] == ["u"]
+
+
+# ------------------------------------------------ history metadata root guard
+
+
+_PROJECT_CONTENT = ("film.html", "scenes/a.html", "media/clip.mp4")
+
+
+def _files_state(root: Path) -> dict[str, bytes]:
+    """Exact bytes of every file under a real (junction-free) directory."""
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*") if path.is_file()
+    }
+
+
+def _project_content(root: Path) -> dict[str, bytes]:
+    return {rel: (root / rel).read_bytes() for rel in _PROJECT_CONTENT}
+
+
+def _seed_history_tree(history_root: Path, transaction_id: str) -> None:
+    """A forged metadata tree that must never be read, written or accepted."""
+    (history_root / "format.json").write_text(
+        json.dumps({"format_version": history.FORMAT_VERSION}), encoding="utf-8")
+    (history_root / "git").mkdir()
+    (history_root / "git" / "HEAD").write_bytes(b"outside-head")
+    media = history_root / "objects" / "media"
+    media.mkdir(parents=True)
+    (media / hashlib.sha256(b"outside").hexdigest()).write_bytes(b"outside-object")
+    transactions = history_root / "transactions"
+    transactions.mkdir()
+    (transactions / f"{transaction_id}.json").write_text(
+        json.dumps({"transaction_id": transaction_id}), encoding="utf-8")
+    backup = history_root / "backups" / transaction_id
+    backup.mkdir(parents=True)
+    (backup / "scene.bin").write_bytes(b"outside-backup")
+    (history_root / "sentinel.bin").write_bytes(b"outside-sentinel")
+
+
+def _outside_target(tmp_path: Path, component: str, transaction_id: str) -> Path:
+    """Build the outside directory a planted junction points at."""
+    target = tmp_path / f"outside-{component.replace('/', '-')}"
+    target.mkdir()
+    (target / "sentinel.bin").write_bytes(b"outside-sentinel")
+    if component == ".video-director":
+        (target / "history").mkdir()
+        _seed_history_tree(target / "history", transaction_id)
+    elif component in (".video-director/history",):
+        _seed_history_tree(target, transaction_id)
+    elif component.endswith("/git"):
+        (target / "HEAD").write_bytes(b"outside-head")
+        (target / "objects").mkdir()
+        (target / "objects" / hashlib.sha256(b"outside").hexdigest()).write_bytes(
+            b"outside-git-object")
+    elif component.endswith("/objects"):
+        media = target / "media"
+        media.mkdir()
+        (media / hashlib.sha256(b"outside").hexdigest()).write_bytes(b"outside-media")
+    elif component.endswith("/objects/media"):
+        (target / hashlib.sha256(b"outside").hexdigest()).write_bytes(b"outside-media")
+    elif component.endswith("/transactions"):
+        (target / f"{transaction_id}.json").write_text(
+            json.dumps({"transaction_id": transaction_id}), encoding="utf-8")
+    elif component.endswith("/backups"):
+        (target / transaction_id).mkdir()
+        (target / transaction_id / "scene.bin").write_bytes(b"outside-backup")
+    return target
+
+
+def _replace_with_junction(component: Path, target: Path) -> Path | None:
+    """Rename an existing real directory aside and plant a junction in its place."""
+    real = None
+    if component.exists() or component.is_symlink():
+        real = component.with_name(component.name + "-real")
+        component.rename(real)
+    else:
+        component.parent.mkdir(parents=True, exist_ok=True)
+    _link_directory(component, target)
+    return real
+
+
+def _restore_real_directory(component: Path, real: Path | None) -> None:
+    _unlink_directory_link(component)
+    if real is not None and real.exists() and not component.exists():
+        real.rename(component)
+
+
+def _assert_reparse_point(path: Path) -> None:
+    if sys.platform == "win32":
+        attributes = int(getattr(path.lstat(), "st_file_attributes", 0))
+        assert attributes & 0x400, "the junction must be a reparse point"
+
+
+@pytest.mark.parametrize("component", [
+    ".video-director",
+    ".video-director/history",
+    ".video-director/history/git",
+    ".video-director/history/objects",
+    ".video-director/history/objects/media",
+    ".video-director/history/transactions",
+    ".video-director/history/backups",
+])
+def test_history_metadata_junction_fails_closed(component, tmp_path, monkeypatch):
+    """Every History metadata root refuses a junction instead of following it."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    store = history.ProjectVersionStore("p1")
+    saved = store.save()
+    transaction_id = "restore-root-guard"
+
+    target = _outside_target(tmp_path, component, transaction_id)
+    outside_before = _files_state(target)
+    project_before = _project_content(root)
+    path = root / component
+    real = _replace_with_junction(path, target)
+    try:
+        _assert_reparse_point(path)
+
+        save_refused = component != ".video-director/history/backups" and not (
+            component.endswith("/objects/media"))
+        if save_refused:
+            with pytest.raises(RuntimeError):
+                store.save()
+        if component in (".video-director", ".video-director/history",
+                         ".video-director/history/git",
+                         ".video-director/history/objects"):
+            with pytest.raises(history.HistoryError):
+                store.restore(saved["version_id"])
+        if component in (".video-director", ".video-director/history",
+                         ".video-director/history/git"):
+            with pytest.raises(history.HistoryError):
+                store.head()
+        if component in (".video-director", ".video-director/history",
+                         ".video-director/history/transactions"):
+            with pytest.raises(RuntimeError):
+                store.pending_transactions()
+        if component in (".video-director", ".video-director/history",
+                         ".video-director/history/backups"):
+            with pytest.raises(RuntimeError):
+                manifest_codec._backup_before_bytes(
+                    "p1", transaction_id, "scenes/a.html", b"before-bytes")
+            with pytest.raises(RuntimeError):
+                store.restore(saved["version_id"])
+        if component.endswith("/objects/media"):
+            with pytest.raises(history.HistoryError):
+                history._store_object(
+                    "p1", b"x" * (history.MEDIA_THRESHOLD_BYTES + 1))
+        if component.endswith("/backups"):
+            # Terminal cleanup must silently do nothing, never delete outside.
+            manifest_codec._cleanup_backups("p1", transaction_id)
+
+        assert _files_state(target) == outside_before, (
+            f"outside files changed through the {component} junction")
+        assert _project_content(root) == project_before
+    finally:
+        _restore_real_directory(path, real)
+
+
+def test_history_transaction_id_junction_fails_closed(tmp_path, monkeypatch):
+    """A junction planted at backups/<transaction id> blocks backup read/write."""
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project("p1", storage, b"clip-v1",
+                  b"<html><head></head><body>scene</body></html>")
+    transaction_id = "restore-child-guard"
+    backups = _history_root("p1") / "backups"
+    backups.mkdir(exist_ok=True)
+    target = tmp_path / "outside-transaction-child"
+    target.mkdir()
+    sentinel = target / "scene.bin"
+    sentinel.write_bytes(b"outside-must-survive")
+    outside_before = _files_state(target)
+    child = backups / transaction_id
+    _link_directory(child, target)
+    try:
+        _assert_reparse_point(child)
+        with pytest.raises(RuntimeError):
+            manifest_codec._backup_before_bytes(
+                "p1", transaction_id, "scenes/a.html", b"before-bytes")
+
+        record = {"transaction_id": transaction_id}
+        operation = {
+            "ref": "scenes/a.html",
+            "before_backup": str(child / "scene.bin"),
+            "before_sha": hashlib.sha256(b"outside-must-survive").hexdigest(),
+        }
+        with pytest.raises(RuntimeError):
+            manifest_codec._validated_backup("p1", record, operation)
+
+        manifest_codec._cleanup_backups("p1", transaction_id)
+
+        assert _files_state(target) == outside_before
+        assert sentinel.read_bytes() == b"outside-must-survive"
+    finally:
+        _unlink_directory_link(child)
+
+
+def test_absent_history_root_created_one_level_and_ancestor_junction_refused(
+        tmp_path, monkeypatch):
+    """A missing history tree is created one level at a time; a planted ancestor
+    junction is refused instead of being followed and populated outside."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    dot = root / ".video-director"
+    assert not dot.exists()
+
+    created = history._history_root("p1")
+
+    assert created == dot / "history"
+    assert dot.is_dir() and created.is_dir()
+    store = history.ProjectVersionStore("p1")
+    saved = store.save()
+    store.restore(saved["version_id"])
+
+    storage2 = tmp_path / "storage2"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage2))
+    root2 = _make_project("p2", storage2, b"clip-v1",
+                          b"<html><head></head><body>scene2</body></html>")
+    outside = tmp_path / "outside-absent-history"
+    outside.mkdir()
+    keep = outside / "keep.txt"
+    keep.write_bytes(b"outside-must-survive")
+    _link_directory(root2 / ".video-director", outside)
+    try:
+        _assert_reparse_point(root2 / ".video-director")
+        with pytest.raises(history.HistoryError):
+            history._history_root("p2")
+        assert sorted(entry.name for entry in outside.iterdir()) == ["keep.txt"]
+        assert keep.read_bytes() == b"outside-must-survive"
+    finally:
+        _unlink_directory_link(root2 / ".video-director")

@@ -36,6 +36,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -62,6 +63,9 @@ _STATUS_UNKNOWN = "UNKNOWN"
 _STATUS_INVALID = "INVALID"
 
 
+_REPARSE_POINT_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
 class HistoryError(RuntimeError):
     """A version could not be saved, verified or restored."""
 
@@ -70,28 +74,87 @@ def _project_root(project_id: str) -> Path:
     return fd._project_root(fd.validate_project_id(project_id))
 
 
+def _is_linked_entry(metadata: os.stat_result) -> bool:
+    """True for a symlink or a Windows reparse point (junction)."""
+    if stat.S_ISLNK(metadata.st_mode):
+        return True
+    return bool(int(getattr(metadata, "st_file_attributes", 0) or 0)
+                & _REPARSE_POINT_ATTRIBUTE)
+
+
+def _safe_directory(project_id: str, *parts: str, create: bool) -> Path | None:
+    """Resolve a directory below the project root, validating every component.
+
+    The walk starts at the already-validated project root and inspects each
+    requested component with ``lstat`` *before* entering it, so a symlink,
+    Windows junction/reparse point or non-directory anywhere on the path fails
+    closed instead of redirecting history metadata, CAS objects, journals,
+    backups or reads outside the project.
+
+    A missing component is created one level at a time (never ``parents=True``)
+    when ``create`` is true, then re-inspected: an attacker cannot plant a
+    junction between the "missing" observation and the creation.  With
+    ``create=False`` a missing component returns ``None`` and nothing is made.
+    """
+    current = _project_root(project_id)
+    for part in parts:
+        if part in ("", ".", "..") or "/" in part or "\\" in part or ":" in part:
+            raise HistoryError(f"unsafe history directory component: {part!r}")
+        current = current / part
+        try:
+            metadata = current.lstat()
+        except FileNotFoundError:
+            if not create:
+                return None
+            try:
+                current.mkdir()
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise HistoryError(
+                    f"cannot create history directory: {current}: {exc}") from exc
+            try:
+                metadata = current.lstat()
+            except OSError as exc:
+                raise HistoryError(
+                    f"cannot validate history directory: {current}: {exc}") from exc
+        except OSError as exc:
+            raise HistoryError(
+                f"cannot validate history directory: {current}: {exc}") from exc
+        if _is_linked_entry(metadata):
+            raise HistoryError(
+                f"history directory is a symlink or reparse point: {current}")
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise HistoryError(f"history path is not a directory: {current}")
+    return current
+
+
+_HISTORY_PARTS = tuple(HISTORY_DIRNAME.split("/"))
+
+
+def _required(directory: Path | None) -> Path:
+    if directory is None:
+        raise HistoryError("history directory is missing")
+    return directory
+
+
 def _history_root(project_id: str) -> Path:
-    root = _project_root(project_id) / HISTORY_DIRNAME
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    return _required(_safe_directory(project_id, *_HISTORY_PARTS, create=True))
 
 
 def _git_dir(project_id: str) -> Path:
-    path = _history_root(project_id) / GIT_DIRNAME
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return _required(_safe_directory(
+        project_id, *_HISTORY_PARTS, GIT_DIRNAME, create=True))
 
 
 def _media_root(project_id: str) -> Path:
-    path = _history_root(project_id) / OBJECTS_DIRNAME / MEDIA_DIRNAME
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return _required(_safe_directory(
+        project_id, *_HISTORY_PARTS, OBJECTS_DIRNAME, MEDIA_DIRNAME, create=True))
 
 
 def _objects_root(project_id: str) -> Path:
-    path = _history_root(project_id) / OBJECTS_DIRNAME
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return _required(_safe_directory(
+        project_id, *_HISTORY_PARTS, OBJECTS_DIRNAME, create=True))
 
 
 def _format_path(project_id: str) -> Path:
@@ -110,7 +173,12 @@ def _is_symlink(path: Path) -> bool:
 
 
 def _write_atomic_bytes(path: Path, data: bytes) -> None:
-    """Atomically publish exact bytes with fsync; no text/codec conversion."""
+    """Atomically publish exact bytes with fsync; no text/codec conversion.
+
+    History metadata callers must pass a parent directory that
+    :func:`_safe_directory` already validated; the ``mkdir`` below exists for
+    non-history destinations (project media files) whose parents may be absent.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
