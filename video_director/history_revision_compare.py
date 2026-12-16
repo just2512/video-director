@@ -22,14 +22,15 @@ visual mapping.
 
 Mapping order
 -------------
-Deterministic: ``render_z_index``, ``render_rank``, ``track_id``, ``at``,
-``clip_id``.  ``render_z_index`` mirrors the browser runtime: an integer
-``data-render-z-index`` wins (strict JavaScript ``Number`` grammar, clamped to
-+/-1,000,000), otherwise the track's document index is used.  ``render_rank``
-is the document-order position *inside* that effective-z group, so moving a
-track's document position is irrelevant when explicit z fully determines the
-stack.  Only the resulting relative order is compared; absolute document track
-index is informational, never an identity field.
+Deterministic: ``render_rank``, ``track_id``, ``at``, ``clip_id``.
+``render_rank`` is one global effective stack position per distinct visible
+active track: tracks are ordered by ``(render_z_index, document track_index)``
+and ranked 0..n-1, so a track with several active clips (legal crossfade) gets
+exactly one rank.  ``render_z_index`` mirrors the browser runtime (strict
+JavaScript ``Number`` grammar, integer, clamped to +/-1,000,000, else document
+index) and is informational/diagnostic output only.  Order-preserving z
+renumbering (for example 1/5 -> 10/50) is therefore not a mapping change;
+only the resulting relative stack order is compared.
 
 Hidden tracks
 -------------
@@ -43,9 +44,9 @@ dropped.
 
 Gap/unmatched slots
 -------------------
-``gap`` is an intentional opaque-black interval and ``unmatched`` is an
-unresolved shot placeholder; neither is a rendered frame.  They are reported
-in ``gap_active_clips``/``unmatched_active_clips`` and produce explicit
+``gap`` is an intentional opaque-black interval (not a media frame) and
+``unmatched`` is an unresolved shot placeholder.  They are reported in
+``gap_active_clips``/``unmatched_active_clips`` and produce explicit
 ``GAP_ACTIVE``/``UNMATCHED_ACTIVE`` blockers.  They are never mapping entries.
 
 Policy: an empty visible mapping is never ``COMPARABLE``.  That includes
@@ -70,13 +71,12 @@ _Z_LIMIT = 1_000_000
 _JS_DECIMAL = re.compile(
     r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _JS_RADIX = re.compile(r"0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+")
-_MAPPING_ORDER = ("render_z_index", "render_rank", "track_id", "at", "clip_id")
+_MAPPING_ORDER = ("render_rank", "track_id", "at", "clip_id")
 _VISUAL_CLIP_TAGS = frozenset({"video", "img", "iframe"})
 _VISUAL_SLOT_TAGS = _VISUAL_CLIP_TAGS | {"gap", "unmatched"}
 _IDENTITY_FIELDS = (
     "track_id",
     "render_rank",
-    "render_z_index",
     "tag",
     "source",
     "source_in",
@@ -89,7 +89,6 @@ _IDENTITY_FIELDS = (
 _FIELD_REASON = {
     "track_id": "TRACK_ID_CHANGED",
     "render_rank": "RENDER_ORDER_CHANGED",
-    "render_z_index": "RENDER_ORDER_CHANGED",
     "tag": "TAG_CHANGED",
     "source": "SOURCE_CHANGED",
     "source_in": "SOURCE_RANGE_CHANGED",
@@ -312,7 +311,6 @@ def _sort_key(entry: dict) -> tuple:
     if rank is None:  # hidden/gap/unmatched: document position orders the report
         rank = entry["track_index"]
     return (
-        entry["render_z_index"],
         rank,
         entry["track_id"],
         entry["at"],
@@ -348,20 +346,20 @@ def _active_slots(document: dict, time_seconds: float) -> dict[str, list[dict]]:
             else:
                 result["unmatched"].append(entry)
 
-    # ``render_rank`` is the document-order position inside an equal-effective-z
-    # group of visible tracks.  Build each group from *distinct* tracks: a track
-    # with several active clips (legal crossfade) must receive exactly one rank.
-    # Absolute track_index is deliberately not an identity field: explicit z
-    # fully determines the stack.
-    group_tracks: dict[int, dict[str, int]] = {}
+    # One global effective stack position per distinct visible active track.
+    # Sorting is by (effective z, document index, track_id); a track with several
+    # active clips (legal crossfade) receives exactly one rank.  Only this rank
+    # is compared: order-preserving z renumbering is not a mapping change.
+    track_stack: dict[str, tuple[int, int]] = {}
     for entry in result["visible"]:
-        group_tracks.setdefault(entry["render_z_index"], {}).setdefault(
-            entry["track_id"], entry["track_index"])
-    rank_by_track: dict[str, int] = {}
-    for tracks in group_tracks.values():
-        ordered = sorted(tracks, key=lambda track_id: (tracks[track_id], track_id))
-        for position, track_id in enumerate(ordered):
-            rank_by_track[track_id] = position
+        track_stack.setdefault(
+            entry["track_id"], (entry["render_z_index"], entry["track_index"]))
+    ordered = sorted(
+        track_stack,
+        key=lambda track_id: (
+            track_stack[track_id][0], track_stack[track_id][1], track_id))
+    rank_by_track = {
+        track_id: position for position, track_id in enumerate(ordered)}
     for entry in result["visible"]:
         entry["render_rank"] = rank_by_track[entry["track_id"]]
 
@@ -535,6 +533,7 @@ def _result(*, project_id: str, time_seconds: float,
         "reasons": reasons,
         "ordering": {
             "mapping": list(_MAPPING_ORDER),
+            "informational": ["render_z_index", "track_index"],
             "time_convention": "at <= t < end",
         },
     }

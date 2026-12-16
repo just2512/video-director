@@ -380,13 +380,46 @@ def test_same_z_document_order_swap_is_not_comparable(tmp_path, monkeypatch):
     assert "RENDER_ORDER_CHANGED" in _codes(result)
 
 
-def test_render_order_changed_is_not_comparable(tmp_path, monkeypatch):
+def test_order_preserving_z_renumbering_is_comparable(tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
     root = _make_project("p1", storage)
-    first = _save()["version_id"]
     (root / "film.html").write_text(
         _film(_scene_track(section_extra=' data-render-z-index="1"')
               + _clip_track(section_extra=' data-render-z-index="5"')),
+        encoding="utf-8")
+    first = _save()["version_id"]
+    (root / "film.html").write_text(
+        _film(_scene_track(section_extra=' data-render-z-index="10"')
+              + _clip_track(section_extra=' data-render-z-index="50"')),
+        encoding="utf-8")
+    second = _save()["version_id"]
+
+    result = compare.plan_revision_comparison("p1", first, second, 0.5)
+
+    # Same relative stack (scene below clip) despite renumbered absolute z.
+    assert result["comparable"] is True, result["reasons"]
+    assert result["reasons"] == []
+    base = {entry["clip_id"]: entry for entry in result["base"]["active_clips"]}
+    target = {entry["clip_id"]: entry for entry in result["target"]["active_clips"]}
+    assert {clip_id: entry["render_rank"] for clip_id, entry in base.items()} == {
+        clip_id: entry["render_rank"] for clip_id, entry in target.items()}
+    # z is informational only and may legitimately differ.
+    assert base["clip"]["render_z_index"] == 5
+    assert target["clip"]["render_z_index"] == 50
+
+
+def test_render_order_swap_is_not_comparable(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage)
+    (root / "film.html").write_text(
+        _film(_scene_track(section_extra=' data-render-z-index="1"')
+              + _clip_track(section_extra=' data-render-z-index="5"')),
+        encoding="utf-8")
+    first = _save()["version_id"]
+    # Scene moves above the clip: a genuine stack-order change.
+    (root / "film.html").write_text(
+        _film(_scene_track(section_extra=' data-render-z-index="5"')
+              + _clip_track(section_extra=' data-render-z-index="1"')),
         encoding="utf-8")
     second = _save()["version_id"]
 
