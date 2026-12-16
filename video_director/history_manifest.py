@@ -153,13 +153,14 @@ def _require_tree(git_dir: Path, work_tree: Path, commit_id: str):
 
 
 def _read_cas_verified(path: Path, expected_cas: str) -> bytes:
-    """Read a CAS object and confirm its file name still matches its content."""
-    import hashlib
+    """Read a CAS object and confirm its file name still matches its content.
 
-    data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != expected_cas:
-        raise RuntimeError(f"content-addressed object corrupted: {expected_cas}")
-    return data
+    Delegates to the shared lstat-first reader, so a file symlink/reparse point
+    at the object leaf fails closed instead of being followed.
+    """
+    from video_director.project_history import _read_cas_object
+
+    return _read_cas_object(path, expected_cas)
 
 
 def _backup_before_bytes(project_id: str, transaction_id: str, ref: str,
@@ -251,18 +252,22 @@ def _complete_journal(project_id: str, record: dict,
     relative reference; the journal's own path data is never trusted.
     """
     from video_director.project_history import (
+        HistoryError,
         _object_path,
+        _read_cas_object,
         _sha256_bytes,
         _write_atomic_bytes,
     )
 
     for operation in record.get("operations", []):
         source = _object_path(project_id, operation["kind"], operation["cas"])
-        if not source.is_file():
-            raise RuntimeError(f"journal object missing: {operation['ref']}")
-        data = source.read_bytes()
-        if _sha256_bytes(data) != operation["after_sha"]:
-            raise RuntimeError(f"journal object checksum mismatch: {operation['ref']}")
+        try:
+            # The journal records the digest but not a distinct length, so the
+            # shared reader enforces regular-file/no-link plus the SHA-256.
+            data = _read_cas_object(source, operation["after_sha"])
+        except HistoryError as exc:
+            raise RuntimeError(
+                f"journal object unreadable: {operation['ref']}: {exc}") from exc
         destination = resolve_destination(operation["ref"])
         current = destination.read_bytes() if destination.is_file() else None
         if current is None or _sha256_bytes(current) != operation["after_sha"]:
@@ -464,9 +469,9 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
         _parse_pointer,
         _pointer_bytes,
         _project_root,
+        _read_cas_object,
         _read_regular_text,
         _safe_directory,
-        _sha256_bytes,
         _write_atomic_bytes,
     )
 
@@ -505,17 +510,14 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
                 raise HistoryError(
                     f"legacy snapshot repeats a reference: {version_id}: {ref}")
             object_path = _object_path(project_id, kind, digest)
-            if not object_path.is_file() or object_path.is_symlink():
+            try:
+                # The legacy manifest records size_bytes, so the shared reader
+                # enforces regular-file/no-link, the recorded length and the
+                # content digest in one place.
+                data = _read_cas_object(object_path, digest, entry.get("size_bytes"))
+            except HistoryError as exc:
                 raise HistoryError(
-                    f"legacy CAS object missing: {version_id}: {ref}")
-            data = object_path.read_bytes()
-            if _sha256_bytes(data) != digest:
-                raise HistoryError(
-                    f"legacy CAS object failed verification: {version_id}: {ref}")
-            expected_size = entry.get("size_bytes")
-            if expected_size is not None and expected_size != len(data):
-                raise HistoryError(
-                    f"legacy CAS object size mismatch: {version_id}: {ref}")
+                    f"legacy CAS object invalid: {version_id}: {ref}: {exc}") from exc
             validated[ref] = {
                 "ref": ref,
                 "kind": kind,

@@ -10,6 +10,7 @@ command is ever run from inside the project's working tree.
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -17,6 +18,37 @@ from pathlib import Path
 
 class GitStoreError(RuntimeError):
     """A private history Git operation failed."""
+
+
+_REPARSE_POINT_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _require_ready_directory(git_dir: Path) -> None:
+    """Require an already-existing, real, non-reparse git directory.
+
+    Every caller creates the directory through the validated history walk
+    (``project_history._git_dir``) before initializing Git inside it.  Creating
+    it here with ``parents=True`` would follow a pre-planted junction and build
+    the private database outside the project, so a missing, linked or
+    non-directory path fails closed instead.
+
+    TOCTOU (not closed): ``lstat`` then the ``git init`` subprocess by path; a
+    same-user swap between the check and the subprocess is not blocked.
+    """
+    try:
+        metadata = git_dir.lstat()
+    except OSError as exc:
+        raise GitStoreError(
+            f"history git directory is missing or unreadable: {git_dir}: "
+            f"{exc}") from exc
+    if stat.S_ISLNK(metadata.st_mode) or bool(
+            int(getattr(metadata, "st_file_attributes", 0) or 0)
+            & _REPARSE_POINT_ATTRIBUTE):
+        raise GitStoreError(
+            f"history git directory is a link or reparse point: {git_dir}")
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise GitStoreError(
+            f"history git directory is not a directory: {git_dir}")
 
 
 def _git_env() -> dict[str, str]:
@@ -52,6 +84,7 @@ def run_git(git_dir: Path, work_tree: Path, *args: str, check: bool = True,
     ]
     result = subprocess.run(
         command,
+        check=False,
         input=stdin,
         capture_output=True,
         env=_git_env(),
@@ -66,7 +99,7 @@ def run_git(git_dir: Path, work_tree: Path, *args: str, check: bool = True,
 
 
 def init_repository(git_dir: Path, work_tree: Path) -> None:
-    git_dir.mkdir(parents=True, exist_ok=True)
+    _require_ready_directory(git_dir)
     # ``git init --bare`` rejects --work-tree, so this one invocation is special.
     env = _git_env()
     for name in ("GIT_DIR", "GIT_WORK_TREE"):
@@ -122,7 +155,7 @@ def build_tree(git_dir: Path, work_tree: Path, entries: dict[str, str]) -> str:
             result = subprocess.run(
                 [*base, "update-index", "--add", "--cacheinfo",
                  f"100644,{blob_id},{path}"],
-                capture_output=True, env=env, cwd=os.fspath(work_tree),
+                capture_output=True, check=False, env=env, cwd=os.fspath(work_tree),
             )
             if result.returncode != 0:
                 raise GitStoreError(
@@ -131,7 +164,7 @@ def build_tree(git_dir: Path, work_tree: Path, entries: dict[str, str]) -> str:
                 )
         written = subprocess.run(
             [*base, "write-tree"],
-            capture_output=True, env=env, cwd=os.fspath(work_tree),
+            capture_output=True, check=False, env=env, cwd=os.fspath(work_tree),
         )
         if written.returncode != 0:
             raise GitStoreError(
@@ -170,7 +203,7 @@ def commit_tree(
     args += ["-m", message]
     result = subprocess.run(
         ["git", "--git-dir", os.fspath(git_dir), "--work-tree", os.fspath(work_tree), *args],
-        capture_output=True, env=env, cwd=os.fspath(work_tree),
+        capture_output=True, check=False, env=env, cwd=os.fspath(work_tree),
     )
     if result.returncode != 0:
         raise GitStoreError(
