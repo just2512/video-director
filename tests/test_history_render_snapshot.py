@@ -1,0 +1,815 @@
+"""Historical render-dependency snapshot materializer.
+
+Every byte must come from the saved version's own content-addressed store, the
+closure must be walked with the runtime URL semantics, and every unsafe or
+unreadable dependency must fail closed.  These tests use temp projects and temp
+History fixtures only; no network, no user data.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from video_director import film_document as fd
+from video_director import film_render
+from video_director import film_resource_snapshot as resource_snapshot
+from video_director import history_git_store as git_store
+from video_director import history_manifest as manifest_codec
+from video_director import history_read_service as read_service
+from video_director import history_render_snapshot as snapshot_module
+from video_director import project_history as history
+from video_director import project_version_store as store_module
+
+_FILM = """<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=160,height=90">
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden}</style></head>
+<body>
+<section id="scene" data-label="scene"><iframe id="scene-frame"
+ src="scenes/a.html#t=0,1" at="0"
+ style="left:0px;top:0px;width:160px;height:90px"></iframe></section>
+<section id="clip-track" data-label="clip"><video id="clip"
+ src="media/clip.mp4#t=0,1" at="0"
+ style="left:0px;top:0px;width:160px;height:90px"></video></section>
+<section id="audio-track" data-label="audio"><audio id="voice"
+ src="audio/voice.wav#t=0,1" at="0"></audio></section>
+</body></html>"""
+
+_SCENE = b"""<!doctype html>
+<html><head>
+<link rel="stylesheet" href="../css/main.css">
+<style>
+@font-face{font-family:x;src:url("../fonts/body.woff2")}
+.bg{background:url('../img/bg.png')}
+</style></head>
+<body style="background:url('../img/inline.png')">
+<a href="missing-page.html">navigation is not a dependency</a>
+<script src="../js/main.js"></script>
+<script>var src = "../missing-script.png";</script>
+<img id="photo" src="../img/photo.jpg" data-src="../a/icon.png">
+<img id="same-name" src="../b/icon.png">
+<img id="dedup" src="../img/photo.jpg">
+<img id="srcset" srcset="../img/photo.jpg 1x, ../img/bg.png 2x">
+<div id="image-set" style="background-image:image-set('../img/bg2.png' 1x)"></div>
+<img id="space-name" src="../img/my%20photo.png">
+<img id="remote" src="https://cdn.example.com/x.png">
+<img id="inline-data" src="data:image/png;base64,AAAA">
+</body></html>"""
+
+_CSS = b"""@import url("nested/theme.css");
+body{background:url("../img/bg2.png")}
+@font-face{font-family:y;src:url('../fonts/body.woff2')}
+"""
+
+_NESTED_CSS = b"h1{background:url('../../img/deep.png')}\n"
+
+_FILES = {
+    "scenes/a.html": _SCENE,
+    "css/main.css": _CSS,
+    "css/nested/theme.css": _NESTED_CSS,
+    "img/bg.png": b"bg-bytes",
+    "img/bg2.png": b"bg2-bytes",
+    "img/deep.png": b"deep-bytes",
+    "img/inline.png": b"inline-bytes",
+    "img/photo.jpg": b"photo-bytes",
+    "img/my photo.png": b"space-bytes",
+    "a/icon.png": b"icon-a",
+    "b/icon.png": b"icon-b",
+    "fonts/body.woff2": b"woff2-bytes",
+    "js/main.js": b'import "./dep.js";\nexport const ready = true;\n',
+    "js/dep.js": b"export const value = 1;\n",
+    "media/clip.mp4": b"clip-bytes",
+    "audio/voice.wav": b"wave-bytes",
+}
+
+_SEEDS = ["scenes/a.html#t=0,1", "media/clip.mp4#t=0,1", "audio/voice.wav#t=0,1"]
+
+_EXPECTED_LOCAL = {
+    "film.html",
+    "scenes/a.html",
+    "css/main.css",
+    "css/nested/theme.css",
+    "img/bg.png",
+    "img/bg2.png",
+    "img/deep.png",
+    "img/inline.png",
+    "img/photo.jpg",
+    "img/my photo.png",
+    "a/icon.png",
+    "b/icon.png",
+    "fonts/body.woff2",
+    "js/main.js",
+    "js/dep.js",
+    "media/clip.mp4",
+    "audio/voice.wav",
+}
+
+
+# ------------------------------------------------------------------- fixtures
+
+
+def _storage(tmp_path, monkeypatch) -> Path:
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    return storage
+
+
+def _write(root: Path, rel: str, data: bytes) -> Path:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def _make_project(pid: str, storage: Path, *, files=None,
+                  film: str | None = None) -> Path:
+    root = storage / pid
+    root.mkdir(parents=True, exist_ok=True)
+    _write(root, "film.html", (film or _FILM).encode("utf-8"))
+    for rel, data in (_FILES if files is None else files).items():
+        _write(root, rel, data)
+    fd.parse_film((root / "film.html").read_text(encoding="utf-8"))
+    return root
+
+
+def _save(pid: str = "p1") -> dict:
+    return store_module.ProjectVersionStore(pid).save()
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _fingerprint(root: Path) -> dict[str, tuple]:
+    state: dict[str, tuple] = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            state[rel] = ("link",)
+        elif path.is_dir():
+            state[rel] = ("dir",)
+        elif path.is_file():
+            data = path.read_bytes()
+            state[rel] = ("file", len(data), _sha(data))
+        else:
+            state[rel] = ("other",)
+    return state
+
+
+def _entry(pid: str, version_id: str, ref: str) -> dict:
+    manifest = read_service.read_manifest(pid, version_id)
+    return next(entry for entry in manifest["entries"] if entry["ref"] == ref)
+
+
+def _cas_path(pid: str, entry: dict) -> Path:
+    root = history._project_root(pid)
+    base = root / ".video-director/history/objects"
+    if entry["kind"] == "media":
+        base = base / "media"
+    return base / entry["cas"]
+
+
+def _run_root(tmp_path: Path) -> Path:
+    root = tmp_path / "run-temp"
+    root.mkdir()
+    return root
+
+
+def _leftovers(temp_root: Path) -> list[Path]:
+    return sorted(path for path in temp_root.iterdir()
+                  if path.name.startswith("history-render-snapshot-"))
+
+
+def _forge_version(project, *, film_revision: str | None = None,
+                   film_sha256: str | None = None) -> str:
+    """Re-pin the same tree with a forged film provenance in the manifest."""
+    version_id = project["version_id"]
+    root = history._project_root("p1")
+    git_dir = root / ".video-director/history/git"
+    manifest = read_service.read_manifest("p1", version_id)
+    tree_id = manifest_codec._require_tree(git_dir, root, version_id)
+    payload = {
+        "parent": None,
+        "parents": [],
+        "film_revision": (manifest["film_revision"]
+                          if film_revision is None else film_revision),
+        "film_sha256": (manifest.get("film_sha256")
+                        if film_sha256 is None else film_sha256),
+        "label": None,
+        "created_ns": 0,
+        "entries": [
+            {key: entry[key]
+             for key in ("ref", "kind", "sha256", "size_bytes", "cas")}
+            for entry in manifest["entries"]
+        ],
+        "total_bytes": manifest.get("total_bytes"),
+        "closure_status": manifest.get("closure_status"),
+    }
+    message = manifest_codec._message_from_manifest(payload)
+    forged = git_store.commit_tree(
+        git_dir, root, tree_id, message=message, parents=[])
+    git_store.update_ref(
+        git_dir, root, f"{history.VERSION_REF_PREFIX}/{forged}", forged)
+    return forged
+
+
+@pytest.fixture()
+def project(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage)
+    saved = _save("p1")
+    return {"root": root, "storage": storage, "saved": saved,
+            "version_id": saved["version_id"], "run_root": _run_root(tmp_path)}
+
+
+# ------------------------------------------------------------ closure success
+
+
+def test_materializes_historical_closure_with_exact_bytes(project):
+    version_id = project["version_id"]
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", version_id, _SEEDS, project["run_root"])
+
+    try:
+        assert snapshot.root is not None
+        report = snapshot.report()
+        assert report["version_id"] == version_id
+        assert report["resource_count"] == len(_EXPECTED_LOCAL)
+        assert {item["src"] for item in report["resources"]} == _EXPECTED_LOCAL
+        # The full saved manifest is materialized, not just discoverable refs.
+        manifest_refs = {
+            entry["ref"] for entry in
+            read_service.read_manifest("p1", version_id)["entries"]}
+        assert {item["src"] for item in report["resources"]} == manifest_refs
+        expected_bytes = sum(
+            entry["size_bytes"]
+            for entry in read_service.read_manifest("p1", version_id)["entries"])
+        assert report["bytes"] == expected_bytes
+        assert snapshot.path_for("js/dep.js").read_bytes() == _FILES["js/dep.js"]
+
+        # Same basename in different directories never collides.
+        assert snapshot.path_for("a/icon.png").read_bytes() == b"icon-a"
+        assert snapshot.path_for("b/icon.png").read_bytes() == b"icon-b"
+        # The renderer's #t= fragment is normalized away.
+        assert snapshot.path_for("scenes/a.html#t=0,1") == snapshot.path_for("scenes/a.html")
+        assert snapshot.path_for("missing/none.png") is None
+        # Renderer/handler ref spellings all fold to the same materialized key.
+        photo = snapshot.path_for("img/photo.jpg")
+        assert snapshot.path_for("img/photo.jpg?v=2#t=0,1") == photo
+        assert snapshot.path_for("img%2Fphoto.jpg") == photo
+        assert snapshot.path_for("/img/photo.jpg") == photo
+        assert snapshot.path_for("./img/photo.jpg") == photo
+        assert snapshot.path_for("scenes/../img/photo.jpg") == photo
+        assert snapshot.path_for("img/my%20photo.png") == snapshot.path_for(
+            "img/my photo.png")
+        # A literal '#' inside a file name is a fragment to the renderer too.
+        assert snapshot.path_for("img/photo.jpg#t=0,1") == photo
+
+        # QC/report shape mirrors SceneResourceSnapshot.report().
+        for alias in ("bytes", "bytes_copied"):
+            assert report[alias] == expected_bytes
+        assert isinstance(report["copy_elapsed_ms"], float)
+        assert isinstance(report["snapshot_elapsed_ms"], float)
+        assert json.loads(json.dumps(report, allow_nan=False)) == report
+
+        for item in report["resources"]:
+            ref = item["src"]
+            historical = read_service.read_version_file("p1", version_id, ref)
+            materialized = snapshot.path_for(ref).read_bytes()
+            assert materialized == historical["data"]
+            assert len(materialized) == item["size_bytes"]
+            assert _sha(materialized) == item["sha256"]
+        snapshot.validate_sources()
+
+        assert report["external"]
+        external_refs = {item["ref"] for item in report["external"]}
+        assert "https://cdn.example.com/x.png" in external_refs
+        assert "data:image/png;base64,AAAA" in external_refs
+        # No absolute user project path leaks into the report.
+        assert str(project["root"]) not in json.dumps(report)
+    finally:
+        snapshot.cleanup()
+
+
+def test_live_workspace_changes_do_not_change_historical_bytes(project):
+    version_id = project["version_id"]
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", version_id, ["scenes/a.html"], project["run_root"])
+    try:
+        (project["root"] / "scenes/a.html").write_bytes(b"<html>live-edit</html>")
+        (project["root"] / "img/photo.jpg").unlink()
+        assert snapshot.path_for("scenes/a.html").read_bytes() == _SCENE
+        assert snapshot.path_for("img/photo.jpg").read_bytes() == b"photo-bytes"
+        snapshot.validate_sources()
+    finally:
+        snapshot.cleanup()
+
+
+def test_project_directory_is_byte_for_byte_unchanged(project):
+    before = _fingerprint(project["root"])
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], _SEEDS, project["run_root"])
+    snapshot.validate_sources()
+    snapshot.report()
+    snapshot.cleanup()
+    assert _fingerprint(project["root"]) == before
+
+
+# ---------------------------------------------------------------- fail closed
+
+
+def test_unrecorded_initial_source_fails_closed(project):
+    _write(project["root"], "live-only.png", b"new-live-bytes")
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], ["live-only.png"], project["run_root"])
+    assert info.value.code == "UNRECORDED_REFERENCE"
+    assert _leftovers(project["run_root"]) == []
+
+
+def test_missing_dependency_at_save_time_fails_closed(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    scene = _SCENE.replace(b'img/photo.jpg', b'img/absent.png', 1)
+    files = dict(_FILES)
+    files["scenes/a.html"] = scene
+    files.pop("img/photo.jpg")
+    _make_project("p1", storage, files=files)
+    saved = _save("p1")
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", saved["version_id"], ["scenes/a.html"], _run_root(tmp_path))
+    assert info.value.code == "UNRECORDED_REFERENCE"
+
+
+def test_missing_cas_object_fails_closed(project):
+    entry = _entry("p1", project["version_id"], "img/photo.jpg")
+    _cas_path("p1", entry).unlink()
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, project["run_root"])
+    assert info.value.code == "MISSING_OBJECT"
+    assert _leftovers(project["run_root"]) == []
+
+
+def test_wrong_sha_fails_closed(project):
+    entry = _entry("p1", project["version_id"], "img/photo.jpg")
+    path = _cas_path("p1", entry)
+    path.write_bytes(b"photo-BYTES")  # same length, different content
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, project["run_root"])
+    assert info.value.code == "CORRUPT_OBJECT"
+
+
+def test_wrong_size_fails_closed(project):
+    entry = _entry("p1", project["version_id"], "img/photo.jpg")
+    _cas_path("p1", entry).write_bytes(b"short")
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, project["run_root"])
+    assert info.value.code == "CORRUPT_OBJECT"
+
+
+def _can_symlink(tmp_path: Path) -> bool:
+    target = tmp_path / "symlink-probe-target"
+    target.mkdir()
+    link = tmp_path / "symlink-probe-link"
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        return False
+    link.rmdir()
+    return True
+
+
+def test_symlinked_cas_object_fails_closed(project, tmp_path):
+    entry = _entry("p1", project["version_id"], "img/photo.jpg")
+    path = _cas_path("p1", entry)
+    real_target = tmp_path / "real-object"
+    real_target.write_bytes(b"photo-bytes")
+    path.unlink()
+    try:
+        os.symlink(real_target, path)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink privilege unavailable on this host")
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, project["run_root"])
+    assert info.value.code == "UNSAFE_LINK"
+
+
+def test_junction_cas_object_fails_closed(project, tmp_path):
+    if os.name != "nt":
+        pytest.skip("Windows junction evidence only")
+    entry = _entry("p1", project["version_id"], "img/photo.jpg")
+    path = _cas_path("p1", entry)
+    target = tmp_path / "junction-target"
+    target.mkdir()
+    path.unlink()
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", os.fspath(path), os.fspath(target)],
+        capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        pytest.skip(f"junction privilege unavailable: {result.stderr.strip()}")
+    try:
+        with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+            snapshot_module.build_history_render_snapshot(
+                "p1", project["version_id"], _SEEDS, project["run_root"])
+        assert info.value.code == "UNSAFE_LINK"
+    finally:
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
+
+
+@pytest.mark.parametrize("reference,code", [
+    ("../../outside.png", "UNSAFE_REFERENCE"),
+    ("/../../etc/passwd", "UNSAFE_REFERENCE"),
+    ("C:/Windows/win.ini", "UNSAFE_REFERENCE"),
+    ("//server/share/x.png", "UNSAFE_REFERENCE"),
+    ("\\\\server\\share\\x.png", "UNSAFE_REFERENCE"),
+    ("img\\photo.jpg", "UNSAFE_REFERENCE"),
+    ("file:///etc/passwd", "UNSAFE_REFERENCE"),
+    ("/etc/passwd", "UNRECORDED_REFERENCE"),
+])
+def test_unsafe_dependency_fails_closed(tmp_path, monkeypatch, reference, code):
+    storage = _storage(tmp_path, monkeypatch)
+    files = dict(_FILES)
+    files["scenes/a.html"] = _SCENE.replace(
+        b"</body>", f'<img src="{reference}"></body>'.encode())
+    _make_project("p1", storage, files=files)
+    saved = _save("p1")
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", saved["version_id"], ["scenes/a.html"], _run_root(tmp_path))
+    assert info.value.code == code
+
+
+@pytest.mark.parametrize("kind", ["html", "css"])
+def test_invalid_utf8_fails_closed(tmp_path, monkeypatch, kind):
+    storage = _storage(tmp_path, monkeypatch)
+    files = dict(_FILES)
+    if kind == "html":
+        files["scenes/a.html"] = b"<html><body>\xff\xfe\x00</body></html>"
+    else:
+        files["css/main.css"] = b"body{background:url(\xff\xfe\x00)}"
+    _make_project("p1", storage, files=files)
+    saved = _save("p1")
+    run_root = _run_root(tmp_path)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", saved["version_id"], ["scenes/a.html"], run_root)
+    assert info.value.code == "INVALID_UTF8"
+    assert _leftovers(run_root) == []
+
+
+def test_dependency_cycle_fails_closed(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    files = dict(_FILES)
+    files["scenes/a.html"] = (
+        b'<html><body><iframe src="b.html"></iframe></body></html>')
+    files["scenes/b.html"] = (
+        b'<html><body><iframe src="a.html"></iframe></body></html>')
+    _make_project("p1", storage, files=files)
+    saved = _save("p1")
+    run_root = _run_root(tmp_path)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", saved["version_id"], ["scenes/a.html"], run_root)
+    assert info.value.code == "DEPENDENCY_CYCLE"
+    assert _leftovers(run_root) == []
+
+
+def test_css_import_cycle_fails_closed(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    files = dict(_FILES)
+    files["scenes/a.html"] = (
+        b'<html><head><link rel="stylesheet" href="../css/a.css"></head>'
+        b"<body></body></html>")
+    files["css/a.css"] = b'@import url("b.css");\n'
+    files["css/b.css"] = b'@import url("a.css");\n'
+    _make_project("p1", storage, files=files)
+    saved = _save("p1")
+    run_root = _run_root(tmp_path)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", saved["version_id"], ["scenes/a.html"], run_root)
+    assert info.value.code == "DEPENDENCY_CYCLE"
+    assert _leftovers(run_root) == []
+
+
+# ------------------------------------------------------------------- cleanup
+
+
+def test_cleanup_is_idempotent_and_isolated(project, tmp_path):
+    first = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], ["scenes/a.html"], project["run_root"])
+    second = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], ["media/clip.mp4"], project["run_root"])
+    unrelated = project["run_root"] / "unrelated"
+    unrelated.mkdir()
+    first_root = first.root
+    second_root = second.root
+    first.cleanup()
+    first.cleanup()
+    assert first_root is not None and not first_root.exists()
+    assert unrelated.is_dir()
+    second.validate_sources()
+    assert second_root is not None and second_root.is_dir()
+    second.cleanup()
+    assert not second_root.exists()
+    assert unrelated.is_dir()
+
+
+def test_build_exception_removes_partial_temp(project):
+    entry = _entry("p1", project["version_id"], "img/photo.jpg")
+    _cas_path("p1", entry).unlink()
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError):
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, project["run_root"])
+    assert _leftovers(project["run_root"]) == []
+
+
+def test_mid_write_failure_removes_partial_temp(project, monkeypatch):
+    calls = {"count": 0}
+    real_write = snapshot_module._write_exclusive
+
+    def failing_write(destination, data):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            with destination.open("xb") as stream:
+                stream.write(data[:1])
+                stream.flush()
+            raise OSError("simulated disk full")
+        real_write(destination, data)
+
+    monkeypatch.setattr(snapshot_module, "_write_exclusive", failing_write)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, project["run_root"])
+    assert info.value.code == "WRITE_FAILED"
+    assert _leftovers(project["run_root"]) == []
+
+
+def test_context_manager_cleans_up(project):
+    with snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, project["run_root"]) as snapshot:
+        root = snapshot.root
+        assert root is not None and root.is_dir()
+    assert root is not None and not root.exists()
+
+
+def test_validate_sources_detects_materialized_tampering(project):
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], ["media/clip.mp4"], project["run_root"])
+    try:
+        path = snapshot.path_for("media/clip.mp4")
+        path.write_bytes(b"tampered!!")
+        with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+            snapshot.validate_sources()
+        assert info.value.code == "SNAPSHOT_CORRUPT"
+    finally:
+        snapshot.cleanup()
+
+
+# ------------------------------------------------------------- temp root safety
+
+
+def test_repo_internal_temp_root_is_rejected(project):
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS,
+            snapshot_module._REPO_ROOT / "tests")
+    assert info.value.code == "UNSAFE_TEMP_ROOT"
+
+
+def test_symlinked_temp_root_is_rejected(project, tmp_path):
+    if not _can_symlink(tmp_path):
+        pytest.skip("symlink privilege unavailable on this host")
+    real = _run_root(tmp_path)
+    link = tmp_path / "run-temp-link"
+    os.symlink(real, link, target_is_directory=True)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, link)
+    assert info.value.code == "UNSAFE_TEMP_ROOT"
+
+
+def test_invalid_inputs_fail_closed(project):
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError):
+        snapshot_module.build_history_render_snapshot(
+            "p1", "not-a-sha", _SEEDS, project["run_root"])
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError):
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], b"scenes/a.html", project["run_root"])
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError):
+        snapshot_module.build_history_render_snapshot(
+            "../p1", project["version_id"], _SEEDS, project["run_root"])
+
+
+def test_run_temp_environment_restricts_temp_root(project, tmp_path, monkeypatch):
+    monkeypatch.setenv("VIDEO_DIRECTOR_RUN_TEMP", str(project["run_root"]))
+    outside = tmp_path / "outside-run-temp"
+    outside.mkdir()
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, outside)
+    assert info.value.code == "UNSAFE_TEMP_ROOT"
+
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], ["media/clip.mp4"], project["run_root"])
+    try:
+        snapshot.validate_sources()
+    finally:
+        snapshot.cleanup()
+
+
+def test_one_manifest_load_materializes_every_entry(project, monkeypatch):
+    real_manifest = read_service.read_manifest
+    real_read = read_service._read_version_file
+    counts = {"manifest": 0, "reads": 0}
+
+    def counting_manifest(project_id, version_id):
+        counts["manifest"] += 1
+        return real_manifest(project_id, version_id)
+
+    def counting_read(project_id, manifest, ref):
+        counts["reads"] += 1
+        return real_read(project_id, manifest, ref)
+
+    monkeypatch.setattr(snapshot_module.read_service, "read_manifest",
+                        counting_manifest)
+    monkeypatch.setattr(snapshot_module.read_service, "_read_version_file",
+                        counting_read)
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], _SEEDS, project["run_root"])
+    try:
+        assert counts["manifest"] == 1
+        assert counts["reads"] == snapshot.report()["resource_count"]
+        assert counts["reads"] == len(_EXPECTED_LOCAL)
+    finally:
+        snapshot.cleanup()
+
+
+def test_tag_aware_html_discovery_ignores_navigation_and_scripts():
+    text = (
+        '<a href="missing-nav.html">navigation</a>'
+        '<script>var src = "../missing-script.png";</script>'
+        '<img src="a.png" srcset="b.png 1x, c.png 2x">'
+        '<div style="background-image:image-set(\'d.png\' 1x)"></div>'
+        '<link rel="stylesheet" href="e.css">'
+        '<video><source src="f.mp4"></video>'
+    )
+    discovered = set()
+    for value in snapshot_module._discover("scenes/a.html", text):
+        reference = snapshot_module._classify_reference(
+            value, "scenes/a.html", "p1")
+        if reference and reference[0] == "local":
+            discovered.add(reference[1])
+    assert discovered == {
+        "scenes/a.png", "scenes/b.png", "scenes/c.png", "scenes/d.png",
+        "scenes/e.css", "scenes/f.mp4"}
+
+
+def test_base_href_fails_closed(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    files = dict(_FILES)
+    files["scenes/a.html"] = _SCENE.replace(
+        b"</head>", b'<base href="./"></head>')
+    _make_project("p1", storage, files=files)
+    saved = _save("p1")
+    run_root = _run_root(tmp_path)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", saved["version_id"], ["scenes/a.html"], run_root)
+    assert info.value.code == "UNSUPPORTED_BASE"
+    assert _leftovers(run_root) == []
+
+
+def test_temp_root_inside_project_or_history_is_rejected(project):
+    history_root = project["root"] / ".video-director" / "history"
+    for bad in (project["root"], history_root, history_root / "git"):
+        with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+            snapshot_module.build_history_render_snapshot(
+                "p1", project["version_id"], _SEEDS, bad)
+        assert info.value.code == "UNSAFE_TEMP_ROOT"
+
+
+def test_exit_does_not_mask_body_exception(project, monkeypatch):
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], ["media/clip.mp4"], project["run_root"])
+    real_cleanup = snapshot.cleanup
+
+    def failing_cleanup():
+        raise snapshot_module.HistoryRenderSnapshotError(
+            "CLEANUP_FAILED", "simulated cleanup failure")
+
+    monkeypatch.setattr(snapshot, "cleanup", failing_cleanup)
+    try:
+        with pytest.raises(ValueError, match="body failure"), snapshot:
+            raise ValueError("body failure")
+    finally:
+        real_cleanup()
+
+
+# ------------------------------------------------------- renderer compatibility
+
+def test_error_is_the_resource_snapshot_error_the_renderer_catches(project):
+    assert issubclass(
+        snapshot_module.HistoryRenderSnapshotError,
+        resource_snapshot.ResourceSnapshotError)
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], ["media/clip.mp4"], project["run_root"])
+    try:
+        snapshot.path_for("media/clip.mp4").write_bytes(b"tampered!!")
+        with pytest.raises(resource_snapshot.ResourceSnapshotError):
+            snapshot.validate_sources()
+    finally:
+        snapshot.cleanup()
+
+
+def test_render_http_handler_serves_materialized_snapshot(project):
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], ["film.html", *_SEEDS],
+        project["run_root"])
+    server = film_render._RenderHTTPServer(("127.0.0.1", 0), "p1", snapshot)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        with urllib.request.urlopen(
+                f"{base}/media?project_id=p1&src=img%2Fphoto.jpg") as response:
+            assert response.status == 200
+            assert response.read() == b"photo-bytes"
+
+        for html_ref, rewritten in (("scenes%2Fa.html", b"src=css%2Fmain.css"),
+                                    ("film.html", b"src=scenes%2Fa.html")):
+            with urllib.request.urlopen(
+                    f"{base}/media?project_id=p1&src={html_ref}") as response:
+                body = response.read()
+                assert response.status == 200
+                assert b"__videoDirectorSceneBridge" in body
+                assert rewritten in body
+
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(
+                f"{base}/media?project_id=p1&src=live-only.png")
+        assert error.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+        snapshot.cleanup()
+
+
+# ---------------------------------------------------------- film.html provenance
+
+
+def test_wrong_film_revision_fails_closed(project):
+    forged = _forge_version(project, film_revision="0" * 16)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", forged, ["film.html"], project["run_root"])
+    assert info.value.code == "FILM_PROVENANCE"
+
+
+def test_wrong_film_sha256_fails_closed(project):
+    forged = _forge_version(project, film_sha256="0" * 64)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", forged, ["film.html"], project["run_root"])
+    assert info.value.code == "FILM_PROVENANCE"
+
+
+def test_genuine_film_html_materializes_with_provenance(project):
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], ["film.html"], project["run_root"])
+    try:
+        historical = read_service.read_version_file(
+            "p1", project["version_id"], "film.html")
+        assert snapshot.path_for("film.html").read_bytes() == historical["data"]
+        snapshot.validate_sources()
+    finally:
+        snapshot.cleanup()
+
+
+def test_film_html_is_auto_seeded_even_when_not_requested(project):
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], ["media/clip.mp4"], project["run_root"])
+    try:
+        assert snapshot.path_for("film.html") is not None
+    finally:
+        snapshot.cleanup()
+
+    forged = _forge_version(project, film_revision="0" * 16)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", forged, ["media/clip.mp4"], project["run_root"])
+    assert info.value.code == "FILM_PROVENANCE"
