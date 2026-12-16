@@ -260,15 +260,29 @@ def test_save_review_screenshot_rejects_stale_revision_and_non_png(tmp_path, mon
 
     with pytest.raises(review_state.ReviewStateError) as raised:
         review_state.save_review_screenshot(
-            "p1", expected_revision=revision, time=-1.0, png_bytes=_png_bytes())
-    assert raised.value.code == "INVALID_REVIEW_SCREENSHOT"
-    assert not (project / ".video-director").exists()
-
-    with pytest.raises(review_state.ReviewStateError) as raised:
-        review_state.save_review_screenshot(
             "p1", expected_revision=revision, time=2.0, png_bytes=b"not-a-png")
     assert raised.value.code == "INVALID_REVIEW_SCREENSHOT"
     assert not (project / ".video-director").exists()
+
+
+def test_save_review_screenshot_rejects_time_outside_document(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage)
+    revision = fd.read_project_film("p1")["rev"]
+
+    for value in (-1.0, 4.0, 5.0):
+        with pytest.raises(review_state.ReviewStateError) as raised:
+            review_state.save_review_screenshot(
+                "p1", expected_revision=revision, time=value, png_bytes=_png_bytes())
+        assert raised.value.code == "INVALID_REVIEW_SCREENSHOT", value
+        assert not (project / ".video-director").exists()
+
+    for value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(review_state.ReviewStateError) as raised:
+            review_state.save_review_screenshot(
+                "p1", expected_revision=revision, time=value, png_bytes=_png_bytes())
+        assert raised.value.code == "INVALID_REVIEW_STATE", value
+        assert not (project / ".video-director").exists()
 
 
 def test_save_review_screenshot_fails_closed_on_tampered_content(tmp_path, monkeypatch):

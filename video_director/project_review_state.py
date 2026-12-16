@@ -499,15 +499,15 @@ def save_review_screenshot(project_id: str, *, expected_revision: str, time: flo
                            png_bytes: bytes) -> dict:
     """Persist one captured PNG under the review-state directory.
 
-    The write is revision-bound and content-addressed by SHA-256, so the same
-    bytes are stored once and a stale film revision never writes anything.
+    The write is revision- and time-bound and content-addressed by SHA-256, so
+    the same bytes are stored once and a stale revision or out-of-range time
+    never creates directories or writes anything.
     """
     pid = fd.validate_project_id(project_id)
     if not isinstance(expected_revision, str) or not expected_revision.strip():
         raise ReviewStateError("EXPECTED_REVISION_REQUIRED", "截图需要明确的影片版本")
     revision = expected_revision.strip()
-    if _number(time, "time") < 0:
-        raise ReviewStateError("INVALID_REVIEW_SCREENSHOT", "截图时间不能小于 0")
+    sample = _number(time, "time")
     if not isinstance(png_bytes, bytes) or not png_bytes.startswith(_PNG_SIGNATURE):
         raise ReviewStateError("INVALID_REVIEW_SCREENSHOT", "截图必须是 PNG 字节")
     digest = hashlib.sha256(png_bytes).hexdigest()
@@ -521,6 +521,35 @@ def save_review_screenshot(project_id: str, *, expected_revision: str, time: flo
         if str(film_state.get("rev") or "") != revision:
             raise ReviewStateError(
                 "REVISION_CONFLICT", "影片文档已变化；截图未写入，请重新载入。")
+        # Bind the screenshot to the authoritative timeline range as well.
+        # Use the pure FilmDocument clip helpers (never film_payload here: it
+        # takes project_lock again and would deadlock this critical section).
+        clips = [
+            clip
+            for track in (film_state.get("doc") or {}).get("tracks", [])
+            for clip in track.get("clips", [])
+        ]
+        if not clips:
+            raise ReviewStateError(
+                "INVALID_REVIEW_SCREENSHOT", "影片文档没有片段，无法绑定截图时间")
+        ends: list[float] = []
+        missing: list[str] = []
+        for clip in clips:
+            end = fd.clip_end(clip)
+            if end is None:
+                missing.append(clip["id"])
+            else:
+                ends.append(end)
+        if missing:
+            raise ReviewStateError(
+                "INVALID_REVIEW_SCREENSHOT",
+                "以下片段缺少明确源区间，无法绑定截图时间：" + "、".join(missing[:12]))
+        duration = max(ends)
+        if (not math.isfinite(duration) or duration <= 0
+                or sample < 0 or sample >= duration):
+            raise ReviewStateError(
+                "INVALID_REVIEW_SCREENSHOT",
+                f"截图时间必须位于 [0, {duration:.3f}) 秒内")
         screenshots = _review_subdirectory(pid, "screenshots", create=True)
         reviews = _reviews_dir(pid, create=False)
         if screenshots is None or reviews is None:
