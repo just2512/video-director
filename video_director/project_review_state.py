@@ -25,6 +25,7 @@ MAX_TEXT = 4000
 MAX_FREEHAND_POINTS = 1000
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _GEOMETRY_EPSILON = 1e-6
 
 
@@ -108,6 +109,32 @@ def _reviews_dir(project_id: str, *, create: bool) -> Path | None:
         except OSError as exc:
             raise ReviewStateError("REVIEW_PATH_UNSAFE", f"审看目录不可验证：{exc}") from exc
         _assert_real_directory(current, root)
+    return current
+
+
+def _review_subdirectory(project_id: str, name: str, *, create: bool) -> Path | None:
+    """Create/validate one real subdirectory below the review-state directory."""
+    pid = fd.validate_project_id(project_id)
+    root = _validated_project_root(pid)
+    reviews = _reviews_dir(pid, create=create)
+    if reviews is None:
+        return None
+    current = reviews / name
+    try:
+        current.lstat()
+    except FileNotFoundError:
+        if not create:
+            return None
+        try:
+            current.mkdir()
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise ReviewStateError(
+                "REVIEW_PATH_UNSAFE", f"审看子目录创建失败：{exc}") from exc
+    except OSError as exc:
+        raise ReviewStateError("REVIEW_PATH_UNSAFE", f"审看子目录不可验证：{exc}") from exc
+    _assert_real_directory(current, root)
     return current
 
 
@@ -466,6 +493,53 @@ def save_review_state(project_id: str, state: dict) -> dict:
         if path is None:
             raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看目录不可用")
         return _write_review_state_locked(pid, path, state)
+
+
+def save_review_screenshot(project_id: str, *, expected_revision: str, time: float,
+                           png_bytes: bytes) -> dict:
+    """Persist one captured PNG under the review-state directory.
+
+    The write is revision-bound and content-addressed by SHA-256, so the same
+    bytes are stored once and a stale film revision never writes anything.
+    """
+    pid = fd.validate_project_id(project_id)
+    if not isinstance(expected_revision, str) or not expected_revision.strip():
+        raise ReviewStateError("EXPECTED_REVISION_REQUIRED", "截图需要明确的影片版本")
+    revision = expected_revision.strip()
+    if _number(time, "time") < 0:
+        raise ReviewStateError("INVALID_REVIEW_SCREENSHOT", "截图时间不能小于 0")
+    if not isinstance(png_bytes, bytes) or not png_bytes.startswith(_PNG_SIGNATURE):
+        raise ReviewStateError("INVALID_REVIEW_SCREENSHOT", "截图必须是 PNG 字节")
+    digest = hashlib.sha256(png_bytes).hexdigest()
+    rel_path = f"screenshots/{digest}.png"
+    _validated_project_root(pid)
+    with project_lock(pid):
+        _validated_project_root(pid)
+        film_state = fd.read_project_film(pid)
+        if not film_state.get("exists"):
+            raise ReviewStateError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html")
+        if str(film_state.get("rev") or "") != revision:
+            raise ReviewStateError(
+                "REVISION_CONFLICT", "影片文档已变化；截图未写入，请重新载入。")
+        screenshots = _review_subdirectory(pid, "screenshots", create=True)
+        reviews = _reviews_dir(pid, create=False)
+        if screenshots is None or reviews is None:
+            raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看截图目录不可用")
+        path = screenshots / f"{digest}.png"
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            from video_director.project_history import _write_atomic_bytes
+            _write_atomic_bytes(path, png_bytes)
+        except OSError as exc:
+            raise ReviewStateError(
+                "REVIEW_PATH_UNSAFE", f"截图路径不可验证：{exc}") from exc
+        else:
+            if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
+                raise ReviewStateError("REVIEW_PATH_UNSAFE", "截图路径不是普通文件")
+        # Reuse or verify the exact content. A content-addressed file that does
+        # not hash to its own name fails closed instead of being overwritten.
+        return _validate_screenshot(reviews, {"path": rel_path, "sha256": digest})
 
 
 def append_review_item(project_id: str, item: dict) -> dict:
