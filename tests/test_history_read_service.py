@@ -278,6 +278,35 @@ def test_unreadable_manifest_message_fails_closed(tmp_path, monkeypatch):
         read_service.read_manifest("p1", commit_id)
 
 
+@pytest.mark.parametrize("entries", [
+    None,
+    "not-a-list",
+    {"ref": "film.html"},
+    [None],
+    [{"kind": "object"}],
+])
+def test_malformed_manifest_entries_fail_as_typed_error(
+        tmp_path, monkeypatch, entries):
+    """entries: null/dict/items without ref must not escape as TypeError."""
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project("p1", storage)
+    _save()
+    git_dir, work_tree = _git("p1")
+    blob = git_store.write_blob(git_dir, work_tree, b"placeholder")
+    tree = git_store.build_tree(git_dir, work_tree, {"film.html": blob})
+    message = manifest_codec._message_from_manifest({
+        "parents": [],
+        "entries": entries,
+    })
+    commit_id = git_store.commit_tree(
+        git_dir, work_tree, tree, message=message, parents=[])
+    git_store.update_ref(
+        git_dir, work_tree, f"{history.VERSION_REF_PREFIX}/{commit_id}", commit_id)
+
+    with pytest.raises(read_service.HistoryReadError):
+        read_service.read_manifest("p1", commit_id)
+
+
 # ---------------------------------------------------------------- unsafe refs
 
 

@@ -349,6 +349,11 @@ def _store_object(project_id: str, data: bytes, *, verify_existing: bool = True)
 
 
 def _object_path(project_id: str, kind: str, digest: str) -> Path:
+    # ``digest`` becomes a file name.  A forged manifest/journal entry must not
+    # smuggle a path or alias in here, so only a content-address digest is
+    # accepted; every CAS read funnels through this choke point.
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise HistoryError("invalid CAS digest for project history")
     if kind == "media":
         return _media_root(project_id) / digest
     return _objects_root(project_id) / digest
