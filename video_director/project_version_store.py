@@ -182,13 +182,22 @@ class ProjectVersionStore:
         manifest = manifest_codec._manifest_from_message(message)
         if manifest is None:
             raise HistoryError(f"version manifest is unreadable: {version_id}")
+        raw_entries = manifest.get("entries", [])
+        # A forged/corrupt commit message must fail as a typed HistoryError
+        # before entry indexing; otherwise ``entries: null`` escapes the read
+        # service as an untyped TypeError.
+        if not isinstance(raw_entries, list) or any(
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("ref"), str)
+                for entry in raw_entries):
+            raise HistoryError(f"version manifest is unreadable: {version_id}")
         tree_id = manifest_codec._require_tree(git_dir, self.work_tree, version_id)
         tree_files = git_store.list_tree_files(git_dir, self.work_tree, tree_id)
         # The manifest itself is the version's authoritative entry list; the
         # git tree is the content pointer.  Cross-check them so neither drifts:
         # every ref must exist in both, and every tree blob must be a CAS
         # pointer naming exactly the manifest entry's kind, digest and size.
-        recorded = {entry["ref"]: entry for entry in manifest.get("entries", [])}
+        recorded = {entry["ref"]: entry for entry in raw_entries}
         if set(recorded) != set(tree_files):
             raise HistoryError(
                 f"version manifest and git tree disagree: {version_id}"
