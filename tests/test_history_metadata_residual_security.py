@@ -465,6 +465,90 @@ def test_init_repository_rejects_a_junction_at_the_git_directory(
         real.rename(git_dir)
 
 
+def test_git_objects_junction_blocks_all_object_writes(tmp_path, monkeypatch):
+    """A junction at git/objects must stop blob, tree and commit writes."""
+    _storage_path, _root, _store, _saved = _saved_project(tmp_path, monkeypatch)
+    git_dir = history._git_dir("p1")
+    work_tree = history._project_root("p1")
+    objects = git_dir / "objects"
+    real = git_dir / "objects-real"
+    objects.rename(real)
+    outside = tmp_path / "outside-git-objects"
+    outside.mkdir()
+    _link_directory(objects, outside)
+    try:
+        _assert_reparse_point(objects)
+        with pytest.raises(git_store.GitStoreError):
+            git_store.write_blob(git_dir, work_tree, b"escape-object")
+        with pytest.raises(git_store.GitStoreError):
+            git_store.build_tree(git_dir, work_tree, {})
+        with pytest.raises(git_store.GitStoreError):
+            git_store.commit_tree(
+                git_dir, work_tree, "0" * 40, message="escape-commit")
+        assert list(outside.iterdir()) == []
+    finally:
+        _unlink_directory_link(objects)
+        real.rename(objects)
+
+
+def test_git_refs_junction_blocks_ref_updates(tmp_path, monkeypatch):
+    """A junction at git/refs must stop ref writes before Git runs."""
+    _storage_path, _root, _store, saved = _saved_project(tmp_path, monkeypatch)
+    git_dir = history._git_dir("p1")
+    work_tree = history._project_root("p1")
+    refs = git_dir / "refs"
+    real = git_dir / "refs-real"
+    refs.rename(real)
+    outside = tmp_path / "outside-git-refs"
+    outside.mkdir()
+    _link_directory(refs, outside)
+    try:
+        _assert_reparse_point(refs)
+        with pytest.raises(git_store.GitStoreError):
+            git_store.update_ref(
+                git_dir, work_tree, "refs/heads/escape",
+                saved["version_id"])
+        assert list(outside.iterdir()) == []
+    finally:
+        _unlink_directory_link(refs)
+        real.rename(refs)
+
+
+@pytest.mark.parametrize("name", ["objects", "refs"])
+def test_init_repository_rejects_preplanted_git_target_links(
+        tmp_path, monkeypatch, name):
+    """git init must not follow a pre-planted objects/refs junction."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1", b"<html>scene</html>")
+    git_dir = root / ".video-director" / "history" / "git"
+    git_dir.mkdir(parents=True)
+    outside = tmp_path / f"outside-init-{name}"
+    outside.mkdir()
+    keep = outside / "keep.txt"
+    keep.write_bytes(b"outside-must-survive")
+    target = git_dir / name
+    _link_directory(target, outside)
+    try:
+        _assert_reparse_point(target)
+        with pytest.raises(git_store.GitStoreError):
+            git_store.init_repository(git_dir, root)
+        assert sorted(item.name for item in outside.iterdir()) == ["keep.txt"]
+        assert keep.read_bytes() == b"outside-must-survive"
+    finally:
+        _unlink_directory_link(target)
+
+
+def test_object_path_rejects_non_digest_cas_names(tmp_path, monkeypatch):
+    """A forged cas field must not become a traversal/absolute path."""
+    _saved_project(tmp_path, monkeypatch)
+    for bad in ("../../outside", "C:/Windows/win.ini", "..\\..\\outside",
+                "0" * 63, "A" * 64, None):
+        with pytest.raises(history.HistoryError):
+            history._object_path("p1", "object", bad)
+    digest = "0" * 64
+    assert history._object_path("p1", "object", digest).name == digest
+
+
 def test_fresh_and_existing_history_still_open(tmp_path, monkeypatch):
     _storage_path, _root, _store, saved = _saved_project(tmp_path, monkeypatch)
     git_dir = history._git_dir("p1")
