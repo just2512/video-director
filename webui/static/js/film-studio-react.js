@@ -26509,6 +26509,162 @@
     }
     return { ok: true, ops };
   };
+  var FILM_CLIP_COPY_FIELDS = [
+    "speed",
+    "volume",
+    "muted",
+    "fade",
+    "title",
+    "data-film-grade",
+    "data-film-keyframes"
+  ];
+  var FILM_CLIP_COPY_FIELD_LABELS = {
+    speed: "\u901F\u5EA6",
+    volume: "\u97F3\u91CF",
+    muted: "\u9759\u97F3",
+    fade: "\u6DE1\u5165\u6DE1\u51FA",
+    title: "\u6807\u9898",
+    "data-film-grade": "\u8C03\u8272 Grade",
+    "data-film-keyframes": "\u89C6\u89C9\u5173\u952E\u5E27"
+  };
+  var filmClipAttributeClipboard = null;
+  var copyFieldFadeValues = (raw) => {
+    if (raw == null || raw === "") return [0, 0];
+    const parts = String(raw).split(",");
+    const fadeIn = Number(parts[0]), fadeOut = Number(parts[1]);
+    return [Number.isFinite(fadeIn) ? fadeIn : 0, Number.isFinite(fadeOut) ? fadeOut : 0];
+  };
+  var buildClipAttributeCopy = (clip, fields, projectId) => {
+    const selected = FILM_CLIP_COPY_FIELDS.filter((field) => fields.includes(field));
+    if (!selected.length) return { ok: false, message: "\u8BF7\u81F3\u5C11\u9009\u62E9\u4E00\u4E2A\u8981\u590D\u5236\u7684\u5C5E\u6027\u3002" };
+    const attrs = clip.attrs || {};
+    const values = {};
+    for (const field of selected) {
+      if (field === "speed" || field === "volume") {
+        const raw = attrs[field];
+        const value = raw == null || raw === "" ? 1 : Number(raw);
+        if (!Number.isFinite(value)) {
+          return { ok: false, message: "\u6E90\u7247\u6BB5\u7684" + FILM_CLIP_COPY_FIELD_LABELS[field] + "\u4E0D\u662F\u6709\u6548\u6570\u5B57\uFF0C\u5DF2\u62D2\u7EDD\u590D\u5236\u3002" };
+        }
+        values[field] = value;
+      } else if (field === "muted") {
+        values[field] = Object.prototype.hasOwnProperty.call(attrs, "muted");
+      } else if (field === "fade") {
+        values[field] = attrs.fade == null ? null : String(attrs.fade);
+      } else if (field === "title") {
+        values[field] = attrs.title == null ? null : String(attrs.title);
+      } else if (field === "data-film-keyframes") {
+        values[field] = attrs["data-film-keyframes"] == null ? null : String(attrs["data-film-keyframes"]);
+      } else {
+        const raw = attrs["data-film-grade"];
+        if (raw == null || raw === "") {
+          values[field] = null;
+        } else {
+          let parsed;
+          try {
+            parsed = JSON.parse(String(raw));
+          } catch {
+            return { ok: false, message: "\u6E90\u7247\u6BB5\u7684\u8C03\u8272 Grade \u4E0D\u662F\u5408\u6CD5 JSON\uFF0C\u5DF2\u62D2\u7EDD\u590D\u5236\u3002" };
+          }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return { ok: false, message: "\u6E90\u7247\u6BB5\u7684\u8C03\u8272 Grade \u4E0D\u662F JSON \u5BF9\u8C61\uFF0C\u5DF2\u62D2\u7EDD\u590D\u5236\u3002" };
+          }
+          values[field] = parsed;
+        }
+      }
+    }
+    return { ok: true, clipboard: { projectId, sourceId: clip.id, fields: selected, values } };
+  };
+  var clipCopyFieldSupportsTarget = (field, target) => {
+    const tag = target.tag;
+    if (field === "speed" || field === "volume" || field === "muted") {
+      return tag === "video" || tag === "audio";
+    }
+    if (field === "fade") {
+      return target.duration != null && tag !== "gap" && tag !== "unmatched";
+    }
+    if (field === "data-film-grade") return tag === "video" || tag === "img";
+    if (field === "data-film-keyframes") {
+      return target.duration != null && tag !== "audio" && tag !== "unmatched" && tag !== "gap";
+    }
+    return true;
+  };
+  var clipCopyFieldEqualsTarget = (field, value, target) => {
+    const attrs = target.attrs || {};
+    if (field === "speed" || field === "volume") {
+      const raw2 = attrs[field];
+      const current = raw2 == null || raw2 === "" ? 1 : Number(raw2);
+      return Number.isFinite(current) && typeof value === "number" && Math.abs(current - value) <= 1e-5;
+    }
+    if (field === "muted") {
+      return Object.prototype.hasOwnProperty.call(attrs, "muted") === (value === true);
+    }
+    if (field === "fade") {
+      const [currentIn, currentOut] = copyFieldFadeValues(attrs.fade);
+      const [nextIn, nextOut] = copyFieldFadeValues(value);
+      return Math.abs(currentIn - nextIn) <= 1e-3 && Math.abs(currentOut - nextOut) <= 1e-3;
+    }
+    if (field === "title") {
+      return String(attrs.title ?? "") === String(value ?? "");
+    }
+    if (field === "data-film-keyframes") {
+      return String(attrs["data-film-keyframes"] ?? "") === String(value ?? "");
+    }
+    const raw = attrs["data-film-grade"];
+    if (raw == null || raw === "") return value == null;
+    try {
+      return JSON.stringify(JSON.parse(String(raw))) === JSON.stringify(value);
+    } catch {
+      return false;
+    }
+  };
+  var buildClipAttributeApply = (targets, clipboard) => {
+    if (!clipboard || !clipboard.fields.length) {
+      return { ok: false, message: "\u8FD8\u6CA1\u6709\u53EF\u5E94\u7528\u7684\u5C5E\u6027\uFF1B\u8BF7\u5148\u590D\u5236\u5C5E\u6027\u3002" };
+    }
+    if (!targets.length) {
+      return { ok: false, message: "\u6CA1\u6709\u53EF\u5E94\u7528\u7684\u76EE\u6807\u7247\u6BB5\uFF1B\u8BF7\u5148\u591A\u9009\u5176\u4ED6\u7247\u6BB5\u3002" };
+    }
+    for (const target of targets) {
+      if (target.trackLocked) {
+        return { ok: false, message: "\u76EE\u6807\u7247\u6BB5 " + target.id + " \u6240\u5728\u8F68\u9053\u5DF2\u9501\u5B9A\uFF1B\u6574\u6279\u5DF2\u62D2\u7EDD\uFF0C\u672A\u63D0\u4EA4\u3002" };
+      }
+      if (Object.prototype.hasOwnProperty.call(target.attrs || {}, "data-clip-locked")) {
+        return { ok: false, message: "\u76EE\u6807\u7247\u6BB5 " + target.id + " \u5DF2\u9501\u5B9A\uFF1B\u6574\u6279\u5DF2\u62D2\u7EDD\uFF0C\u672A\u63D0\u4EA4\u3002" };
+      }
+      for (const field of clipboard.fields) {
+        if (!clipCopyFieldSupportsTarget(field, target)) {
+          return { ok: false, message: "\u5C5E\u6027\u300C" + FILM_CLIP_COPY_FIELD_LABELS[field] + "\u300D\u4E0D\u652F\u6301\u76EE\u6807\u7247\u6BB5 " + target.id + "\uFF08" + target.tag + "\uFF09\uFF1B\u6574\u6279\u5DF2\u62D2\u7EDD\uFF0C\u672A\u63D0\u4EA4\u3002" };
+        }
+        if (!Object.prototype.hasOwnProperty.call(clipboard.values, field)) {
+          return { ok: false, message: "\u526A\u8D34\u677F\u7F3A\u5C11\u5C5E\u6027\u300C" + FILM_CLIP_COPY_FIELD_LABELS[field] + "\u300D\uFF1B\u8BF7\u91CD\u65B0\u590D\u5236\u5C5E\u6027\u3002" };
+        }
+      }
+    }
+    const ops = [];
+    for (const target of targets) {
+      for (const field of clipboard.fields) {
+        const value = clipboard.values[field];
+        if (clipCopyFieldEqualsTarget(field, value, target)) continue;
+        if (field === "speed" || field === "volume") {
+          ops.push({ op: "set", clip: target.id, field, value: Number(value) });
+        } else if (field === "muted") {
+          ops.push({ op: "set", clip: target.id, field: "muted", value: value === true });
+        } else if (field === "data-film-grade") {
+          ops.push({
+            op: "set",
+            clip: target.id,
+            field: "data-film-grade",
+            value: value == null ? null : value
+          });
+        } else {
+          const stringValue = value == null ? null : field === "title" && value === "" ? null : String(value);
+          ops.push({ op: "set", clip: target.id, field, value: stringValue });
+        }
+      }
+    }
+    return { ok: true, ops };
+  };
   var toHexColor = (value) => {
     const text = String(value || "").trim();
     const rgb = text.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
@@ -26736,6 +26892,8 @@
   };
   var ClipInspector = ({ clip, projectId, emptyMessage }) => {
     const [feedback, setFeedback] = (0, import_react2.useState)("");
+    const [copyFields, setCopyFields] = (0, import_react2.useState)(() => [...FILM_CLIP_COPY_FIELDS]);
+    const [copyFeedback, setCopyFeedback] = (0, import_react2.useState)("");
     const [gradeDraft, setGradeDraft] = (0, import_react2.useState)(() => parseFilmGradeDraft(String(clip?.attrs?.["data-film-grade"] || "")));
     const [gradeDirty, setGradeDirty] = (0, import_react2.useState)(false);
     const [gradeFeedback, setGradeFeedback] = (0, import_react2.useState)("");
@@ -27778,6 +27936,103 @@
       /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-inspector-description fs-inspector-section", children: "\u66F4\u6539\u7ECF\u7EDF\u4E00\u7F16\u8F91 API \u5199\u5165 film.html\u3002\u9501\u5B9A\u8F68\u9053\u4F1A\u62D2\u7EDD\u4FEE\u6539\uFF1B\u540C\u8F68\u7247\u6BB5\u4E0D\u53EF\u91CD\u53E0\u3002" }),
       trackLocked ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-alert fs-visible fs-error", role: "status", children: "\u6240\u5728\u8F68\u9053\u5DF2\u9501\u5B9A\uFF1B\u89E3\u9501\u8F68\u9053\u540E\u624D\u80FD\u7F16\u8F91\u8BE5\u7247\u6BB5\u3002" }) : clipLocked ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-alert fs-visible fs-error", role: "status", children: "\u8BE5\u7247\u6BB5\u6765\u81EA\u5DF2\u9501\u5B9A\u56FE\u5C42\uFF0C\u53EA\u8BFB\u4FDD\u7559\u5176\u539F\u59CB\u65F6\u95F4\u7EBF\u4F4D\u7F6E\u4E0E\u753B\u9762\u3002" }) : null,
       feedback ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { id: "fs-clip-inspector-feedback", className: "fs-alert fs-visible fs-error", role: "status", children: feedback }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("section", { className: "fs-inspector-section fs-clip-attribute-copy", "data-clip-attribute-copy": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h4", { children: "\u590D\u5236\u5C5E\u6027\u5230\u6240\u9009\u7247\u6BB5" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "fs-inspector-description", children: "\u52FE\u9009\u8981\u590D\u5236\u7684\u5C5E\u6027\uFF0C\u5148\u201C\u590D\u5236\u5C5E\u6027\u201D\uFF0C\u518D\u201C\u5E94\u7528\u5230\u6240\u9009\u7247\u6BB5\u201D\u3002\u76EE\u6807\u53D6\u5F53\u524D\u591A\u9009\u7247\u6BB5\uFF08\u4E0D\u542B\u5F53\u524D\u7247\u6BB5\uFF09\uFF1B\u4EFB\u4E00\u76EE\u6807\u4E0D\u517C\u5BB9\u3001\u5DF2\u9501\u5B9A\u6216 revision \u5DF2\u53D8\u5316\u65F6\u6574\u6279\u62D2\u7EDD\uFF0C\u4E0D\u4F1A\u90E8\u5206\u5199\u5165\u3002" }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-copy-field-list", children: FILM_CLIP_COPY_FIELDS.map((field) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "fs-inspector-field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "input",
+            {
+              id: "fs-copy-field-" + field,
+              type: "checkbox",
+              checked: copyFields.includes(field),
+              onChange: () => setCopyFields((current) => {
+                const next = new Set(current);
+                if (next.has(field)) next.delete(field);
+                else next.add(field);
+                return FILM_CLIP_COPY_FIELDS.filter((item) => next.has(item));
+              })
+            }
+          ),
+          FILM_CLIP_COPY_FIELD_LABELS[field]
+        ] }, field)) }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-grade-batch-actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "button",
+            {
+              type: "button",
+              id: "fs-copy-attributes",
+              className: "fs-btn",
+              onClick: () => {
+                const result = buildClipAttributeCopy(
+                  clip,
+                  copyFields,
+                  projectId || filmStore.getField("projectId") || ""
+                );
+                if (!result.ok) {
+                  setCopyFeedback(result.message);
+                  return;
+                }
+                filmClipAttributeClipboard = result.clipboard;
+                setCopyFeedback("\u5DF2\u590D\u5236 " + result.clipboard.fields.length + " \u9879\u5C5E\u6027\uFF1A" + result.clipboard.fields.map((field) => FILM_CLIP_COPY_FIELD_LABELS[field]).join("\u3001"));
+              },
+              children: "\u590D\u5236\u5C5E\u6027"
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "button",
+            {
+              type: "button",
+              id: "fs-apply-attributes-selected",
+              className: "fs-btn",
+              onClick: () => {
+                if (!filmClipAttributeClipboard) {
+                  setCopyFeedback("\u8FD8\u6CA1\u6709\u53EF\u5E94\u7528\u7684\u5C5E\u6027\uFF1B\u8BF7\u5148\u590D\u5236\u5C5E\u6027\u3002");
+                  return;
+                }
+                const currentProject = projectId || filmStore.getField("projectId") || "";
+                if (filmClipAttributeClipboard.projectId !== currentProject) {
+                  setCopyFeedback("\u5C5E\u6027\u526A\u8D34\u677F\u5C5E\u4E8E\u5176\u4ED6\u9879\u76EE\uFF1B\u8BF7\u91CD\u65B0\u590D\u5236\u5C5E\u6027\u3002");
+                  return;
+                }
+                const film = filmStore.getField("film");
+                const targets = [];
+                for (const id of filmStore.getField("selectedIds") || []) {
+                  if (id === clip.id) continue;
+                  const target = buildClipInspectorModel(film, id);
+                  if (!target) {
+                    setCopyFeedback("\u76EE\u6807\u7247\u6BB5 " + id + " \u4E0D\u5B58\u5728\u6216\u5DF2\u88AB\u5220\u9664\uFF1B\u6574\u6279\u5DF2\u62D2\u7EDD\uFF0C\u672A\u63D0\u4EA4\u3002");
+                    return;
+                  }
+                  targets.push(target);
+                }
+                const result = buildClipAttributeApply(targets, filmClipAttributeClipboard);
+                if (!result.ok) {
+                  setCopyFeedback(result.message);
+                  return;
+                }
+                if (!result.ops.length) {
+                  setCopyFeedback("\u5C5E\u6027\u6CA1\u6709\u53D8\u5316");
+                  return;
+                }
+                const commit = window.filmStudioCommitInspectorOperations;
+                if (!commit) {
+                  setCopyFeedback("Studio \u7F16\u8F91\u63D0\u4EA4\u63A5\u53E3\u4E0D\u53EF\u7528\u3002");
+                  return;
+                }
+                const opCount = result.ops.length;
+                setCopyFeedback("");
+                void Promise.resolve(commit(result.ops)).then(
+                  () => setCopyFeedback("\u5DF2\u5E94\u7528 " + opCount + " \u9879\u5C5E\u6027\u5230 " + targets.length + " \u4E2A\u7247\u6BB5\u3002"),
+                  (error) => setCopyFeedback("\u6279\u91CF\u5E94\u7528\u5C5E\u6027\u5931\u8D25\uFF1A" + String(error instanceof Error ? error.message : error))
+                );
+              },
+              children: "\u5E94\u7528\u5230\u6240\u9009\u7247\u6BB5"
+            }
+          )
+        ] }),
+        copyFeedback ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { id: "fs-copy-attributes-feedback", className: "fs-alert fs-visible fs-error", role: "status", children: copyFeedback }) : null
+      ] }),
       /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
         "button",
         {
