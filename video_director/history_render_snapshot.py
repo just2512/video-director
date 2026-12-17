@@ -568,8 +568,8 @@ class HistoryRenderSnapshot:
             if exc_type is None:
                 raise
             logger.warning(
-                "historical render snapshot cleanup failed (code=%s); "
-                "preserving the original exception", cleanup_error.code)
+                "historical render snapshot cleanup failed "
+                f"(code={cleanup_error.code}); preserving the original exception")
         return False
 
     # -------------------------------------------------------------- internals
@@ -843,5 +843,5 @@ def build_history_render_snapshot(
         except HistoryRenderSnapshotError as cleanup_error:
             logger.warning(
                 "historical render snapshot cleanup after build failure failed "
-                "(code=%s)", cleanup_error.code)
+                f"(code={cleanup_error.code})")
         raise

@@ -443,7 +443,11 @@ def _can_symlink(tmp_path: Path) -> bool:
         os.symlink(target, link, target_is_directory=True)
     except (OSError, NotImplementedError):
         return False
-    link.rmdir()
+    try:
+        os.unlink(link)
+    except OSError:
+        # Windows directory junctions may require rmdir; POSIX symlinks never do.
+        os.rmdir(link)
     return True
 
 

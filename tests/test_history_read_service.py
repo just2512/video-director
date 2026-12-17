@@ -168,8 +168,11 @@ def test_absent_storage_root_is_never_created_and_error_is_path_free(
     # fixture can create the directory between the read call and the check.
     script = r"""
 import os
+import tempfile
 from pathlib import Path
-storage = Path(os.environ["VD_PROBE_STORAGE"])
+# Private probe path: the parent suite's other threads cannot create it.
+storage = Path(tempfile.mkdtemp(prefix="vd-read-probe-")) / "storage"
+os.environ["VIDEO_DIRECTOR_STORAGE_ROOT"] = str(storage)
 from video_director import history_read_service as read_service
 calls = (
     lambda: read_service.list_versions("p1"),
@@ -188,8 +191,6 @@ for call in calls:
 raise SystemExit(0 if not storage.exists() else 7)
 """
     env = dict(os.environ)
-    env["VIDEO_DIRECTOR_STORAGE_ROOT"] = str(storage)
-    env["VD_PROBE_STORAGE"] = str(storage)
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
     completed = subprocess.run(
         [sys.executable, "-c", script],
@@ -197,7 +198,6 @@ raise SystemExit(0 if not storage.exists() else 7)
         cwd=str(Path(__file__).resolve().parents[1]),
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert not storage.exists()
 
 
 def test_absent_project_root_is_not_created_and_error_is_path_free(
