@@ -34,7 +34,7 @@ import time
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Self
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from video_director import film_document as fd
 from video_director import history_read_service as read_service
@@ -130,12 +130,37 @@ def _materialized_name(ref: str) -> str:
     return hashlib.sha256(ref.encode("utf-8")).hexdigest() + suffix
 
 
-def _unsafe_ref(raw: str, page_src: str, reason: str) -> HistoryRenderSnapshotError:
+def _unsafe_ref(page_src: str, reason: str) -> HistoryRenderSnapshotError:
+    """Typed failure that never echoes the offending reference.
+
+    The caller-supplied value may be an absolute, UNC, drive or file/URI form
+    -- including a percent-encoded one that only becomes a drive path after
+    unquoting -- so it is deliberately dropped from ``ref`` and the message.
+    """
     return HistoryRenderSnapshotError(
         "UNSAFE_REFERENCE",
         f"unsafe render dependency ({reason}) in {page_src}",
-        ref=raw, discovered_from=page_src,
+        ref=None, discovered_from=page_src,
     )
+
+
+def _safe_local_key(key: str, page_src: str) -> str:
+    """Reject a resolved key that is still an absolute/UNC/URI reference.
+
+    ``_asset_url``/``_source_key`` unquote percent-encoded input, so a form
+    like ``C%3A/Users/...`` is only visibly a drive path after resolution.
+    """
+    if "\\" in key:
+        raise _unsafe_ref(page_src, "backslash")
+    if key.startswith("//"):
+        raise _unsafe_ref(page_src, "UNC")
+    if _DRIVE_PREFIX.match(key):
+        raise _unsafe_ref(page_src, "drive")
+    if key.startswith("/"):
+        raise _unsafe_ref(page_src, "absolute path")
+    if _SCHEME.match(key):
+        raise _unsafe_ref(page_src, "URI")
+    return key
 
 
 def _classify_reference(value: str, page_src: str, project_id: str):
@@ -150,25 +175,32 @@ def _classify_reference(value: str, page_src: str, project_id: str):
     raw = html.unescape(str(value or "")).strip()
     if not raw or raw.startswith("#"):
         return None
-    if "\\" in raw:
-        raise _unsafe_ref(raw, page_src, "backslash")
-    if raw.startswith("//"):
-        raise _unsafe_ref(raw, page_src, "UNC")
-    if _DRIVE_PREFIX.match(raw):
-        raise _unsafe_ref(raw, page_src, "drive")
+    # Check the unquoted form too: ``C%3A/...`` and ``%2F%2Fserver`` are
+    # absolute/UNC only after percent-decoding, and the raw form must never be
+    # echoed in an error.
+    unquoted = unquote(raw)
+    if "\\" in unquoted:
+        raise _unsafe_ref(page_src, "backslash")
+    if unquoted.startswith("//"):
+        raise _unsafe_ref(page_src, "UNC")
+    if _DRIVE_PREFIX.match(unquoted):
+        raise _unsafe_ref(page_src, "drive")
+    unquoted_scheme = _SCHEME.match(unquoted)
+    if unquoted_scheme and unquoted_scheme.group(0).lower() == "file:":
+        raise _unsafe_ref(page_src, "file URI")
     rewritten = _asset_url(raw, project_id, page_src, _ROUTE)
     if rewritten:
         sources = parse_qs(urlsplit(rewritten).query).get("src") or []
         if sources:
             key = _source_key(sources[0])
             if key:
-                return ("local", key)
+                return ("local", _safe_local_key(key, page_src))
     scheme = _SCHEME.match(raw)
     if scheme:
         if raw.split(":", 1)[0].lower() == "file":
-            raise _unsafe_ref(raw, page_src, "file URI")
+            raise _unsafe_ref(page_src, "file URI")
         return ("external", raw)
-    raise _unsafe_ref(raw, page_src, "unresolved local path")
+    raise _unsafe_ref(page_src, "unresolved local path")
 
 
 def _srcset_urls(value: str) -> list[str]:
@@ -332,7 +364,7 @@ def _validate_temp_root(temp_root: object, project_root: Path) -> Path:
         metadata = candidate.lstat()
     except OSError as exc:
         raise HistoryRenderSnapshotError(
-            "UNSAFE_TEMP_ROOT", f"temp_root is missing or unreadable: {exc}") from exc
+            "UNSAFE_TEMP_ROOT", "temp_root is missing or unreadable") from exc
     if _is_linked(metadata) or not stat.S_ISDIR(metadata.st_mode):
         raise HistoryRenderSnapshotError(
             "UNSAFE_TEMP_ROOT", "temp_root is a link, reparse point or not a directory")
@@ -340,7 +372,7 @@ def _validate_temp_root(temp_root: object, project_root: Path) -> Path:
         resolved = candidate.resolve()
     except OSError as exc:
         raise HistoryRenderSnapshotError(
-            "UNSAFE_TEMP_ROOT", f"cannot resolve temp_root: {exc}") from exc
+            "UNSAFE_TEMP_ROOT", "cannot resolve temp_root") from exc
     if _within(resolved, _REPO_ROOT):
         raise HistoryRenderSnapshotError(
             "UNSAFE_TEMP_ROOT", "temp_root must not be inside the repository")
@@ -355,7 +387,7 @@ def _validate_temp_root(temp_root: object, project_root: Path) -> Path:
         except OSError as exc:
             raise HistoryRenderSnapshotError(
                 "UNSAFE_TEMP_ROOT",
-                f"cannot resolve VIDEO_DIRECTOR_RUN_TEMP: {exc}") from exc
+                "cannot resolve VIDEO_DIRECTOR_RUN_TEMP") from exc
         if not _within(resolved, run_root):
             raise HistoryRenderSnapshotError(
                 "UNSAFE_TEMP_ROOT",
@@ -523,7 +555,7 @@ class HistoryRenderSnapshot:
             raise
         except OSError as exc:
             raise HistoryRenderSnapshotError(
-                "CLEANUP_FAILED", f"snapshot cleanup failed: {exc}") from exc
+                "CLEANUP_FAILED", "snapshot cleanup failed") from exc
         self._cleaned = True
 
     def __enter__(self) -> Self:
@@ -536,8 +568,8 @@ class HistoryRenderSnapshot:
             if exc_type is None:
                 raise
             logger.warning(
-                "historical render snapshot cleanup failed; preserving the "
-                "original exception: %s", cleanup_error)
+                "historical render snapshot cleanup failed (code=%s); "
+                "preserving the original exception", cleanup_error.code)
         return False
 
     # -------------------------------------------------------------- internals
@@ -551,7 +583,7 @@ class HistoryRenderSnapshot:
             metadata = root.lstat()
         except OSError as exc:
             raise HistoryRenderSnapshotError(
-                "SNAPSHOT_CORRUPT", f"snapshot directory is missing: {exc}") from exc
+                "SNAPSHOT_CORRUPT", "snapshot directory is missing") from exc
         if (_is_linked(metadata) or not stat.S_ISDIR(metadata.st_mode)
                 or root.parent.resolve() != self.temp_root):
             raise HistoryRenderSnapshotError(
@@ -562,7 +594,7 @@ class HistoryRenderSnapshot:
             root = Path(tempfile.mkdtemp(prefix=_TEMP_PREFIX, dir=str(self.temp_root)))
         except OSError as exc:
             raise HistoryRenderSnapshotError(
-                "TEMP_CREATE_FAILED", f"cannot create snapshot directory: {exc}") from exc
+                "TEMP_CREATE_FAILED", "cannot create snapshot directory") from exc
         # Record ownership before verifying: if verification fails, the build
         # failure handler's cleanup() must still be able to remove this
         # just-created directory.
@@ -571,7 +603,7 @@ class HistoryRenderSnapshot:
             metadata = root.lstat()
         except OSError as exc:
             raise HistoryRenderSnapshotError(
-                "UNSAFE_TEMP_ROOT", f"cannot verify snapshot directory: {exc}") from exc
+                "UNSAFE_TEMP_ROOT", "cannot verify snapshot directory") from exc
         if _is_linked(metadata) or not stat.S_ISDIR(metadata.st_mode):
             raise HistoryRenderSnapshotError(
                 "UNSAFE_TEMP_ROOT", "snapshot directory is a link or not a directory")
@@ -645,14 +677,14 @@ class HistoryRenderSnapshot:
             _write_exclusive(destination, data)
         except OSError as exc:
             raise HistoryRenderSnapshotError(
-                "WRITE_FAILED", f"cannot write snapshot object: {ref}: {exc}",
+                "WRITE_FAILED", f"cannot write snapshot object: {ref}",
                 ref=ref) from exc
         try:
             metadata = destination.lstat()
             written = destination.read_bytes()
         except OSError as exc:
             raise HistoryRenderSnapshotError(
-                "WRITE_FAILED", f"cannot verify snapshot object: {ref}: {exc}",
+                "WRITE_FAILED", f"cannot verify snapshot object: {ref}",
                 ref=ref) from exc
         if (_is_linked(metadata) or not stat.S_ISREG(metadata.st_mode)
                 or len(written) != len(data)
@@ -810,6 +842,6 @@ def build_history_render_snapshot(
             snapshot.cleanup()
         except HistoryRenderSnapshotError as cleanup_error:
             logger.warning(
-                "historical render snapshot cleanup after build failure failed: %s",
-                cleanup_error)
+                "historical render snapshot cleanup after build failure failed "
+                "(code=%s)", cleanup_error.code)
         raise

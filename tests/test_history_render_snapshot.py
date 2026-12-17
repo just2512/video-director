@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 
@@ -185,6 +187,14 @@ def _run_root(tmp_path: Path) -> Path:
 def _leftovers(temp_root: Path) -> list[Path]:
     return sorted(path for path in temp_root.iterdir()
                   if path.name.startswith("history-render-snapshot-"))
+
+
+def _assert_surface_path_free(error, *paths: str, extra: str = "") -> None:
+    """The public exception and captured logs must not carry a raw path."""
+    surfaces = (str(error), repr(error), str(error.ref or ""), extra)
+    for text in surfaces:
+        for path in paths:
+            assert str(path) not in text
 
 
 def _forge_version(project, *, film_revision: str | None = None,
@@ -499,6 +509,66 @@ def test_unsafe_dependency_fails_closed(tmp_path, monkeypatch, reference, code):
         snapshot_module.build_history_render_snapshot(
             "p1", saved["version_id"], ["scenes/a.html"], _run_root(tmp_path))
     assert info.value.code == code
+
+
+def _assert_reference_not_echoed(error, reference: str) -> None:
+    surfaces = (str(error), repr(error), str(error.ref or ""),
+                str(error.discovered_from or ""))
+    for text in surfaces:
+        assert reference not in text
+        assert unquote(reference) not in text
+
+
+@pytest.mark.parametrize("reference", [
+    # Absolute POSIX, Windows drive, UNC, backslash, file URL local forms.
+    "/etc/passwd",
+    "C:/Windows/win.ini",
+    r"C:\Windows\win.ini",
+    "//server/share/x.png",
+    r"\\server\share\x.png",
+    "file:///etc/passwd",
+    # Percent-encoded forms: only unsafe after unquoting.
+    "C%3A/Users/secret/file.png",
+    "file%3A///etc/passwd",
+    "%2F%2Fserver%2Fshare%2Fx.png",
+    "img%5Cphoto.jpg",
+])
+def test_unsafe_initial_source_is_never_echoed(project, reference):
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], [reference], project["run_root"])
+    error = info.value
+    assert error.code in {"UNSAFE_REFERENCE", "UNRECORDED_REFERENCE"}
+    _assert_reference_not_echoed(error, reference)
+    assert str(project["root"]) not in str(error)
+    assert str(project["root"]) not in repr(error)
+    if error.code == "UNSAFE_REFERENCE":
+        assert error.ref is None
+    assert _leftovers(project["run_root"]) == []
+
+
+@pytest.mark.parametrize("reference", [
+    "C%3A/Users/secret/file.png",
+    "file%3A///etc/passwd",
+    "%2F%2Fserver%2Fshare%2Fx.png",
+    "img%5Cphoto.jpg",
+])
+def test_percent_encoded_dependency_is_never_echoed(tmp_path, monkeypatch, reference):
+    storage = _storage(tmp_path, monkeypatch)
+    files = dict(_FILES)
+    files["scenes/a.html"] = _SCENE.replace(
+        b"</body>", f'<img src="{reference}"></body>'.encode())
+    _make_project("p1", storage, files=files)
+    saved = _save("p1")
+    run_root = _run_root(tmp_path)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", saved["version_id"], ["scenes/a.html"], run_root)
+    error = info.value
+    assert error.code == "UNSAFE_REFERENCE"
+    assert error.ref is None
+    _assert_reference_not_echoed(error, reference)
+    assert _leftovers(run_root) == []
 
 
 @pytest.mark.parametrize("kind", ["html", "css"])
@@ -843,6 +913,140 @@ def test_temp_root_inside_project_or_history_is_rejected(project):
             snapshot_module.build_history_render_snapshot(
                 "p1", project["version_id"], _SEEDS, bad)
         assert info.value.code == "UNSAFE_TEMP_ROOT"
+
+
+def test_missing_temp_root_does_not_leak_absolute_path(project, tmp_path, caplog):
+    caplog.set_level(logging.WARNING, logger=snapshot_module.__name__)
+    missing = tmp_path / "absent-temp-root"
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, missing)
+    error = info.value
+    assert error.code == "UNSAFE_TEMP_ROOT"
+    assert isinstance(error.__cause__, OSError)
+    _assert_surface_path_free(error, missing, project["run_root"], extra=caplog.text)
+
+
+def test_temp_directory_create_failure_does_not_leak_absolute_path(
+        project, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger=snapshot_module.__name__)
+
+    def failing_mkdtemp(*args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(project["run_root"]))
+
+    monkeypatch.setattr(snapshot_module.tempfile, "mkdtemp", failing_mkdtemp)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, project["run_root"])
+    error = info.value
+    assert error.code == "TEMP_CREATE_FAILED"
+    assert isinstance(error.__cause__, OSError)
+    _assert_surface_path_free(error, project["run_root"], extra=caplog.text)
+
+
+def test_cleanup_failure_does_not_leak_absolute_path(project, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger=snapshot_module.__name__)
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], ["media/clip.mp4"], project["run_root"])
+    root = snapshot.root
+    assert root is not None
+
+    def failing_rmtree(path, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(snapshot_module.shutil, "rmtree", failing_rmtree)
+    try:
+        with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+            snapshot.cleanup()
+        error = info.value
+        assert error.code == "CLEANUP_FAILED"
+        assert isinstance(error.__cause__, OSError)
+        _assert_surface_path_free(error, root, project["run_root"], extra=caplog.text)
+    finally:
+        monkeypatch.undo()
+        snapshot.cleanup()
+
+
+def test_write_failure_does_not_leak_absolute_path(project, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger=snapshot_module.__name__)
+
+    def failing_write(destination, data):
+        raise PermissionError(13, "Permission denied", str(destination))
+
+    monkeypatch.setattr(snapshot_module, "_write_exclusive", failing_write)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, project["run_root"])
+    error = info.value
+    assert error.code == "WRITE_FAILED"
+    assert "cannot write snapshot object" in str(error)
+    assert isinstance(error.__cause__, OSError)
+    _assert_surface_path_free(error, project["run_root"], extra=caplog.text)
+    assert _leftovers(project["run_root"]) == []
+
+
+def test_verify_failure_does_not_leak_absolute_path(project, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger=snapshot_module.__name__)
+    real_write = snapshot_module._write_exclusive
+    calls = {"count": 0}
+
+    def skip_first_write(destination, data):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return  # leave the object missing so verification raises OSError
+        real_write(destination, data)
+
+    monkeypatch.setattr(snapshot_module, "_write_exclusive", skip_first_write)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, project["run_root"])
+    error = info.value
+    assert error.code == "WRITE_FAILED"
+    assert "cannot verify snapshot object" in str(error)
+    assert isinstance(error.__cause__, OSError)
+    _assert_surface_path_free(error, project["run_root"], extra=caplog.text)
+    assert _leftovers(project["run_root"]) == []
+
+
+def test_exit_cleanup_warning_does_not_leak_absolute_path(project, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger=snapshot_module.__name__)
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], ["media/clip.mp4"], project["run_root"])
+    root = snapshot.root
+    real_cleanup = snapshot.cleanup
+
+    def failing_cleanup():
+        raise snapshot_module.HistoryRenderSnapshotError(
+            "CLEANUP_FAILED", "snapshot cleanup failed")
+
+    monkeypatch.setattr(snapshot, "cleanup", failing_cleanup)
+    try:
+        with pytest.raises(ValueError, match="body failure"), snapshot:
+            raise ValueError("body failure")
+    finally:
+        real_cleanup()
+    assert "CLEANUP_FAILED" in caplog.text
+    assert str(root) not in caplog.text
+    assert str(project["run_root"]) not in caplog.text
+
+
+def test_build_failure_cleanup_warning_does_not_leak_absolute_path(
+        project, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger=snapshot_module.__name__)
+    entry = _entry("p1", project["version_id"], "img/photo.jpg")
+    _cas_path("p1", entry).unlink()
+
+    def failing_rmtree(path, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(snapshot_module.shutil, "rmtree", failing_rmtree)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], _SEEDS, project["run_root"])
+    error = info.value
+    assert error.code == "MISSING_OBJECT"
+    assert "CLEANUP_FAILED" in caplog.text
+    _assert_surface_path_free(error, project["run_root"], extra=caplog.text)
 
 
 def test_exit_does_not_mask_body_exception(project, monkeypatch):
