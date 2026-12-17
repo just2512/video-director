@@ -4,8 +4,8 @@
 变速采用双层策略（V2 §12）：preferred 区间优先，absolute 为硬边界（validator 强制）。
 """
 
-from pathlib import Path
 import os
+from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # 变速策略（V2 §12，取代 V1 §15 的 0.85-1.60 单层）
@@ -77,12 +77,17 @@ MAX_REPAIR_ROUNDS = 3
 # ---------------------------------------------------------------------------
 
 
-def composer_storage_root() -> Path:
-    """项目产物根目录；支持 VIDEO_DIRECTOR_STORAGE_ROOT 隔离测试/运行数据。"""
+def composer_storage_root(*, create: bool = True) -> Path:
+    """项目产物根目录；支持 VIDEO_DIRECTOR_STORAGE_ROOT 隔离测试/运行数据。
+
+    ``create=False`` is the read-only mode: it resolves exactly the same path
+    but never creates the storage root.  Write paths keep the default ``True``.
+    """
     configured = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT", "").strip()
     root = (Path(configured).expanduser() if configured
             else Path(__file__).resolve().parent.parent / "storage" / "composer")
-    root.mkdir(parents=True, exist_ok=True)
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
     return root
 
 

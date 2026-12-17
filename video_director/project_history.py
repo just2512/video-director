@@ -71,8 +71,12 @@ class HistoryError(RuntimeError):
     """A version could not be saved, verified or restored."""
 
 
-def _project_root(project_id: str) -> Path:
+def _project_root(project_id: str, *, create: bool = True) -> Path:
     """Return this project's directory without ever following a linked root.
+
+    ``create=False`` is threaded to :func:`config.composer_storage_root` so a
+    read-only caller never creates the storage root (it still proves the
+    project directory exists and is a real directory).
 
     ``fd._project_root`` resolves the project directory before returning it, so
     a junction/symlink planted at ``<storage>/p1`` would silently retarget every
@@ -88,7 +92,7 @@ def _project_root(project_id: str) -> Path:
     """
     pid = fd.validate_project_id(project_id)
     try:
-        storage = config.composer_storage_root().resolve()
+        storage = config.composer_storage_root(create=create).resolve()
     except OSError as exc:
         raise HistoryError(
             f"cannot resolve project storage root: {exc}") from exc
@@ -168,7 +172,7 @@ def _safe_directory(project_id: str, *parts: str, create: bool) -> Path | None:
     single operation.  Pre-planted links fail closed; handle-relative
     (``O_NOFOLLOW``/dir_fd) traversal is not implemented.
     """
-    current = _project_root(project_id)
+    current = _project_root(project_id, create=create)
     for part in parts:
         if part in ("", ".", "..") or "/" in part or "\\" in part or ":" in part:
             raise HistoryError(f"unsafe history directory component: {part!r}")
