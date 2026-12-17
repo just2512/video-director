@@ -1038,6 +1038,193 @@ export const buildClipInspectorOperations = (
 };
 
 
+export const FILM_CLIP_COPY_FIELDS = [
+  "speed", "volume", "muted", "fade", "title", "data-film-grade", "data-film-keyframes",
+] as const;
+export type FilmClipCopyField = typeof FILM_CLIP_COPY_FIELDS[number];
+export type FilmClipCopyValue = number | boolean | string | null | Record<string, unknown>;
+export interface FilmClipAttributeClipboard {
+  projectId: string;
+  sourceId: string;
+  fields: FilmClipCopyField[];
+  values: Partial<Record<FilmClipCopyField, FilmClipCopyValue>>;
+}
+type FilmClipAttributeCopyResult =
+  | {ok: true; clipboard: FilmClipAttributeClipboard}
+  | {ok: false; message: string};
+type FilmClipAttributeApplyResult =
+  | {ok: true; ops: FilmOperation[]}
+  | {ok: false; message: string};
+
+const FILM_CLIP_COPY_FIELD_LABELS: Record<FilmClipCopyField, string> = {
+  speed: "速度",
+  volume: "音量",
+  muted: "静音",
+  fade: "淡入淡出",
+  title: "标题",
+  "data-film-grade": "调色 Grade",
+  "data-film-keyframes": "视觉关键帧",
+};
+
+// One per-project clipboard shared by every inspected clip. Values are captured
+// at copy time so later edits to the source clip cannot leak into the batch.
+let filmClipAttributeClipboard: FilmClipAttributeClipboard | null = null;
+
+const copyFieldFadeValues = (raw: unknown): [number, number] => {
+  if (raw == null || raw === "") return [0, 0];
+  const parts = String(raw).split(",");
+  const fadeIn = Number(parts[0]), fadeOut = Number(parts[1]);
+  return [Number.isFinite(fadeIn) ? fadeIn : 0, Number.isFinite(fadeOut) ? fadeOut : 0];
+};
+
+/** Capture the selected fields from the inspected clip before any commit. */
+export const buildClipAttributeCopy = (
+  clip: FilmClipInspectorModel,
+  fields: readonly FilmClipCopyField[],
+  projectId: string,
+): FilmClipAttributeCopyResult => {
+  const selected = FILM_CLIP_COPY_FIELDS.filter(field => fields.includes(field));
+  if (!selected.length) return {ok: false, message: "请至少选择一个要复制的属性。"};
+  const attrs = clip.attrs || {};
+  const values: Partial<Record<FilmClipCopyField, FilmClipCopyValue>> = {};
+  for (const field of selected) {
+    if (field === "speed" || field === "volume") {
+      const raw = attrs[field];
+      const value = raw == null || raw === "" ? 1 : Number(raw);
+      if (!Number.isFinite(value)) {
+        return {ok: false, message: "源片段的" + FILM_CLIP_COPY_FIELD_LABELS[field] + "不是有效数字，已拒绝复制。"};
+      }
+      values[field] = value;
+    } else if (field === "muted") {
+      values[field] = Object.prototype.hasOwnProperty.call(attrs, "muted");
+    } else if (field === "fade") {
+      values[field] = attrs.fade == null ? null : String(attrs.fade);
+    } else if (field === "title") {
+      values[field] = attrs.title == null ? null : String(attrs.title);
+    } else if (field === "data-film-keyframes") {
+      values[field] = attrs["data-film-keyframes"] == null ? null : String(attrs["data-film-keyframes"]);
+    } else {
+      const raw = attrs["data-film-grade"];
+      if (raw == null || raw === "") {
+        values[field] = null;
+      } else {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(String(raw));
+        } catch {
+          return {ok: false, message: "源片段的调色 Grade 不是合法 JSON，已拒绝复制。"};
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return {ok: false, message: "源片段的调色 Grade 不是 JSON 对象，已拒绝复制。"};
+        }
+        values[field] = parsed as Record<string, unknown>;
+      }
+    }
+  }
+  return {ok: true, clipboard: {projectId, sourceId: clip.id, fields: selected, values}};
+};
+
+const clipCopyFieldSupportsTarget = (field: FilmClipCopyField, target: FilmClipInspectorModel): boolean => {
+  const tag = target.tag;
+  if (field === "speed" || field === "volume" || field === "muted") {
+    return tag === "video" || tag === "audio";
+  }
+  if (field === "fade") {
+    // The FilmDocument only accepts fade on time-based media with a known duration.
+    return target.duration != null && tag !== "gap" && tag !== "unmatched";
+  }
+  if (field === "data-film-grade") return tag === "video" || tag === "img";
+  if (field === "data-film-keyframes") {
+    return target.duration != null && tag !== "audio" && tag !== "unmatched" && tag !== "gap";
+  }
+  return true;
+};
+
+const clipCopyFieldEqualsTarget = (
+  field: FilmClipCopyField,
+  value: FilmClipCopyValue,
+  target: FilmClipInspectorModel,
+): boolean => {
+  const attrs = target.attrs || {};
+  if (field === "speed" || field === "volume") {
+    const raw = attrs[field];
+    const current = raw == null || raw === "" ? 1 : Number(raw);
+    return Number.isFinite(current) && typeof value === "number" && Math.abs(current - value) <= 1e-5;
+  }
+  if (field === "muted") {
+    return Object.prototype.hasOwnProperty.call(attrs, "muted") === (value === true);
+  }
+  if (field === "fade") {
+    const [currentIn, currentOut] = copyFieldFadeValues(attrs.fade);
+    const [nextIn, nextOut] = copyFieldFadeValues(value);
+    return Math.abs(currentIn - nextIn) <= 1e-3 && Math.abs(currentOut - nextOut) <= 1e-3;
+  }
+  if (field === "title") {
+    return String(attrs.title ?? "") === String(value ?? "");
+  }
+  if (field === "data-film-keyframes") {
+    return String(attrs["data-film-keyframes"] ?? "") === String(value ?? "");
+  }
+  const raw = attrs["data-film-grade"];
+  if (raw == null || raw === "") return value == null;
+  try {
+    return JSON.stringify(JSON.parse(String(raw))) === JSON.stringify(value);
+  } catch {
+    return false;
+  }
+};
+
+/** Fail-closed batch intent builder; the caller still commits through the revision-checked bridge. */
+export const buildClipAttributeApply = (
+  targets: readonly FilmClipInspectorModel[],
+  clipboard: FilmClipAttributeClipboard | null,
+): FilmClipAttributeApplyResult => {
+  if (!clipboard || !clipboard.fields.length) {
+    return {ok: false, message: "还没有可应用的属性；请先复制属性。"};
+  }
+  if (!targets.length) {
+    return {ok: false, message: "没有可应用的目标片段；请先多选其他片段。"};
+  }
+  for (const target of targets) {
+    if (target.trackLocked) {
+      return {ok: false, message: "目标片段 " + target.id + " 所在轨道已锁定；整批已拒绝，未提交。"};
+    }
+    if (Object.prototype.hasOwnProperty.call(target.attrs || {}, "data-clip-locked")) {
+      return {ok: false, message: "目标片段 " + target.id + " 已锁定；整批已拒绝，未提交。"};
+    }
+    for (const field of clipboard.fields) {
+      if (!clipCopyFieldSupportsTarget(field, target)) {
+        return {ok: false, message: "属性「" + FILM_CLIP_COPY_FIELD_LABELS[field] +
+          "」不支持目标片段 " + target.id + "（" + target.tag + "）；整批已拒绝，未提交。"};
+      }
+      if (!Object.prototype.hasOwnProperty.call(clipboard.values, field)) {
+        return {ok: false, message: "剪贴板缺少属性「" + FILM_CLIP_COPY_FIELD_LABELS[field] +
+          "」；请重新复制属性。"};
+      }
+    }
+  }
+  const ops: FilmOperation[] = [];
+  for (const target of targets) {
+    for (const field of clipboard.fields) {
+      const value = clipboard.values[field] as FilmClipCopyValue;
+      if (clipCopyFieldEqualsTarget(field, value, target)) continue;
+      if (field === "speed" || field === "volume") {
+        ops.push({op:"set", clip:target.id, field, value:Number(value)});
+      } else if (field === "muted") {
+        ops.push({op:"set", clip:target.id, field:"muted", value:value === true});
+      } else if (field === "data-film-grade") {
+        ops.push({op:"set", clip:target.id, field:"data-film-grade",
+          value:value == null ? null : value as Record<string, unknown>});
+      } else {
+        const stringValue = value == null ? null
+          : field === "title" && value === "" ? null : String(value);
+        ops.push({op:"set", clip:target.id, field, value:stringValue});
+      }
+    }
+  }
+  return {ok:true, ops};
+};
+
 const toHexColor = (value: string): string => {
   const text = String(value || "").trim();
   const rgb = text.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
@@ -1282,6 +1469,8 @@ const filmGradeValueFromDraft = (draft: FilmGradeDraft): Record<string, unknown>
 
 const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: string; emptyMessage?: string}> = ({clip, projectId, emptyMessage}) => {
   const [feedback, setFeedback] = useState("");
+  const [copyFields,setCopyFields] = useState<FilmClipCopyField[]>(()=>[...FILM_CLIP_COPY_FIELDS]);
+  const [copyFeedback,setCopyFeedback] = useState("");
   const [gradeDraft,setGradeDraft] = useState<FilmGradeDraft>(()=>parseFilmGradeDraft(String(clip?.attrs?.["data-film-grade"]||"")));
   const [gradeDirty,setGradeDirty] = useState(false);
   const [gradeFeedback,setGradeFeedback] = useState("");
@@ -1738,6 +1927,69 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
       </div>
       {trackLocked ? <div className="fs-alert fs-visible fs-error" role="status">所在轨道已锁定；解锁轨道后才能编辑该片段。</div> : clipLocked ? <div className="fs-alert fs-visible fs-error" role="status">该片段来自已锁定图层，只读保留其原始时间线位置与画面。</div> : null}
       {feedback ? <div id="fs-clip-inspector-feedback" className="fs-alert fs-visible fs-error" role="status">{feedback}</div> : null}
+      <section className="fs-inspector-section fs-clip-attribute-copy" data-clip-attribute-copy="true">
+        <h4>复制属性到所选片段</h4>
+        <p className="fs-inspector-description">勾选要复制的属性，先“复制属性”，再“应用到所选片段”。目标取当前多选片段（不含当前片段）；任一目标不兼容、已锁定或 revision 已变化时整批拒绝，不会部分写入。</p>
+        <div className="fs-copy-field-list">
+          {FILM_CLIP_COPY_FIELDS.map(field => (
+            <label className="fs-inspector-field" key={field}>
+              <input id={"fs-copy-field-" + field} type="checkbox"
+                checked={copyFields.includes(field)}
+                onChange={() => setCopyFields(current => {
+                  const next = new Set(current);
+                  if (next.has(field)) next.delete(field); else next.add(field);
+                  return FILM_CLIP_COPY_FIELDS.filter(item => next.has(item));
+                })} />
+              {FILM_CLIP_COPY_FIELD_LABELS[field]}
+            </label>
+          ))}
+        </div>
+        <div className="fs-grade-batch-actions">
+          <button type="button" id="fs-copy-attributes" className="fs-btn"
+            onClick={() => {
+              const result = buildClipAttributeCopy(
+                clip, copyFields, projectId || filmStore.getField("projectId") || ""
+              );
+              if (!result.ok) { setCopyFeedback(result.message); return; }
+              filmClipAttributeClipboard = result.clipboard;
+              setCopyFeedback("已复制 " + result.clipboard.fields.length + " 项属性：" +
+                result.clipboard.fields.map(field => FILM_CLIP_COPY_FIELD_LABELS[field]).join("、"));
+            }}>复制属性</button>
+          <button type="button" id="fs-apply-attributes-selected" className="fs-btn"
+            onClick={() => {
+              if (!filmClipAttributeClipboard) {
+                setCopyFeedback("还没有可应用的属性；请先复制属性。"); return;
+              }
+              const currentProject = projectId || filmStore.getField("projectId") || "";
+              if (filmClipAttributeClipboard.projectId !== currentProject) {
+                setCopyFeedback("属性剪贴板属于其他项目；请重新复制属性。"); return;
+              }
+              const film = filmStore.getField("film");
+              const targets: FilmClipInspectorModel[] = [];
+              for (const id of filmStore.getField("selectedIds") || []) {
+                if (id === clip.id) continue;
+                const target = buildClipInspectorModel(film, id);
+                if (!target) {
+                  setCopyFeedback("目标片段 " + id + " 不存在或已被删除；整批已拒绝，未提交。"); return;
+                }
+                targets.push(target);
+              }
+              const result = buildClipAttributeApply(targets, filmClipAttributeClipboard);
+              if (!result.ok) { setCopyFeedback(result.message); return; }
+              if (!result.ops.length) { setCopyFeedback("属性没有变化"); return; }
+              const commit = window.filmStudioCommitInspectorOperations;
+              if (!commit) { setCopyFeedback("Studio 编辑提交接口不可用。"); return; }
+              const opCount = result.ops.length;
+              setCopyFeedback("");
+              void Promise.resolve(commit(result.ops)).then(
+                () => setCopyFeedback("已应用 " + opCount + " 项属性到 " + targets.length + " 个片段。"),
+                (error: unknown) => setCopyFeedback("批量应用属性失败：" +
+                  String(error instanceof Error ? error.message : error)),
+              );
+            }}>应用到所选片段</button>
+        </div>
+        {copyFeedback ? <div id="fs-copy-attributes-feedback" className="fs-alert fs-visible fs-error" role="status">{copyFeedback}</div> : null}
+      </section>
       <button type="button" id="fs-apply-clip-inspector" className="fs-btn fs-primary" disabled={readOnly}
         onClick={() => {
           const result = buildClipInspectorOperations(clip, {...form});
