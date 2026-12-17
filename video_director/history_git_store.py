@@ -51,6 +51,38 @@ def _require_ready_directory(git_dir: Path) -> None:
             f"history git directory is not a directory: {git_dir}")
 
 
+def _assert_layout_safe(git_dir: Path) -> None:
+    """Require the private Git write targets to be real directories.
+
+    Git writes objects under ``<git>/objects`` and refs under ``<git>/refs`` by
+    path.  A pre-planted junction/symlink at either target redirects those
+    writes outside the project while every check of ``git_dir`` itself still
+    passes, so both targets are validated before any subprocess runs.  Missing
+    targets are allowed here: ``git init`` creates them and a later command
+    fails on its own when the database is incomplete.
+    """
+    _require_ready_directory(git_dir)
+    for name in ("objects", "refs"):
+        child = git_dir / name
+        try:
+            metadata = child.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise GitStoreError(
+                f"history git {name} directory is missing or unreadable: "
+                f"{child}: {exc}") from exc
+        if stat.S_ISLNK(metadata.st_mode) or bool(
+                int(getattr(metadata, "st_file_attributes", 0) or 0)
+                & _REPARSE_POINT_ATTRIBUTE):
+            raise GitStoreError(
+                f"history git {name} directory is a link or reparse point: "
+                f"{child}")
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise GitStoreError(
+                f"history git {name} is not a directory: {child}")
+
+
 def _git_env() -> dict[str, str]:
     """Isolate the private store from user/system Git configuration."""
     env = dict(os.environ)
@@ -76,6 +108,7 @@ def run_git(git_dir: Path, work_tree: Path, *args: str, check: bool = True,
     to ``work_tree`` but a fully isolated environment: no user/global config,
     no hooks, no GIT_* leakage from the caller.
     """
+    _assert_layout_safe(git_dir)
     command = [
         "git",
         "--git-dir", os.fspath(git_dir),
@@ -99,7 +132,7 @@ def run_git(git_dir: Path, work_tree: Path, *args: str, check: bool = True,
 
 
 def init_repository(git_dir: Path, work_tree: Path) -> None:
-    _require_ready_directory(git_dir)
+    _assert_layout_safe(git_dir)
     # ``git init --bare`` rejects --work-tree, so this one invocation is special.
     env = _git_env()
     for name in ("GIT_DIR", "GIT_WORK_TREE"):
@@ -135,6 +168,7 @@ def build_tree(git_dir: Path, work_tree: Path, entries: dict[str, str]) -> str:
     removed in ``finally`` even when a command fails.  The working tree is
     never touched.
     """
+    _assert_layout_safe(git_dir)
     if not entries:
         return run_git(git_dir, work_tree, "hash-object", "-w", "-t", "tree",
                        stdin=b"").stdout.decode("utf-8").strip()
@@ -192,6 +226,7 @@ def commit_tree(
     Author/committer are fixed values so the private database never needs (and
     never reads) the user's Git identity.
     """
+    _assert_layout_safe(git_dir)
     env = dict(_git_env())
     env["GIT_AUTHOR_NAME"] = "video-director"
     env["GIT_AUTHOR_EMAIL"] = "history@local"
