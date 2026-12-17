@@ -12,10 +12,13 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
+import threading
 from pathlib import Path
 
 import pytest
 
+from video_director import config
 from video_director import film_document as fd
 from video_director import history_git_store as git_store
 from video_director import history_manifest as manifest_codec
@@ -135,18 +138,65 @@ def test_absent_storage_root_is_never_created_and_error_is_path_free(
         tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
     assert not storage.exists()
-
     calls = (
         lambda: read_service.list_versions("p1"),
         lambda: read_service.read_manifest("p1", "0" * 40),
         lambda: read_service.read_version_file("p1", "0" * 40, "film.html"),
     )
+
+    # Thread-local spy: every storage-root lookup made by this thread during a
+    # read API must be the non-creating form. A foreign background thread in
+    # the full suite cannot make this assertion flaky.
+    seen: list[bool] = []
+    main_thread = threading.get_ident()
+    real_root = config.composer_storage_root
+
+    def spy(*, create: bool = True):
+        if threading.get_ident() == main_thread:
+            seen.append(create)
+        return real_root(create=create)
+
+    monkeypatch.setattr(config, "composer_storage_root", spy)
     for call in calls:
         with pytest.raises(read_service.HistoryReadError) as info:
             call()
-        assert not storage.exists()
         assert info.value.code
         _assert_no_absolute_paths(info.value, storage, storage / "p1")
+    assert seen and all(create is False for create in seen)
+
+    # Filesystem assertion in a fresh process: no unrelated suite thread or
+    # fixture can create the directory between the read call and the check.
+    script = r"""
+import os
+from pathlib import Path
+storage = Path(os.environ["VD_PROBE_STORAGE"])
+from video_director import history_read_service as read_service
+calls = (
+    lambda: read_service.list_versions("p1"),
+    lambda: read_service.read_manifest("p1", "0" * 40),
+    lambda: read_service.read_version_file("p1", "0" * 40, "film.html"),
+)
+for call in calls:
+    try:
+        call()
+    except read_service.HistoryReadError as exc:
+        text = str(exc)
+        if str(storage) in text or str(storage / "p1") in text:
+            raise SystemExit(5)
+    else:
+        raise SystemExit(6)
+raise SystemExit(0 if not storage.exists() else 7)
+"""
+    env = dict(os.environ)
+    env["VIDEO_DIRECTOR_STORAGE_ROOT"] = str(storage)
+    env["VD_PROBE_STORAGE"] = str(storage)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False, capture_output=True, text=True, env=env,
+        cwd=str(Path(__file__).resolve().parents[1]),
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
     assert not storage.exists()
 
 
