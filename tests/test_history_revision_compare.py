@@ -584,6 +584,166 @@ def test_extra_active_clip_on_same_track_does_not_shift_ranks(
     assert "RENDER_ORDER_CHANGED" not in codes
 
 
+# ------------------------------------------------- same-track paint order
+
+
+def _paint_pair_track(*, order: str = "ab", a_style: str = _STYLE,
+                      b_style: str = _STYLE) -> str:
+    """A legal same-track visual crossfade: both clips active at t=0.9."""
+    clips = {
+        "a": (f'<video id="xf-a" src="media/clip.mp4#t=0,1" at="0" '
+              f'style="{a_style}"></video>'),
+        "b": (f'<video id="xf-b" src="media/clip.mp4#t=0,1" at="0.8" '
+              f'fade="0.2,0" style="{b_style}"></video>'),
+    }
+    return (
+        '<section id="xfade-track" data-label="xfade">'
+        + "".join(clips[key] for key in order)
+        + "</section>"
+    )
+
+
+def _paint_orders(result: dict, side: str) -> dict[str, int]:
+    return {
+        entry["clip_id"]: entry["paint_order"]
+        for entry in result[side]["active_clips"]
+    }
+
+
+def _compare_paint_pair(tmp_path, monkeypatch, base_film: str,
+                        target_film: str) -> dict:
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, base_film)
+    first = _save()["version_id"]
+    (root / "film.html").write_text(target_film, encoding="utf-8")
+    second = _save()["version_id"]
+    return compare.plan_revision_comparison("p1", first, second, 0.9)
+
+
+def test_same_track_clip_dom_order_swap_is_not_comparable(
+        tmp_path, monkeypatch):
+    result = _compare_paint_pair(
+        tmp_path, monkeypatch,
+        _film(_paint_pair_track(order="ab")),
+        _film(_paint_pair_track(order="ba")))
+
+    # No explicit z: document order is the paint tie-break, so the top clip
+    # changes even though both clips keep the same track and timing.
+    assert result["comparable"] is False
+    assert "PAINT_ORDER_CHANGED" in _codes(result)
+    assert _paint_orders(result, "base") == {"xf-a": 0, "xf-b": 1}
+    assert _paint_orders(result, "target") == {"xf-a": 1, "xf-b": 0}
+
+
+def test_same_track_clip_z_index_swap_is_not_comparable(tmp_path, monkeypatch):
+    result = _compare_paint_pair(
+        tmp_path, monkeypatch,
+        _film(_paint_pair_track(
+            a_style=_STYLE + ";z-index:1", b_style=_STYLE + ";z-index:2")),
+        _film(_paint_pair_track(
+            a_style=_STYLE + ";z-index:2", b_style=_STYLE + ";z-index:1")))
+
+    assert result["comparable"] is False
+    assert "PAINT_ORDER_CHANGED" in _codes(result)
+    assert _paint_orders(result, "base") == {"xf-a": 0, "xf-b": 1}
+    assert _paint_orders(result, "target") == {"xf-a": 1, "xf-b": 0}
+
+
+def test_same_track_dom_and_z_order_change_is_not_comparable(
+        tmp_path, monkeypatch):
+    result = _compare_paint_pair(
+        tmp_path, monkeypatch,
+        _film(_paint_pair_track(
+            order="ab", a_style=_STYLE + ";z-index:1",
+            b_style=_STYLE + ";z-index:2")),
+        _film(_paint_pair_track(
+            order="ba", a_style=_STYLE + ";z-index:2",
+            b_style=_STYLE + ";z-index:1")))
+
+    assert result["comparable"] is False
+    assert "PAINT_ORDER_CHANGED" in _codes(result)
+
+
+def test_dom_order_swap_with_z_fixing_the_stack_stays_comparable(
+        tmp_path, monkeypatch):
+    result = _compare_paint_pair(
+        tmp_path, monkeypatch,
+        _film(_paint_pair_track(
+            order="ab", a_style=_STYLE + ";z-index:1",
+            b_style=_STYLE + ";z-index:2")),
+        _film(_paint_pair_track(
+            order="ba", a_style=_STYLE + ";z-index:1",
+            b_style=_STYLE + ";z-index:2")))
+
+    # Explicit z decides the stack; moving document order paints the same frames.
+    assert result["comparable"] is True, result["reasons"]
+    assert _paint_orders(result, "base") == _paint_orders(result, "target")
+    assert _paint_orders(result, "base") == {"xf-a": 0, "xf-b": 1}
+
+
+def test_order_preserving_clip_z_renumbering_stays_comparable(
+        tmp_path, monkeypatch):
+    result = _compare_paint_pair(
+        tmp_path, monkeypatch,
+        _film(_paint_pair_track(
+            a_style=_STYLE + ";z-index:1", b_style=_STYLE + ";z-index:2")),
+        _film(_paint_pair_track(
+            a_style=_STYLE + ";z-index:10", b_style=_STYLE + ";z-index:20")))
+
+    assert result["comparable"] is True, result["reasons"]
+    assert _paint_orders(result, "base") == {"xf-a": 0, "xf-b": 1}
+    assert _paint_orders(result, "target") == {"xf-a": 0, "xf-b": 1}
+
+
+def test_auto_and_zero_z_share_one_paint_group(tmp_path, monkeypatch):
+    result = _compare_paint_pair(
+        tmp_path, monkeypatch,
+        _film(_paint_pair_track()),
+        _film(_paint_pair_track(
+            a_style=_STYLE + ";z-index:0", b_style=_STYLE + ";z-index:0")))
+
+    # The runtime paints `auto` and `z-index:0` in the same DOM-order group.
+    assert result["comparable"] is True, result["reasons"]
+    assert _paint_orders(result, "base") == {"xf-a": 0, "xf-b": 1}
+    assert _paint_orders(result, "target") == {"xf-a": 0, "xf-b": 1}
+
+
+def test_multi_track_identical_paint_order_control(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    film = _film(_paint_pair_track() + _scene_track())
+    _make_project("p1", storage, film)
+    first = _save()["version_id"]
+    second = _save()["version_id"]
+
+    result = compare.plan_revision_comparison("p1", first, second, 0.9)
+
+    assert result["comparable"] is True, result["reasons"]
+    assert _paint_orders(result, "base") == {
+        "xf-a": 0, "xf-b": 1, "scene-frame": 0}
+    assert _paint_orders(result, "base") == _paint_orders(result, "target")
+    # Lanes keep their own stack rank; paint order stays per track.
+    ranks = {entry["clip_id"]: entry["render_rank"]
+             for entry in result["base"]["active_clips"]}
+    assert ranks == {"xf-a": 0, "xf-b": 0, "scene-frame": 1}
+
+
+def test_malformed_clip_paint_style_fails_closed(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project("p1", storage)
+    _save()  # initialize the history store
+    # The strict FilmDocument contract rejects this z-index, so it can never be
+    # silently downgraded to `auto` during comparison.
+    malformed = _craft_version(
+        "p1", _film(_paint_pair_track(a_style=_STYLE + ";z-index:1.5")))
+    root = history._project_root("p1")
+    before = _fingerprint(root)
+
+    with pytest.raises(compare.RevisionCompareError):
+        compare.plan_revision_comparison("p1", malformed, malformed, 0.9)
+
+    assert _fingerprint(root) == before
+
+
 # ----------------------------------------------------------- stage and time
 
 

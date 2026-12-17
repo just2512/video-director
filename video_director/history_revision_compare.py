@@ -14,11 +14,11 @@ mapping cannot match is reported as ``NOT_COMPARABLE`` instead.
 
 Mapping identity is deliberately narrow.  It follows ``at <= t < end`` like
 FilmDocument/Look and compares clip ID, track identity/order, render order,
-tag, source path, source range, timing and speed.  Grade, LUT, filter,
-transform, opacity, mask, keyframes, fades, volume, class and overrides are
-visual differences for the later A/B display; they never make two versions
-incomparable.  Audio-only changes are reported separately and never fail the
-visual mapping.
+same-track paint order, tag, source path, source range, timing and speed.
+Grade, LUT, filter, transform, opacity, mask, keyframes, fades, volume, class
+and overrides are visual differences for the later A/B display; they never
+make two versions incomparable.  Audio-only changes are reported separately
+and never fail the visual mapping.
 
 Mapping order
 -------------
@@ -31,6 +31,20 @@ JavaScript ``Number`` grammar, integer, clamped to +/-1,000,000, else document
 index) and is informational/diagnostic output only.  Order-preserving z
 renumbering (for example 1/5 -> 10/50) is therefore not a mapping change;
 only the resulting relative stack order is compared.
+
+Paint order (same track)
+------------------------
+``film-runtime.js`` appends every track's clips to its lane in document order
+and applies only the inline ``style`` ``z-index`` accepted by ``safeStyle``
+(integer, ``|z| <= 100000``; anything else stays ``auto``).  The lane's own
+integer z-index already isolates stacking, so within one lane the effective
+paint order of the active clips is: negative z ascending, then ``auto``/``0``
+in document order, then positive z ascending.  ``paint_order`` is each active
+clip's position in that sequence and only a change to the sequence (what is
+actually painted on top) is a ``PAINT_ORDER_CHANGED`` blocker.  Swapping DOM
+order when explicit z already fixes the stack, or renumbering z without
+changing the order, stays ``COMPARABLE``.  Geometry/overlap, like every other
+visual style, is not tested here.
 
 Hidden tracks
 -------------
@@ -68,6 +82,8 @@ STATUS_NOT_COMPARABLE = "NOT_COMPARABLE"
 
 _VERSION_ID = re.compile(r"[0-9a-f]{40}")
 _Z_LIMIT = 1_000_000
+_CLIP_Z_LIMIT = 100_000
+_CLIP_Z_INDEX = re.compile(r"-?\d{1,6}")
 _JS_DECIMAL = re.compile(
     r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _JS_RADIX = re.compile(r"0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+")
@@ -77,6 +93,7 @@ _VISUAL_SLOT_TAGS = _VISUAL_CLIP_TAGS | {"gap", "unmatched"}
 _IDENTITY_FIELDS = (
     "track_id",
     "render_rank",
+    "paint_order",
     "tag",
     "source",
     "source_in",
@@ -89,6 +106,7 @@ _IDENTITY_FIELDS = (
 _FIELD_REASON = {
     "track_id": "TRACK_ID_CHANGED",
     "render_rank": "RENDER_ORDER_CHANGED",
+    "paint_order": "PAINT_ORDER_CHANGED",
     "tag": "TAG_CHANGED",
     "source": "SOURCE_CHANGED",
     "source_in": "SOURCE_RANGE_CHANGED",
@@ -247,6 +265,48 @@ def _render_order(track: dict, track_index: int) -> int:
     return track_index
 
 
+def _clip_z_index(attrs: dict) -> int | None:
+    """Clip stacking value accepted by ``safeStyle``; ``None`` means ``auto``.
+
+    The runtime splits the inline style on ``;`` and applies every valid
+    ``z-index`` declaration in order, so the last accepted one wins.  Anything
+    the runtime would ignore (non-integer, out of range) stays ``auto``.
+    """
+    style = attrs.get("style")
+    if not isinstance(style, str):
+        return None
+    value: int | None = None
+    for part in style.split(";"):
+        colon = part.find(":")
+        if colon < 1:
+            continue
+        if part[:colon].strip().lower() != "z-index":
+            continue
+        raw = part[colon + 1:].strip()
+        if not raw or _CLIP_Z_INDEX.fullmatch(raw) is None:
+            continue
+        number = int(raw)
+        if abs(number) <= _CLIP_Z_LIMIT:
+            value = number
+    return value
+
+
+def _paint_sort_key(entry: dict) -> tuple[int, int, int]:
+    """Effective within-lane paint position, mirroring the browser runtime.
+
+    The lane is a stacking context (absolute + integer z-index), so clip order
+    inside it is: negative z ascending, then ``auto``/``0`` in document order,
+    then positive z ascending.  Equal explicit z also falls back to document
+    order.
+    """
+    z = entry["clip_z_index"]
+    if z is None or z == 0:
+        return (1, 0, entry["clip_index"])
+    if z < 0:
+        return (0, z, entry["clip_index"])
+    return (2, z, entry["clip_index"])
+
+
 def _source_ref(src: str) -> str:
     """Project-relative source path, stripping the ``#t=`` fragment."""
     return unquote(str(src).split("#", 1)[0]).strip()
@@ -277,7 +337,7 @@ def _safe_volume(raw: object) -> float | None:
 
 
 def _slot_entry(track: dict, track_index: int, render_z: int,
-                clip: dict, at: float, end: float) -> dict:
+                clip: dict, clip_index: int, at: float, end: float) -> dict:
     attrs = clip.get("attrs") or {}
     tag = str(clip.get("tag") or "")
     if tag in _VISUAL_CLIP_TAGS:
@@ -285,16 +345,22 @@ def _slot_entry(track: dict, track_index: int, render_z: int,
         source = _source_ref(src)
         source_in, source_out = fd._source_range(src)
         speed = _clip_speed(tag, attrs)
+        clip_z = _clip_z_index(attrs)
     else:
-        # gap/unmatched carry no source; they are report-only slots.
+        # gap/unmatched carry no source and are never styled by the runtime;
+        # they are report-only slots.
         source, source_in, source_out, speed = None, None, None, 1.0
+        clip_z = None
     return {
         "clip_id": str(clip.get("id") or ""),
         "tag": tag,
         "track_id": str(track.get("id") or ""),
         "track_index": track_index,
+        "clip_index": clip_index,
         "render_z_index": render_z,
+        "clip_z_index": clip_z,
         "render_rank": None,
+        "paint_order": None,
         "source": source,
         "source_in": source_in,
         "source_out": source_out,
@@ -327,7 +393,7 @@ def _active_slots(document: dict, time_seconds: float) -> dict[str, list[dict]]:
         attrs = track.get("attrs") or {}
         track_hidden = "hidden" in attrs
         render_z = _render_order(track, track_index)
-        for clip in track.get("clips") or []:
+        for clip_index, clip in enumerate(track.get("clips") or []):
             tag = clip.get("tag")
             if tag not in _VISUAL_SLOT_TAGS:
                 continue
@@ -335,7 +401,8 @@ def _active_slots(document: dict, time_seconds: float) -> dict[str, list[dict]]:
             end = fd.clip_end(clip)
             if end is None or not (at <= time_seconds < float(end)):
                 continue
-            entry = _slot_entry(track, track_index, render_z, clip, at, float(end))
+            entry = _slot_entry(
+                track, track_index, render_z, clip, clip_index, at, float(end))
             if track_hidden:
                 entry["hidden"] = True
                 result["hidden"].append(entry)
@@ -362,6 +429,17 @@ def _active_slots(document: dict, time_seconds: float) -> dict[str, list[dict]]:
         track_id: position for position, track_id in enumerate(ordered)}
     for entry in result["visible"]:
         entry["render_rank"] = rank_by_track[entry["track_id"]]
+
+    # Within-lane paint order.  A lane carries an integer z-index and is its own
+    # stacking context, so a clip's position only competes with clips on the
+    # same track.  Positions are per active clip, not an absolute stack index.
+    by_lane: dict[int, list[dict]] = {}
+    for entry in result["visible"]:
+        by_lane.setdefault(entry["track_index"], []).append(entry)
+    for lane_entries in by_lane.values():
+        lane_entries.sort(key=_paint_sort_key)
+        for position, entry in enumerate(lane_entries):
+            entry["paint_order"] = position
 
     for entries in result.values():
         entries.sort(key=_sort_key)
@@ -533,7 +611,8 @@ def _result(*, project_id: str, time_seconds: float,
         "reasons": reasons,
         "ordering": {
             "mapping": list(_MAPPING_ORDER),
-            "informational": ["render_z_index", "track_index"],
+            "informational": [
+                "render_z_index", "clip_index", "clip_z_index", "track_index"],
             "time_convention": "at <= t < end",
         },
     }

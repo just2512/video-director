@@ -37,6 +37,7 @@ import re
 import stat
 from pathlib import Path
 
+from video_director import config
 from video_director import film_document as fd
 from video_director import history_git_store as git_store
 from video_director import history_manifest as manifest_codec
@@ -64,8 +65,62 @@ _COMMIT_ID = re.compile(r"[0-9a-f]{40}")
 _READ_FAILURES = (HistoryError, git_store.GitStoreError, fd.FilmError)
 
 
+HISTORY_READ_INVALID = "HISTORY_READ_INVALID"
+HISTORY_READ_UNAVAILABLE = "HISTORY_READ_UNAVAILABLE"
+
+
 class HistoryReadError(HistoryError):
-    """A read-only history query could not be answered safely."""
+    """A read-only history query could not be answered safely.
+
+    ``code`` is a stable machine-readable classification for callers:
+    ``HISTORY_READ_INVALID`` for a malformed/unsafe store or request,
+    ``HISTORY_READ_UNAVAILABLE`` for a store that is absent or unreadable.
+    """
+
+    code = HISTORY_READ_INVALID
+
+    def __init__(self, message: str = "", *, code: str | None = None) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
+
+
+def _redact_paths(text: str, project_id: str) -> str:
+    """Remove absolute storage/project paths from a diagnostic message.
+
+    Read errors are rebuilt at this module's boundary.  The only persistent
+    references callers may see are project-relative refs and bare file names;
+    the absolute location stays in the exception cause for local diagnosis.
+    Windows ``OSError`` text repr-escapes backslashes, so each path is replaced
+    in raw, escaped and forward-slash forms.
+    """
+    try:
+        storage = config.composer_storage_root(create=False).resolve()
+    except OSError:
+        storage = None
+    if storage is not None:
+        for absolute, placeholder in (
+                (storage / project_id, "<project>"),
+                (storage, "<storage>")):
+            raw = str(absolute)
+            variants = {
+                raw,
+                raw.replace("\\", "\\\\"),
+                raw.replace("\\", "/"),
+                raw.replace("\\\\", "/"),
+            }
+            for variant in sorted(variants, key=len, reverse=True):
+                if variant:
+                    text = text.replace(variant, placeholder)
+    # Defense in depth: no drive-letter path may survive any other source.
+    return re.sub(r"[A-Za-z]:[\\/]+[^\s'\"]*", "<path>", text)
+
+
+def _read_error(project_id: str, exc: BaseException) -> HistoryReadError:
+    """Rebuild a read failure from path-free text, preserving its code."""
+    message = _redact_paths(str(exc), project_id) or "history read failed"
+    code = getattr(exc, "code", None) or HISTORY_READ_INVALID
+    return HistoryReadError(message, code=code)
 
 
 # --------------------------------------------------------------- initialization
@@ -95,15 +150,18 @@ def _initialized_git_dir(project_id: str) -> Path:
     git_dir = _safe_dir(project_id, *_HISTORY_PARTS, GIT_DIRNAME)
     if git_dir is None:
         raise HistoryReadError(
-            "history store exists but its Git database is missing (partial history)")
+            "history store exists but its Git database is missing (partial history)",
+            code=HISTORY_READ_UNAVAILABLE)
     try:
         metadata = (git_dir / "HEAD").lstat()
     except FileNotFoundError:
         raise HistoryReadError(
-            "history Git database has no HEAD (partial history)") from None
+            "history Git database has no HEAD (partial history)",
+            code=HISTORY_READ_UNAVAILABLE) from None
     except OSError as exc:
         raise HistoryReadError(
-            f"history git database is unreadable: {exc}") from exc
+            f"history git database is unreadable: {exc}",
+            code=HISTORY_READ_UNAVAILABLE) from exc
     if _is_linked_entry(metadata) or not stat.S_ISREG(metadata.st_mode):
         raise HistoryReadError("history git HEAD is a link or not a regular file")
     return git_dir
@@ -111,21 +169,25 @@ def _initialized_git_dir(project_id: str) -> Path:
 
 def _require_initialized(project_id: str) -> tuple[Path, Path]:
     if _safe_dir(project_id, *_HISTORY_PARTS) is None:
-        raise HistoryReadError("history is not initialized")
-    return _initialized_git_dir(project_id), _project_root(project_id)
+        raise HistoryReadError(
+            "history is not initialized", code=HISTORY_READ_UNAVAILABLE)
+    return (_initialized_git_dir(project_id),
+            _project_root(project_id, create=False))
 
 
 def _validate_format(project_id: str) -> None:
     """Read and validate the store format without migrating it."""
     root = _safe_dir(project_id, *_HISTORY_PARTS)
     if root is None:
-        raise HistoryReadError("history is not initialized")
+        raise HistoryReadError(
+            "history is not initialized", code=HISTORY_READ_UNAVAILABLE)
     try:
         raw = _read_regular_text(root / FORMAT_NAME, missing_ok=True)
     except HistoryError as exc:
         raise HistoryReadError(str(exc)) from exc
     if raw is None:
-        raise HistoryReadError("history format file is missing")
+        raise HistoryReadError(
+            "history format file is missing", code=HISTORY_READ_UNAVAILABLE)
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -239,7 +301,7 @@ def _list_versions(project_id: str) -> dict:
         return {"status": "UNINITIALIZED", "versions": []}
     git_dir = _initialized_git_dir(project_id)
     _validate_format(project_id)
-    work_tree = _project_root(project_id)
+    work_tree = _project_root(project_id, create=False)
     refs = git_store.list_refs(git_dir, work_tree)
     pinned = sorted(
         commit_id for ref, commit_id in refs.items()
@@ -256,10 +318,8 @@ def list_versions(project_id: str) -> dict:
     project_id = fd.validate_project_id(project_id)
     try:
         return _list_versions(project_id)
-    except HistoryReadError:
-        raise
     except _READ_FAILURES as exc:
-        raise HistoryReadError(str(exc)) from exc
+        raise _read_error(project_id, exc) from exc
 
 
 # ------------------------------------------------------------------- manifest
@@ -283,10 +343,8 @@ def read_manifest(project_id: str, version_id: str) -> dict:
     project_id = fd.validate_project_id(project_id)
     try:
         return _read_manifest(project_id, version_id)
-    except HistoryReadError:
-        raise
     except _READ_FAILURES as exc:
-        raise HistoryReadError(str(exc)) from exc
+        raise _read_error(project_id, exc) from exc
 
 
 # ----------------------------------------------------------------------- file
@@ -321,15 +379,20 @@ def _read_version_file(project_id: str, manifest: dict, ref: object) -> dict:
             f"history manifest aliases its CAS digest: {wanted}")
     directory = _cas_directory(project_id, entry["kind"])
     if directory is None:
-        raise HistoryReadError(f"history object is missing: {wanted}")
+        raise HistoryReadError(
+            f"history object is missing: {wanted}",
+            code=HISTORY_READ_UNAVAILABLE)
     path = directory / entry["cas"]
     try:
         metadata = path.lstat()
     except FileNotFoundError:
-        raise HistoryReadError(f"history object is missing: {wanted}") from None
+        raise HistoryReadError(
+            f"history object is missing: {wanted}",
+            code=HISTORY_READ_UNAVAILABLE) from None
     except OSError as exc:
         raise HistoryReadError(
-            f"history object is unreadable: {wanted}: {exc}") from exc
+            f"history object is unreadable: {wanted}: {exc}",
+            code=HISTORY_READ_UNAVAILABLE) from exc
     if _is_linked_entry(metadata) or not stat.S_ISREG(metadata.st_mode):
         raise HistoryReadError(
             f"history object is a link or not a regular file: {wanted}")
@@ -337,7 +400,8 @@ def _read_version_file(project_id: str, manifest: dict, ref: object) -> dict:
         data = path.read_bytes()
     except OSError as exc:
         raise HistoryReadError(
-            f"history object is unreadable: {wanted}: {exc}") from exc
+            f"history object is unreadable: {wanted}: {exc}",
+            code=HISTORY_READ_UNAVAILABLE) from exc
     if len(data) != entry["size_bytes"]:
         raise HistoryReadError(f"history object size mismatch: {wanted}")
     if _sha256_bytes(data) != entry["sha256"]:
@@ -363,7 +427,5 @@ def read_version_file(project_id: str, version_id: str, ref: str) -> dict:
     try:
         manifest = _read_manifest(project_id, version_id)
         return _read_version_file(project_id, manifest, ref)
-    except HistoryReadError:
-        raise
     except _READ_FAILURES as exc:
-        raise HistoryReadError(str(exc)) from exc
+        raise _read_error(project_id, exc) from exc

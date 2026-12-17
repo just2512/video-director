@@ -178,7 +178,10 @@ class ProjectVersionStore:
     def _load_version(self, version_id: str, git_dir: Path) -> dict:
         if not _commit_id(version_id):
             raise HistoryError(f"invalid version id: {version_id}")
-        message = git_store.commit_message(git_dir, self.work_tree, version_id)
+        # Read-only: never create the storage root or project directories even
+        # when this is reached through ``load_existing``.
+        work_tree = _project_root(self.project_id, create=False)
+        message = git_store.commit_message(git_dir, work_tree, version_id)
         manifest = manifest_codec._manifest_from_message(message)
         if manifest is None:
             raise HistoryError(f"version manifest is unreadable: {version_id}")
@@ -191,8 +194,8 @@ class ProjectVersionStore:
                 or not isinstance(entry.get("ref"), str)
                 for entry in raw_entries):
             raise HistoryError(f"version manifest is unreadable: {version_id}")
-        tree_id = manifest_codec._require_tree(git_dir, self.work_tree, version_id)
-        tree_files = git_store.list_tree_files(git_dir, self.work_tree, tree_id)
+        tree_id = manifest_codec._require_tree(git_dir, work_tree, version_id)
+        tree_files = git_store.list_tree_files(git_dir, work_tree, tree_id)
         # The manifest itself is the version's authoritative entry list; the
         # git tree is the content pointer.  Cross-check them so neither drifts:
         # every ref must exist in both, and every tree blob must be a CAS
@@ -206,7 +209,7 @@ class ProjectVersionStore:
         for ref, blob_id in sorted(tree_files.items()):
             entry = recorded[ref]
             pointer = _parse_pointer(
-                git_store.read_blob(git_dir, self.work_tree, blob_id))
+                git_store.read_blob(git_dir, work_tree, blob_id))
             cas = entry.get("cas", pointer["sha256"])
             # ``cas`` becomes a file name in read-only history queries, so a
             # forged commit message must not smuggle a path or alias in here.
@@ -231,7 +234,7 @@ class ProjectVersionStore:
         manifest = dict(manifest)
         manifest.update({
             "version_id": version_id,
-            "parents": git_store.commit_parents(git_dir, self.work_tree, version_id),
+            "parents": git_store.commit_parents(git_dir, work_tree, version_id),
             "entries": entries,
         })
         return manifest
