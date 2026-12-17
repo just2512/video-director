@@ -26,9 +26,9 @@
     mod
   ));
 
-  // node_modules/react/cjs/react.development.js
+  // studio_ui/node_modules/react/cjs/react.development.js
   var require_react_development = __commonJS({
-    "node_modules/react/cjs/react.development.js"(exports, module) {
+    "studio_ui/node_modules/react/cjs/react.development.js"(exports, module) {
       "use strict";
       (function() {
         function defineDeprecationWarning(methodName, info) {
@@ -1023,9 +1023,9 @@
     }
   });
 
-  // node_modules/react/index.js
+  // studio_ui/node_modules/react/index.js
   var require_react = __commonJS({
-    "node_modules/react/index.js"(exports, module) {
+    "studio_ui/node_modules/react/index.js"(exports, module) {
       "use strict";
       if (false) {
         module.exports = null;
@@ -1035,9 +1035,9 @@
     }
   });
 
-  // node_modules/react-dom/cjs/react-dom.development.js
+  // studio_ui/node_modules/react-dom/cjs/react-dom.development.js
   var require_react_dom_development = __commonJS({
-    "node_modules/react-dom/cjs/react-dom.development.js"(exports) {
+    "studio_ui/node_modules/react-dom/cjs/react-dom.development.js"(exports) {
       "use strict";
       (function() {
         function noop() {
@@ -1290,9 +1290,9 @@
     }
   });
 
-  // node_modules/react-dom/index.js
+  // studio_ui/node_modules/react-dom/index.js
   var require_react_dom = __commonJS({
-    "node_modules/react-dom/index.js"(exports, module) {
+    "studio_ui/node_modules/react-dom/index.js"(exports, module) {
       "use strict";
       if (false) {
         checkDCE();
@@ -1303,9 +1303,9 @@
     }
   });
 
-  // node_modules/scheduler/cjs/scheduler.development.js
+  // studio_ui/node_modules/scheduler/cjs/scheduler.development.js
   var require_scheduler_development = __commonJS({
-    "node_modules/scheduler/cjs/scheduler.development.js"(exports) {
+    "studio_ui/node_modules/scheduler/cjs/scheduler.development.js"(exports) {
       "use strict";
       (function() {
         function performWorkUntilDeadline() {
@@ -1562,9 +1562,9 @@
     }
   });
 
-  // node_modules/scheduler/index.js
+  // studio_ui/node_modules/scheduler/index.js
   var require_scheduler = __commonJS({
-    "node_modules/scheduler/index.js"(exports, module) {
+    "studio_ui/node_modules/scheduler/index.js"(exports, module) {
       "use strict";
       if (false) {
         module.exports = null;
@@ -1574,9 +1574,9 @@
     }
   });
 
-  // node_modules/react-dom/cjs/react-dom-client.development.js
+  // studio_ui/node_modules/react-dom/cjs/react-dom-client.development.js
   var require_react_dom_client_development = __commonJS({
-    "node_modules/react-dom/cjs/react-dom-client.development.js"(exports) {
+    "studio_ui/node_modules/react-dom/cjs/react-dom-client.development.js"(exports) {
       "use strict";
       (function() {
         function findHook(fiber, id) {
@@ -23535,9 +23535,9 @@
     }
   });
 
-  // node_modules/react-dom/client.js
+  // studio_ui/node_modules/react-dom/client.js
   var require_client = __commonJS({
-    "node_modules/react-dom/client.js"(exports, module) {
+    "studio_ui/node_modules/react-dom/client.js"(exports, module) {
       "use strict";
       if (false) {
         checkDCE();
@@ -23548,9 +23548,9 @@
     }
   });
 
-  // node_modules/react/cjs/react-jsx-runtime.development.js
+  // studio_ui/node_modules/react/cjs/react-jsx-runtime.development.js
   var require_react_jsx_runtime_development = __commonJS({
-    "node_modules/react/cjs/react-jsx-runtime.development.js"(exports) {
+    "studio_ui/node_modules/react/cjs/react-jsx-runtime.development.js"(exports) {
       "use strict";
       (function() {
         function getComponentNameFromType(type) {
@@ -23819,9 +23819,9 @@
     }
   });
 
-  // node_modules/react/jsx-runtime.js
+  // studio_ui/node_modules/react/jsx-runtime.js
   var require_jsx_runtime = __commonJS({
-    "node_modules/react/jsx-runtime.js"(exports, module) {
+    "studio_ui/node_modules/react/jsx-runtime.js"(exports, module) {
       "use strict";
       if (false) {
         module.exports = null;
@@ -23831,10 +23831,10 @@
     }
   });
 
-  // ../remotion_runtime/src/StudioCanvasInspector.tsx
+  // remotion_runtime/src/StudioCanvasInspector.tsx
   var import_react2 = __toESM(require_react(), 1);
 
-  // ../remotion_runtime/src/film-timeline-math.ts
+  // remotion_runtime/src/film-timeline-math.ts
   var finiteOr = (value, fallback) => typeof value === "number" && Number.isFinite(value) ? value : fallback;
   var filmTimelineMath = {
     secondsToPixels(seconds, pixelsPerSecond) {
@@ -24059,7 +24059,7 @@
     }
   };
 
-  // ../remotion_runtime/src/film-timeline-gesture-controller.ts
+  // remotion_runtime/src/film-timeline-gesture-controller.ts
   var resolveMove = (input) => filmTimelineMath.resolveMoveGesture(
     input.minimumStart,
     input.rawDeltaSeconds,
@@ -24566,7 +24566,7 @@
     buildMoveOperations
   };
 
-  // ../remotion_runtime/src/film-store.ts
+  // remotion_runtime/src/film-store.ts
   var asString = (value) => typeof value === "string" ? value : value == null ? "" : String(value);
   var asBoolean = (value) => value === true;
   var asFilmStudioAssetMode = (value) => value === "library" || value === "director" ? value : "clips";
@@ -25291,11 +25291,11 @@
   var filmStore = new FilmStore();
   window.filmStudioStore = filmStore;
 
-  // ../remotion_runtime/src/StudioCanvasInspector.tsx
+  // remotion_runtime/src/StudioCanvasInspector.tsx
   var import_react_dom = __toESM(require_react_dom(), 1);
   var import_client = __toESM(require_client(), 1);
 
-  // ../remotion_runtime/src/FilmScopesPanel.tsx
+  // remotion_runtime/src/FilmScopesPanel.tsx
   var import_react = __toESM(require_react(), 1);
   var import_jsx_runtime = __toESM(require_jsx_runtime(), 1);
   var WAVEFORM_ROWS = 96;
@@ -25770,7 +25770,7 @@
     );
   };
 
-  // ../remotion_runtime/src/StudioCanvasInspector.tsx
+  // remotion_runtime/src/StudioCanvasInspector.tsx
   var import_jsx_runtime2 = __toESM(require_jsx_runtime(), 1);
   var cancelReactClipGesture = (event, reason) => {
     const gesture = filmStore.getField("timelineGestureContext");
@@ -26322,21 +26322,22 @@
     }
     return null;
   };
-  var normalizeLibraryAssets = (source) => source.filter((asset) => !!asset && typeof asset === "object" && !Array.isArray(asset)).filter((asset) => ["video", "image", "audio"].includes(String(asset.type || "").toLowerCase())).map((asset) => {
+  var toLibraryAsset = (asset) => {
     const id = String(asset.asset_id || asset.id || "");
     const kind = String(asset.type || "").toLowerCase();
     const label = String(asset.description || asset.name || asset.filename || id);
     const rawDuration = Number(asset.duration);
     const duration = asset.duration == null || !Number.isFinite(rawDuration) ? null : rawDuration;
-    const source2 = asset.source;
+    const source = asset.source;
     return {
       id,
       kind,
       label,
       duration,
-      meta: kind.toUpperCase() + (duration ? " \xB7 " + duration.toFixed(2) + "s" : "") + (source2 ? " \xB7 " + String(source2) : "")
+      meta: kind.toUpperCase() + (duration ? " \xB7 " + duration.toFixed(2) + "s" : "") + (source ? " \xB7 " + String(source) : "")
     };
-  });
+  };
+  var normalizeLibraryAssets = (source) => source.filter((asset) => !!asset && typeof asset === "object" && !Array.isArray(asset)).filter((asset) => ["video", "image", "audio"].includes(String(asset.type || "").toLowerCase())).map(toLibraryAsset);
   var buildCanvasElementOperation = (element, form) => {
     if (!element.clipId || !element.selector.trim()) return { ok: false, message: "\u753B\u5E03\u5143\u7D20\u7F3A\u5C11\u7247\u6BB5 ID \u6216 selector\uFF1B\u8BF7\u91CD\u65B0\u9009\u62E9\u5143\u7D20\u3002" };
     const ranges = [
@@ -29416,10 +29417,7 @@
   });
   var StudioAssets = ({ model, mode }) => {
     const libraryAssetsSource = useFilmStoreField("libraryAssets");
-    const libraryAssets = (0, import_react2.useMemo)(
-      () => normalizeLibraryAssets(libraryAssetsSource),
-      [libraryAssetsSource]
-    );
+    const libraryAssets = (0, import_react2.useMemo)(() => libraryAssetsSource.filter((asset) => !!asset && typeof asset === "object" && !Array.isArray(asset)).filter((asset) => ["video", "image", "audio"].includes(String(asset.type || "").toLowerCase())).map(toLibraryAsset), [libraryAssetsSource]);
     const selectedId = useFilmStoreField("selectedId");
     const film = useFilmStoreField("film");
     const projectId = useFilmStoreField("projectId");

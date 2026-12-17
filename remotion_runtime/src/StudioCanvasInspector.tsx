@@ -846,22 +846,24 @@ const buildClipInspectorModel = (
   return null;
 };
 
+const toLibraryAsset = (asset: Record<string, unknown>): FilmStudioLibraryAsset => {
+  const id=String(asset.asset_id || asset.id || "");
+  const kind=String(asset.type || "").toLowerCase();
+  const label=String(asset.description || asset.name || asset.filename || id);
+  const rawDuration=Number(asset.duration);
+  const duration=asset.duration == null || !Number.isFinite(rawDuration) ? null : rawDuration;
+  const source=asset.source;
+  return {
+    id,kind,label,duration,
+    meta:kind.toUpperCase()+(duration ? " · "+duration.toFixed(2)+"s" : "")+(source ? " · "+String(source) : ""),
+  };
+};
+
 const normalizeLibraryAssets = (source: unknown[]): FilmStudioLibraryAsset[] => source
   .filter((asset): asset is Record<string, unknown> =>
     !!asset && typeof asset === "object" && !Array.isArray(asset))
   .filter(asset => ["video","image","audio"].includes(String(asset.type || "").toLowerCase()))
-  .map(asset => {
-    const id=String(asset.asset_id || asset.id || "");
-    const kind=String(asset.type || "").toLowerCase();
-    const label=String(asset.description || asset.name || asset.filename || id);
-    const rawDuration=Number(asset.duration);
-    const duration=asset.duration == null || !Number.isFinite(rawDuration) ? null : rawDuration;
-    const source=asset.source;
-    return {
-      id,kind,label,duration,
-      meta:kind.toUpperCase()+(duration ? " · "+duration.toFixed(2)+"s" : "")+(source ? " · "+String(source) : ""),
-    };
-  });
+  .map(toLibraryAsset);
 
 type ClipInspectorBuildResult =
   | {ok: true; ops: FilmOperation[]}
@@ -3219,8 +3221,11 @@ const TimelineSurface: React.FC<{model: FilmTimelineSurfaceModel}> = React.memo(
 
 const StudioAssets: React.FC<{model: FilmStudioAssetsModel; mode: FilmStudioAssetMode}> = ({model,mode}) => {
   const libraryAssetsSource = useFilmStoreField("libraryAssets");
-  const libraryAssets = useMemo<FilmStudioLibraryAsset[]>(
-    () => normalizeLibraryAssets(libraryAssetsSource), [libraryAssetsSource]);
+  const libraryAssets = useMemo<FilmStudioLibraryAsset[]>(() => libraryAssetsSource
+    .filter((asset): asset is Record<string, unknown> =>
+      !!asset && typeof asset === "object" && !Array.isArray(asset))
+    .filter(asset => ["video","image","audio"].includes(String(asset.type || "").toLowerCase()))
+    .map(toLibraryAsset), [libraryAssetsSource]);
   const selectedId=useFilmStoreField("selectedId");
   const film=useFilmStoreField("film");
   const projectId=useFilmStoreField("projectId");
