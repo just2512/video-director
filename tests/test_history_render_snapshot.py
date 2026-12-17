@@ -716,7 +716,9 @@ def test_repo_internal_temp_root_is_rejected(project):
 def test_symlinked_temp_root_is_rejected(project, tmp_path):
     if not _can_symlink(tmp_path):
         pytest.skip("symlink privilege unavailable on this host")
-    real = _run_root(tmp_path)
+    # The project fixture already owns tmp_path/run-temp; use a distinct target.
+    real = tmp_path / "run-temp-link-target"
+    real.mkdir()
     link = tmp_path / "run-temp-link"
     os.symlink(real, link, target_is_directory=True)
     with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
