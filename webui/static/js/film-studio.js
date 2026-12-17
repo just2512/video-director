@@ -1183,9 +1183,12 @@
     var aid=String(assetId||'').trim();
     if(!aid)return false;
     if(!S.data||!S.data.exists){showStatus('请先初始化影片文档，再打开源监视器。','error');return false;}
+    var requestProject=String(S.projectId||''),requestLoadGeneration=S.loadGeneration;
     var generation=(S.sourceRequest||0)+1;S.sourceRequest=generation;
     var response=await apiGet('/api/editor/film/asset-info?project_id='+encodeURIComponent(S.projectId)+'&asset_id='+encodeURIComponent(aid));
-    if(generation!==S.sourceRequest)return false;
+    if(generation!==S.sourceRequest
+        || String(S.projectId||'')!==requestProject
+        || S.loadGeneration!==requestLoadGeneration)return false;
     if(!response||!response.ok){showStatus((response&&response.error)||'读取源素材失败。','error');return false;}
     var stillDefault=5;
     S.source={assetId:aid,kind:response.kind,title:response.title||aid,duration:num(response.duration,0),url:response.url,in:0,out:num(response.duration,0),still:stillDefault,playing:false};
@@ -1260,10 +1263,11 @@
         showStatus('源监视器插入失败：'+String(error&&error.message||error),'error');
       }
       return false;
-    }finally{flushPendingExternalRevision();}
+    }finally{flushPendingExternalRevision();syncSourceInsertEnabled();}
   };
   function resetSourceMonitor(){
-    if(S.source&&S.source.playing){var video=$('fs-source-video');if(video)video.pause();}
+    var video=$('fs-source-video');
+    if(video){try{video.pause();}catch(_){}}
     S.source=null;S.sourceRequest=(S.sourceRequest||0)+1;
     sourcePanelVisible(false);
   }
@@ -2688,6 +2692,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
       S.aiLiveMessageIndex=-1;S.aiRequestId='';S.aiController=null;
       S.data=null;S.rev='';S.runtimeRev='';S.runtimeCommand='';S.migration=null;
       clearReviewState();
+      resetSourceMonitor();
       S.selectedId='';S.selectedIds=[];S.selectionAnchor='';S.selectedElement=null;
       var elementBox=$('fs-element-selection');if(elementBox)elementBox.hidden=true;
       clearFilmProposalTimelinePreview();
@@ -3881,6 +3886,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
       resetInspectorDraft();
     }
     S.open=false;if(S.poll){clearInterval(S.poll);S.poll=null;}
+    resetSourceMonitor();
     clearFilmStrip();
     // The React timeline menu is portaled to document.body, outside the hidden Studio panel.
     // Tear down the timeline surface so no menu or pointer-gesture state survives close.

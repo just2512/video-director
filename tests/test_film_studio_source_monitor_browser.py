@@ -231,6 +231,9 @@ def test_source_monitor_marks_and_inserts_into_film_document(source_env):
 
             # Program Monitor reloaded the new revision via the existing store bridge.
             assert page.evaluate("window.filmStudioStore.getSnapshot().revision") == new_rev
+            # A successful insert must re-enable the button for the same still-valid
+            # source range; the React transaction's busy state must not leave it off.
+            assert not page.locator("#fs-source-insert").is_disabled()
 
             # One undo restores the exact prior bytes and revision.
             with page.expect_response(
@@ -364,6 +367,39 @@ def test_source_monitor_marks_and_inserts_into_film_document(source_env):
             )
 
             assert not page_errors, f"browser JavaScript errors: {page_errors}"
+        finally:
+            page.close()
+            browser.close()
+
+
+def test_source_monitor_is_reset_when_studio_closes(source_env):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        page.route("**/api/assets_library*", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps([
+                {"asset_id": "source-video", "type": "video",
+                 "description": "源视频", "duration": 2.0},
+            ]),
+        ))
+        try:
+            _open_studio(page, source_env)
+            page.evaluate("window.filmStudioLoadLibrary()")
+            page.locator('[data-react-library-asset="source-video"] .fs-asset-name').click()
+            page.locator("#fs-source-monitor").wait_for(state="visible")
+            page.wait_for_function("() => !!window.filmStudioSourceState()")
+            page.locator("#fs-source-play").click()
+            page.wait_for_function(
+                "() => { const v = document.getElementById('fs-source-video'); return v && !v.paused; }",
+                timeout=10000,
+            )
+
+            page.evaluate("window.filmStudioClose()")
+
+            page.wait_for_function("() => window.filmStudioSourceState() === null")
+            assert page.locator("#fs-source-monitor").is_hidden()
+            assert page.evaluate("document.getElementById('fs-source-video').paused") is True
         finally:
             page.close()
             browser.close()
