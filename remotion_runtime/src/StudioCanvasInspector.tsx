@@ -678,6 +678,18 @@ type FilmStudioLibraryAsset = {
   kind: string;
   label: string;
   meta: string;
+  duration: number | null;
+};
+type FilmStudioUnmatchedReplacePreview = {
+  projectId: string;
+  targetClipId: string;
+  targetAt: number;
+  targetDuration: number | null;
+  requirement: string;
+  revision: string;
+  candidateAssetId: string;
+  candidateKind: string;
+  candidateLabel: string;
 };
 type FilmStudioAssetsModel = {
   clips: FilmStudioAssetClip[];
@@ -833,6 +845,23 @@ const buildClipInspectorModel = (
   }
   return null;
 };
+
+const normalizeLibraryAssets = (source: unknown[]): FilmStudioLibraryAsset[] => source
+  .filter((asset): asset is Record<string, unknown> =>
+    !!asset && typeof asset === "object" && !Array.isArray(asset))
+  .filter(asset => ["video","image","audio"].includes(String(asset.type || "").toLowerCase()))
+  .map(asset => {
+    const id=String(asset.asset_id || asset.id || "");
+    const kind=String(asset.type || "").toLowerCase();
+    const label=String(asset.description || asset.name || asset.filename || id);
+    const rawDuration=Number(asset.duration);
+    const duration=asset.duration == null || !Number.isFinite(rawDuration) ? null : rawDuration;
+    const source=asset.source;
+    return {
+      id,kind,label,duration,
+      meta:kind.toUpperCase()+(duration ? " · "+duration.toFixed(2)+"s" : "")+(source ? " · "+String(source) : ""),
+    };
+  });
 
 type ClipInspectorBuildResult =
   | {ok: true; ops: FilmOperation[]}
@@ -3190,48 +3219,189 @@ const TimelineSurface: React.FC<{model: FilmTimelineSurfaceModel}> = React.memo(
 
 const StudioAssets: React.FC<{model: FilmStudioAssetsModel; mode: FilmStudioAssetMode}> = ({model,mode}) => {
   const libraryAssetsSource = useFilmStoreField("libraryAssets");
-  const libraryAssets = useMemo<FilmStudioLibraryAsset[]>(() => libraryAssetsSource
-    .filter((asset): asset is Record<string, unknown> =>
-      !!asset && typeof asset === "object" && !Array.isArray(asset))
-    .filter(asset => ["video","image","audio"].includes(String(asset.type || "").toLowerCase()))
-    .map(asset => {
-      const id=String(asset.asset_id || asset.id || "");
-      const kind=String(asset.type || "").toLowerCase();
-      const label=String(asset.description || asset.name || asset.filename || id);
-      const duration=asset.duration;
-      const source=asset.source;
-      return {
-        id,kind,label,
-        meta:kind.toUpperCase()+(duration ? " · "+Number(duration).toFixed(2)+"s" : "")+(source ? " · "+String(source) : ""),
-      };
-    }), [libraryAssetsSource]);
+  const libraryAssets = useMemo<FilmStudioLibraryAsset[]>(
+    () => normalizeLibraryAssets(libraryAssetsSource), [libraryAssetsSource]);
+  const selectedId=useFilmStoreField("selectedId");
+  const film=useFilmStoreField("film");
+  const projectId=useFilmStoreField("projectId");
+  const revision=useFilmStoreField("revision");
+  const timelineVisible=useFilmStoreField("timelineVisible");
+  const [preview,setPreview]=useState<FilmStudioUnmatchedReplacePreview | null>(null);
+  const [thumbnailState,setThumbnailState]=useState<"loading"|"loaded"|"error">("loading");
+  const thumbnailRef=useRef<HTMLImageElement | null>(null);
+  // Closing Studio clears the timeline surface but leaves the assets portal mounted;
+  // drop the transient preview so reopening never shows an obsolete snapshot.
+  useEffect(() => {
+    if (!timelineVisible) setPreview(null);
+  }, [timelineVisible]);
+
+  const selectedClip=useMemo(() => buildClipInspectorModel(film,selectedId),[film,selectedId]);
+  const selectedClipUnmatched=selectedClip?.tag === "unmatched";
+  const selectedRequirement=selectedClip ? String(selectedClip.attrs["data-unmatched-requirement"] || "") : "";
+  const previewStale=preview != null && (
+    preview.projectId !== projectId ||
+    preview.targetClipId !== selectedId ||
+    preview.revision !== revision ||
+    !selectedClip ||
+    selectedClip.tag !== "unmatched" ||
+    selectedClip.at !== preview.targetAt ||
+    selectedClip.duration !== preview.targetDuration ||
+    selectedRequirement !== preview.requirement
+  );
+  const previewState:"loading"|"ready"|"error"|"stale"=previewStale
+    ? "stale"
+    : thumbnailState === "error"
+      ? "error"
+      : thumbnailState === "loading"
+        ? "loading"
+        : "ready";
+  const previewCandidate=preview == null ? null
+    : libraryAssets.find(asset => asset.id === preview.candidateAssetId) || null;
+
+  const startPreview=(asset:FilmStudioLibraryAsset) => {
+    if (!selectedClip || selectedClip.tag !== "unmatched") return;
+    // Reopening the same candidate reuses the mounted <img> with an unchanged src;
+    // the browser fires no new load event, so derive the state from the decoded image.
+    const expectedSrc="/api/asset_thumbnail?asset_id="+encodeURIComponent(asset.id)+
+      "&project_id="+encodeURIComponent(projectId);
+    const image=thumbnailRef.current;
+    if (image && image.getAttribute("src") === expectedSrc) {
+      setThumbnailState(image.complete ? (image.naturalWidth > 0 ? "loaded" : "error") : "loading");
+    } else {
+      setThumbnailState("loading");
+    }
+    setPreview({
+      projectId,
+      targetClipId:selectedId,
+      targetAt:selectedClip.at,
+      targetDuration:selectedClip.duration,
+      requirement:selectedRequirement,
+      revision,
+      candidateAssetId:asset.id,
+      candidateKind:asset.kind,
+      candidateLabel:asset.label,
+    });
+  };
+  const confirmPreview=() => {
+    if (!preview) return;
+    const snapshot=filmStore.getSnapshot();
+    const current=buildClipInspectorModel(snapshot.film,snapshot.selectedId);
+    const currentRequirement=current ? String(current.attrs["data-unmatched-requirement"] || "") : "";
+    const mismatch=snapshot.projectId !== preview.projectId ||
+      snapshot.selectedId !== preview.targetClipId ||
+      snapshot.revision !== preview.revision ||
+      !current ||
+      current.tag !== "unmatched" ||
+      current.at !== preview.targetAt ||
+      current.duration !== preview.targetDuration ||
+      currentRequirement !== preview.requirement;
+    if (mismatch) {
+      setPreview(null);
+      return;
+    }
+    const image=thumbnailRef.current;
+    if (!image || !image.complete || image.naturalWidth <= 0) return;
+    const candidate=normalizeLibraryAssets(snapshot.libraryAssets)
+      .find(asset => asset.id === preview.candidateAssetId);
+    if (!candidate || (candidate.kind !== "video" && candidate.kind !== "image")) {
+      setPreview(null);
+      return;
+    }
+    void window.filmStudioAddAsset?.(preview.candidateAssetId);
+  };
+
+  const previewPanel=preview ? (
+    <div
+      id="fs-unmatched-replace-preview"
+      className="fs-unmatched-replace-preview"
+      data-preview-state={previewState}
+      data-preview-base-revision={preview.revision}
+      data-preview-target-clip={preview.targetClipId}
+    >
+      <div className="fs-unmatched-replace-preview-head">替换 UNMATCHED 镜头预览</div>
+      <div className="fs-unmatched-replace-preview-meta">
+        <span>候选：{preview.candidateLabel}</span>
+        <span>类型：{preview.candidateKind.toUpperCase()}</span>
+        <span>素材时长：{previewCandidate?.duration != null ? previewCandidate.duration.toFixed(2)+"s" : "未知"}</span>
+      </div>
+      <div className="fs-unmatched-replace-preview-meta">
+        <span>目标片段：{preview.targetClipId}</span>
+        <span>需求：{preview.requirement || "需求文本缺失"}</span>
+      </div>
+      <img
+        ref={thumbnailRef}
+        data-preview-thumbnail
+        className="fs-unmatched-replace-preview-thumb"
+        alt=""
+        src={"/api/asset_thumbnail?asset_id="+encodeURIComponent(preview.candidateAssetId)+"&project_id="+encodeURIComponent(preview.projectId)}
+        onLoad={() => setThumbnailState("loaded")}
+        onError={() => setThumbnailState("error")}
+      />
+      {previewState === "loading"
+        ? <div className="fs-unmatched-replace-preview-status">缩略图生成中，确认暂不可用。</div>
+        : previewState === "error"
+          ? <div className="fs-unmatched-replace-preview-status fs-error">缩略图加载失败，无法确认替换。</div>
+          : previewState === "stale"
+            ? <div className="fs-unmatched-replace-preview-status fs-error">目标片段或影片已变化，请重新打开预览。</div>
+            : null}
+      <div className="fs-unmatched-replace-preview-actions">
+        <button
+          type="button"
+          className="fs-btn fs-primary"
+          data-preview-confirm
+          disabled={previewState !== "ready"}
+          onClick={(event) => { event.stopPropagation(); confirmPreview(); }}
+        >确认替换</button>
+        <button
+          type="button"
+          className="fs-btn"
+          data-preview-cancel
+          onClick={(event) => { event.stopPropagation(); setPreview(null); }}
+        >取消</button>
+      </div>
+    </div>
+  ) : null;
+
   if (mode === "director") return null;
   if (mode === "library") {
-    if (!libraryAssets.length) {
-      return <div className="fs-react-asset-items" data-react-asset-list="true">
-        <div className="fs-empty">素材库没有可直接加入时间线的视频或图片。已上传的项目素材和全局素材会在此显示。</div>
-      </div>;
-    }
-    return <div className="fs-react-asset-items" data-react-asset-list="true">
-      {libraryAssets.map((asset) => (
-        <div className="fs-asset-item" data-react-library-asset={asset.id} key={asset.id}>
-          <span className="fs-asset-icon">{asset.kind.toUpperCase()}</span>
-          <span className="fs-asset-name" title={asset.label}>
-            {asset.label}<span className="fs-asset-meta">{asset.meta}</span>
-          </span>
-          <button
-            type="button"
-            className="fs-btn fs-primary"
-            data-add-asset={asset.id}
-            title="在播放头位置新建轨道并添加"
-            onClick={(event) => {
-              event.stopPropagation();
-              void window.filmStudioAddAsset?.(asset.id);
-            }}
-          >添加</button>
-        </div>
-      ))}
-    </div>;
+    return <>
+      <div className="fs-react-asset-items" data-react-asset-list="true">
+        {!libraryAssets.length
+          ? <div className="fs-empty">素材库没有可直接加入时间线的视频或图片。已上传的项目素材和全局素材会在此显示。</div>
+          : libraryAssets.map((asset) => {
+            const canPreview=selectedClipUnmatched && (asset.kind === "video" || asset.kind === "image");
+            return (
+              <div className="fs-asset-item" data-react-library-asset={asset.id} key={asset.id}>
+                <span className="fs-asset-icon">{asset.kind.toUpperCase()}</span>
+                <span className="fs-asset-name" title={asset.label}>
+                  {asset.label}<span className="fs-asset-meta">{asset.meta}</span>
+                </span>
+                {canPreview ? <button
+                  type="button"
+                  className="fs-btn"
+                  data-preview-asset={asset.id}
+                  title="预览替换当前 UNMATCHED 镜头（不写入）"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    startPreview(asset);
+                  }}
+                >预览</button> : null}
+                <button
+                  type="button"
+                  className="fs-btn fs-primary"
+                  data-add-asset={asset.id}
+                  title="在播放头位置新建轨道并添加"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void window.filmStudioAddAsset?.(asset.id);
+                  }}
+                >添加</button>
+              </div>
+            );
+          })}
+      </div>
+      {previewPanel}
+    </>;
   }
   if (!model.clips.length) {
     return <div className="fs-react-asset-items" data-react-asset-list="true">

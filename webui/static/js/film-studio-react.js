@@ -26322,6 +26322,21 @@
     }
     return null;
   };
+  var normalizeLibraryAssets = (source) => source.filter((asset) => !!asset && typeof asset === "object" && !Array.isArray(asset)).filter((asset) => ["video", "image", "audio"].includes(String(asset.type || "").toLowerCase())).map((asset) => {
+    const id = String(asset.asset_id || asset.id || "");
+    const kind = String(asset.type || "").toLowerCase();
+    const label = String(asset.description || asset.name || asset.filename || id);
+    const rawDuration = Number(asset.duration);
+    const duration = asset.duration == null || !Number.isFinite(rawDuration) ? null : rawDuration;
+    const source2 = asset.source;
+    return {
+      id,
+      kind,
+      label,
+      duration,
+      meta: kind.toUpperCase() + (duration ? " \xB7 " + duration.toFixed(2) + "s" : "") + (source2 ? " \xB7 " + String(source2) : "")
+    };
+  });
   var buildCanvasElementOperation = (element, form) => {
     if (!element.clipId || !element.selector.trim()) return { ok: false, message: "\u753B\u5E03\u5143\u7D20\u7F3A\u5C11\u7247\u6BB5 ID \u6216 selector\uFF1B\u8BF7\u91CD\u65B0\u9009\u62E9\u5143\u7D20\u3002" };
     const ranges = [
@@ -29401,45 +29416,189 @@
   });
   var StudioAssets = ({ model, mode }) => {
     const libraryAssetsSource = useFilmStoreField("libraryAssets");
-    const libraryAssets = (0, import_react2.useMemo)(() => libraryAssetsSource.filter((asset) => !!asset && typeof asset === "object" && !Array.isArray(asset)).filter((asset) => ["video", "image", "audio"].includes(String(asset.type || "").toLowerCase())).map((asset) => {
-      const id = String(asset.asset_id || asset.id || "");
-      const kind = String(asset.type || "").toLowerCase();
-      const label = String(asset.description || asset.name || asset.filename || id);
-      const duration = asset.duration;
-      const source = asset.source;
-      return {
-        id,
-        kind,
-        label,
-        meta: kind.toUpperCase() + (duration ? " \xB7 " + Number(duration).toFixed(2) + "s" : "") + (source ? " \xB7 " + String(source) : "")
-      };
-    }), [libraryAssetsSource]);
+    const libraryAssets = (0, import_react2.useMemo)(
+      () => normalizeLibraryAssets(libraryAssetsSource),
+      [libraryAssetsSource]
+    );
+    const selectedId = useFilmStoreField("selectedId");
+    const film = useFilmStoreField("film");
+    const projectId = useFilmStoreField("projectId");
+    const revision = useFilmStoreField("revision");
+    const timelineVisible = useFilmStoreField("timelineVisible");
+    const [preview, setPreview] = (0, import_react2.useState)(null);
+    const [thumbnailState, setThumbnailState] = (0, import_react2.useState)("loading");
+    const thumbnailRef = (0, import_react2.useRef)(null);
+    (0, import_react2.useEffect)(() => {
+      if (!timelineVisible) setPreview(null);
+    }, [timelineVisible]);
+    const selectedClip = (0, import_react2.useMemo)(() => buildClipInspectorModel(film, selectedId), [film, selectedId]);
+    const selectedClipUnmatched = selectedClip?.tag === "unmatched";
+    const selectedRequirement = selectedClip ? String(selectedClip.attrs["data-unmatched-requirement"] || "") : "";
+    const previewStale = preview != null && (preview.projectId !== projectId || preview.targetClipId !== selectedId || preview.revision !== revision || !selectedClip || selectedClip.tag !== "unmatched" || selectedClip.at !== preview.targetAt || selectedClip.duration !== preview.targetDuration || selectedRequirement !== preview.requirement);
+    const previewState = previewStale ? "stale" : thumbnailState === "error" ? "error" : thumbnailState === "loading" ? "loading" : "ready";
+    const previewCandidate = preview == null ? null : libraryAssets.find((asset) => asset.id === preview.candidateAssetId) || null;
+    const startPreview = (asset) => {
+      if (!selectedClip || selectedClip.tag !== "unmatched") return;
+      const expectedSrc = "/api/asset_thumbnail?asset_id=" + encodeURIComponent(asset.id) + "&project_id=" + encodeURIComponent(projectId);
+      const image = thumbnailRef.current;
+      if (image && image.getAttribute("src") === expectedSrc) {
+        setThumbnailState(image.complete ? image.naturalWidth > 0 ? "loaded" : "error" : "loading");
+      } else {
+        setThumbnailState("loading");
+      }
+      setPreview({
+        projectId,
+        targetClipId: selectedId,
+        targetAt: selectedClip.at,
+        targetDuration: selectedClip.duration,
+        requirement: selectedRequirement,
+        revision,
+        candidateAssetId: asset.id,
+        candidateKind: asset.kind,
+        candidateLabel: asset.label
+      });
+    };
+    const confirmPreview = () => {
+      if (!preview) return;
+      const snapshot = filmStore.getSnapshot();
+      const current = buildClipInspectorModel(snapshot.film, snapshot.selectedId);
+      const currentRequirement = current ? String(current.attrs["data-unmatched-requirement"] || "") : "";
+      const mismatch = snapshot.projectId !== preview.projectId || snapshot.selectedId !== preview.targetClipId || snapshot.revision !== preview.revision || !current || current.tag !== "unmatched" || current.at !== preview.targetAt || current.duration !== preview.targetDuration || currentRequirement !== preview.requirement;
+      if (mismatch) {
+        setPreview(null);
+        return;
+      }
+      const image = thumbnailRef.current;
+      if (!image || !image.complete || image.naturalWidth <= 0) return;
+      const candidate = normalizeLibraryAssets(snapshot.libraryAssets).find((asset) => asset.id === preview.candidateAssetId);
+      if (!candidate || candidate.kind !== "video" && candidate.kind !== "image") {
+        setPreview(null);
+        return;
+      }
+      void window.filmStudioAddAsset?.(preview.candidateAssetId);
+    };
+    const previewPanel = preview ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
+      "div",
+      {
+        id: "fs-unmatched-replace-preview",
+        className: "fs-unmatched-replace-preview",
+        "data-preview-state": previewState,
+        "data-preview-base-revision": preview.revision,
+        "data-preview-target-clip": preview.targetClipId,
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-unmatched-replace-preview-head", children: "\u66FF\u6362 UNMATCHED \u955C\u5934\u9884\u89C8" }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-unmatched-replace-preview-meta", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+              "\u5019\u9009\uFF1A",
+              preview.candidateLabel
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+              "\u7C7B\u578B\uFF1A",
+              preview.candidateKind.toUpperCase()
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+              "\u7D20\u6750\u65F6\u957F\uFF1A",
+              previewCandidate?.duration != null ? previewCandidate.duration.toFixed(2) + "s" : "\u672A\u77E5"
+            ] })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-unmatched-replace-preview-meta", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+              "\u76EE\u6807\u7247\u6BB5\uFF1A",
+              preview.targetClipId
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+              "\u9700\u6C42\uFF1A",
+              preview.requirement || "\u9700\u6C42\u6587\u672C\u7F3A\u5931"
+            ] })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "img",
+            {
+              ref: thumbnailRef,
+              "data-preview-thumbnail": true,
+              className: "fs-unmatched-replace-preview-thumb",
+              alt: "",
+              src: "/api/asset_thumbnail?asset_id=" + encodeURIComponent(preview.candidateAssetId) + "&project_id=" + encodeURIComponent(preview.projectId),
+              onLoad: () => setThumbnailState("loaded"),
+              onError: () => setThumbnailState("error")
+            }
+          ),
+          previewState === "loading" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-unmatched-replace-preview-status", children: "\u7F29\u7565\u56FE\u751F\u6210\u4E2D\uFF0C\u786E\u8BA4\u6682\u4E0D\u53EF\u7528\u3002" }) : previewState === "error" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-unmatched-replace-preview-status fs-error", children: "\u7F29\u7565\u56FE\u52A0\u8F7D\u5931\u8D25\uFF0C\u65E0\u6CD5\u786E\u8BA4\u66FF\u6362\u3002" }) : previewState === "stale" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-unmatched-replace-preview-status fs-error", children: "\u76EE\u6807\u7247\u6BB5\u6216\u5F71\u7247\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u6253\u5F00\u9884\u89C8\u3002" }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-unmatched-replace-preview-actions", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "fs-btn fs-primary",
+                "data-preview-confirm": true,
+                disabled: previewState !== "ready",
+                onClick: (event) => {
+                  event.stopPropagation();
+                  confirmPreview();
+                },
+                children: "\u786E\u8BA4\u66FF\u6362"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "fs-btn",
+                "data-preview-cancel": true,
+                onClick: (event) => {
+                  event.stopPropagation();
+                  setPreview(null);
+                },
+                children: "\u53D6\u6D88"
+              }
+            )
+          ] })
+        ]
+      }
+    ) : null;
     if (mode === "director") return null;
     if (mode === "library") {
-      if (!libraryAssets.length) {
-        return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-react-asset-items", "data-react-asset-list": "true", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-empty", children: "\u7D20\u6750\u5E93\u6CA1\u6709\u53EF\u76F4\u63A5\u52A0\u5165\u65F6\u95F4\u7EBF\u7684\u89C6\u9891\u6216\u56FE\u7247\u3002\u5DF2\u4E0A\u4F20\u7684\u9879\u76EE\u7D20\u6750\u548C\u5168\u5C40\u7D20\u6750\u4F1A\u5728\u6B64\u663E\u793A\u3002" }) });
-      }
-      return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-react-asset-items", "data-react-asset-list": "true", children: libraryAssets.map((asset) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-asset-item", "data-react-library-asset": asset.id, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-asset-icon", children: asset.kind.toUpperCase() }),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-asset-name", title: asset.label, children: [
-          asset.label,
-          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-asset-meta", children: asset.meta })
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-          "button",
-          {
-            type: "button",
-            className: "fs-btn fs-primary",
-            "data-add-asset": asset.id,
-            title: "\u5728\u64AD\u653E\u5934\u4F4D\u7F6E\u65B0\u5EFA\u8F68\u9053\u5E76\u6DFB\u52A0",
-            onClick: (event) => {
-              event.stopPropagation();
-              void window.filmStudioAddAsset?.(asset.id);
-            },
-            children: "\u6DFB\u52A0"
-          }
-        )
-      ] }, asset.id)) });
+      return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-react-asset-items", "data-react-asset-list": "true", children: !libraryAssets.length ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-empty", children: "\u7D20\u6750\u5E93\u6CA1\u6709\u53EF\u76F4\u63A5\u52A0\u5165\u65F6\u95F4\u7EBF\u7684\u89C6\u9891\u6216\u56FE\u7247\u3002\u5DF2\u4E0A\u4F20\u7684\u9879\u76EE\u7D20\u6750\u548C\u5168\u5C40\u7D20\u6750\u4F1A\u5728\u6B64\u663E\u793A\u3002" }) : libraryAssets.map((asset) => {
+          const canPreview = selectedClipUnmatched && (asset.kind === "video" || asset.kind === "image");
+          return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fs-asset-item", "data-react-library-asset": asset.id, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-asset-icon", children: asset.kind.toUpperCase() }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "fs-asset-name", title: asset.label, children: [
+              asset.label,
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "fs-asset-meta", children: asset.meta })
+            ] }),
+            canPreview ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "fs-btn",
+                "data-preview-asset": asset.id,
+                title: "\u9884\u89C8\u66FF\u6362\u5F53\u524D UNMATCHED \u955C\u5934\uFF08\u4E0D\u5199\u5165\uFF09",
+                onClick: (event) => {
+                  event.stopPropagation();
+                  startPreview(asset);
+                },
+                children: "\u9884\u89C8"
+              }
+            ) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "fs-btn fs-primary",
+                "data-add-asset": asset.id,
+                title: "\u5728\u64AD\u653E\u5934\u4F4D\u7F6E\u65B0\u5EFA\u8F68\u9053\u5E76\u6DFB\u52A0",
+                onClick: (event) => {
+                  event.stopPropagation();
+                  void window.filmStudioAddAsset?.(asset.id);
+                },
+                children: "\u6DFB\u52A0"
+              }
+            )
+          ] }, asset.id);
+        }) }),
+        previewPanel
+      ] });
     }
     if (!model.clips.length) {
       return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-react-asset-items", "data-react-asset-list": "true", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fs-empty", children: "\u6B64\u5F71\u7247\u6CA1\u6709\u7247\u6BB5\u3002\u53EF\u4ECE\u7D20\u6750\u5E93\u6DFB\u52A0\u89C6\u9891\u6216\u56FE\u7247\u3002" }) });
