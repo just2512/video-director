@@ -103,6 +103,90 @@ def _git(project_id: str) -> tuple[Path, Path]:
     return root / ".video-director/history/git", root
 
 
+def _assert_no_absolute_paths(message: BaseException | str, *paths: Path) -> None:
+    """Read errors must expose project-relative refs and names only."""
+    text = str(message)
+    for path in paths:
+        raw = str(path)
+        assert raw not in text, text
+        assert raw.replace("\\", "/") not in text, text
+        assert raw.replace("\\", "\\\\") not in text, text
+
+
+def _link_directory(link: Path, target: Path) -> bool:
+    """Create a directory junction (Windows) or symlink; False when refused."""
+    if os.name == "nt":
+        created = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", os.fspath(link), os.fspath(target)],
+            check=False, capture_output=True)
+        if created.returncode == 0:
+            return True
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        return False
+
+
+# ----------------------------------------------------- non-creating read paths
+
+
+def test_absent_storage_root_is_never_created_and_error_is_path_free(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    assert not storage.exists()
+
+    calls = (
+        lambda: read_service.list_versions("p1"),
+        lambda: read_service.read_manifest("p1", "0" * 40),
+        lambda: read_service.read_version_file("p1", "0" * 40, "film.html"),
+    )
+    for call in calls:
+        with pytest.raises(read_service.HistoryReadError) as info:
+            call()
+        assert not storage.exists()
+        assert info.value.code
+        _assert_no_absolute_paths(info.value, storage, storage / "p1")
+    assert not storage.exists()
+
+
+def test_absent_project_root_is_not_created_and_error_is_path_free(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    storage.mkdir()
+    with pytest.raises(read_service.HistoryReadError) as info:
+        read_service.list_versions("p1")
+    assert not (storage / "p1").exists()
+    assert info.value.code
+    _assert_no_absolute_paths(info.value, storage, storage / "p1")
+
+
+def test_linked_history_directory_fails_closed_without_path_leak(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage)
+    outside = tmp_path / "outside-history"
+    outside.mkdir()
+    sentinel = outside / "keep.bin"
+    sentinel.write_bytes(b"outside\n")
+    link = root / ".video-director"
+    if not _link_directory(link, outside):
+        pytest.skip("no link/reparse creation is permitted in this environment")
+    try:
+        for call in (lambda: read_service.list_versions("p1"),
+                     lambda: read_service.read_manifest("p1", "0" * 40)):
+            with pytest.raises(read_service.HistoryReadError) as info:
+                call()
+            assert info.value.code
+            _assert_no_absolute_paths(info.value, storage, root)
+        # The linked target is untouched and no history tree was created.
+        assert sorted(path.name for path in outside.iterdir()) == ["keep.bin"]
+        assert sentinel.read_bytes() == b"outside\n"
+        assert not (outside / "history").exists()
+    finally:
+        _remove_leaf(link)
+
+
 # ----------------------------------------------------------------- uninitialized
 
 
@@ -125,8 +209,10 @@ def test_uninitialized_query_returns_uninitialized_and_creates_nothing(
 def test_read_manifest_before_initialization_fails_closed(tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
     root = _make_project("p1", storage)
-    with pytest.raises(read_service.HistoryReadError):
+    with pytest.raises(read_service.HistoryReadError) as info:
         read_service.read_manifest("p1", "0" * 40)
+    assert info.value.code == read_service.HISTORY_READ_UNAVAILABLE
+    _assert_no_absolute_paths(info.value, storage, root)
     assert not (root / ".video-director").exists()
 
 
@@ -345,12 +431,15 @@ def _film_entry(version_id: str) -> dict:
 
 def test_missing_object_fails_closed(tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
-    _make_project("p1", storage)
+    root = _make_project("p1", storage)
     saved = _save()
     entry = _film_entry(saved["version_id"])
     history._object_path("p1", entry["kind"], entry["cas"]).unlink()
-    with pytest.raises(read_service.HistoryReadError):
+    with pytest.raises(read_service.HistoryReadError) as info:
         read_service.read_version_file("p1", saved["version_id"], "film.html")
+    assert info.value.code == read_service.HISTORY_READ_UNAVAILABLE
+    _assert_no_absolute_paths(info.value, storage, root)
+    assert "film.html" in str(info.value)
 
 
 def test_corrupted_object_fails_closed(tmp_path, monkeypatch):
