@@ -10,7 +10,10 @@ import pytest
 
 from video_director import film_document as fd
 from video_director import project_review_state as review_state
-from video_director.film_dependency_closure import compute_dependency_closure
+from video_director.film_dependency_closure import (
+    REVIEW_STATE_REF,
+    compute_dependency_closure,
+)
 
 
 def _write(root: Path, rel: str, data: bytes) -> None:
@@ -904,3 +907,96 @@ def test_asset_graph_unreadable_catalog_and_payload_are_explicit(tmp_path, monke
     assert node["status"] == "UNREADABLE"
     assert node["reason"] == "READ_FAILED"
     assert str(tmp_path).lower() not in json.dumps(report, ensure_ascii=False).lower()
+
+
+def _tree_state(root: Path) -> list[tuple[str, str, int]]:
+    state: list[tuple[str, str, int]] = []
+    if not root.exists():
+        return state
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        kind = "dir" if path.is_dir() else "file"
+        state.append((rel, kind, info.st_size if kind == "file" else 0))
+    return state
+
+
+def test_closure_without_storage_root_creates_no_directory(tmp_path, monkeypatch):
+    storage = tmp_path / "missing-storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+
+    report = compute_dependency_closure("absent-project")
+
+    assert not storage.exists()
+    assert report["film"]["status"] == "MISSING"
+    assert report["asset_graph"]["catalog"]["status"] == "ABSENT"
+
+
+def test_closure_existing_project_without_catalog_creates_no_assets_or_lock(tmp_path, monkeypatch):
+    root, _film = _project(tmp_path, monkeypatch)
+    storage = root.parent
+    before_storage = _tree_state(storage)
+
+    report = compute_dependency_closure("p1")
+
+    assert report["asset_graph"]["catalog"]["status"] == "ABSENT"
+    assert _tree_state(storage) == before_storage
+    assert not (root / "assets").exists()
+    assert not (root / "plans").exists()
+    assert not (storage / "assets").exists()
+
+
+def test_closure_existing_catalog_read_is_side_effect_free(tmp_path, monkeypatch):
+    storage, _root, _info = _rich_graph_project(tmp_path, monkeypatch)
+    before_storage = _tree_state(storage)
+
+    report = compute_dependency_closure("graph-p1")
+
+    assert report["asset_graph"]["catalog"]["status"] == "PRESENT"
+    assert _tree_state(storage) == before_storage
+    assert not (storage / "assets" / ".catalog.lock").exists()
+
+
+def test_closure_includes_review_resource_snapshot_resources_without_writes(tmp_path, monkeypatch):
+    root, _film = _project(tmp_path, monkeypatch)
+    _write(root, "img/pic.png", b"review-resource")
+    film_revision = fd.revision_of((root / "film.html").read_text(encoding="utf-8"))
+    review_state.save_review_state("p1", {
+        "schema": review_state.REVIEW_STATE_SCHEMA,
+        "items": [{
+            "id": "review-resource-1",
+            "type": "annotation",
+            "film_revision": film_revision,
+            "clip_id": "i1",
+            "time": 2.0,
+            "geometry": {"kind": "point", "x": 0.5, "y": 0.5},
+            "resource_snapshot": {
+                "resource_count": 3,
+                "resources": [
+                    {"src": "img/pic.png", "sha256": _sha(b"review-resource")},
+                    {"src": "https://cdn.example.com/external.png", "sha256": "0" * 64},
+                    {"src": "../outside.png", "sha256": "1" * 64},
+                ],
+            },
+        }],
+    })
+    storage = root.parent
+    before_storage = _tree_state(storage)
+
+    report = compute_dependency_closure("p1")
+
+    nodes = _nodes(report)
+    assert nodes["img/pic.png"]["status"] == "PRESENT"
+    assert nodes["img/pic.png"]["sha256"] == _sha(b"review-resource")
+    edge_set = {(edge["from"], edge["to"], edge["relation"]) for edge in report["edges"]}
+    assert (REVIEW_STATE_REF, "img/pic.png", "review") in edge_set
+    assert any(
+        item.get("ref") == "https://cdn.example.com/external.png"
+        for item in report["external"]
+    )
+    assert any(item.get("ref") == "../outside.png" for item in report["unresolved"])
+    assert not any(node.get("ref") == "../outside.png" for node in report["nodes"])
+    assert _tree_state(storage) == before_storage

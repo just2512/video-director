@@ -29,11 +29,11 @@ import stat
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from video_director import asset_catalog, config
 from video_director import film_document as fd
 from video_director import film_resource_references as resource_references
-from video_director import project_review_state as review_state
 
 _CLOSURE_ROUTE = "/closure"
 
@@ -113,6 +113,148 @@ def _is_reparse_point(info: os.stat_result) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(
         int(getattr(info, "st_file_attributes", 0) or 0) & mask
     )
+
+
+REVIEWS_REL = ".video-director/reviews"
+_REVIEW_STATE_NAME = "review-state.json"
+
+
+def _readonly_storage_root() -> Path:
+    """Mirror ``config.composer_storage_root`` without creating directories."""
+    configured = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path(config.__file__).resolve().parent.parent / "storage" / "composer"
+
+
+def _readonly_project_root(project_id: str, storage: Path) -> Path:
+    """Project-scoped, traversal-checked root without implicit mkdir."""
+    pid = fd.validate_project_id(project_id)
+    composer_root = storage.resolve()
+    root = (composer_root / pid).resolve()
+    try:
+        root.relative_to(composer_root)
+    except ValueError:
+        raise fd.FilmError(
+            "PROJECT_PATH_OUTSIDE_STORAGE",
+            "项目目录解析后超出 composer 存储根目录",
+            403,
+        ) from None
+    return root
+
+
+def _readonly_assert_media_path_allowed(
+    project_id: str, media_path: Path, root: Path, storage: Path,
+) -> Path:
+    """Read-only equivalent of ``fd._assert_media_path_allowed``."""
+    fd.validate_project_id(project_id)
+    resolved = media_path.resolve()
+    allowed = [
+        root,
+        (storage / "assets").resolve(),
+        (storage / "audio_library").resolve(),
+    ]
+    for allowed_root in allowed:
+        try:
+            resolved.relative_to(allowed_root)
+            return resolved
+        except ValueError:
+            continue
+    raise fd.FilmError(
+        "MEDIA_PATH_OUTSIDE_ALLOWED_ROOTS",
+        "素材路径必须位于当前项目、共享素材库或音频库中，不能跨项目读取",
+        403,
+    )
+
+
+def _readonly_media_path(project_id: str, src: str, root: Path, storage: Path) -> Path:
+    """Read-only equivalent of ``fd.media_path_for_src`` (never mkdirs)."""
+    raw = unquote(str(src or "")).strip().split("#", 1)[0]
+    if (not raw or raw.startswith(("/", "\\")) or "\\" in raw
+            or _SCHEME_RE.match(raw)):
+        raise fd.FilmError("INVALID_MEDIA_PATH", "影片素材必须是存储范围内的相对文件路径", 403)
+    candidate = _readonly_assert_media_path_allowed(
+        project_id, root / raw, root, storage
+    )
+    if not candidate.is_file():
+        raise fd.FilmError("MEDIA_NOT_FOUND", f"影片素材文件不存在：{raw}", 404)
+    return candidate
+
+
+def _review_state_readonly(
+    pid: str, root: Path,
+) -> tuple[bool, list[tuple[str, str]], list[str], list[tuple[str, str]], str | None]:
+    """Read review state without locks or directory creation.
+
+    Returns ``(exists, local_refs, externals, unresolved, error)``.  ``local_refs``
+    holds ``(target, relation)`` pairs from screenshots and review-item
+    ``resource_snapshot`` resources; orphaned/malformed records fail closed.
+    """
+    if not root.is_dir():
+        return False, [], [], [], None
+    current = root
+    for part in (".video-director", "reviews"):
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return False, [], [], [], None
+        except OSError:
+            return True, [], [], [], "REVIEW_PATH_UNSAFE"
+        if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
+            return True, [], [], [], "REVIEW_PATH_UNSAFE"
+    state_path = current / _REVIEW_STATE_NAME
+    try:
+        info = state_path.lstat()
+    except FileNotFoundError:
+        return False, [], [], [], None
+    except OSError:
+        return True, [], [], [], "REVIEW_STATE_UNSAFE"
+    if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
+        return True, [], [], [], "REVIEW_STATE_UNSAFE"
+    try:
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return True, [], [], [], "INVALID_REVIEW_STATE"
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        return True, [], [], [], "INVALID_REVIEW_STATE"
+    local: list[tuple[str, str]] = []
+    externals: list[str] = []
+    unresolved: list[tuple[str, str]] = []
+    for item in payload["items"]:
+        if not isinstance(item, dict):
+            continue
+        screenshot = item.get("screenshot")
+        if isinstance(screenshot, dict):
+            rel = screenshot.get("path")
+            if isinstance(rel, str) and rel:
+                local.append((f"{REVIEWS_REL}/{rel}", "review"))
+        snapshot = item.get("resource_snapshot")
+        if isinstance(snapshot, dict):
+            resources = snapshot.get("resources")
+            if isinstance(resources, list):
+                for resource in resources:
+                    if not isinstance(resource, dict):
+                        continue
+                    src = resource.get("src")
+                    if not isinstance(src, str) or not src.strip():
+                        continue
+                    classification = resource_references.classify_reference(
+                        src, pid, fd.FILM_NAME, _CLOSURE_ROUTE,
+                        protocol_relative="external",
+                    )
+                    if classification is None:
+                        continue
+                    bucket, target = classification
+                    if bucket == "local":
+                        local.append((target, "review"))
+                    elif bucket == "external":
+                        externals.append(target)
+                    elif bucket == "unsafe":
+                        unresolved.append((target, "UNSAFE_REFERENCE"))
+                    else:
+                        unresolved.append((target, "UNRESOLVABLE_REFERENCE"))
+    return True, local, externals, unresolved, None
 
 
 def _manifest_state(root: Path) -> tuple[str, str | None]:
@@ -453,22 +595,41 @@ def _film_seed_sources(project_id: str, root: Path, film_text: str | None = None
 # Asset Graph: read-only Asset Catalog access and identity helpers
 # ---------------------------------------------------------------------------
 
-def _load_catalog_readonly() -> tuple[dict[str, dict[str, Any]], dict[str, str] | None, str]:
+def _load_catalog_readonly(
+    storage: Path,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str] | None, str]:
     """Read the existing Asset Catalog without creating or mutating anything.
 
-    Returns ``(assets_by_id, issue, status)``.  An absent catalog is a normal
-    empty result; a corrupt, redirected or unreadable catalog is an explicit
-    issue and never silently treated as an empty catalog.
+    ``asset_catalog.list_assets()`` is deliberately NOT used: its call chain
+    reaches ``library_root()``, which creates the storage root and ``assets/``.
+    This reads ``assets/catalog.json`` with the same redirect/regular-file
+    validation and no write side effects.
     """
-    storage = config.composer_storage_root().resolve()
     assets_dir = storage / "assets"
     catalog_path = assets_dir / "catalog.json"
     try:
+        asset_catalog._ensure_library_path_has_no_redirects(storage)
         asset_catalog._ensure_library_path_has_no_redirects(assets_dir)
     except asset_catalog.AssetLibraryError:
         return {}, {"status": _ASSET_UNSAFE_PATH, "reason": "CATALOG_PATH_UNSAFE"}, "UNSAFE_PATH"
     except OSError:
         return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_UNREADABLE"}, "UNREADABLE"
+    try:
+        storage_info = storage.lstat()
+    except FileNotFoundError:
+        return {}, None, "ABSENT"
+    except OSError:
+        return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_UNREADABLE"}, "UNREADABLE"
+    if _is_reparse_point(storage_info) or not stat.S_ISDIR(storage_info.st_mode):
+        return {}, {"status": _ASSET_UNSAFE_PATH, "reason": "CATALOG_PATH_UNSAFE"}, "UNSAFE_PATH"
+    try:
+        assets_info = assets_dir.lstat()
+    except FileNotFoundError:
+        return {}, None, "ABSENT"
+    except OSError:
+        return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_UNREADABLE"}, "UNREADABLE"
+    if _is_reparse_point(assets_info) or not stat.S_ISDIR(assets_info.st_mode):
+        return {}, {"status": _ASSET_UNSAFE_PATH, "reason": "CATALOG_PATH_UNSAFE"}, "UNSAFE_PATH"
     try:
         info = catalog_path.lstat()
     except FileNotFoundError:
@@ -479,12 +640,8 @@ def _load_catalog_readonly() -> tuple[dict[str, dict[str, Any]], dict[str, str] 
         return {}, {"status": _ASSET_UNSAFE_PATH, "reason": "CATALOG_PATH_UNSAFE"}, "UNSAFE_PATH"
     try:
         asset_catalog._ensure_library_path_has_no_redirects(catalog_path)
-    except asset_catalog.AssetLibraryError:
-        return {}, {"status": _ASSET_UNSAFE_PATH, "reason": "CATALOG_PATH_UNSAFE"}, "UNSAFE_PATH"
-    except OSError:
-        return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_UNREADABLE"}, "UNREADABLE"
-    try:
-        entries = asset_catalog.list_assets()
+        text = asset_catalog._read_catalog_text_verified(catalog_path)
+        data = json.loads(text)
     except asset_catalog.AssetLibraryError as exc:
         code = getattr(exc, "code", "CATALOG_UNREADABLE") or "CATALOG_UNREADABLE"
         status = (
@@ -493,13 +650,15 @@ def _load_catalog_readonly() -> tuple[dict[str, dict[str, Any]], dict[str, str] 
             else _ASSET_UNREADABLE
         )
         return {}, {"status": status, "reason": code}, status
-    except Exception:  # noqa: BLE001 - corrupt catalog must fail closed, not crash
-        return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_UNREADABLE"}, "UNREADABLE"
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_CORRUPT"}, "UNREADABLE"
+    if not isinstance(data, dict):
+        return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_CORRUPT"}, "UNREADABLE"
     assets: dict[str, dict[str, Any]] = {}
-    for item in entries:
+    for key, item in data.items():
         if not isinstance(item, dict):
             continue
-        asset_id = item.get("asset_id")
+        asset_id = item.get("asset_id") or key
         if isinstance(asset_id, str) and asset_id:
             assets[asset_id] = item
     return assets, None, "PRESENT"
@@ -665,11 +824,11 @@ def _locate_catalog_payload(
         return None, _ASSET_UNSAFE_PATH, "UNSAFE_PATH_OUTSIDE_LIBRARY"
     if resolved.stem != asset_id:
         return None, _ASSET_UNSAFE_PATH, "UNSAFE_PATH_ASSET_ID_MISMATCH"
-    try:
-        payload_path = asset_catalog._validated_asset_payload_path(asset_id, entry)
-    except (asset_catalog.AssetLibraryError, OSError, RuntimeError, ValueError):
-        return None, _ASSET_UNSAFE_PATH, "UNSAFE_PATH_OR_REDIRECT"
-    return payload_path, None, None
+    # The checks above already prove a regular payload inside an allowed
+    # Library zone with a matching asset stem.  Do not call
+    # asset_catalog._validated_asset_payload_path() here: its library_root()
+    # would create the storage root/assets directory during a read-only scan.
+    return resolved, None, None
 
 
 def _storage_scope_for_path(root: Path, storage: Path, path: Path) -> str:
@@ -1336,8 +1495,8 @@ def compute_dependency_closure(
     Returns a report; never writes to the project.
     """
     pid = fd.validate_project_id(project_id)
-    root = fd._project_root(pid)  # project-scoped, traversal-checked root
-    storage = config.composer_storage_root().resolve()
+    storage = _readonly_storage_root().resolve()
+    root = _readonly_project_root(pid, storage)  # read-only, never mkdirs
 
     nodes: dict[str, dict[str, Any]] = {}
     edges: list[dict[str, str]] = []
@@ -1397,7 +1556,7 @@ def compute_dependency_closure(
         if key:
             queue.append((key, "seed", None))
 
-    catalog_assets, catalog_issue, catalog_status = _load_catalog_readonly()
+    catalog_assets, catalog_issue, catalog_status = _load_catalog_readonly(storage)
 
     manifest_state, manifest_reason = _manifest_state(root)
     if manifest_state == "PRESENT":
@@ -1412,8 +1571,8 @@ def compute_dependency_closure(
             "reason": manifest_reason or "MANIFEST_NOT_REGULAR",
         }
 
-    review_exists, _review_screenshots, review_error = (
-        review_state.review_state_dependencies(pid)
+    review_exists, _review_local, _review_externals, _review_unresolved, review_error = (
+        _review_state_readonly(pid, root)
     )
     if review_error:
         nodes[REVIEW_STATE_REF] = {
@@ -1454,7 +1613,7 @@ def compute_dependency_closure(
         if _is_rebuildable(key):
             size = None
             try:
-                size = fd.media_path_for_src(pid, key).stat().st_size
+                size = _readonly_media_path(pid, key, root, storage).stat().st_size
             except (fd.FilmError, OSError):
                 pass
             nodes[key] = {
@@ -1469,7 +1628,7 @@ def compute_dependency_closure(
                 edges.append({"from": parent, "to": key, "relation": relation})
             continue
         try:
-            path = fd.media_path_for_src(pid, key)
+            path = _readonly_media_path(pid, key, root, storage)
         except fd.FilmError as exc:
             status = _STATUS_UNRESOLVED if int(getattr(exc, "status", 0) or 0) == 403 else _STATUS_MISSING
             nodes[key] = {
@@ -1575,18 +1734,29 @@ def compute_dependency_closure(
         if key == REVIEW_STATE_REF:
             if not stable:
                 continue
-            _exists, screenshots, review_parse_error = (
-                review_state.review_state_dependencies(pid)
+            _exists, review_local, review_externals, review_unresolved, review_parse_error = (
+                _review_state_readonly(pid, root)
             )
             if review_parse_error:
                 nodes[key]["status"] = _STATUS_INVALID
                 nodes[key]["reason"] = review_parse_error
                 continue
-            for child in screenshots:
+            for external_ref in review_externals:
+                externals.append({
+                    "ref": external_ref,
+                    "discovered_from": key,
+                })
+            for unresolved_ref, unresolved_reason in review_unresolved:
+                unresolved.append({
+                    "ref": unresolved_ref,
+                    "discovered_from": key,
+                    "reason": unresolved_reason,
+                })
+            for child, child_relation in review_local:
                 if child not in nodes:
-                    queue.append((child, "review", key))
+                    queue.append((child, child_relation, key))
                 else:
-                    edges.append({"from": key, "to": child, "relation": "review"})
+                    edges.append({"from": key, "to": child, "relation": child_relation})
             continue
         suffix = path.suffix.lower()
         # Only a stable snapshot may contribute dependency edges: hashing one
