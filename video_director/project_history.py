@@ -36,10 +36,12 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import time
 from pathlib import Path
 
+from video_director import config
 from video_director import film_document as fd
 from video_director.project_lock import project_lock
 
@@ -62,36 +64,173 @@ _STATUS_UNKNOWN = "UNKNOWN"
 _STATUS_INVALID = "INVALID"
 
 
+_REPARSE_POINT_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
 class HistoryError(RuntimeError):
     """A version could not be saved, verified or restored."""
 
 
-def _project_root(project_id: str) -> Path:
-    return fd._project_root(fd.validate_project_id(project_id))
+def _project_root(project_id: str, *, create: bool = True) -> Path:
+    """Return this project's directory without ever following a linked root.
+
+    ``create=False`` is threaded to :func:`config.composer_storage_root` so a
+    read-only caller never creates the storage root (it still proves the
+    project directory exists and is a real directory).
+
+    ``fd._project_root`` resolves the project directory before returning it, so
+    a junction/symlink planted at ``<storage>/p1`` would silently retarget every
+    History read, write, restore and journal operation at a sibling project.
+    History therefore derives the *lexical* expected directory from the storage
+    root and the validated id, inspects it with ``lstat`` first (rejecting a
+    link, Windows reparse point, non-directory or unreadable/missing entry) and
+    only then confirms that resolving it lands on that same directory.  Global
+    FilmDocument path semantics are intentionally left unchanged.
+
+    TOCTOU (not closed): ``lstat`` then ``resolve`` then later path-based use;
+    a same-user swap between the check and any operation is not blocked.
+    """
+    pid = fd.validate_project_id(project_id)
+    try:
+        storage = config.composer_storage_root(create=create).resolve()
+    except OSError as exc:
+        raise HistoryError(
+            f"cannot resolve project storage root: {exc}") from exc
+    expected = storage / pid
+    try:
+        metadata = expected.lstat()
+    except OSError as exc:
+        raise HistoryError(
+            f"project root is missing or unreadable: {pid}: {exc}") from exc
+    if _is_linked_entry(metadata) or not stat.S_ISDIR(metadata.st_mode):
+        raise HistoryError(
+            f"项目目录是符号链接、重解析点或不是目录：{pid}")
+    try:
+        resolved = expected.resolve()
+    except OSError as exc:
+        raise HistoryError(f"project root is unreadable: {pid}: {exc}") from exc
+    if resolved != expected:
+        raise HistoryError(
+            f"项目目录解析后不是自身（可能指向其他项目）：{pid}")
+    return expected
+
+
+def _is_linked_entry(metadata: os.stat_result) -> bool:
+    """True for a symlink or a Windows reparse point (junction)."""
+    if stat.S_ISLNK(metadata.st_mode):
+        return True
+    return bool(int(getattr(metadata, "st_file_attributes", 0) or 0)
+                & _REPARSE_POINT_ATTRIBUTE)
+
+
+def _read_regular_text(path: Path, *, missing_ok: bool = False,
+                       errors: str = "strict") -> str | None:
+    """Read a metadata file without ever following a link or reparse point.
+
+    ``lstat`` is inspected first, so a file symlink/reparse point or a
+    non-regular entry fails closed instead of resolving to an outside file.
+    Returns ``None`` when the file is absent and ``missing_ok`` is true;
+    otherwise raises :class:`HistoryError` on absence, a link, a non-regular
+    entry, or an OS/decoding failure so the caller aborts the whole operation.
+    """
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise HistoryError(f"metadata file missing: {path.name}") from None
+    except OSError as exc:
+        raise HistoryError(
+            f"metadata file unreadable: {path.name}: {exc}") from exc
+    if _is_linked_entry(metadata) or not stat.S_ISREG(metadata.st_mode):
+        raise HistoryError(
+            f"metadata file is a link or not a regular file: {path.name}")
+    try:
+        return path.read_text(encoding="utf-8", errors=errors)
+    except (OSError, UnicodeError) as exc:
+        raise HistoryError(
+            f"metadata file unreadable: {path.name}: {exc}") from exc
+
+
+def _safe_directory(project_id: str, *parts: str, create: bool) -> Path | None:
+    """Resolve a directory below the project root, validating every component.
+
+    The walk starts at the already-validated project root and inspects each
+    requested component with ``lstat`` *before* entering it, so a symlink,
+    Windows junction/reparse point or non-directory anywhere on the path fails
+    closed instead of redirecting history metadata, CAS objects, journals,
+    backups or reads outside the project.
+
+    A missing component is created one level at a time (never ``parents=True``)
+    when ``create`` is true, then re-inspected immediately.  With
+    ``create=False`` a missing component returns ``None`` and nothing is made.
+
+    TOCTOU (not closed): this is a check-then-use guard.  The returned path is
+    lexical, and every later ``mkdir``/``mkstemp``/``os.replace``/read/git
+    operation reopens it by path.  A same-user process that renames a validated
+    component and substitutes a junction in that window can still redirect the
+    single operation.  Pre-planted links fail closed; handle-relative
+    (``O_NOFOLLOW``/dir_fd) traversal is not implemented.
+    """
+    current = _project_root(project_id, create=create)
+    for part in parts:
+        if part in ("", ".", "..") or "/" in part or "\\" in part or ":" in part:
+            raise HistoryError(f"unsafe history directory component: {part!r}")
+        current = current / part
+        try:
+            metadata = current.lstat()
+        except FileNotFoundError:
+            if not create:
+                return None
+            try:
+                current.mkdir()
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise HistoryError(
+                    f"cannot create history directory: {current}: {exc}") from exc
+            try:
+                metadata = current.lstat()
+            except OSError as exc:
+                raise HistoryError(
+                    f"cannot validate history directory: {current}: {exc}") from exc
+        except OSError as exc:
+            raise HistoryError(
+                f"cannot validate history directory: {current}: {exc}") from exc
+        if _is_linked_entry(metadata):
+            raise HistoryError(
+                f"history directory is a symlink or reparse point: {current}")
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise HistoryError(f"history path is not a directory: {current}")
+    return current
+
+
+_HISTORY_PARTS = tuple(HISTORY_DIRNAME.split("/"))
+
+
+def _required(directory: Path | None) -> Path:
+    if directory is None:
+        raise HistoryError("history directory is missing")
+    return directory
 
 
 def _history_root(project_id: str) -> Path:
-    root = _project_root(project_id) / HISTORY_DIRNAME
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    return _required(_safe_directory(project_id, *_HISTORY_PARTS, create=True))
 
 
 def _git_dir(project_id: str) -> Path:
-    path = _history_root(project_id) / GIT_DIRNAME
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return _required(_safe_directory(
+        project_id, *_HISTORY_PARTS, GIT_DIRNAME, create=True))
 
 
 def _media_root(project_id: str) -> Path:
-    path = _history_root(project_id) / OBJECTS_DIRNAME / MEDIA_DIRNAME
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return _required(_safe_directory(
+        project_id, *_HISTORY_PARTS, OBJECTS_DIRNAME, MEDIA_DIRNAME, create=True))
 
 
 def _objects_root(project_id: str) -> Path:
-    path = _history_root(project_id) / OBJECTS_DIRNAME
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return _required(_safe_directory(
+        project_id, *_HISTORY_PARTS, OBJECTS_DIRNAME, create=True))
 
 
 def _format_path(project_id: str) -> Path:
@@ -102,6 +241,44 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _read_cas_object(path: Path, expected_sha: str,
+                     expected_size: int | None = None) -> bytes:
+    """Read one content-addressed object, failing closed on a linked leaf.
+
+    A pre-planted file symlink/reparse point at the CAS object leaf is refused
+    by ``lstat`` before a single byte is read, so it can never redirect the
+    read to an outside file — even when that file happens to hold matching
+    bytes.  The SHA-256 is always verified; the recorded length is verified too
+    when the caller's manifest provides it (the restore journal does not record
+    a length, so that path verifies the digest only).
+
+    TOCTOU (not closed): ``lstat`` then ``read_bytes`` by path.  A same-user
+    process can swap the leaf between the two; handle-relative
+    (``O_NOFOLLOW``/dir_fd) reads are not implemented.
+    """
+    try:
+        metadata = path.lstat()
+    except OSError as exc:
+        raise HistoryError(
+            f"CAS object missing or unreadable: {path.name}: {exc}") from exc
+    if _is_linked_entry(metadata) or not stat.S_ISREG(metadata.st_mode):
+        raise HistoryError(
+            f"CAS object is a link or not a regular file: {path.name}")
+    if expected_size is not None and metadata.st_size != expected_size:
+        raise HistoryError(f"CAS object size mismatch: {path.name}")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise HistoryError(
+            f"CAS object unreadable: {path.name}: {exc}") from exc
+    if expected_size is not None and len(data) != expected_size:
+        raise HistoryError(f"CAS object size mismatch: {path.name}")
+    if _sha256_bytes(data) != expected_sha:
+        raise HistoryError(
+            f"content-addressed object corrupted: {path.name}")
+    return data
+
+
 def _is_symlink(path: Path) -> bool:
     try:
         return path.is_symlink()
@@ -110,7 +287,16 @@ def _is_symlink(path: Path) -> bool:
 
 
 def _write_atomic_bytes(path: Path, data: bytes) -> None:
-    """Atomically publish exact bytes with fsync; no text/codec conversion."""
+    """Atomically publish exact bytes with fsync; no text/codec conversion.
+
+    History metadata callers must pass a parent directory that
+    :func:`_safe_directory` already validated; the ``mkdir`` below exists for
+    non-history destinations (project media files) whose parents may be absent.
+    It is still check-then-use: a parent swapped to a junction after validation
+    is followed by this mkdir/replace.  ``history_git_store.init_repository``
+    now refuses a missing/linked ``git`` directory instead of creating it, but
+    the same race remains for a swap after that check.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
@@ -151,9 +337,7 @@ def _store_object(project_id: str, data: bytes, *, verify_existing: bool = True)
     prefix = ".media-" if use_media else ".obj-"
     if path.is_file() and not _is_symlink(path):
         if verify_existing:
-            existing = _sha256_bytes(path.read_bytes())
-            if existing != digest:
-                raise HistoryError(f"content-addressed object failed re-verification: {digest}")
+            _read_cas_object(path, digest)
         return ("media" if use_media else "object"), digest
     handle, temporary = tempfile.mkstemp(prefix=prefix, dir=str(root))
     try:
@@ -169,6 +353,11 @@ def _store_object(project_id: str, data: bytes, *, verify_existing: bool = True)
 
 
 def _object_path(project_id: str, kind: str, digest: str) -> Path:
+    # ``digest`` becomes a file name.  A forged manifest/journal entry must not
+    # smuggle a path or alias in here, so only a content-address digest is
+    # accepted; every CAS read funnels through this choke point.
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise HistoryError("invalid CAS digest for project history")
     if kind == "media":
         return _media_root(project_id) / digest
     return _objects_root(project_id) / digest

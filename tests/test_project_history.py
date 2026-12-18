@@ -14,9 +14,11 @@ The engine lives in ``video_director/project_history.py`` and its helpers
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -377,6 +379,160 @@ def test_restore_rejects_windows_path_syntax_in_manifest(tmp_path, monkeypatch, 
     monkeypatch.setattr(store, "load", lambda _vid: dict(forged, version_id="v"))
     with pytest.raises(history.HistoryError):
         store.restore("v")
+
+
+def test_restore_destination_rejects_history_metadata_tree(tmp_path, monkeypatch):
+    """A crafted manifest must not overwrite format.json/transactions/Git DB."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-bytes")
+    store = history.ProjectVersionStore("p1")
+
+    for ref in (".video-director/history",
+                ".video-director/history/format.json",
+                ".video-director/history/transactions/x.json"):
+        with pytest.raises(history.HistoryError):
+            store._restore_destination(ref)
+    if os.name == "nt":
+        # Windows path comparison is case-insensitive; the guard must be too.
+        with pytest.raises(history.HistoryError):
+            store._restore_destination(".VIDEO-DIRECTOR/HISTORY/format.json")
+
+    project_root = fd._project_root("p1")
+    assert store._restore_destination("scenes/a.html") == project_root / "scenes/a.html"
+    assert (root / "scenes/a.html").is_file()
+
+
+def _link_directory(link: Path, target: Path) -> None:
+    """Create a real Windows directory junction, or a POSIX dir symlink."""
+    if sys.platform == "win32":
+        completed = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True, text=True, check=False,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def _unlink_directory_link(link: Path) -> None:
+    """Remove a junction/symlink without letting rmtree traverse it."""
+    try:
+        os.rmdir(link)
+    except NotADirectoryError:
+        link.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _saved_project(tmp_path, monkeypatch) -> tuple[Path, object, dict]:
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene-v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+    return root, store, store.save()
+
+
+def test_restore_rejects_file_symlink_inside_project(tmp_path, monkeypatch):
+    """A file link to another project file must fail before the journal exists."""
+    root, store, saved = _saved_project(tmp_path, monkeypatch)
+    head = store.head()
+    scene = root / "scenes" / "a.html"
+    target = root / "media" / "clip.mp4"
+    film_before = (root / "film.html").read_bytes()
+    target_before = target.read_bytes()
+    scene.unlink()
+    try:
+        os.symlink(target, scene)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314 or exc.errno in (
+                errno.EPERM, errno.EACCES):
+            pytest.skip(f"OS denies file symlink creation: {exc}")
+        raise
+
+    with pytest.raises(history.HistoryError):
+        store.restore(saved["version_id"])
+
+    assert (root / "film.html").read_bytes() == film_before
+    assert target.read_bytes() == target_before
+    assert store.head() == head
+    assert journal.list_records("p1") == []
+
+
+def test_restore_rejects_directory_link_inside_project(tmp_path, monkeypatch):
+    """A directory junction/symlink is an internal redirection and is refused."""
+    root, store, saved = _saved_project(tmp_path, monkeypatch)
+    head = store.head()
+    scenes = root / "scenes"
+    real = root / "scenes-real"
+    scenes.rename(real)
+    _link_directory(scenes, real)
+    try:
+        if sys.platform == "win32":
+            attributes = int(getattr(scenes.lstat(), "st_file_attributes", 0))
+            assert attributes & 0x400, "the junction must be a reparse point"
+        film_before = (root / "film.html").read_bytes()
+        scene_before = (real / "a.html").read_bytes()
+
+        with pytest.raises(history.HistoryError):
+            store.restore(saved["version_id"])
+
+        assert (root / "film.html").read_bytes() == film_before
+        assert (real / "a.html").read_bytes() == scene_before
+        assert store.head() == head
+        assert journal.list_records("p1") == []
+    finally:
+        _unlink_directory_link(scenes)
+
+
+def test_restore_rejects_directory_link_pointing_outside_project(tmp_path, monkeypatch):
+    """A link to an outside directory must never redirect the restore."""
+    root, store, saved = _saved_project(tmp_path, monkeypatch)
+    head = store.head()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "a.html"
+    outside_file.write_bytes(b"outside-must-not-change")
+    scenes = root / "scenes"
+    real = root / "scenes-real"
+    scenes.rename(real)
+    _link_directory(scenes, outside)
+    try:
+        if sys.platform == "win32":
+            attributes = int(getattr(scenes.lstat(), "st_file_attributes", 0))
+            assert attributes & 0x400, "the junction must be a reparse point"
+        film_before = (root / "film.html").read_bytes()
+        scene_before = (real / "a.html").read_bytes()
+
+        with pytest.raises(history.HistoryError):
+            store.restore(saved["version_id"])
+
+        assert outside_file.read_bytes() == b"outside-must-not-change"
+        assert (root / "film.html").read_bytes() == film_before
+        assert (real / "a.html").read_bytes() == scene_before
+        assert store.head() == head
+        assert journal.list_records("p1") == []
+    finally:
+        _unlink_directory_link(scenes)
+
+
+def test_restore_recreates_missing_nested_parent_directories(tmp_path, monkeypatch):
+    """First/nested restore over missing parents is still legal and complete."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    _write(root, "input/videos/local.mp4", b"local-v1")
+    _write_manifest(root, [
+        {"id": "local", "type": "video", "file": "input/videos/local.mp4"},
+    ])
+    store = history.ProjectVersionStore("p1")
+    saved = store.save()
+    shutil.rmtree(root / "input")
+
+    result = store.restore(saved["version_id"])
+
+    assert result["restore_status"] == "COMPLETE"
+    assert (root / "input/videos/local.mp4").read_bytes() == b"local-v1"
+    assert journal.list_records("p1") == []
 
 
 def test_restore_reports_missing_dependency_status(tmp_path, monkeypatch):
@@ -1659,6 +1815,502 @@ def test_recovery_journal_clear_failure_keeps_files_and_clears_later(
     assert store.head() == first["version_id"]
 
 
+def test_recovery_fails_closed_on_mid_restore_link_and_resumes_after_repair(
+        tmp_path, monkeypatch):
+    """A path swapped to a junction/symlink after journalling blocks recovery.
+
+    The project is at v2 while the pending journal restores v1, so a write
+    through the link would be visible as v2 bytes turning into v1 bytes.  The
+    record must be retained (never silently cleared) and v2 bytes must survive.
+    Once the external change is repaired, the same journal completes and clears.
+    """
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+    first, entry = _restorable_version(store, root)
+    pre_head = store.head()
+    assert pre_head != first["version_id"]
+    v1_scene = _cas_bytes(entry)
+    v2_scene = (root / "scenes" / "a.html").read_bytes()
+    assert v2_scene != v1_scene
+
+    transaction_id = _write_pending_journal("p1", store, first)
+    scenes = root / "scenes"
+    real = root / "scenes-real"
+    film_before = (root / "film.html").read_bytes()
+    scenes.rename(real)
+    _link_directory(scenes, real)
+    try:
+        if sys.platform == "win32":
+            attributes = int(getattr(scenes.lstat(), "st_file_attributes", 0))
+            assert attributes & 0x400, "the junction must be a reparse point"
+
+        with pytest.raises(history.HistoryError):
+            store.recover_interrupted()
+
+        assert (real / "a.html").read_bytes() == v2_scene, (
+            "v1 bytes were written through the junction")
+        assert (root / "film.html").read_bytes() == film_before
+        assert store.head() == pre_head
+        records = journal.list_records("p1")
+        assert len(records) == 1
+        assert records[0]["transaction_id"] == transaction_id
+        assert records[0]["state"] == "IN_PROGRESS"
+        assert _journal_path("p1", transaction_id).is_file()
+    finally:
+        _unlink_directory_link(scenes)
+        if real.exists():
+            real.rename(scenes)
+
+    # External repair: the journal must now be re-applied, never abandoned.
+    outcome = store.recover_interrupted()
+
+    result = outcome["recovered"][0]["result"]
+    assert result in {"RESUMED", "ROLLED_BACK"}
+    assert journal.list_records("p1") == []
+    final = (root / "scenes" / "a.html").read_bytes()
+    if result == "RESUMED":
+        # The journaled v1 target is committed: HEAD moves to v1.
+        assert final == v1_scene
+        assert store.head() == first["version_id"]
+    else:
+        assert final == v2_scene
+        assert store.head() == pre_head
+
+
+def test_rollback_ref_set_preflight_rejects_parent_child_without_side_effects(
+        tmp_path, monkeypatch):
+    """A file ref and its child are rejected before any backup/journal write."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    store = history.ProjectVersionStore("p1")
+    saved = store.save()
+    head = store.head()
+    before = _file_hashes(root)
+
+    forged = store.load(saved["version_id"])
+    forged["entries"] = [
+        dict(_object_by_ref(saved, fd.FILM_NAME), ref="media"),
+        dict(_object_by_ref(saved, "media/clip.mp4"), ref="media/clip.mp4"),
+    ]
+    monkeypatch.setattr(store, "load", lambda _vid: dict(forged, version_id="v"))
+
+    with pytest.raises(history.HistoryError):
+        store.restore(saved["version_id"])
+
+    transactions = _history_root("p1") / "transactions"
+    assert list(transactions.glob("*.json")) == [], "no journal may be started"
+    backups = _history_root("p1") / "backups"
+    assert not backups.exists() or not any(backups.rglob("*")), (
+        "preflight must run before any backup object is written")
+    assert _transaction_backup_dirs("p1") == set()
+    assert store.head() == head
+    assert _file_hashes(root) == before
+
+
+def test_journal_begin_rejects_parent_child_ref_set(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    _project_with_media("p1", storage, b"clip-bytes")
+
+    def operation(ref: str) -> dict:
+        return {
+            "ref": ref, "kind": "object",
+            "cas": "a" * 64, "after_sha": "b" * 64,
+            "before_sha": None, "before_exists": False,
+        }
+
+    with pytest.raises(journal.TransactionError):
+        journal.begin("p1", "restore-begin-conflict", version_id="f" * 40,
+                      operations=[operation("media"),
+                                  operation("media/clip.mp4")])
+    assert not _journal_path("p1", "restore-begin-conflict").exists()
+
+
+def test_ref_set_case_rules_follow_platform():
+    """Windows folds case (its filesystem does); POSIX keeps refs distinct."""
+    refs = ["Media/clip.mp4", "media/clip.mp4"]
+    with pytest.raises(journal.TransactionError):
+        journal.validate_ref_set(refs, case_insensitive=True)
+    assert journal.validate_ref_set(refs, case_insensitive=False) == refs
+
+    parent_child = ["Media", "media/clip.mp4"]
+    with pytest.raises(journal.TransactionError):
+        journal.validate_ref_set(parent_child, case_insensitive=True)
+    assert journal.validate_ref_set(parent_child, case_insensitive=False) == parent_child
+
+    if os.name == "nt":
+        with pytest.raises(journal.TransactionError):
+            journal.validate_ref_set(refs)
+    else:
+        assert journal.validate_ref_set(refs) == refs
+
+
+def test_windows_trailing_dot_and_space_refs_are_rejected(tmp_path, monkeypatch):
+    """Windows strips trailing dots/spaces, so those refs must not validate."""
+    storage = _storage(tmp_path, monkeypatch)
+    _project_with_media("p1", storage, b"clip-bytes")
+    store = history.ProjectVersionStore("p1")
+    if os.name != "nt":
+        # POSIX keeps trailing dots/spaces as literal, distinct file names.
+        assert journal.validate_ref("scenes./a.html") == "scenes./a.html"
+        assert journal.validate_ref("scenes/a.html") == "scenes/a.html"
+        return
+    for ref in (".video-director/history./format.json",
+                "scenes./a.html",
+                "media/clip.mp4 "):
+        with pytest.raises(journal.TransactionError):
+            journal.validate_ref(ref)
+        with pytest.raises(history.HistoryError):
+            store._restore_destination(ref)
+    assert journal.validate_ref("scenes/a.html") == "scenes/a.html"
+    assert store._restore_destination("scenes/a.html") == (
+        fd._project_root("p1") / "scenes" / "a.html")
+
+
+def _transaction_backup_dirs(project_id: str) -> set[str]:
+    root = _history_root(project_id) / "backups"
+    if not root.is_dir():
+        return set()
+    return {path.name for path in root.iterdir() if path.is_dir()}
+
+
+def test_successful_restore_cleans_its_transaction_backups(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+    first, _entry = _restorable_version(store, root)
+    assert _transaction_backup_dirs("p1") == set()
+
+    result = store.restore(first["version_id"])
+
+    assert result["journal_pending"] is False
+    assert journal.list_records("p1") == []
+    assert _transaction_backup_dirs("p1") == set(), (
+        "a committed restore must not leak before-copies")
+    assert _file_hashes(root) == _target_hashes(first)
+
+
+def test_full_rollback_cleans_its_transaction_backups(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+    first, _entry = _restorable_version(store, root)
+    transaction_id = _write_pending_journal("p1", store, first)
+    backups = _history_root("p1") / "backups" / transaction_id
+    assert any(backups.iterdir())
+
+    # A missing CAS object forces the materialization phase to roll back.
+    missing = _object_by_ref(first, "scenes/a.html")
+    history._object_path("p1", missing["kind"], missing["cas"]).unlink()
+
+    outcome = store.recover_interrupted()
+
+    assert outcome["recovered"][0]["result"] == "ROLLED_BACK"
+    assert not backups.exists(), "a full rollback must not leak before-copies"
+    assert _transaction_backup_dirs("p1") == set()
+
+
+def test_cleanup_backups_refuses_a_junction_backups_root(tmp_path, monkeypatch):
+    """A junction at backups/ must never let cleanup delete outside files."""
+    storage = _storage(tmp_path, monkeypatch)
+    _project_with_media("p1", storage, b"clip-bytes")
+    history.ProjectVersionStore("p1").save()
+    backups = _history_root("p1") / "backups"
+    if backups.exists():
+        shutil.rmtree(backups)
+
+    outside = tmp_path / "outside-backups"
+    outside.mkdir()
+    transaction_id = "restore-cleanup-junction"
+    sentinel = outside / transaction_id
+    sentinel.mkdir()
+    (sentinel / "scene.bin").write_bytes(b"must-survive")
+    (outside / "keep.txt").write_bytes(b"keep")
+
+    _link_directory(backups, outside)
+    try:
+        if sys.platform == "win32":
+            attributes = int(getattr(backups.lstat(), "st_file_attributes", 0))
+            assert attributes & 0x400, "the junction must be a reparse point"
+
+        manifest_codec._cleanup_backups("p1", transaction_id)
+
+        assert (sentinel / "scene.bin").read_bytes() == b"must-survive"
+        assert (outside / "keep.txt").read_bytes() == b"keep"
+        assert sentinel.is_dir()
+    finally:
+        _unlink_directory_link(backups)
+
+
+def test_cleanup_backups_refuses_a_junction_video_director_ancestor(tmp_path, monkeypatch):
+    """A junction at .video-director must not redirect cleanup into outside files."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-bytes")
+    history.ProjectVersionStore("p1").save()
+    dot = root / ".video-director"
+    real = root / ".video-director-real"
+    dot.rename(real)
+
+    outside = tmp_path / "outside-video-director"
+    transaction_id = "restore-ancestor-vd"
+    sentinel_dir = outside / "history" / "backups" / transaction_id
+    sentinel_dir.mkdir(parents=True)
+    sentinel = sentinel_dir / "scene.bin"
+    sentinel.write_bytes(b"must-survive")
+    keep = outside / "keep.txt"
+    keep.write_bytes(b"keep")
+    _link_directory(dot, outside)
+    try:
+        if sys.platform == "win32":
+            attributes = int(getattr(dot.lstat(), "st_file_attributes", 0))
+            assert attributes & 0x400, "the junction must be a reparse point"
+
+        manifest_codec._cleanup_backups("p1", transaction_id)
+
+        assert sentinel.read_bytes() == b"must-survive"
+        assert keep.read_bytes() == b"keep"
+        assert sentinel_dir.is_dir()
+        assert sorted(p.name for p in (outside / "history" / "backups").iterdir()) == [
+            transaction_id]
+    finally:
+        _unlink_directory_link(dot)
+
+
+def test_cleanup_backups_refuses_a_junction_history_ancestor(tmp_path, monkeypatch):
+    """A junction at .video-director/history must not redirect cleanup either."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-bytes")
+    history.ProjectVersionStore("p1").save()
+    history_dir = root / ".video-director" / "history"
+    real = root / ".video-director" / "history-real"
+    history_dir.rename(real)
+
+    outside = tmp_path / "outside-history"
+    transaction_id = "restore-ancestor-history"
+    sentinel_dir = outside / "backups" / transaction_id
+    sentinel_dir.mkdir(parents=True)
+    sentinel = sentinel_dir / "scene.bin"
+    sentinel.write_bytes(b"must-survive")
+    keep = outside / "keep.txt"
+    keep.write_bytes(b"keep")
+    _link_directory(history_dir, outside)
+    try:
+        if sys.platform == "win32":
+            attributes = int(getattr(history_dir.lstat(), "st_file_attributes", 0))
+            assert attributes & 0x400, "the junction must be a reparse point"
+
+        manifest_codec._cleanup_backups("p1", transaction_id)
+
+        assert sentinel.read_bytes() == b"must-survive"
+        assert keep.read_bytes() == b"keep"
+        assert sentinel_dir.is_dir()
+        assert sorted(p.name for p in (outside / "backups").iterdir()) == [transaction_id]
+    finally:
+        _unlink_directory_link(history_dir)
+
+
+def test_cleanup_backups_creates_nothing_without_history_root(tmp_path, monkeypatch):
+    """No .video-director means nothing to clean; cleanup must not create it."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-bytes")
+    dot = root / ".video-director"
+    assert not dot.exists()
+
+    manifest_codec._cleanup_backups("p1", "restore-absent")
+
+    assert not dot.exists(), "cleanup must not create a history directory"
+
+
+def test_cleanup_backups_removes_only_the_transaction_directory(tmp_path, monkeypatch):
+    """Normal cleanup deletes the intended files and leaves sibling backups alone."""
+    storage = _storage(tmp_path, monkeypatch)
+    _project_with_media("p1", storage, b"clip-bytes")
+    history.ProjectVersionStore("p1").save()
+    backups = _history_root("p1") / "backups"
+    target = backups / "restore-safe"
+    target.mkdir(parents=True)
+    (target / "scenes_a.html.before").write_bytes(b"before")
+    other = backups / "restore-other"
+    other.mkdir(parents=True)
+    (other / "keep.bin").write_bytes(b"other")
+
+    manifest_codec._cleanup_backups("p1", "restore-safe")
+
+    assert not target.exists()
+    assert (other / "keep.bin").read_bytes() == b"other"
+
+
+def test_cleanup_backups_rejects_a_trailing_dot_alias_id(tmp_path, monkeypatch):
+    """An id that aliases the real directory name on Windows must not delete it."""
+    storage = _storage(tmp_path, monkeypatch)
+    _project_with_media("p1", storage, b"clip-bytes")
+    history.ProjectVersionStore("p1").save()
+    backups = _history_root("p1") / "backups"
+    real = backups / "restore-alias"
+    real.mkdir(parents=True)
+    (real / "scene.bin").write_bytes(b"before")
+
+    manifest_codec._cleanup_backups("p1", "restore-alias.")
+
+    assert (real / "scene.bin").read_bytes() == b"before"
+    assert real.is_dir()
+
+
+def test_crafted_journal_parent_child_refs_fail_closed(tmp_path, monkeypatch):
+    """A crafted journal with a parent/child pair is rejected on read."""
+    storage = _storage(tmp_path, monkeypatch)
+    _project_with_media("p1", storage, b"clip-bytes")
+    store = history.ProjectVersionStore("p1")
+    store.save()
+    transaction_id = "restore-parent-child"
+    _write_journal("p1", {
+        "transaction_id": transaction_id,
+        "version_id": "f" * 40,
+        "state": "PENDING",
+        "created_ns": 1,
+        "operations": [
+            {"ref": "media", "kind": "object", "cas": "a" * 64,
+             "after_sha": "b" * 64, "before_sha": None, "before_exists": False},
+            {"ref": "media/clip.mp4", "kind": "object", "cas": "c" * 64,
+             "after_sha": "d" * 64, "before_sha": None, "before_exists": False},
+        ],
+    })
+
+    with pytest.raises(journal.TransactionError):
+        journal.list_pending("p1")
+    with pytest.raises(journal.TransactionError):
+        store.save()
+
+    path = _journal_path("p1", transaction_id)
+    assert path.is_file(), "a rejected journal must be retained, never dropped"
+    assert json.loads(path.read_text(encoding="utf-8"))["state"] == "PENDING", (
+        "a rejected journal must never be marked ROLLED_BACK")
+
+
+def test_partial_rollback_isolates_blocked_link_and_completes_after_repair(
+        tmp_path, monkeypatch):
+    """One junction-blocked destination must not strand the other safe files.
+
+    The journal also names a missing CAS object, so recovery always reaches the
+    rollback phase even after the junction is repaired; that keeps HEAD fixed
+    and lets the same journal be retried to completion.
+    """
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+    first, _entry = _restorable_version(store, root)
+    pre_head = store.head()
+    before = _file_hashes(root)
+    transaction_id = _write_pending_journal("p1", store, first)
+
+    missing = _object_by_ref(first, "media/clip.mp4")
+    history._object_path("p1", missing["kind"], missing["cas"]).unlink()
+
+    scenes = root / "scenes"
+    real = root / "scenes-real"
+    scenes.rename(real)
+    _link_directory(scenes, real)
+    try:
+        if sys.platform == "win32":
+            attributes = int(getattr(scenes.lstat(), "st_file_attributes", 0))
+            assert attributes & 0x400, "the junction must be a reparse point"
+
+        with pytest.raises(history.HistoryError) as failure:
+            store.recover_interrupted()
+
+        message = str(failure.value)
+        assert "ROLLBACK_INCOMPLETE" in message
+        assert "scenes/a.html" in message
+        outcome = failure.value.outcome["recovered"][0]
+        assert outcome["result"] == "ROLLBACK_INCOMPLETE"
+        assert outcome["failed_refs"] == ["scenes/a.html"]
+        assert "film.html" in outcome["rolled_back_refs"]
+        # The blocked destination was never written through the junction ...
+        assert hashlib.sha256((real / "a.html").read_bytes()).hexdigest() == (
+            before["scenes/a.html"])
+        # ... while every other safe file already rolled back.
+        assert hashlib.sha256((root / "film.html").read_bytes()).hexdigest() == (
+            before["film.html"])
+        assert hashlib.sha256(
+            (root / "media" / "clip.mp4").read_bytes()).hexdigest() == (
+                before["media/clip.mp4"])
+        assert store.head() == pre_head
+        record = json.loads(
+            _journal_path("p1", transaction_id).read_text(encoding="utf-8"))
+        assert record["state"] == "IN_PROGRESS"
+        assert record["state"] != "ROLLED_BACK"
+        kept = _history_root("p1") / "backups" / transaction_id
+        assert any(kept.iterdir()), (
+            "an incomplete rollback must keep its before-copies for retry")
+    finally:
+        _unlink_directory_link(scenes)
+        if real.exists():
+            real.rename(scenes)
+
+    # External repair: retrying the same journal must complete the rollback.
+    outcome = store.recover_interrupted()
+    assert outcome["recovered"][0]["result"] == "ROLLED_BACK"
+    assert journal.list_records("p1") == []
+    assert not kept.exists(), "a completed rollback must delete its before-copies"
+    assert store.head() == pre_head
+    now = _file_hashes(root)
+    assert now == before, "every restored file must match its recorded before digest"
+
+
+def test_rollback_continues_after_one_injected_write_failure(
+        tmp_path, monkeypatch):
+    """A failed before-state write must not prevent the other files rolling back."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+    first, _entry = _restorable_version(store, root)
+    pre_head = store.head()
+    before = _file_hashes(root)
+    transaction_id = _write_pending_journal("p1", store, first)
+
+    # Force the materialization phase to fail, so recovery rolls back.
+    missing = _object_by_ref(first, "scenes/a.html")
+    history._object_path("p1", missing["kind"], missing["cas"]).unlink()
+
+    blocked_ref = "media/clip.mp4"
+    blocked_destination = store._restore_destination(blocked_ref)
+    blocked_sha = before[blocked_ref]
+    real_writer = history._write_atomic_bytes
+
+    def failing_writer(path, data):
+        if (Path(path) == blocked_destination
+                and hashlib.sha256(data).hexdigest() == blocked_sha):
+            raise OSError("simulated rollback write failure")
+        return real_writer(path, data)
+
+    monkeypatch.setattr(history, "_write_atomic_bytes", failing_writer)
+    with pytest.raises(history.HistoryError) as failure:
+        store.recover_interrupted()
+    monkeypatch.setattr(history, "_write_atomic_bytes", real_writer)
+
+    message = str(failure.value)
+    assert "ROLLBACK_INCOMPLETE" in message
+    assert blocked_ref in message
+    # The refs around the injected failure still rolled back.
+    assert hashlib.sha256((root / "film.html").read_bytes()).hexdigest() == (
+        before["film.html"])
+    assert hashlib.sha256(
+        (root / "scenes" / "a.html").read_bytes()).hexdigest() == (
+            before["scenes/a.html"])
+    record = json.loads(
+        _journal_path("p1", transaction_id).read_text(encoding="utf-8"))
+    assert record["state"] == "IN_PROGRESS"
+    assert any((_history_root("p1") / "backups" / transaction_id).iterdir()), (
+        "an incomplete rollback must keep its before-copies for retry")
+    assert store.head() == pre_head
+
+
 def test_missing_film_restore_status_is_not_external_dependencies():
     from video_director import history_manifest as manifest_codec
 
@@ -1987,6 +2639,397 @@ def test_restore_report_reads_legacy_manifest_without_new_summary_keys():
     assert legacy_unresolved["restore_status"] == "PARTIAL_UNRESOLVED_DEPENDENCIES"
     assert legacy_unresolved["external"] == ["e"]
     assert legacy_unresolved["unresolved"] == ["u"]
+
+
+# ------------------------------------------------ history metadata root guard
+
+
+_PROJECT_CONTENT = ("film.html", "scenes/a.html", "media/clip.mp4")
+
+
+def _files_state(root: Path) -> dict[str, bytes]:
+    """Exact bytes of every file under a real (junction-free) directory."""
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*") if path.is_file()
+    }
+
+
+def _project_content(root: Path) -> dict[str, bytes]:
+    return {rel: (root / rel).read_bytes() for rel in _PROJECT_CONTENT}
+
+
+def _seed_history_tree(history_root: Path, transaction_id: str) -> None:
+    """A forged metadata tree that must never be read, written or accepted."""
+    (history_root / "format.json").write_text(
+        json.dumps({"format_version": history.FORMAT_VERSION}), encoding="utf-8")
+    (history_root / "git").mkdir()
+    (history_root / "git" / "HEAD").write_bytes(b"outside-head")
+    media = history_root / "objects" / "media"
+    media.mkdir(parents=True)
+    (media / hashlib.sha256(b"outside").hexdigest()).write_bytes(b"outside-object")
+    transactions = history_root / "transactions"
+    transactions.mkdir()
+    (transactions / f"{transaction_id}.json").write_text(
+        json.dumps({"transaction_id": transaction_id}), encoding="utf-8")
+    backup = history_root / "backups" / transaction_id
+    backup.mkdir(parents=True)
+    (backup / "scene.bin").write_bytes(b"outside-backup")
+    (history_root / "sentinel.bin").write_bytes(b"outside-sentinel")
+
+
+def _outside_target(tmp_path: Path, component: str, transaction_id: str) -> Path:
+    """Build the outside directory a planted junction points at."""
+    target = tmp_path / f"outside-{component.replace('/', '-')}"
+    target.mkdir()
+    (target / "sentinel.bin").write_bytes(b"outside-sentinel")
+    if component == ".video-director":
+        (target / "history").mkdir()
+        _seed_history_tree(target / "history", transaction_id)
+    elif component in (".video-director/history",):
+        _seed_history_tree(target, transaction_id)
+    elif component.endswith("/git"):
+        (target / "HEAD").write_bytes(b"outside-head")
+        (target / "objects").mkdir()
+        (target / "objects" / hashlib.sha256(b"outside").hexdigest()).write_bytes(
+            b"outside-git-object")
+    elif component.endswith("/objects"):
+        media = target / "media"
+        media.mkdir()
+        (media / hashlib.sha256(b"outside").hexdigest()).write_bytes(b"outside-media")
+    elif component.endswith("/objects/media"):
+        (target / hashlib.sha256(b"outside").hexdigest()).write_bytes(b"outside-media")
+    elif component.endswith("/transactions"):
+        (target / f"{transaction_id}.json").write_text(
+            json.dumps({"transaction_id": transaction_id}), encoding="utf-8")
+    elif component.endswith("/backups"):
+        (target / transaction_id).mkdir()
+        (target / transaction_id / "scene.bin").write_bytes(b"outside-backup")
+    return target
+
+
+def _replace_with_junction(component: Path, target: Path) -> Path | None:
+    """Rename an existing real directory aside and plant a junction in its place."""
+    real = None
+    if component.exists() or component.is_symlink():
+        real = component.with_name(component.name + "-real")
+        component.rename(real)
+    else:
+        component.parent.mkdir(parents=True, exist_ok=True)
+    _link_directory(component, target)
+    return real
+
+
+def _restore_real_directory(component: Path, real: Path | None) -> None:
+    _unlink_directory_link(component)
+    if real is not None and real.exists() and not component.exists():
+        real.rename(component)
+
+
+def _assert_reparse_point(path: Path) -> None:
+    if sys.platform == "win32":
+        attributes = int(getattr(path.lstat(), "st_file_attributes", 0))
+        assert attributes & 0x400, "the junction must be a reparse point"
+
+
+@pytest.mark.parametrize("component", [
+    ".video-director",
+    ".video-director/history",
+    ".video-director/history/git",
+    ".video-director/history/objects",
+    ".video-director/history/objects/media",
+    ".video-director/history/transactions",
+    ".video-director/history/backups",
+])
+def test_history_metadata_junction_fails_closed(component, tmp_path, monkeypatch):
+    """Every History metadata root refuses a junction instead of following it."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    store = history.ProjectVersionStore("p1")
+    saved = store.save()
+    transaction_id = "restore-root-guard"
+
+    target = _outside_target(tmp_path, component, transaction_id)
+    outside_before = _files_state(target)
+    project_before = _project_content(root)
+    path = root / component
+    real = _replace_with_junction(path, target)
+    try:
+        _assert_reparse_point(path)
+
+        save_refused = component != ".video-director/history/backups" and not (
+            component.endswith("/objects/media"))
+        if save_refused:
+            with pytest.raises(RuntimeError):
+                store.save()
+        if component in (".video-director", ".video-director/history",
+                         ".video-director/history/git",
+                         ".video-director/history/objects"):
+            with pytest.raises(history.HistoryError):
+                store.restore(saved["version_id"])
+        if component in (".video-director", ".video-director/history",
+                         ".video-director/history/git"):
+            with pytest.raises(history.HistoryError):
+                store.head()
+        if component in (".video-director", ".video-director/history",
+                         ".video-director/history/transactions"):
+            with pytest.raises(RuntimeError):
+                store.pending_transactions()
+        if component in (".video-director", ".video-director/history",
+                         ".video-director/history/backups"):
+            with pytest.raises(RuntimeError):
+                manifest_codec._backup_before_bytes(
+                    "p1", transaction_id, "scenes/a.html", b"before-bytes")
+            with pytest.raises(RuntimeError):
+                store.restore(saved["version_id"])
+        if component.endswith("/objects/media"):
+            with pytest.raises(history.HistoryError):
+                history._store_object(
+                    "p1", b"x" * (history.MEDIA_THRESHOLD_BYTES + 1))
+        if component.endswith("/backups"):
+            # Terminal cleanup must silently do nothing, never delete outside.
+            manifest_codec._cleanup_backups("p1", transaction_id)
+
+        assert _files_state(target) == outside_before, (
+            f"outside files changed through the {component} junction")
+        assert _project_content(root) == project_before
+    finally:
+        _restore_real_directory(path, real)
+
+
+def test_history_transaction_id_junction_fails_closed(tmp_path, monkeypatch):
+    """A junction planted at backups/<transaction id> blocks backup read/write."""
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project("p1", storage, b"clip-v1",
+                  b"<html><head></head><body>scene</body></html>")
+    transaction_id = "restore-child-guard"
+    backups = _history_root("p1") / "backups"
+    backups.mkdir(exist_ok=True)
+    target = tmp_path / "outside-transaction-child"
+    target.mkdir()
+    sentinel = target / "scene.bin"
+    sentinel.write_bytes(b"outside-must-survive")
+    outside_before = _files_state(target)
+    child = backups / transaction_id
+    _link_directory(child, target)
+    try:
+        _assert_reparse_point(child)
+        with pytest.raises(RuntimeError):
+            manifest_codec._backup_before_bytes(
+                "p1", transaction_id, "scenes/a.html", b"before-bytes")
+
+        record = {"transaction_id": transaction_id}
+        operation = {
+            "ref": "scenes/a.html",
+            "before_backup": str(child / "scene.bin"),
+            "before_sha": hashlib.sha256(b"outside-must-survive").hexdigest(),
+        }
+        with pytest.raises(RuntimeError):
+            manifest_codec._validated_backup("p1", record, operation)
+
+        manifest_codec._cleanup_backups("p1", transaction_id)
+
+        assert _files_state(target) == outside_before
+        assert sentinel.read_bytes() == b"outside-must-survive"
+    finally:
+        _unlink_directory_link(child)
+
+
+def test_absent_history_root_created_one_level_and_ancestor_junction_refused(
+        tmp_path, monkeypatch):
+    """A missing history tree is created one level at a time; a planted ancestor
+    junction is refused instead of being followed and populated outside."""
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage, b"clip-v1",
+                         b"<html><head></head><body>scene</body></html>")
+    dot = root / ".video-director"
+    assert not dot.exists()
+
+    created = history._history_root("p1")
+
+    assert created == dot / "history"
+    assert dot.is_dir() and created.is_dir()
+    store = history.ProjectVersionStore("p1")
+    saved = store.save()
+    store.restore(saved["version_id"])
+
+    storage2 = tmp_path / "storage2"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage2))
+    root2 = _make_project("p2", storage2, b"clip-v1",
+                          b"<html><head></head><body>scene2</body></html>")
+    outside = tmp_path / "outside-absent-history"
+    outside.mkdir()
+    keep = outside / "keep.txt"
+    keep.write_bytes(b"outside-must-survive")
+    _link_directory(root2 / ".video-director", outside)
+    try:
+        _assert_reparse_point(root2 / ".video-director")
+        with pytest.raises(history.HistoryError):
+            history._history_root("p2")
+        assert sorted(entry.name for entry in outside.iterdir()) == ["keep.txt"]
+        assert keep.read_bytes() == b"outside-must-survive"
+    finally:
+        _unlink_directory_link(root2 / ".video-director")
+
+
+def _link_file(link: Path, target: Path) -> None:
+    """Create a file symlink, skipping when the OS denies the privilege."""
+    try:
+        os.symlink(target, link)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314 or exc.errno in (
+                errno.EPERM, errno.EACCES):
+            pytest.skip(f"OS denies file symlink creation: {exc}")
+        raise
+
+
+def test_head_ref_refuses_a_linked_packed_refs(tmp_path, monkeypatch):
+    """A symlinked packed-refs must never supply an outside commit id."""
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project("p1", storage, b"clip-v1",
+                  b"<html><head></head><body>scene</body></html>")
+    store = history.ProjectVersionStore("p1")
+    saved = store.save()
+    git_dir = history._git_dir("p1")
+    (git_dir / "refs" / "heads" / "main").unlink()
+    outside = tmp_path / "outside-packed-refs"
+    outside.write_bytes(f"{saved['version_id']} refs/heads/main\n".encode())
+    before = outside.read_bytes()
+    packed = git_dir / "packed-refs"
+    packed.unlink(missing_ok=True)
+    _link_file(packed, outside)
+    try:
+        assert manifest_codec.read_head_ref("p1") == (None, "corrupt")
+        with pytest.raises(history.HistoryError):
+            store.head()
+        assert outside.read_bytes() == before
+    finally:
+        packed.unlink(missing_ok=True)
+
+
+def test_ensure_format_refuses_a_linked_format_descriptor(tmp_path, monkeypatch):
+    """format.json is never read through a file symlink."""
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project("p1", storage, b"clip-v1",
+                  b"<html><head></head><body>scene</body></html>")
+    store = history.ProjectVersionStore("p1")
+    store.save()
+    format_path = history._history_root("p1") / "format.json"
+    outside = tmp_path / "outside-format.json"
+    outside.write_text(json.dumps({"format_version": history.FORMAT_VERSION}),
+                       encoding="utf-8")
+    before = outside.read_bytes()
+    format_path.unlink()
+    _link_file(format_path, outside)
+    try:
+        with pytest.raises(history.HistoryError, match="format.json"):
+            store.ensure_format()
+        assert outside.read_bytes() == before
+    finally:
+        format_path.unlink(missing_ok=True)
+
+
+def test_v1_migration_refuses_a_linked_migration_journal(tmp_path, monkeypatch):
+    """migration.json is never read through a file symlink."""
+    _root, history_root, _ids = _single_version_project(tmp_path, monkeypatch)
+    outside = tmp_path / "outside-migration.json"
+    outside.write_text(json.dumps({"source_format": 1, "mapping": {}}),
+                       encoding="utf-8")
+    before = outside.read_bytes()
+    migration = history_root / "migration.json"
+    _link_file(migration, outside)
+    try:
+        with pytest.raises(history.HistoryError, match="migration.json"):
+            history.ProjectVersionStore("p1").ensure_format()
+        assert outside.read_bytes() == before
+    finally:
+        migration.unlink(missing_ok=True)
+
+
+def test_v1_migration_refuses_a_linked_head_descriptor(tmp_path, monkeypatch):
+    """head.json is never read through a file symlink."""
+    _root, history_root, ids = _single_version_project(tmp_path, monkeypatch)
+    outside = tmp_path / "outside-head.json"
+    outside.write_text(json.dumps({"version_id": ids[0]}), encoding="utf-8")
+    before = outside.read_bytes()
+    head_path = history_root / "head.json"
+    head_path.unlink()
+    _link_file(head_path, outside)
+    try:
+        with pytest.raises(history.HistoryError, match="head.json"):
+            history.ProjectVersionStore("p1").ensure_format()
+        assert outside.read_bytes() == before
+    finally:
+        head_path.unlink(missing_ok=True)
+
+
+def test_v1_migration_refuses_a_linked_snapshot(tmp_path, monkeypatch):
+    """A snapshots/*.json file symlink is never read."""
+    _root, history_root, ids = _single_version_project(tmp_path, monkeypatch)
+    snapshot = history_root / "snapshots" / f"{ids[0]}.json"
+    outside = tmp_path / "outside-snapshot.json"
+    outside.write_text(snapshot.read_text(encoding="utf-8"), encoding="utf-8")
+    before = outside.read_bytes()
+    snapshot.unlink()
+    _link_file(snapshot, outside)
+    try:
+        with pytest.raises(history.HistoryError, match="metadata file is a link"):
+            history.ProjectVersionStore("p1").ensure_format()
+        assert outside.read_bytes() == before
+    finally:
+        snapshot.unlink(missing_ok=True)
+
+
+def test_v1_migration_refuses_a_junction_snapshots_root(tmp_path, monkeypatch):
+    """A junction at snapshots/ must not read legacy manifests outside."""
+    _root, history_root, ids = _single_version_project(tmp_path, monkeypatch)
+    snapshots = history_root / "snapshots"
+    real = history_root / "snapshots-real"
+    snapshots.rename(real)
+    outside = tmp_path / "outside-snapshots-root"
+    outside.mkdir()
+    forged = outside / f"{ids[0]}.json"
+    forged.write_text((real / f"{ids[0]}.json").read_text(encoding="utf-8"),
+                      encoding="utf-8")
+    keep = outside / "keep.txt"
+    keep.write_bytes(b"outside-must-survive")
+    before = _files_state(outside)
+    _link_directory(snapshots, outside)
+    try:
+        _assert_reparse_point(snapshots)
+        with pytest.raises(history.HistoryError):
+            history.ProjectVersionStore("p1").ensure_format()
+        assert _files_state(outside) == before
+    finally:
+        _unlink_directory_link(snapshots)
+
+
+def test_pending_transactions_refuses_a_linked_journal_file(tmp_path, monkeypatch):
+    """A transactions/*.json file symlink is neither accepted nor cleared."""
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project("p1", storage, b"clip-v1",
+                  b"<html><head></head><body>scene</body></html>")
+    store = history.ProjectVersionStore("p1")
+    store.save()
+    transaction_id = "restore-linked-journal"
+    outside = tmp_path / "outside-journal.json"
+    outside.write_text(json.dumps({
+        "transaction_id": transaction_id, "version_id": "f" * 40,
+        "state": "PENDING", "created_ns": 1, "operations": [],
+    }), encoding="utf-8")
+    before = outside.read_bytes()
+    path = history._history_root("p1") / "transactions" / f"{transaction_id}.json"
+    _link_file(path, outside)
+    try:
+        with pytest.raises(journal.TransactionError):
+            store.pending_transactions()
+        with pytest.raises(journal.TransactionError):
+            journal.read("p1", transaction_id)
+        assert outside.read_bytes() == before
+        assert path.is_symlink()
+    finally:
+        path.unlink(missing_ok=True)
 
 
 # ------------------------------------------------- B2 shared asset History CAS

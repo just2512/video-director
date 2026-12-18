@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -50,26 +51,95 @@ def validate_ref(ref: Any) -> str:
         # ``:`` is rejected outright: on Windows ``name:stream`` addresses an
         # NTFS alternate data stream instead of a normal project file.
         raise TransactionError(f"journal reference contains a forbidden character: {raw!r}")
-    if raw.startswith("/") or raw.startswith("//") or _DRIVE_OR_URI.match(raw):
+    if raw.startswith(("/", "//")) or _DRIVE_OR_URI.match(raw):
         raise TransactionError(f"journal reference is absolute: {raw!r}")
     parts = raw.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise TransactionError(f"journal reference contains a traversal segment: {raw!r}")
+    if os.name == "nt" and any(part != part.rstrip(" .") for part in parts):
+        # Windows silently strips trailing dots/spaces when it opens a name, so
+        # ``.video-director/history./format.json`` would reach the real history
+        # metadata and ``scenes./a.html`` would reach ``scenes``.  Reject the
+        # alias instead of validating one name and writing another.
+        raise TransactionError(
+            f"journal reference has a Windows-aliased segment: {raw!r}")
     return raw
 
 
-def _transactions_root(project_id: str) -> Path:
-    from video_director.project_history import _history_root
+def validate_ref_set(refs: Any, *, case_insensitive: bool | None = None) -> list[str]:
+    """Validate a complete journal reference set and return the validated refs.
 
-    path = _history_root(project_id) / "transactions"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    Beyond per-ref syntax (:func:`validate_ref`), a set must not repeat a
+    reference and must not contain a parent/child pair (``media`` together with
+    ``media/clip.mp4``): one restore write would otherwise turn the other ref
+    into an impossible destination mid-transaction.
+
+    Windows compares case-insensitively because its filesystem does, so
+    ``Media`` and ``media/clip.mp4`` conflict there; POSIX stays case-sensitive.
+    ``case_insensitive`` is a test seam; the default follows the platform.
+    """
+    if isinstance(refs, (str, bytes)) or not hasattr(refs, "__iter__"):
+        raise TransactionError("journal reference set must be a list of references")
+    items = [validate_ref(ref) for ref in refs]
+    compare_ci = (os.name == "nt") if case_insensitive is None else case_insensitive
+    seen: dict[str, str] = {}
+    for raw in items:
+        key = raw.casefold() if compare_ci else raw
+        if key in seen:
+            raise TransactionError(
+                f"journal repeats a reference: {seen[key]!r} and {raw!r}")
+        seen[key] = raw
+    for raw in items:
+        key = raw.casefold() if compare_ci else raw
+        parts = key.split("/")
+        for index in range(1, len(parts)):
+            prefix = "/".join(parts[:index])
+            if prefix in seen:
+                raise TransactionError(
+                    "journal references conflict as parent and child: "
+                    f"{seen[prefix]!r} and {raw!r}")
+    return items
+
+
+def _transactions_root(project_id: str) -> Path:
+    from video_director.project_history import (
+        HISTORY_DIRNAME,
+        HistoryError,
+        _safe_directory,
+    )
+
+    try:
+        root = _safe_directory(
+            project_id, *HISTORY_DIRNAME.split("/"), "transactions", create=True)
+    except HistoryError as exc:
+        raise TransactionError(str(exc)) from exc
+    if root is None:  # pragma: no cover - create=True never returns None
+        raise TransactionError("transaction directory is missing")
+    return root
+
+
+def _check_journal_file(path: Path) -> None:
+    """Reject a journal entry that is a link/reparse point or not a file."""
+    from video_director.project_history import _is_linked_entry
+
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise TransactionError(
+            f"transaction journal unreadable: {path.name}: {exc}") from exc
+    if _is_linked_entry(metadata) or not stat.S_ISREG(metadata.st_mode):
+        raise TransactionError(
+            f"transaction journal is not a regular file: {path.name}")
 
 
 def _transaction_path(project_id: str, transaction_id: str) -> Path:
     if not _SAFE_ID.match(transaction_id):
         raise TransactionError(f"invalid transaction id: {transaction_id}")
-    return _transactions_root(project_id) / f"{transaction_id}.json"
+    path = _transactions_root(project_id) / f"{transaction_id}.json"
+    _check_journal_file(path)
+    return path
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
@@ -127,6 +197,9 @@ def _validate_operations(operations: Any) -> list[dict[str, Any]]:
             "before_exists": before_exists,
             "before_backup": before_backup if before_backup else None,
         })
+    # A crafted journal must not bypass the set-level checks either: both
+    # ``begin`` and every read route through this validator.
+    validate_ref_set([operation["ref"] for operation in validated])
     return validated
 
 
@@ -205,6 +278,7 @@ def _load_records(project_id: str) -> list[dict[str, Any]]:
         if not _SAFE_ID.match(path.stem):
             raise TransactionError(
                 f"transaction journal has an unrecognized file name: {path.name}")
+        _check_journal_file(path)
         try:
             raw = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
