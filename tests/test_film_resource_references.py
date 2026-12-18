@@ -671,3 +671,75 @@ def test_classifier_rejects_malformed_and_nested_encoded_escapes():
         result = refs.classify_reference(
             value, "p1", "scenes/a.html", "/media")
         assert result is not None and result[0] != "local", (value, result)
+
+
+# ------------------------------------------ Batch III shared source identity
+
+
+def test_source_key_separates_query_fragment_before_percent_decoding():
+    assert refs.source_key("img/a.png?v=2#t=0,1") == "img/a.png"
+    assert refs.source_key("img/a.png#t=0,1") == "img/a.png"
+    assert refs.source_key("img/a.png?v=2") == "img/a.png"
+    assert refs.source_key("img/a%3Fb.png?v=2#x") == "img/a?b.png"
+    assert refs.source_key("img/a%23b.png") == "img/a#b.png"
+    assert refs.source_key("img/my%20photo.png?v=1") == "img/my photo.png"
+    assert refs.source_key("./img/a.png") == "img/a.png"
+    assert refs.source_key("scenes/../img/a.png") == "img/a.png"
+    assert refs.source_key("?v=1") == ""
+    assert refs.source_key("#frag") == ""
+    # Literal decoded question mark/hash filenames stay filename bytes for
+    # classification; raw URL delimiters are still stripped first.
+    assert refs.classify_reference(
+        "img/a%3Fb.png?v=2", "p1", "scenes/a.html", "/media") == (
+        "local", "scenes/img/a?b.png")
+    assert refs.classify_reference(
+        "img/a%23b.png#frag", "p1", "scenes/a.html", "/media") == (
+        "local", "scenes/img/a#b.png")
+
+
+def test_resource_snapshot_path_for_folds_query_and_fragment(tmp_path, monkeypatch):
+    from video_director.film_resource_snapshot import SceneResourceSnapshot
+
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p1"
+    (root / "img").mkdir(parents=True)
+    (root / "img" / "a.png").write_bytes(b"a-bytes")
+    (root / "img" / "my photo.png").write_bytes(b"space-bytes")
+    snapshot = SceneResourceSnapshot("p1", tmp_path / "snapshot").build(
+        ["img/a.png?v=1#t=0,1", "img/my%20photo.png"])
+    assert set(snapshot.entries) == {"img/a.png", "img/my photo.png"}
+    assert snapshot.path_for("img/a.png") == snapshot.path_for("img/a.png?v=2#t=0,1")
+    assert snapshot.path_for("img/a.png") == snapshot.path_for("img/a.png#frag")
+    assert snapshot.path_for("img/my%20photo.png") == snapshot.path_for("img/my photo.png")
+    assert snapshot.path_for("img/my%20photo.png?v=3") == snapshot.path_for(
+        "img/my photo.png")
+
+
+def test_resource_snapshot_discover_errors_do_not_echo_unsafe_targets(tmp_path):
+    from video_director.film_resource_snapshot import (
+        ResourceSnapshotError,
+        SceneResourceSnapshot,
+    )
+
+    snapshot = SceneResourceSnapshot("p1", tmp_path / "snapshot")
+    cases = [
+        (r'<img src="C:\secret\drive.png">', "drive.png"),
+        (r'<img src="\\server\share\unc.png">', "unc.png"),
+        ('<img src="file:///etc/passwd">', "passwd"),
+        ('<img src="%2e%2e/%2e%2e/encoded-secret.png">', "encoded-secret.png"),
+        ('<a href="#">', None),
+    ]
+    for html_text, secret in cases:
+        if secret is None:
+            continue
+        with pytest.raises(ResourceSnapshotError) as info:
+            snapshot._discover("scenes/a.html", html_text)
+        surfaces = (str(info.value), repr(info.value))
+        assert any(code in str(info.value) for code in (
+            "UNSAFE_REFERENCE", "UNRESOLVABLE_REFERENCE"))
+        for text in surfaces:
+            assert secret not in text
+            assert "C:\\" not in text
+            assert "\\\\server" not in text
+            assert "file://" not in text

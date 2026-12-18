@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import time
 from pathlib import Path
 
@@ -16,6 +17,20 @@ from video_director.film_resource_references import source_key as _source_key
 
 # Text formats whose own references join the transitive closure.
 _DISCOVER_SUFFIXES = {".html", ".htm", ".css", ".js", ".mjs", ".json"}
+_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
+_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+def _safe_error_ref(ref: object) -> str:
+    """Return a safe project-relative identifier or a fixed redacted marker."""
+    key = _source_key(ref)
+    if not key or "\\" in key or key.startswith("//") or _DRIVE_PREFIX.match(key):
+        return "<redacted>"
+    if _SCHEME.match(key):
+        return "<redacted>"
+    if any(part == ".." for part in key.replace("\\", "/").split("/")):
+        return "<redacted>"
+    return key
 
 
 class ResourceSnapshotError(Exception):
@@ -59,7 +74,8 @@ class SceneResourceSnapshot:
                 # A base element changes resolution for every relative reference
                 # on the page; the closure and history materializer fail closed,
                 # so the live snapshot must use the same policy.
-                raise ResourceSnapshotError(f"UNSUPPORTED_BASE in {src}")
+                raise ResourceSnapshotError(
+                    f"UNSUPPORTED_BASE in {_safe_error_ref(src)}")
             references = list(discovery.references)
         else:
             references = discover_references(src, source_text)
@@ -78,7 +94,10 @@ class SceneResourceSnapshot:
                 reason = (
                     "UNSAFE_REFERENCE" if status == "unsafe"
                     else "UNRESOLVABLE_REFERENCE")
-                raise ResourceSnapshotError(f"{reason} in {src}: {target}")
+                # Never echo raw unsafe targets (drive paths, UNC, file URIs,
+                # encoded traversal); the page identifier is bounded/redacted.
+                raise ResourceSnapshotError(
+                    f"{reason} in {_safe_error_ref(src)}")
         return candidates
 
     def _copy_one(self, raw_src: str) -> list[str]:
@@ -88,7 +107,8 @@ class SceneResourceSnapshot:
         try:
             source = fd.media_path_for_src(self.project_id, key)
             if source.is_symlink() or not source.is_file():
-                raise ResourceSnapshotError(f"resource is not a regular file: {key}")
+                raise ResourceSnapshotError(
+                    f"resource is not a regular file: {_safe_error_ref(key)}")
             before_path = source.stat()
             destination = self.root / (hashlib.sha256(key.encode("utf-8")).hexdigest() + source.suffix.lower())
             digest = hashlib.sha256()
@@ -118,7 +138,8 @@ class SceneResourceSnapshot:
                     or _stable_identity(before_path) != _stable_identity(after_path)
                     or copied != int(after_fd.st_size)):
                 destination.unlink(missing_ok=True)
-                raise ResourceSnapshotError(f"resource changed while snapshotting: {key}")
+                raise ResourceSnapshotError(
+                    f"resource changed while snapshotting: {_safe_error_ref(key)}")
             source_id = str(source.resolve())
             self.entries[key] = destination
             self.sources[key] = {
@@ -133,11 +154,13 @@ class SceneResourceSnapshot:
                     # Discover from the exact copied bytes, never from a later live read.
                     text = destination.read_text(encoding="utf-8")
                 except UnicodeDecodeError as exc:
-                    raise ResourceSnapshotError(f"scene resource must be UTF-8: {key}") from exc
+                    raise ResourceSnapshotError(
+                        f"scene resource must be UTF-8: {_safe_error_ref(key)}") from exc
                 return self._discover(key, text)
             return []
         except fd.FilmError as exc:
-            raise ResourceSnapshotError(f"resource unavailable: {key}: {exc}") from exc
+            raise ResourceSnapshotError(
+                f"resource unavailable: {_safe_error_ref(key)}") from exc
 
     def build(self, initial_sources: list[str]) -> SceneResourceSnapshot:
         queue = [_source_key(item) for item in initial_sources if _source_key(item)]
@@ -164,11 +187,13 @@ class SceneResourceSnapshot:
                     after = os.fstat(handle.fileno())
                 current_path = source.stat()
             except OSError as exc:
-                raise ResourceSnapshotError(f"resource disappeared before publication: {raw_src}") from exc
+                raise ResourceSnapshotError(
+                    f"resource disappeared before publication: {_safe_error_ref(raw_src)}") from exc
             if (_stable_identity(before) != _stable_identity(after)
                     or _stable_identity(after) != _stable_identity(current_path)
                     or digest.hexdigest() != record["sha256"]):
-                raise ResourceSnapshotError(f"resource changed before publication: {raw_src}")
+                raise ResourceSnapshotError(
+                    f"resource changed before publication: {_safe_error_ref(raw_src)}")
 
     def report(self) -> dict:
         return {

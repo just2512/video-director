@@ -206,8 +206,38 @@ def asset_url(value: str, project_id: str, page_src: str, route: str) -> str | N
 
 
 def source_key(value: str) -> str:
-    """Renderer-facing key: percent-decoded, fragment stripped, trimmed."""
-    return unquote(str(value or "").strip()).split("#", 1)[0]
+    """Renderer-facing canonical key: URL query/fragment separated before decoding.
+
+    The raw URL delimiters are removed *before* percent-decoding the path, so
+    an encoded ``%3F``/``%23`` remains part of a filename instead of becoming a
+    delimiter.  Redundant ``./`` and internal ``..`` path segments are folded
+    using POSIX project-relative semantics; traversal above the project root is
+    left untouched so callers can reject it fail-closed.
+    """
+    raw = str(value or "").strip()
+    cut = len(raw)
+    for separator in ("?", "#"):
+        index = raw.find(separator)
+        if index != -1 and index < cut:
+            cut = index
+    return _normalize_decoded_key(unquote(raw[:cut]))
+
+
+def _normalize_decoded_key(decoded: str) -> str:
+    """Normalize an already percent-decoded project-relative path key.
+
+    Literal ``?``/``#`` characters in the decoded value are filename bytes,
+    not URL delimiters; only raw URL delimiters were separated by the caller.
+    """
+    decoded = str(decoded or "").strip()
+    if not decoded:
+        return ""
+    if "\\" in decoded or decoded.startswith("//"):
+        return decoded
+    normalized = posixpath.normpath(decoded)
+    if normalized == ".":
+        return ""
+    return normalized
 
 
 def resolve_local_reference(
@@ -256,7 +286,7 @@ def classify_reference(
     if rewritten:
         sources = parse_qs(urlsplit(rewritten).query).get("src") or []
         if sources:
-            key = source_key(sources[0])
+            key = _normalize_decoded_key(sources[0])
             if key:
                 return ("local", key)
     scheme = _SCHEME.match(raw)
