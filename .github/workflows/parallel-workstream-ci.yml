@@ -166,6 +166,7 @@ jobs:
             tests/test_film_studio_ai_stream_contract.py \
             tests/test_film_studio_react_clip_inspector.py \
             tests/test_film_studio_clip_attribute_bulk_browser.py \
+            tests/test_film_unmatched_replacement_browser.py \
             tests/test_film_studio_roll_browser.py \
             tests/test_embedding.py \
             tests/test_embedding_cache_filesystem_safety.py \
