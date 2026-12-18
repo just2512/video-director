@@ -38,6 +38,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from video_director import film_document as fd
 from video_director import history_read_service as read_service
+from video_director import project_history as history_store
 from video_director.film_resource_snapshot import ResourceSnapshotError, _source_key
 from video_director.film_scene_runtime import (
     _CSS_IMPORT_RE,
@@ -53,6 +54,9 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 _TEXT_SUFFIXES = frozenset({".html", ".htm", ".css"})
 _TEMP_PREFIX = "history-render-snapshot-"
 _ROUTE = "/history-render-snapshot"
+_ASSET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,127}$")
+_ASSET_REF_PREFIX = "asset-id/"
+_POINTER_KINDS = frozenset({"object", "media"})
 _IMAGE_SET_RE = re.compile(r"(?:-webkit-)?image-set\(\s*([^)]*)\)", re.IGNORECASE | re.DOTALL)
 _QUOTED_RE = re.compile(r"(['\"])(.*?)\1", re.DOTALL)
 # Only real resource-bearing tags/attributes: navigation (a/area/form) and
@@ -409,13 +413,17 @@ class HistoryRenderSnapshot:
                 "INVALID_VERSION", f"invalid version id: {version_id!r}")
         self.version_id = version_id
         try:
-            project_root = fd._project_root(self.project_id)
-        except (fd.FilmError, OSError) as exc:
+            # Read-only resolution: never create the storage root or project
+            # directory while constructing a snapshot.  The History helper
+            # verifies the existing project directory without following links.
+            project_root = history_store._project_root(
+                self.project_id, create=False)
+        except (history_store.HistoryError, OSError):
             # The cause may embed the absolute storage path; keep the typed
             # message project-relative and path-free.
             raise HistoryRenderSnapshotError(
                 "VERSION_UNREADABLE",
-                "cannot resolve the project root for this project") from exc
+                "cannot resolve the project root for this project") from None
         self.temp_root = _validate_temp_root(temp_root, project_root)
         self._root: Path | None = None
         self._files: dict[str, Path] = {}
@@ -642,6 +650,61 @@ class HistoryRenderSnapshot:
                 code, f"cannot read historical render dependency: {ref}",
                 ref=ref) from exc
 
+    def _read_asset(self, ref: str, entry: dict) -> dict:
+        """Read one B2 asset_id entry's historical bytes via the formal CAS API.
+
+        The bytes are always version-pinned CAS content from
+        ``ProjectVersionStore.read_asset_bytes(version_id, asset_id)``; this
+        path never consults the live Asset Catalog or Library files.  The
+        manifest metadata is re-validated against the returned bytes by
+        ``_validate_entry``.
+        """
+        asset_id = entry.get("asset_id")
+        if not isinstance(asset_id, str) or not _ASSET_ID_RE.fullmatch(asset_id):
+            raise HistoryRenderSnapshotError(
+                "CORRUPT_MANIFEST",
+                "asset manifest entry has an invalid asset_id",
+                ref=self.version_id)
+        if ref != f"{_ASSET_REF_PREFIX}{asset_id}":
+            raise HistoryRenderSnapshotError(
+                "CORRUPT_MANIFEST",
+                "asset manifest entry ref does not match its asset_id",
+                ref=ref)
+        kind = entry.get("kind")
+        if kind not in _POINTER_KINDS:
+            raise HistoryRenderSnapshotError(
+                "CORRUPT_MANIFEST",
+                "asset manifest entry has an invalid kind",
+                ref=ref)
+        try:
+            from video_director.project_version_store import ProjectVersionStore
+            reader = getattr(ProjectVersionStore(self.project_id),
+                             "read_asset_bytes", None)
+            if not callable(reader):
+                raise TypeError("read_asset_bytes is not available")
+            data = reader(self.version_id, asset_id)
+        except Exception as exc:
+            text = str(exc).lower()
+            code = (
+                "MISSING_OBJECT"
+                if "missing" in text or "缺失" in text or "not found" in text
+                else "CORRUPT_OBJECT"
+            )
+            raise HistoryRenderSnapshotError(
+                code, f"cannot read historical asset: {asset_id}",
+                ref=ref) from exc
+        if not isinstance(data, bytes):
+            raise HistoryRenderSnapshotError(
+                "CORRUPT_OBJECT", "historical asset bytes are invalid",
+                ref=ref)
+        return {
+            "ref": ref,
+            "kind": kind,
+            "sha256": entry.get("sha256"),
+            "size_bytes": entry.get("size_bytes"),
+            "data": data,
+        }
+
     def _validate_entry(self, ref: str, entry: dict, file_record: dict) -> bytes:
         if not isinstance(entry, dict) or entry.get("ref") != ref:
             raise HistoryRenderSnapshotError(
@@ -735,6 +798,11 @@ class HistoryRenderSnapshot:
                 raise HistoryRenderSnapshotError(
                     "CORRUPT_MANIFEST", "version manifest has an invalid entry",
                     ref=self.version_id)
+            entry_type = entry.get("entry_type", "project_file")
+            if entry_type not in {"project_file", "asset_id"}:
+                raise HistoryRenderSnapshotError(
+                    "CORRUPT_MANIFEST", "version manifest has an invalid entry type",
+                    ref=self.version_id)
         entries_by_ref = {entry["ref"]: entry for entry in entries}
         if fd.FILM_NAME not in entries_by_ref:
             # read_manifest validates tree/manifest agreement but does not
@@ -770,7 +838,11 @@ class HistoryRenderSnapshot:
         # and any other saved renderer dependency are served from this snapshot.
         for ref in sorted(entries_by_ref):
             entry = entries_by_ref[ref]
-            data = self._validate_entry(ref, entry, self._read(ref))
+            if entry.get("entry_type") == "asset_id":
+                file_record = self._read_asset(ref, entry)
+            else:
+                file_record = self._read(ref)
+            data = self._validate_entry(ref, entry, file_record)
             suffix = Path(ref).suffix.lower()
             text: str | None = None
             if suffix in _TEXT_SUFFIXES:

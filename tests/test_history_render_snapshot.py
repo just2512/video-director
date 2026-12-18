@@ -1177,3 +1177,183 @@ def test_version_without_film_html_fails_closed(project):
             "p1", forged, ["media/clip.mp4"], project["run_root"])
     assert info.value.code == "CORRUPT_MANIFEST"
     assert _leftovers(project["run_root"]) == []
+
+
+# ------------------------------------------------------- Batch III: read-only init + Asset ID CAS
+
+
+def _install_asset_contract(monkeypatch, project, data: bytes,
+                            *, asset_id: str = "lib-clip",
+                            entry_overrides: dict | None = None):
+    """Add one B2 asset_id manifest entry and a formal CAS-reader stub.
+
+    B1/B2 are not merged into this branch yet, so the test injects the formal
+    B2 contract at its public interfaces only: the manifest entry shape and
+    ``ProjectVersionStore.read_asset_bytes(version_id, asset_id)``.
+    """
+    from video_director.project_version_store import ProjectVersionStore
+
+    real_manifest = read_service.read_manifest
+    version_id = project["version_id"]
+    digest = _sha(data)
+    ref = f"asset-id/{asset_id}"
+    entry = {
+        "ref": ref,
+        "entry_type": "asset_id",
+        "asset_id": asset_id,
+        "asset_type": "video",
+        "storage_scope": "asset_library",
+        "kind": "object",
+        "sha256": digest,
+        "size_bytes": len(data),
+        "cas": digest,
+        "source": "closure",
+    }
+    if entry_overrides:
+        entry.update(entry_overrides)
+
+    def fake_manifest(project_id, requested_version):
+        manifest = real_manifest(project_id, requested_version)
+        if project_id == "p1" and requested_version == version_id:
+            manifest = dict(manifest)
+            manifest["entries"] = list(manifest.get("entries") or []) + [dict(entry)]
+        return manifest
+
+    monkeypatch.setattr(snapshot_module.read_service, "read_manifest", fake_manifest)
+    calls: list[tuple[str, str, str]] = []
+
+    def fake_read_asset_bytes(self, requested_version, requested_asset):
+        calls.append((self.project_id, requested_version, requested_asset))
+        return data
+
+    monkeypatch.setattr(ProjectVersionStore, "read_asset_bytes",
+                        fake_read_asset_bytes, raising=False)
+    return entry, calls, ref
+
+
+def test_constructor_missing_storage_root_creates_nothing(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    run_root = _run_root(tmp_path)
+    assert not storage.exists()
+
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.HistoryRenderSnapshot("p1", "a" * 40, run_root)
+    assert info.value.code == "VERSION_UNREADABLE"
+    assert not storage.exists()
+    assert not (storage / "p1").exists()
+    assert _leftovers(run_root) == []
+
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info2:
+        snapshot_module.build_history_render_snapshot(
+            "p1", "a" * 40, ["film.html"], run_root)
+    assert info2.value.code == "VERSION_UNREADABLE"
+    assert not storage.exists()
+    assert not (storage / "p1").exists()
+    assert _leftovers(run_root) == []
+
+
+def test_asset_id_entry_materializes_historical_bytes_not_current_library(
+        project, monkeypatch):
+    library_dir = project["storage"] / "assets" / "local"
+    library_dir.mkdir(parents=True)
+    library_file = library_dir / "lib-clip.mp4"
+    library_file.write_bytes(b"historical-library-v1")
+    data = b"historical-library-v1"
+    _entry, calls, ref = _install_asset_contract(monkeypatch, project, data)
+
+    # Replace the current Library file after the historical version exists;
+    # the snapshot must use the version's CAS bytes, never the live file.
+    library_file.write_bytes(b"current-library-v2")
+    reads: list[str] = []
+    real_read = read_service._read_version_file
+
+    def tracking_read(project_id, manifest, requested_ref):
+        reads.append(requested_ref)
+        return real_read(project_id, manifest, requested_ref)
+
+    monkeypatch.setattr(snapshot_module.read_service, "_read_version_file",
+                        tracking_read)
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], ["media/clip.mp4"], project["run_root"])
+    try:
+        assert calls == [("p1", project["version_id"], "lib-clip")]
+        assert ref not in reads, "asset bytes must come from Asset CAS reader"
+        materialized = snapshot.path_for(ref)
+        assert materialized is not None
+        assert materialized.read_bytes() == data
+        assert snapshot.path_for("media/clip.mp4").read_bytes() == _FILES["media/clip.mp4"]
+        report = snapshot.report()
+        asset_item = next(item for item in report["resources"] if item["src"] == ref)
+        assert asset_item["sha256"] == _sha(data)
+        assert asset_item["size_bytes"] == len(data)
+        snapshot.validate_sources()
+        assert library_file.read_bytes() == b"current-library-v2"
+    finally:
+        snapshot.cleanup()
+
+    # Deleting the live Library file must not affect the historical snapshot.
+    library_file.unlink()
+    snapshot2 = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], ["media/clip.mp4"], project["run_root"])
+    try:
+        assert snapshot2.path_for(ref).read_bytes() == data
+        assert not library_file.exists()
+    finally:
+        snapshot2.cleanup()
+
+
+@pytest.mark.parametrize(("error_text", "expected_code"), [
+    ("history object is missing", "MISSING_OBJECT"),
+    ("history object digest mismatch: C:\\secret-library\\objects\\ab", "CORRUPT_OBJECT"),
+])
+def test_asset_reader_failure_fails_closed_without_path_leak(
+        project, monkeypatch, error_text, expected_code):
+    from video_director.project_version_store import ProjectVersionStore
+
+    _entry, _calls, _ref = _install_asset_contract(
+        monkeypatch, project, b"historical-library-v1")
+
+    def failing_read_asset_bytes(self, requested_version, requested_asset):
+        raise history.HistoryError(error_text)
+
+    monkeypatch.setattr(ProjectVersionStore, "read_asset_bytes",
+                        failing_read_asset_bytes, raising=False)
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", project["version_id"], ["media/clip.mp4"], project["run_root"])
+    assert info.value.code == expected_code
+    assert "secret-library" not in str(info.value)
+    assert "secret-library" not in repr(info.value)
+    assert _leftovers(project["run_root"]) == []
+
+
+def test_asset_bytes_sha_or_size_mismatch_fails_closed(project, monkeypatch):
+    good = b"historical-library-v1"
+    for overrides in (
+        {"sha256": _sha(b"different-bytes"), "cas": _sha(b"different-bytes")},
+        {"size_bytes": len(good) + 1},
+    ):
+        _entry, _calls, _ref = _install_asset_contract(
+            monkeypatch, project, good, entry_overrides=overrides)
+        with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+            snapshot_module.build_history_render_snapshot(
+                "p1", project["version_id"], ["media/clip.mp4"], project["run_root"])
+        assert info.value.code in {"CORRUPT_OBJECT", "CORRUPT_MANIFEST"}
+        assert _leftovers(project["run_root"]) == []
+
+
+def test_asset_manifest_metadata_is_validated(project, monkeypatch):
+    data = b"historical-library-v1"
+    for overrides in (
+        {"asset_id": "Bad Asset"},
+        {"asset_id": "other-id"},
+        {"kind": "invalid"},
+        {"entry_type": "unknown_entry_type"},
+    ):
+        _entry, _calls, _ref = _install_asset_contract(
+            monkeypatch, project, data, entry_overrides=overrides)
+        with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+            snapshot_module.build_history_render_snapshot(
+                "p1", project["version_id"], ["media/clip.mp4"], project["run_root"])
+        assert info.value.code == "CORRUPT_MANIFEST"
+        assert _leftovers(project["run_root"]) == []
