@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -1264,22 +1265,58 @@ def _install_asset_contract(monkeypatch, project, data: bytes,
     return entry, calls, ref
 
 
-def test_constructor_missing_storage_root_creates_nothing(tmp_path, monkeypatch):
-    storage = _storage(tmp_path, monkeypatch)
-    run_root = _run_root(tmp_path)
-    assert not storage.exists()
+def test_constructor_missing_storage_root_creates_nothing(tmp_path):
+    # Run in a fresh process so full-suite ambient fixture state cannot alter
+    # the real environment-configured storage-root path or create it.
+    storage = tmp_path / "probe" / "storage"
+    run_root = tmp_path / "probe" / "run-temp"
+    run_root.mkdir(parents=True)
+    script = r"""
+import os
+from pathlib import Path
+from video_director import history_render_snapshot as snapshot_module
 
-    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
-        snapshot_module.HistoryRenderSnapshot("p1", "a" * 40, run_root)
-    assert info.value.code == "VERSION_UNREADABLE"
-    assert not storage.exists()
-    assert not (storage / "p1").exists()
-    assert _leftovers(run_root) == []
-
-    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info2:
-        snapshot_module.build_history_render_snapshot(
-            "p1", "a" * 40, ["film.html"], run_root)
-    assert info2.value.code == "VERSION_UNREADABLE"
+storage = Path(os.environ["VIDEO_DIRECTOR_STORAGE_ROOT"])
+run_root = Path(os.environ["VD_RUN_ROOT"])
+if storage.exists():
+    raise SystemExit(10)
+try:
+    snapshot_module.HistoryRenderSnapshot("p1", "a" * 40, run_root)
+except snapshot_module.HistoryRenderSnapshotError as error:
+    if error.code != "VERSION_UNREADABLE":
+        raise SystemExit(11)
+else:
+    raise SystemExit(12)
+if storage.exists() or (storage / "p1").exists():
+    raise SystemExit(13)
+try:
+    snapshot_module.build_history_render_snapshot(
+        "p1", "a" * 40, ["film.html"], run_root)
+except snapshot_module.HistoryRenderSnapshotError as error:
+    if error.code != "VERSION_UNREADABLE":
+        raise SystemExit(14)
+else:
+    raise SystemExit(15)
+if storage.exists() or (storage / "p1").exists():
+    raise SystemExit(16)
+leftovers = [path for path in run_root.iterdir()
+             if path.name.startswith("history-render-snapshot-")]
+if leftovers:
+    raise SystemExit(17)
+"""
+    env = dict(os.environ)
+    env["VIDEO_DIRECTOR_STORAGE_ROOT"] = str(storage)
+    env["VD_RUN_ROOT"] = str(run_root)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(Path(__file__).resolve().parents[1]),
+         env.get("PYTHONPATH", "")] if env.get("PYTHONPATH") else
+        [str(Path(__file__).resolve().parents[1])])
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False, capture_output=True, text=True, env=env,
+        cwd=str(Path(__file__).resolve().parents[1]),
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
     assert not storage.exists()
     assert not (storage / "p1").exists()
     assert _leftovers(run_root) == []
