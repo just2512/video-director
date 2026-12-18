@@ -2,27 +2,39 @@
 from __future__ import annotations
 
 import hashlib
-import html
 import os
 import re
 import time
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
 
 from video_director import film_document as fd
-from video_director.film_scene_runtime import _ATTR_RE, _CSS_URL_RE, _asset_url
+from video_director.film_resource_references import (
+    classify_reference,
+    discover_html,
+    discover_references,
+)
+from video_director.film_resource_references import source_key as _source_key
 
-_STYLE_ATTR_RE = re.compile(r"\bstyle\s*=\s*(['\"])(.*?)\1", re.I | re.S)
-_STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>(.*?)</style\s*>", re.I | re.S)
-_IMPORT_RE = re.compile(r"@import\s+(?:url\(\s*)?(['\"])(.*?)\1\s*\)?", re.I | re.S)
+# Text formats whose own references join the transitive closure.
+_DISCOVER_SUFFIXES = {".html", ".htm", ".css", ".js", ".mjs", ".json"}
+_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
+_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+def _safe_error_ref(ref: object) -> str:
+    """Return a safe project-relative identifier or a fixed redacted marker."""
+    key = _source_key(ref)
+    if not key or "\\" in key or key.startswith("//") or _DRIVE_PREFIX.match(key):
+        return "<redacted>"
+    if _SCHEME.match(key):
+        return "<redacted>"
+    if any(part == ".." for part in key.replace("\\", "/").split("/")):
+        return "<redacted>"
+    return key
 
 
 class ResourceSnapshotError(Exception):
     """A source dependency could not be pinned or changed after it was pinned."""
-
-
-def _source_key(value: str) -> str:
-    return unquote(str(value or "").strip()).split("#", 1)[0]
 
 
 def _stable_identity(metadata: os.stat_result) -> tuple[int, int, int, int]:
@@ -48,39 +60,44 @@ class SceneResourceSnapshot:
     def path_for(self, src: str) -> Path | None:
         return self.entries.get(_source_key(src))
 
-    def _resolve_dependency(self, value: str, page_src: str) -> str | None:
-        rewritten = _asset_url(value, self.project_id, page_src, "/media")
-        if not rewritten:
-            return None
-        query = parse_qs(urlsplit(rewritten).query)
-        values = query.get("src") or []
-        return _source_key(values[0]) if values else None
+    def _discover(self, src: str, source_text: str) -> list[str]:
+        """Return local child keys using the shared reference grammar.
 
-    def _discover(self, raw_src: str, page_src: str, suffix: str, source_text: str) -> list[str]:
+        External/data references are ignored and never fetched; unsafe or
+        unresolvable references fail closed instead of being silently dropped.
+        """
         candidates: list[str] = []
+        suffix = Path(src).suffix.lower()
         if suffix in {".html", ".htm"}:
-            for match in _ATTR_RE.finditer(source_text):
-                dependency = self._resolve_dependency(html.unescape(match.group(3)), raw_src)
-                if dependency:
-                    candidates.append(dependency)
-            for match in _STYLE_BLOCK_RE.finditer(source_text):
-                candidates.extend(self._discover_css(match.group(1), raw_src))
-            for match in _STYLE_ATTR_RE.finditer(source_text):
-                candidates.extend(self._discover_css(html.unescape(match.group(2)), raw_src))
-        elif suffix == ".css":
-            candidates.extend(self._discover_css(source_text, raw_src))
-        return candidates
-
-    def _discover_css(self, source: str, page_src: str) -> list[str]:
-        candidates: list[str] = []
-        for match in _CSS_URL_RE.finditer(source):
-            dependency = self._resolve_dependency(match.group(2), page_src)
-            if dependency:
-                candidates.append(dependency)
-        for match in _IMPORT_RE.finditer(source):
-            dependency = self._resolve_dependency(match.group(2), page_src)
-            if dependency:
-                candidates.append(dependency)
+            discovery = discover_html(source_text, src)
+            if discovery.base_href is not None:
+                # A base element changes resolution for every relative reference
+                # on the page; the closure and history materializer fail closed,
+                # so the live snapshot must use the same policy.
+                raise ResourceSnapshotError(
+                    f"UNSUPPORTED_BASE in {_safe_error_ref(src)}")
+            references = list(discovery.references)
+        else:
+            references = discover_references(src, source_text)
+        for reference in references:
+            classified = classify_reference(
+                reference.value, self.project_id, src, "/media")
+            if classified is None:
+                continue
+            status, target = classified
+            if status == "local":
+                if target not in candidates:
+                    candidates.append(target)
+            elif status == "external":
+                continue
+            else:
+                reason = (
+                    "UNSAFE_REFERENCE" if status == "unsafe"
+                    else "UNRESOLVABLE_REFERENCE")
+                # Never echo raw unsafe targets (drive paths, UNC, file URIs,
+                # encoded traversal); the page identifier is bounded/redacted.
+                raise ResourceSnapshotError(
+                    f"{reason} in {_safe_error_ref(src)}")
         return candidates
 
     def _copy_one(self, raw_src: str) -> list[str]:
@@ -90,7 +107,8 @@ class SceneResourceSnapshot:
         try:
             source = fd.media_path_for_src(self.project_id, key)
             if source.is_symlink() or not source.is_file():
-                raise ResourceSnapshotError(f"resource is not a regular file: {key}")
+                raise ResourceSnapshotError(
+                    f"resource is not a regular file: {_safe_error_ref(key)}")
             before_path = source.stat()
             destination = self.root / (hashlib.sha256(key.encode("utf-8")).hexdigest() + source.suffix.lower())
             digest = hashlib.sha256()
@@ -120,7 +138,8 @@ class SceneResourceSnapshot:
                     or _stable_identity(before_path) != _stable_identity(after_path)
                     or copied != int(after_fd.st_size)):
                 destination.unlink(missing_ok=True)
-                raise ResourceSnapshotError(f"resource changed while snapshotting: {key}")
+                raise ResourceSnapshotError(
+                    f"resource changed while snapshotting: {_safe_error_ref(key)}")
             source_id = str(source.resolve())
             self.entries[key] = destination
             self.sources[key] = {
@@ -130,18 +149,20 @@ class SceneResourceSnapshot:
                 "identity": _stable_identity(after_fd),
             }
             self.bytes_copied += copied
-            if source.suffix.lower() in {".html", ".htm", ".css"}:
+            if source.suffix.lower() in _DISCOVER_SUFFIXES:
                 try:
                     # Discover from the exact copied bytes, never from a later live read.
                     text = destination.read_text(encoding="utf-8")
                 except UnicodeDecodeError as exc:
-                    raise ResourceSnapshotError(f"scene resource must be UTF-8: {key}") from exc
-                return self._discover(key, key, source.suffix.lower(), text)
+                    raise ResourceSnapshotError(
+                        f"scene resource must be UTF-8: {_safe_error_ref(key)}") from exc
+                return self._discover(key, text)
             return []
         except fd.FilmError as exc:
-            raise ResourceSnapshotError(f"resource unavailable: {key}: {exc}") from exc
+            raise ResourceSnapshotError(
+                f"resource unavailable: {_safe_error_ref(key)}") from exc
 
-    def build(self, initial_sources: list[str]) -> "SceneResourceSnapshot":
+    def build(self, initial_sources: list[str]) -> SceneResourceSnapshot:
         queue = [_source_key(item) for item in initial_sources if _source_key(item)]
         visited: set[str] = set()
         while queue:
@@ -166,11 +187,13 @@ class SceneResourceSnapshot:
                     after = os.fstat(handle.fileno())
                 current_path = source.stat()
             except OSError as exc:
-                raise ResourceSnapshotError(f"resource disappeared before publication: {raw_src}") from exc
+                raise ResourceSnapshotError(
+                    f"resource disappeared before publication: {_safe_error_ref(raw_src)}") from exc
             if (_stable_identity(before) != _stable_identity(after)
                     or _stable_identity(after) != _stable_identity(current_path)
                     or digest.hexdigest() != record["sha256"]):
-                raise ResourceSnapshotError(f"resource changed before publication: {raw_src}")
+                raise ResourceSnapshotError(
+                    f"resource changed before publication: {_safe_error_ref(raw_src)}")
 
     def report(self) -> dict:
         return {

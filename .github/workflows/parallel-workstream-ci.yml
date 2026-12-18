@@ -164,6 +164,9 @@ jobs:
             tests/test_film_transaction_recovery.py \
             tests/test_film_studio_ai_proposal_browser.py \
             tests/test_film_studio_ai_stream_contract.py \
+            tests/test_film_studio_react_clip_inspector.py \
+            tests/test_film_studio_clip_attribute_bulk_browser.py \
+            tests/test_film_unmatched_replacement_browser.py \
             tests/test_film_studio_roll_browser.py \
             tests/test_embedding.py \
             tests/test_embedding_cache_filesystem_safety.py \
@@ -233,6 +236,8 @@ jobs:
             tests/test_film_scopes.py \
             tests/test_film_scopes_runtime_browser.py \
             tests/test_film_scopes_api.py \
+            tests/test_film_dependency_closure.py \
+            tests/test_film_resource_references.py \
             tests/test_history_revision_compare.py
 
   shotcraft-ui:

@@ -8,7 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from video_director.film_dependency_closure import compute_dependency_closure
+from video_director import film_document as fd
+from video_director import project_review_state as review_state
+from video_director.film_dependency_closure import (
+    REVIEW_STATE_REF,
+    compute_dependency_closure,
+)
 
 
 def _write(root: Path, rel: str, data: bytes) -> None:
@@ -158,7 +163,7 @@ def test_fragment_only_and_empty_references_are_not_dependencies(tmp_path, monke
     _write(root, "scenes/a.html",
            b'<html><head><style>.a{background:url("#gradient")}</style></head>'
            b'<body><a href="#section">s</a><img src=""><img href="">'
-           b'<img src="   "><a href="page.html#frag">p</a></body></html>')
+           b'<img src="   "><img src="page.html#frag"></body></html>')
     _write(root, "scenes/page.html", b'<html></html>')
     _write(root, "css/a.css", b'.b{background:url(#gradient)}.c{background:url("")}'
                              b'.d{background:url("https://cdn.example.com/x.png")}'
@@ -450,3 +455,548 @@ def test_manifest_changed_during_read_is_unknown(tmp_path, monkeypatch):
     assert node["status"] == "UNKNOWN"
     assert node["sha256"] is None
     assert node["reason"] == "CHANGED_DURING_READ"
+
+
+GRAPH_FILM = '''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=160,height=90"></head>
+<body>
+<section id="scene-track" data-label="scene">
+<iframe id="s1" src="scenes/a.html#t=0,4" at="0"></iframe>
+<video id="v1" src="media/clip.mp4#t=0,4" at="4" data-asset-id="lib-asset" data-film-grade='{"version": 1, "basic": {"exposure_ev": 0.25}, "lut": {"asset_id": "lut-1", "strength": 0.8}}'></video>
+<img id="i1" src="img/pic.png#t=0,2" at="8" data-asset-id="local-asset">
+</section>
+</body></html>'''
+
+
+def _catalog(storage: Path, entries: dict) -> None:
+    _write(storage, "assets/catalog.json",
+           json.dumps(entries, ensure_ascii=False).encode("utf-8"))
+
+
+def _library_asset(storage: Path, asset_id: str, data: bytes,
+                   asset_type: str = "video", zone: str = "local") -> dict:
+    suffix = ".mp4" if asset_type == "video" else ".png"
+    rel = f"assets/{zone}/{asset_id}{suffix}"
+    _write(storage, rel, data)
+    file_path = storage / rel
+    digest = _sha(data)
+    return {
+        "asset_id": asset_id,
+        "type": asset_type,
+        "source": "user",
+        "file": str(file_path),
+        "content_hash": digest[:24],
+        "tags": [],
+        "description": "",
+        "created_at": 1,
+    }
+
+
+def _rich_graph_project(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "graph-p1"
+    root.mkdir(parents=True)
+    _write(root, "film.html", GRAPH_FILM.encode("utf-8"))
+    _write(
+        root,
+        "scenes/a.html",
+        b'<html><head><link rel="stylesheet" href="../css/a.css">'
+        b'<script src="../js/app.js"></script></head>'
+        b'<body><img src="../img/bg.png">'
+        b'<video><track src="../subs/captions.vtt"></video></body></html>',
+    )
+    _write(root, "css/a.css", b'@import "b.css"; .x{background:url("../fonts/f.woff2")}')
+    _write(root, "css/b.css", b'.y{background:url("../img/bg.png")}')
+    _write(root, "js/app.js", b'import "./util.js";')
+    _write(root, "js/util.js", b"export const x = 1;")
+    _write(root, "media/clip.mp4", b"clip-bytes")
+    _write(root, "img/pic.png", b"pic-bytes")
+    _write(root, "img/bg.png", b"bg-bytes")
+    _write(root, "fonts/f.woff2", b"font-bytes")
+    _write(root, "subs/captions.vtt", b"WEBVTT\n\n00:00.000 --> 00:01.000\nhi\n")
+    _write(root, "assets/luts/look.cube", b"LUT_1D_SIZE 2\n0 0 0\n1 1 1\n")
+    _write(root, "plugins/p/state.json", b'{"k": 1}')
+
+    library_data = b"library-video-bytes"
+    library_entry = _library_asset(storage, "lib-asset", library_data)
+    library_file = Path(library_entry["file"])
+    _catalog(storage, {"lib-asset": library_entry})
+
+    pic_sha = _sha(b"pic-bytes")
+    lut_sha = _sha(b"LUT_1D_SIZE 2\n0 0 0\n1 1 1\n")
+    _manifest(root, [
+        {"id": "lib-asset", "type": "video", "file": str(library_file),
+         "content_hash": _sha(library_data)[:24], "sha256": _sha(library_data)},
+        {"id": "local-asset", "type": "image", "file": "img/pic.png",
+         "sha256": pic_sha},
+        {"id": "lut-1", "type": "lut", "file": "assets/luts/look.cube",
+         "sha256": lut_sha},
+    ])
+
+    shot = root / ".video-director" / "reviews" / "screenshots" / "shot.png"
+    shot.parent.mkdir(parents=True)
+    shot.write_bytes(b"screenshot-v1")
+    review_state.save_review_state("graph-p1", {
+        "schema": review_state.REVIEW_STATE_SCHEMA,
+        "items": [{
+            "id": "review-1",
+            "type": "annotation",
+            "film_revision": fd.revision_of(GRAPH_FILM),
+            "clip_id": "i1",
+            "time": 2.0,
+            "geometry": {"kind": "rect", "x": 0.125, "y": 0.25,
+                         "width": 0.25, "height": 0.125},
+            "screenshot": {
+                "path": "screenshots/shot.png",
+                "sha256": _sha(b"screenshot-v1"),
+            },
+        }],
+    })
+    return storage, root, {
+        "library_entry": library_entry,
+        "library_file": library_file,
+        "library_data": library_data,
+    }
+
+
+def test_asset_graph_nodes_edges_identity_and_safety(tmp_path, monkeypatch):
+    storage, _root, info = _rich_graph_project(tmp_path, monkeypatch)
+
+    report = compute_dependency_closure(
+        "graph-p1", seed_sources=["plugins/p/state.json"]
+    )
+
+    assert report["film"]["status"] == "PRESENT"
+    assert report["film"]["revision"] == fd.revision_of(GRAPH_FILM)
+    graph = report["asset_graph"]
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    edges = {(edge["from"], edge["relation"], edge["to"]) for edge in graph["edges"]}
+
+    assert {"project", "film_document", "track", "clip", "asset", "file", "grade"} <= {
+        node["node_type"] for node in graph["nodes"]
+    }
+    assert all(
+        node["node_type"] in {"project", "film_document", "track", "clip", "asset", "file", "grade"}
+        for node in graph["nodes"]
+    )
+    assert all(edge["relation"] in {
+        "contains", "references", "imports", "renders-with", "sidecar-of", "version-pins",
+    } for edge in graph["edges"])
+
+    file_types = {
+        node["resource_type"] for node in graph["nodes"] if node["node_type"] == "file"
+    }
+    assert {"scene", "css", "js", "font", "lut", "subtitle",
+            "review_screenshot", "plugin_persistent"} <= file_types
+
+    assert ("project:graph-p1", "contains", "film:graph-p1") in edges
+    assert ("film:graph-p1", "references", "file:film.html") in edges
+    assert ("film:graph-p1", "contains", "track:scene-track") in edges
+    assert ("track:scene-track", "contains", "clip:s1") in edges
+    assert ("track:scene-track", "contains", "clip:v1") in edges
+    assert ("track:scene-track", "contains", "clip:i1") in edges
+    assert ("clip:s1", "references", "file:scenes/a.html") in edges
+    assert ("clip:v1", "references", "file:media/clip.mp4") in edges
+    assert ("clip:v1", "references", "asset:lib-asset") in edges
+    assert ("clip:v1", "renders-with", "grade:v1") in edges
+    assert ("grade:v1", "renders-with", "asset:lut-1") in edges
+    assert ("clip:i1", "references", "asset:local-asset") in edges
+    assert ("file:film.html", "references", "file:scenes/a.html") in edges
+    assert ("file:scenes/a.html", "references", "file:css/a.css") in edges
+    assert ("file:scenes/a.html", "references", "file:js/app.js") in edges
+    assert ("file:css/a.css", "imports", "file:css/b.css") in edges
+    assert ("file:css/a.css", "references", "file:fonts/f.woff2") in edges
+    assert ("file:js/app.js", "imports", "file:js/util.js") in edges
+    assert ("file:subs/captions.vtt", "sidecar-of", "file:scenes/a.html") in edges
+    assert (
+        "file:.video-director/reviews/screenshots/shot.png",
+        "sidecar-of",
+        "file:.video-director/reviews/review-state.json",
+    ) in edges
+    assert ("project:graph-p1", "references", "file:plugins/p/state.json") in edges
+    assert ("file:assets/manifest.json", "version-pins", "asset:lib-asset") in edges
+    assert ("file:assets/manifest.json", "version-pins", "asset:lut-1") in edges
+    assert ("asset:lut-1", "references", "file:assets/luts/look.cube") in edges
+    assert ("asset:local-asset", "references", "file:img/pic.png") in edges
+
+    library = nodes["asset:lib-asset"]
+    assert library["status"] == "PRESENT"
+    assert library["asset_id"] == "lib-asset"
+    assert library["sha256"] == _sha(info["library_data"])
+    assert len(library["sha256"]) == 64
+    assert library["size_bytes"] == len(info["library_data"])
+    assert library["asset_type"] == "video"
+    assert library["storage_scope"] == "asset_library"
+
+    lut_node = nodes["asset:lut-1"]
+    assert lut_node["status"] == "CATALOG_ENTRY_MISSING"
+    assert lut_node["reason"] == "CATALOG_ENTRY_MISSING"
+    assert lut_node["sha256"] == _sha((_root / "assets/luts/look.cube").read_bytes())
+    assert lut_node["asset_type"] == "lut"
+    assert lut_node["storage_scope"] == "project"
+
+    local_node = nodes["asset:local-asset"]
+    assert local_node["status"] == "CATALOG_ENTRY_MISSING"
+    assert local_node["sha256"] == _sha(b"pic-bytes")
+    assert local_node["storage_scope"] == "project"
+    assert graph["duplicate_content"][_sha(b"pic-bytes")] == [
+        "asset:local-asset", "file:img/pic.png",
+    ]
+
+    # Legacy closure structure stays intact and separate from asset nodes.
+    legacy_nodes = _nodes(report)
+    assert legacy_nodes["media/clip.mp4"]["status"] == "PRESENT"
+    assert "asset:lib-asset" not in legacy_nodes
+    assert all(node["ref"] != str(info["library_file"]) for node in report["nodes"])
+    assert all(item["ref"] != str(info["library_file"]) for item in report["external"])
+    assert report["node_count"] == len(report["nodes"])
+    assert report["edge_count"] == len(report["edges"])
+
+    serialized = json.dumps(report, ensure_ascii=False)
+    assert str(tmp_path).lower() not in serialized.lower()
+    assert str(storage).lower() not in serialized.lower()
+    assert str(info["library_file"]).lower() not in serialized.lower()
+    assert "library-video-bytes" not in serialized
+
+
+def _simple_film(asset_id: str | None = None) -> str:
+    asset_attr = f' data-asset-id="{asset_id}"' if asset_id else ""
+    return (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=64,height=64"></head>'
+        '<body><section id="t1" data-label="scene">'
+        f'<video id="c1" src="media/a.mp4#t=0,1" at="0"{asset_attr}></video>'
+        "</section></body></html>"
+    )
+
+
+def test_asset_graph_missing_catalog_entry_from_clip_and_manifest(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-missing"
+    root.mkdir(parents=True)
+    film = _simple_film("ghost-asset")
+    _write(root, "film.html", film.encode("utf-8"))
+    _write(root, "media/a.mp4", b"a-bytes")
+    _manifest(root, [{
+        "id": "ghost-asset", "type": "video", "file": "media/a.mp4",
+        "sha256": _sha(b"a-bytes"),
+    }])
+
+    report = compute_dependency_closure("p-missing")
+    graph = report["asset_graph"]
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    edges = {(edge["from"], edge["relation"], edge["to"]) for edge in graph["edges"]}
+
+    node = nodes["asset:ghost-asset"]
+    assert node["status"] == "CATALOG_ENTRY_MISSING"
+    assert node["reason"] == "CATALOG_ENTRY_MISSING"
+    assert node["sha256"] == _sha(b"a-bytes")
+    assert node["size_bytes"] == len(b"a-bytes")
+    assert node["asset_type"] == "video"
+    assert node["storage_scope"] == "project"
+    assert ("clip:c1", "references", "asset:ghost-asset") in edges
+    assert ("file:assets/manifest.json", "version-pins", "asset:ghost-asset") in edges
+    assert any(
+        issue["asset_id"] == "ghost-asset"
+        and issue["status"] == "CATALOG_ENTRY_MISSING"
+        for issue in graph["issues"]
+    )
+    assert graph["catalog"]["status"] == "ABSENT"
+
+
+@pytest.mark.parametrize(("mode", "reason"), [
+    ("hash", "MANIFEST_CATALOG_HASH_MISMATCH"),
+    ("file", "MANIFEST_CATALOG_FILE_MISMATCH"),
+    ("type", "MANIFEST_CATALOG_TYPE_MISMATCH"),
+])
+def test_asset_graph_manifest_catalog_mismatch_is_explicit(
+    tmp_path, monkeypatch, mode, reason
+):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-mismatch"
+    root.mkdir(parents=True)
+    film = _simple_film("lib-asset")
+    _write(root, "film.html", film.encode("utf-8"))
+    _write(root, "media/a.mp4", b"a-bytes")
+    library_data = b"library-bytes"
+    library_entry = _library_asset(storage, "lib-asset", library_data)
+    _catalog(storage, {"lib-asset": library_entry})
+    manifest_entry = {
+        "id": "lib-asset", "type": "video", "file": library_entry["file"],
+        "content_hash": _sha(library_data)[:24],
+    }
+    if mode == "hash":
+        manifest_entry["sha256"] = "b" * 64
+    elif mode == "file":
+        manifest_entry["file"] = str(root / "media" / "a.mp4")
+    else:
+        manifest_entry["type"] = "image"
+    _manifest(root, [manifest_entry])
+
+    report = compute_dependency_closure("p-mismatch")
+    nodes = {node["id"]: node for node in report["asset_graph"]["nodes"]}
+    node = nodes["asset:lib-asset"]
+
+    assert node["status"] == "MANIFEST_CATALOG_MISMATCH"
+    assert node["reason"] == reason
+    assert node["sha256"] == _sha(library_data)
+    assert node["storage_scope"] == "asset_library"
+    assert any(
+        issue["asset_id"] == "lib-asset"
+        and issue["status"] == "MANIFEST_CATALOG_MISMATCH"
+        and issue["reason"] == reason
+        for issue in report["asset_graph"]["issues"]
+    )
+    serialized = json.dumps(report, ensure_ascii=False)
+    assert str(tmp_path).lower() not in serialized.lower()
+
+
+def test_asset_graph_unsafe_paths_are_explicit(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-unsafe"
+    root.mkdir(parents=True)
+    _write(root, "film.html", _simple_film().encode("utf-8"))
+    _manifest(root, [
+        {"id": "traversal-asset", "file": "../../escape.mp4"},
+    ])
+
+    report = compute_dependency_closure("p-unsafe")
+    nodes = {node["id"]: node for node in report["asset_graph"]["nodes"]}
+    traversal = nodes["asset:traversal-asset"]
+    assert traversal["status"] == "UNSAFE_PATH"
+    assert traversal["reason"] == "UNSAFE_PATH_TRAVERSAL"
+    assert "../../escape.mp4" in {item["ref"] for item in report["unresolved"]}
+    serialized = json.dumps(report, ensure_ascii=False)
+    assert str(tmp_path).lower() not in serialized.lower()
+
+    # A catalog payload outside the Asset Library zones is unsafe as well.
+    outside = tmp_path / "outside-lib.mp4"
+    outside.write_bytes(b"outside-bytes")
+    outside_entry = {
+        "asset_id": "outside-asset", "type": "video", "source": "user",
+        "file": str(outside), "content_hash": _sha(b"outside-bytes")[:24],
+        "created_at": 1,
+    }
+    _catalog(storage, {"outside-asset": outside_entry})
+    _manifest(root, [{"id": "outside-asset", "file": str(outside)}])
+
+    report = compute_dependency_closure("p-unsafe")
+    nodes = {node["id"]: node for node in report["asset_graph"]["nodes"]}
+    node = nodes["asset:outside-asset"]
+    assert node["status"] == "UNSAFE_PATH"
+    assert node["reason"] == "UNSAFE_PATH_OUTSIDE_LIBRARY"
+    assert str(outside).lower() not in json.dumps(report, ensure_ascii=False).lower()
+
+
+def test_asset_graph_reparse_library_payload_is_unsafe(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-reparse"
+    root.mkdir(parents=True)
+    _write(root, "film.html", _simple_film().encode("utf-8"))
+    external_dir = tmp_path / "external-zone"
+    external_dir.mkdir()
+    (external_dir / "linked-asset.mp4").write_bytes(b"linked-bytes")
+    local_zone = storage / "assets" / "local"
+    local_zone.parent.mkdir(parents=True)
+    if not _make_directory_link(local_zone, external_dir):
+        pytest.skip("directory links are unavailable on this runner")
+    linked = local_zone / "linked-asset.mp4"
+    entry = {
+        "asset_id": "linked-asset", "type": "video", "source": "user",
+        "file": str(linked), "content_hash": _sha(b"linked-bytes")[:24],
+        "created_at": 1,
+    }
+    _catalog(storage, {"linked-asset": entry})
+    _manifest(root, [{"id": "linked-asset", "file": str(linked)}])
+
+    report = compute_dependency_closure("p-reparse")
+    nodes = {node["id"]: node for node in report["asset_graph"]["nodes"]}
+    node = nodes["asset:linked-asset"]
+    assert node["status"] == "UNSAFE_PATH"
+    assert node["reason"] == "UNSAFE_PATH_SYMLINK_OR_REPARSE"
+    assert str(tmp_path).lower() not in json.dumps(report, ensure_ascii=False).lower()
+
+
+def test_asset_graph_changed_during_read_is_explicit(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-drift"
+    root.mkdir(parents=True)
+    _write(root, "film.html", _simple_film("lib-asset").encode("utf-8"))
+    library_data = b"library-bytes"
+    library_entry = _library_asset(storage, "lib-asset", library_data)
+    library_file = Path(library_entry["file"])
+    _catalog(storage, {"lib-asset": library_entry})
+    _manifest(root, [{"id": "lib-asset", "file": library_entry["file"],
+                      "content_hash": _sha(library_data)[:24]}])
+
+    from video_director import film_dependency_closure as closure
+
+    real_snapshot = closure._snapshot
+
+    def drifting_snapshot(path):
+        snapshot = real_snapshot(path)
+        if path == library_file.resolve():
+            snapshot["stable"] = False
+        return snapshot
+
+    monkeypatch.setattr(closure, "_snapshot", drifting_snapshot)
+
+    report = compute_dependency_closure("p-drift")
+    nodes = {node["id"]: node for node in report["asset_graph"]["nodes"]}
+    node = nodes["asset:lib-asset"]
+    assert node["status"] == "CHANGED_DURING_READ"
+    assert node["reason"] == "CHANGED_DURING_READ"
+    assert node["sha256"] is None
+    assert any(
+        issue["asset_id"] == "lib-asset"
+        and issue["status"] == "CHANGED_DURING_READ"
+        for issue in report["asset_graph"]["issues"]
+    )
+
+
+def test_asset_graph_unreadable_catalog_and_payload_are_explicit(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-unreadable"
+    root.mkdir(parents=True)
+    _write(root, "film.html", _simple_film("local-asset").encode("utf-8"))
+    _write(root, "media/a.mp4", b"a-bytes")
+    _manifest(root, [{"id": "local-asset", "type": "video",
+                      "file": "media/a.mp4", "sha256": _sha(b"a-bytes")}])
+    _write(storage, "assets/catalog.json", b"{broken")
+
+    report = compute_dependency_closure("p-unreadable")
+    graph = report["asset_graph"]
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    assert graph["catalog"]["status"] == "UNREADABLE"
+    assert graph["catalog"]["reason"] == "CATALOG_CORRUPT"
+    node = nodes["asset:local-asset"]
+    assert node["status"] == "UNREADABLE"
+    assert node["reason"] == "CATALOG_CORRUPT"
+    assert any(
+        issue["node_id"] == "catalog" and issue["status"] == "UNREADABLE"
+        for issue in graph["issues"]
+    )
+    # A catalog payload that fails to open is UNREADABLE, not MISSING.
+    library_data = b"library-bytes"
+    library_entry = _library_asset(storage, "lib-asset", library_data)
+    library_file = Path(library_entry["file"])
+    _catalog(storage, {"lib-asset": library_entry})
+    _manifest(root, [{"id": "lib-asset", "file": library_entry["file"]}])
+    _write(root, "film.html", _simple_film("lib-asset").encode("utf-8"))
+
+    from video_director import film_dependency_closure as closure
+
+    real_snapshot = closure._snapshot
+
+    def unreadable_snapshot(path):
+        if Path(path) == library_file.resolve():
+            raise OSError("simulated read failure " + str(path))
+        return real_snapshot(path)
+
+    monkeypatch.setattr(closure, "_snapshot", unreadable_snapshot)
+    report = compute_dependency_closure("p-unreadable")
+    nodes = {node["id"]: node for node in report["asset_graph"]["nodes"]}
+    node = nodes["asset:lib-asset"]
+    assert node["status"] == "UNREADABLE"
+    assert node["reason"] == "READ_FAILED"
+    assert str(tmp_path).lower() not in json.dumps(report, ensure_ascii=False).lower()
+
+
+def _tree_state(root: Path) -> list[tuple[str, str, int]]:
+    state: list[tuple[str, str, int]] = []
+    if not root.exists():
+        return state
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        kind = "dir" if path.is_dir() else "file"
+        state.append((rel, kind, info.st_size if kind == "file" else 0))
+    return state
+
+
+def test_closure_without_storage_root_creates_no_directory(tmp_path, monkeypatch):
+    storage = tmp_path / "missing-storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+
+    report = compute_dependency_closure("absent-project")
+
+    assert not storage.exists()
+    assert report["film"]["status"] == "MISSING"
+    assert report["asset_graph"]["catalog"]["status"] == "ABSENT"
+
+
+def test_closure_existing_project_without_catalog_creates_no_assets_or_lock(tmp_path, monkeypatch):
+    root, _film = _project(tmp_path, monkeypatch)
+    storage = root.parent
+    before_storage = _tree_state(storage)
+
+    report = compute_dependency_closure("p1")
+
+    assert report["asset_graph"]["catalog"]["status"] == "ABSENT"
+    assert _tree_state(storage) == before_storage
+    assert not (root / "assets").exists()
+    assert not (root / "plans").exists()
+    assert not (storage / "assets").exists()
+
+
+def test_closure_existing_catalog_read_is_side_effect_free(tmp_path, monkeypatch):
+    storage, _root, _info = _rich_graph_project(tmp_path, monkeypatch)
+    before_storage = _tree_state(storage)
+
+    report = compute_dependency_closure("graph-p1")
+
+    assert report["asset_graph"]["catalog"]["status"] == "PRESENT"
+    assert _tree_state(storage) == before_storage
+    assert not (storage / "assets" / ".catalog.lock").exists()
+
+
+def test_closure_includes_review_resource_snapshot_resources_without_writes(tmp_path, monkeypatch):
+    root, _film = _project(tmp_path, monkeypatch)
+    _write(root, "img/pic.png", b"review-resource")
+    film_revision = fd.revision_of((root / "film.html").read_text(encoding="utf-8"))
+    review_state.save_review_state("p1", {
+        "schema": review_state.REVIEW_STATE_SCHEMA,
+        "items": [{
+            "id": "review-resource-1",
+            "type": "annotation",
+            "film_revision": film_revision,
+            "clip_id": "i1",
+            "time": 2.0,
+            "geometry": {"kind": "point", "x": 0.5, "y": 0.5},
+            "resource_snapshot": {
+                "resource_count": 3,
+                "resources": [
+                    {"src": "img/pic.png", "sha256": _sha(b"review-resource")},
+                    {"src": "https://cdn.example.com/external.png", "sha256": "0" * 64},
+                    {"src": "../outside.png", "sha256": "1" * 64},
+                ],
+            },
+        }],
+    })
+    storage = root.parent
+    before_storage = _tree_state(storage)
+
+    report = compute_dependency_closure("p1")
+
+    nodes = _nodes(report)
+    assert nodes["img/pic.png"]["status"] == "PRESENT"
+    assert nodes["img/pic.png"]["sha256"] == _sha(b"review-resource")
+    edge_set = {(edge["from"], edge["to"], edge["relation"]) for edge in report["edges"]}
+    assert (REVIEW_STATE_REF, "img/pic.png", "review") in edge_set
+    assert any(
+        item.get("ref") == "https://cdn.example.com/external.png"
+        for item in report["external"]
+    )
+    assert any(item.get("ref") == "../outside.png" for item in report["unresolved"])
+    assert not any(node.get("ref") == "../outside.png" for node in report["nodes"])
+    assert _tree_state(storage) == before_storage

@@ -7,11 +7,13 @@ whether the page actually supports the contract.
 """
 from __future__ import annotations
 
-import html
-import posixpath
 import re
-from urllib.parse import quote, unquote, urlsplit
 
+from video_director.film_resource_references import (
+    asset_url,
+    rewrite_css,
+    rewrite_html,
+)
 
 _SCENE_BRIDGE = r"""
 (function () {
@@ -674,86 +676,35 @@ _SCENE_BRIDGE = r"""
 """
 
 
-_ATTR_RE = re.compile(r"\b(src|href|poster|data-src)\s*=\s*(['\"])(.*?)\2", re.I | re.S)
-_CSS_URL_RE = re.compile(r"url\(\s*(['\"]?)(.*?)\1\s*\)", re.I | re.S)
-_STYLE_ATTR_RE = re.compile(r"\bstyle\s*=\s*(['\"])(.*?)\1", re.I | re.S)
-_CSS_IMPORT_RE = re.compile(r"(@import\s+)(?:url\(\s*)?(['\"])(.*?)\2\s*\)?", re.I | re.S)
+# Compatibility surface: other resource consumers still import these names.
+# The grammar/resolution itself lives in film_resource_references; do not add a
+# second parser here.  The regex constants keep their original capture layout so
+# existing importers keep working until they are switched over.
+_ATTR_RE = re.compile(r"\b(src|href|poster|data-src)\s*=\s*(['\"])(.*?)\2", re.IGNORECASE | re.DOTALL)
+_CSS_URL_RE = re.compile(r"url\(\s*(['\"]?)(.*?)\1\s*\)", re.IGNORECASE | re.DOTALL)
+_STYLE_ATTR_RE = re.compile(r"\bstyle\s*=\s*(['\"])(.*?)\1", re.IGNORECASE | re.DOTALL)
+_CSS_IMPORT_RE = re.compile(r"(@import\s+)(?:url\(\s*)?(['\"])(.*?)\2\s*\)?", re.IGNORECASE | re.DOTALL)
 
-
-def _asset_url(value: str, project_id: str, page_src: str, route: str) -> str | None:
-    value = html.unescape(value.strip())
-    if not value or value.startswith(("#", "\\", "//")):
-        return None
-    parts = urlsplit(value)
-    if parts.scheme or parts.netloc or not parts.path:
-        return None
-    page_path = unquote(page_src.split("#", 1)[0].split("?", 1)[0]).replace("\\", "/")
-    source_path = unquote(parts.path)
-    # A root-relative scene URL is still project-local. Resolve it from the
-    # project root instead of letting it fall through to the WebUI origin.
-    if source_path.startswith("/"):
-        joined = posixpath.normpath(source_path.lstrip("/"))
-    else:
-        joined = posixpath.normpath(posixpath.join(posixpath.dirname(page_path), source_path))
-    if joined in ("", ".") or joined == ".." or joined.startswith("../") or joined.startswith("/"):
-        return None
-    url = route + "?project_id=" + quote(project_id, safe="") + "&src=" + quote(joined, safe="")
-    if parts.query:
-        url += "&resource_query=" + quote(parts.query, safe="")
-    if parts.fragment:
-        url += "#" + parts.fragment
-    return url
+_asset_url = asset_url
 
 
 def rewrite_scene_css(source: str, project_id: str, src: str, route: str) -> str:
-    def replace_url(match: re.Match) -> str:
-        target = _asset_url(match.group(2), project_id, src, route)
-        if target is None:
-            return match.group(0)
-        return "url('" + target.replace("'", "%27") + "')"
-
-    def replace_import(match: re.Match) -> str:
-        target = _asset_url(match.group(3), project_id, src, route)
-        if target is None:
-            return match.group(0)
-        return match.group(1) + "url('" + target.replace("'", "%27") + "')"
-
-    result = _CSS_URL_RE.sub(replace_url, source)
-    return _CSS_IMPORT_RE.sub(replace_import, result)
+    # The shared rewriter refuses values already in renderer-route form, so a
+    # second pass is idempotent without any placeholder/token layer.
+    return rewrite_css(source, project_id, src, route)
 
 
 def inject_scene_runtime(source: str, project_id: str, src: str,
                          route: str = "/api/editor/film/media") -> str:
     """Resolve relative HTML resources and install the deterministic scene bridge."""
-    def replace_attr(match: re.Match) -> str:
-        target = _asset_url(match.group(3), project_id, src, route)
-        if target is None:
-            return match.group(0)
-        return match.group(1) + "=" + match.group(2) + html.escape(target, quote=True) + match.group(2)
-
-    result = _ATTR_RE.sub(replace_attr, source)
-    def replace_style_attr(match: re.Match) -> str:
-        quote = match.group(1)
-        rewritten = rewrite_scene_css(html.unescape(match.group(2)), project_id, src, route)
-        escaped = html.escape(rewritten, quote=False).replace(
-            quote, "&quot;" if quote == '"' else "&#x27;"
-        )
-        return "style=" + quote + escaped + quote
-
-    result = _STYLE_ATTR_RE.sub(replace_style_attr, result)
-
-
-    def rewrite_style(match: re.Match) -> str:
-        return match.group(1) + rewrite_scene_css(match.group(2), project_id, src, route) + match.group(3)
-
-    result = re.sub(r"(<style\b[^>]*>)(.*?)(</style\s*>)", rewrite_style, result, flags=re.I | re.S)
+    result = rewrite_html(source, project_id, src, route)
 
     bridge = "<script data-vd-film-bridge=\"1\">" + _SCENE_BRIDGE + "</script>"
-    head = re.search(r"<head\b[^>]*>", result, flags=re.I)
+    head = re.search(r"<head\b[^>]*>", result, flags=re.IGNORECASE)
     if head:
         result = result[:head.end()] + bridge + result[head.end():]
     else:
-        html_open = re.search(r"<html\b[^>]*>", result, flags=re.I)
+        html_open = re.search(r"<html\b[^>]*>", result, flags=re.IGNORECASE)
         result = result[:html_open.end()] + bridge + result[html_open.end():] if html_open else bridge + result
     return result
 

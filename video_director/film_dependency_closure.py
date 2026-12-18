@@ -1,4 +1,4 @@
-"""Read-only dependency closure and reference graph for a FilmDocument project.
+"""Read-only dependency closure and asset graph for a FilmDocument project.
 
 B1 of the capability-enhancement plan (§5.5).  ``SceneResourceSnapshot`` keeps
 owning render-time immutable copies of the closure; this module only *reports*
@@ -7,18 +7,21 @@ missing-resource diagnostics and explicit external/unresolved classification.
 
 Guarantees:
 - No writes: every path is opened read-only; nothing is copied or created.
-- The same canonical scene-URL resolver (``film_scene_runtime._asset_url``) is
-  reused so closure discovery cannot drift from runtime rewriting.
+- The shared resource-reference grammar (``film_resource_references``) is the
+  only HTML/CSS/JS/JSON reference parser; closure-specific policy is applied on
+  top of its classification.
 - Paths are restricted by ``film_document.media_path_for_src`` (project root,
   shared asset library, audio library).  Traversal and cross-project reads are
   rejected as ``UNRESOLVED``.
 - A file that changes while being hashed is reported ``UNKNOWN`` instead of a
   fabricated stable digest.
+- Asset Graph nodes separate business identity (``asset_id``), content
+  identity (full SHA-256) and mutable location (project-relative key or catalog
+  storage scope).  Absolute paths and media bytes are never emitted.
 """
 from __future__ import annotations
 
 import hashlib
-import html as _html
 import json
 import os
 import re
@@ -26,17 +29,13 @@ import stat
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import unquote
 
+from video_director import asset_catalog, config
 from video_director import film_document as fd
-from video_director import project_review_state as review_state
-from video_director.film_scene_runtime import (
-    _ATTR_RE,
-    _CSS_IMPORT_RE,
-    _CSS_URL_RE,
-    _STYLE_ATTR_RE,
-    _asset_url,
-)
+from video_director import film_resource_references as resource_references
+
+_CLOSURE_ROUTE = "/closure"
 
 # Reference kinds whose content can itself reference further local files.
 _DISCOVER_SUFFIXES = {".html", ".htm", ".css", ".js", ".mjs", ".json"}
@@ -60,13 +59,6 @@ _REBUILDABLE_PREFIXES = (
 )
 
 _SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
-# Relative ES-module / dynamic import / import.meta.url forms only.
-_JS_IMPORT_RE = re.compile(
-    r"""(?:import\s*(?:\(\s*|(?:[\w*\s{},]*?)\bfrom\s*)?|new\s+URL\s*\(\s*)"""
-    r"""(['"])([^'"\r\n]+)\1""",
-    re.IGNORECASE,
-)
-_JSON_PATH_RE = re.compile(r'"([^"]+)"\s*:\s*"(\.[^"\r\n]+)"')
 
 _STATUS_PRESENT = "PRESENT"
 _STATUS_MISSING = "MISSING"
@@ -75,6 +67,39 @@ _STATUS_UNRESOLVED = "UNRESOLVED"
 _STATUS_UNKNOWN = "UNKNOWN"
 _STATUS_EXTERNAL = "EXTERNAL"
 _STATUS_INVALID = "INVALID"
+
+# Explicit Asset Graph statuses (kept distinct from legacy file node statuses).
+_ASSET_CATALOG_MISSING = "CATALOG_ENTRY_MISSING"
+_ASSET_MANIFEST_MISMATCH = "MANIFEST_CATALOG_MISMATCH"
+_ASSET_UNSAFE_PATH = "UNSAFE_PATH"
+_ASSET_CHANGED_DURING_READ = "CHANGED_DURING_READ"
+_ASSET_UNREADABLE = "UNREADABLE"
+_ASSET_CONTENT_MISMATCH = "CONTENT_MISMATCH"
+
+_ASSET_RELATIONS = frozenset({
+    "contains", "references", "imports", "renders-with", "sidecar-of", "version-pins",
+})
+
+_VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".svg"}
+_AUDIO_SUFFIXES = {".mp3", ".wav", ".aac", ".m4a", ".flac", ".ogg"}
+_FONT_SUFFIXES = {".woff", ".woff2", ".ttf", ".otf", ".eot"}
+_LUT_SUFFIXES = {".cube", ".3dl", ".m3d", ".look"}
+_SUBTITLE_SUFFIXES = {".vtt", ".srt", ".ass", ".ssa"}
+
+_MANIFEST_TYPE_RESOURCE = {
+    "video": "media",
+    "image": "image",
+    "audio": "audio",
+    "lut": "lut",
+    "grade": "grade",
+    "subtitle": "subtitle",
+    "sidecar": "sidecar",
+    "font": "font",
+    "scene": "scene",
+    "css": "css",
+    "js": "js",
+}
 
 # The project's existing asset manifest is an explicit dependency root.  Only
 # its documented ``file`` field is a resource reference; no other field is
@@ -88,6 +113,155 @@ def _is_reparse_point(info: os.stat_result) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(
         int(getattr(info, "st_file_attributes", 0) or 0) & mask
     )
+
+
+REVIEWS_REL = ".video-director/reviews"
+_REVIEW_STATE_NAME = "review-state.json"
+
+
+_ORIGINAL_COMPOSER_STORAGE_ROOT = config.composer_storage_root
+
+
+def _readonly_storage_root() -> Path:
+    """Mirror ``config.composer_storage_root`` without creating directories."""
+    if config.composer_storage_root is not _ORIGINAL_COMPOSER_STORAGE_ROOT:
+        # Tests/audit bind an explicit, already-validated root and expect it
+        # to be honored; the patch itself is the side-effect-free override.
+        return Path(config.composer_storage_root())
+    configured = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path(config.__file__).resolve().parent.parent / "storage" / "composer"
+
+
+def _readonly_project_root(project_id: str, storage: Path) -> Path:
+    """Project-scoped, traversal-checked root without implicit mkdir."""
+    pid = fd.validate_project_id(project_id)
+    composer_root = storage.resolve()
+    root = (composer_root / pid).resolve()
+    try:
+        root.relative_to(composer_root)
+    except ValueError:
+        raise fd.FilmError(
+            "PROJECT_PATH_OUTSIDE_STORAGE",
+            "项目目录解析后超出 composer 存储根目录",
+            403,
+        ) from None
+    return root
+
+
+def _readonly_assert_media_path_allowed(
+    project_id: str, media_path: Path, root: Path, storage: Path,
+) -> Path:
+    """Read-only equivalent of ``fd._assert_media_path_allowed``."""
+    fd.validate_project_id(project_id)
+    resolved = media_path.resolve()
+    allowed = [
+        root,
+        (storage / "assets").resolve(),
+        (storage / "audio_library").resolve(),
+    ]
+    for allowed_root in allowed:
+        try:
+            resolved.relative_to(allowed_root)
+            return resolved
+        except ValueError:
+            continue
+    raise fd.FilmError(
+        "MEDIA_PATH_OUTSIDE_ALLOWED_ROOTS",
+        "素材路径必须位于当前项目、共享素材库或音频库中，不能跨项目读取",
+        403,
+    )
+
+
+def _readonly_media_path(project_id: str, src: str, root: Path, storage: Path) -> Path:
+    """Read-only equivalent of ``fd.media_path_for_src`` (never mkdirs)."""
+    raw = unquote(str(src or "")).strip().split("#", 1)[0]
+    if (not raw or raw.startswith(("/", "\\")) or "\\" in raw
+            or _SCHEME_RE.match(raw)):
+        raise fd.FilmError("INVALID_MEDIA_PATH", "影片素材必须是存储范围内的相对文件路径", 403)
+    candidate = _readonly_assert_media_path_allowed(
+        project_id, root / raw, root, storage
+    )
+    if not candidate.is_file():
+        raise fd.FilmError("MEDIA_NOT_FOUND", f"影片素材文件不存在：{raw}", 404)
+    return candidate
+
+
+def _review_state_readonly(
+    pid: str, root: Path,
+) -> tuple[bool, list[tuple[str, str]], list[str], list[tuple[str, str]], str | None]:
+    """Read review state without locks or directory creation.
+
+    Returns ``(exists, local_refs, externals, unresolved, error)``.  ``local_refs``
+    holds ``(target, relation)`` pairs from screenshots and review-item
+    ``resource_snapshot`` resources; orphaned/malformed records fail closed.
+    """
+    if not root.is_dir():
+        return False, [], [], [], None
+    current = root
+    for part in (".video-director", "reviews"):
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return False, [], [], [], None
+        except OSError:
+            return True, [], [], [], "REVIEW_PATH_UNSAFE"
+        if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
+            return True, [], [], [], "REVIEW_PATH_UNSAFE"
+    state_path = current / _REVIEW_STATE_NAME
+    try:
+        info = state_path.lstat()
+    except FileNotFoundError:
+        return False, [], [], [], None
+    except OSError:
+        return True, [], [], [], "REVIEW_STATE_UNSAFE"
+    if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
+        return True, [], [], [], "REVIEW_STATE_UNSAFE"
+    try:
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return True, [], [], [], "INVALID_REVIEW_STATE"
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        return True, [], [], [], "INVALID_REVIEW_STATE"
+    local: list[tuple[str, str]] = []
+    externals: list[str] = []
+    unresolved: list[tuple[str, str]] = []
+    for item in payload["items"]:
+        if not isinstance(item, dict):
+            continue
+        screenshot = item.get("screenshot")
+        if isinstance(screenshot, dict):
+            rel = screenshot.get("path")
+            if isinstance(rel, str) and rel:
+                local.append((f"{REVIEWS_REL}/{rel}", "review"))
+        snapshot = item.get("resource_snapshot")
+        if isinstance(snapshot, dict):
+            resources = snapshot.get("resources")
+            if isinstance(resources, list):
+                for resource in resources:
+                    if not isinstance(resource, dict):
+                        continue
+                    src = resource.get("src")
+                    if not isinstance(src, str) or not src.strip():
+                        continue
+                    classification = resource_references.classify_reference(
+                        src, pid, fd.FILM_NAME, _CLOSURE_ROUTE,
+                        protocol_relative="external",
+                    )
+                    if classification is None:
+                        continue
+                    bucket, target = classification
+                    if bucket == "local":
+                        local.append((target, "review"))
+                    elif bucket == "external":
+                        externals.append(target)
+                    elif bucket == "unsafe":
+                        unresolved.append((target, "UNSAFE_REFERENCE"))
+                    else:
+                        unresolved.append((target, "UNRESOLVABLE_REFERENCE"))
+    return True, local, externals, unresolved, None
 
 
 def _manifest_state(root: Path) -> tuple[str, str | None]:
@@ -136,32 +310,72 @@ def _contained_relative(root: Path, path: Path) -> str | None:
 
 def _manifest_declared_references(
     root: Path, data: bytes
-) -> tuple[list[str], list[dict[str, str]], list[dict[str, str]], str | None]:
+) -> tuple[
+    list[str],
+    list[dict[str, str]],
+    list[dict[str, str]],
+    str | None,
+    list[dict[str, Any]],
+]:
     """Read only the documented ``file`` field from the asset manifest.
 
     Project-local files become closure refs; absolute paths outside the
     project (for example the shared asset library) are EXTERNAL and are never
     copied into the project CAS.  Traversal or path-swap escapes are
     UNRESOLVED.  The manifest itself is hashed by the caller.
+
+    ``records`` carries the per-entry identity metadata used by the Asset Graph
+    (business ``id``, declared type, content hashes and path classification)
+    without emitting any absolute path.
     """
     try:
         entries = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        return [], [], [], "MANIFEST_JSON_INVALID"
+        return [], [], [], "MANIFEST_JSON_INVALID", []
     if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
-        return [], [], [], "MANIFEST_STRUCTURE_INVALID"
+        return [], [], [], "MANIFEST_STRUCTURE_INVALID", []
     refs: list[str] = []
     externals: list[dict[str, str]] = []
     unresolved: list[dict[str, str]] = []
+    records: list[dict[str, Any]] = []
     for entry in entries:
+        entry_id = entry.get("id")
+        asset_id = entry_id.strip() if isinstance(entry_id, str) else None
+        entry_type = entry.get("type")
+        type_value = entry_type.strip().lower() if isinstance(entry_type, str) else None
+        entry_sha = entry.get("sha256")
+        entry_content_hash = entry.get("content_hash")
+        meta: dict[str, Any] = {
+            "id": asset_id or None,
+            "type": type_value,
+            "sha256": entry_sha if isinstance(entry_sha, str) else None,
+            "content_hash": (
+                entry_content_hash if isinstance(entry_content_hash, str) else None
+            ),
+        }
         value = entry.get("file")
         if not isinstance(value, str) or not value.strip():
+            if asset_id:
+                records.append({
+                    **meta,
+                    "bucket": "missing",
+                    "ref": None,
+                    "raw": None,
+                    "reason": "MANIFEST_FILE_MISSING",
+                })
             continue
         raw = value.strip()
         candidate = Path(raw)
         if not candidate.is_absolute() and (
                 raw.startswith(("//", "data:", "blob:")) or _SCHEME_RE.match(raw)):
             externals.append({"ref": raw, "discovered_from": MANIFEST_REF})
+            records.append({
+                **meta,
+                "bucket": "external",
+                "ref": raw,
+                "raw": raw,
+                "reason": None,
+            })
             continue
         if candidate.is_absolute():
             lexical = Path(os.path.abspath(raw))
@@ -169,19 +383,42 @@ def _manifest_declared_references(
                 # Absolute path outside this project: an external reference,
                 # not bytes this history store may copy or restore.
                 externals.append({"ref": raw, "discovered_from": MANIFEST_REF})
+                records.append({
+                    **meta,
+                    "bucket": "external",
+                    "ref": raw,
+                    "raw": raw,
+                    "reason": None,
+                })
                 continue
             try:
                 resolved = candidate.resolve(strict=False)
             except OSError:
                 unresolved.append({
-                    "ref": raw, "discovered_from": MANIFEST_REF,
+                    "ref": raw,
+                    "discovered_from": MANIFEST_REF,
+                    "reason": "MANIFEST_PATH_UNRESOLVABLE",
+                })
+                records.append({
+                    **meta,
+                    "bucket": "unresolved",
+                    "ref": raw,
+                    "raw": raw,
                     "reason": "MANIFEST_PATH_UNRESOLVABLE",
                 })
                 continue
             key = _contained_relative(root, resolved)
             if not key:
                 unresolved.append({
-                    "ref": raw, "discovered_from": MANIFEST_REF,
+                    "ref": raw,
+                    "discovered_from": MANIFEST_REF,
+                    "reason": "MANIFEST_PATH_ESCAPES_PROJECT",
+                })
+                records.append({
+                    **meta,
+                    "bucket": "unresolved",
+                    "ref": raw,
+                    "raw": raw,
                     "reason": "MANIFEST_PATH_ESCAPES_PROJECT",
                 })
                 continue
@@ -190,7 +427,15 @@ def _manifest_declared_references(
             lexical = Path(os.path.normpath(str(root / normalized)))
             if _contained_relative(root, lexical) is None:
                 unresolved.append({
-                    "ref": raw, "discovered_from": MANIFEST_REF,
+                    "ref": raw,
+                    "discovered_from": MANIFEST_REF,
+                    "reason": "MANIFEST_PATH_ESCAPES_PROJECT",
+                })
+                records.append({
+                    **meta,
+                    "bucket": "unresolved",
+                    "ref": raw,
+                    "raw": raw,
                     "reason": "MANIFEST_PATH_ESCAPES_PROJECT",
                 })
                 continue
@@ -198,20 +443,43 @@ def _manifest_declared_references(
                 resolved = lexical.resolve(strict=False)
             except OSError:
                 unresolved.append({
-                    "ref": raw, "discovered_from": MANIFEST_REF,
+                    "ref": raw,
+                    "discovered_from": MANIFEST_REF,
+                    "reason": "MANIFEST_PATH_UNRESOLVABLE",
+                })
+                records.append({
+                    **meta,
+                    "bucket": "unresolved",
+                    "ref": raw,
+                    "raw": raw,
                     "reason": "MANIFEST_PATH_UNRESOLVABLE",
                 })
                 continue
             key = _contained_relative(root, resolved)
             if not key:
                 unresolved.append({
-                    "ref": raw, "discovered_from": MANIFEST_REF,
+                    "ref": raw,
+                    "discovered_from": MANIFEST_REF,
+                    "reason": "MANIFEST_PATH_ESCAPES_PROJECT",
+                })
+                records.append({
+                    **meta,
+                    "bucket": "unresolved",
+                    "ref": raw,
+                    "raw": raw,
                     "reason": "MANIFEST_PATH_ESCAPES_PROJECT",
                 })
                 continue
         if key and key not in refs:
             refs.append(key)
-    return refs, externals, unresolved, None
+        records.append({
+            **meta,
+            "bucket": "local",
+            "ref": key,
+            "raw": raw,
+            "reason": None,
+        })
+    return refs, externals, unresolved, None, records
 
 
 def _snapshot(path: Path) -> dict[str, Any]:
@@ -244,108 +512,46 @@ def _snapshot(path: Path) -> dict[str, Any]:
     return {"sha256": digest.hexdigest(), "size": size, "stable": stable, "data": data}
 
 
-def _resolve_local(value: str, page_src: str) -> str | None:
-    """Resolve a page reference to a normalized project-relative key.
+def _resolve_local(value: str, page_src: str, project_id: str) -> str | None:
+    """Resolve a page reference to a normalized project-relative key."""
+    return resource_references.resolve_local_reference(
+        str(value or ""), project_id, page_src, _CLOSURE_ROUTE
+    )
 
-    Reuses the runtime resolver; returns None for external URLs, fragments and
-    traversal that the canonical resolver rejects.
+
+def _discover(ref: str, suffix: str, text: str, project_id: str) -> list[tuple[str, str]]:
+    """Discover references with the shared grammar, then apply closure policy.
+
+    Returns ``(target, bucket)`` where bucket is ``references``, ``imports``,
+    ``external``, ``unresolved`` or ``unsafe``.  ``imports`` is used for CSS
+    ``@import`` and JS module imports; every other local reference is
+    ``references``.
     """
-    rewritten = _asset_url(str(value or ""), "closure", page_src, "/closure")
-    if not rewritten:
-        return None
-    query = parse_qs(urlsplit(rewritten).query)
-    values = query.get("src") or []
-    if not values:
-        return None
-    key = unquote(values[0]).split("#", 1)[0].strip()
-    return key or None
-
-
-def _classify_reference(value: str, page_src: str) -> tuple[str, str] | None:
-    """Classify one reference into exactly one bucket.
-
-    Returns ``None`` for a *non-resource* reference (fragment-only such as
-    ``#section`` or ``url(#gradient)``, and an empty value): these are neither
-    external dependencies nor unresolvable ones, so they must not create a
-    dependency node nor pollute the diagnostics.
-
-    Otherwise returns ``(relation, target)`` where relation is ``references``,
-    ``imports``, ``external`` or ``unresolved``.  A reference is never
-    discarded: external URLs are kept in EXTERNAL, everything that cannot be
-    resolved to a project-local file is kept in UNRESOLVED, and only resolvable
-    local references become closure nodes.
-    """
-    raw = _html.unescape(str(value or "")).strip()
-    if not raw or raw.startswith("#"):
-        return None
-    key = _resolve_local(raw, page_src)
-    if key:
-        return "references", key
-    if raw.startswith(("//", "data:", "blob:")) or _SCHEME_RE.match(raw):
-        return "external", raw
-    return "unresolved", raw
-
-
-def _as_node(reference: tuple[str, str]) -> tuple[str, str]:
-    """Normalize ``(relation, target)`` into the report's ``(target, relation)``."""
-    relation, target = reference
-    return (target, relation)
-
-
-def _discover_html(text: str, page_src: str) -> list[tuple[str, str]]:
+    if suffix not in _DISCOVER_SUFFIXES:
+        return []
     found: list[tuple[str, str]] = []
-    for match in _ATTR_RE.finditer(text):
-        reference = _classify_reference(match.group(3), page_src)
-        if reference:
-            found.append(_as_node(reference))
-    for match in _STYLE_ATTR_RE.finditer(text):
-        found.extend(_discover_css(_html.unescape(match.group(2)), page_src))
-    for match in re.finditer(r"<style\b[^>]*>(.*?)</style\s*>", text, re.IGNORECASE | re.DOTALL):
-        found.extend(_discover_css(match.group(1), page_src))
+    for reference in resource_references.discover_references(ref, text):
+        classification = resource_references.classify_reference(
+            reference.value, project_id, reference.page_src, _CLOSURE_ROUTE,
+            protocol_relative="external",
+        )
+        if classification is None:
+            continue
+        bucket, target = classification
+        if bucket == "local":
+            relation = (
+                "imports"
+                if reference.kind in {"css_import", "js_import"}
+                else "references"
+            )
+            found.append((target, relation))
+        elif bucket == "external":
+            found.append((target, "external"))
+        elif bucket == "unsafe":
+            found.append((target, "unsafe"))
+        else:
+            found.append((target, "unresolved"))
     return found
-
-
-def _discover_css(text: str, page_src: str) -> list[tuple[str, str]]:
-    found: list[tuple[str, str]] = []
-    for match in _CSS_URL_RE.finditer(text):
-        reference = _classify_reference(match.group(2), page_src)
-        if reference:
-            found.append(_as_node(reference))
-    for match in _CSS_IMPORT_RE.finditer(text):
-        reference = _classify_reference(match.group(3), page_src)
-        if reference:
-            found.append((reference[1], "imports" if reference[0] == "references" else reference[0]))
-    return found
-
-
-def _discover_js(text: str, page_src: str) -> list[tuple[str, str]]:
-    found: list[tuple[str, str]] = []
-    for match in _JS_IMPORT_RE.finditer(text):
-        reference = _classify_reference(match.group(2), page_src)
-        if reference:
-            found.append((reference[1], "imports" if reference[0] == "references" else reference[0]))
-    return found
-
-
-def _discover_json(text: str, page_src: str) -> list[tuple[str, str]]:
-    found: list[tuple[str, str]] = []
-    for match in _JSON_PATH_RE.finditer(text):
-        reference = _classify_reference(match.group(2), page_src)
-        if reference:
-            found.append(_as_node(reference))
-    return found
-
-
-def _discover(ref: str, suffix: str, text: str) -> list[tuple[str, str]]:
-    if suffix in {".html", ".htm"}:
-        return _discover_html(text, ref)
-    if suffix == ".css":
-        return _discover_css(text, ref)
-    if suffix in {".js", ".mjs"}:
-        return _discover_js(text, ref)
-    if suffix == ".json":
-        return _discover_json(text, ref)
-    return []
 
 
 def _is_protected(key: str) -> bool:
@@ -356,6 +562,15 @@ def _is_protected(key: str) -> bool:
 def _is_rebuildable(key: str) -> bool:
     normalized = key.replace("\\", "/").lstrip("/")
     return any(normalized.startswith(prefix) for prefix in _REBUILDABLE_PREFIXES)
+
+
+def _parse_film_document(film_text: str | None) -> dict[str, Any] | None:
+    if film_text is None:
+        return None
+    try:
+        return fd.parse_film(film_text)
+    except (fd.FilmError, ValueError):
+        return None
 
 
 def _film_seed_sources(project_id: str, root: Path, film_text: str | None = None) -> list[str]:
@@ -371,9 +586,8 @@ def _film_seed_sources(project_id: str, root: Path, film_text: str | None = None
             film_text = film_path.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             return []
-    try:
-        doc = fd.parse_film(film_text)
-    except (fd.FilmError, ValueError):
+    doc = _parse_film_document(film_text)
+    if doc is None:
         return []
     seeds: list[str] = []
     for track in doc.get("tracks", []) or []:
@@ -384,20 +598,912 @@ def _film_seed_sources(project_id: str, root: Path, film_text: str | None = None
     return seeds
 
 
+# ---------------------------------------------------------------------------
+# Asset Graph: read-only Asset Catalog access and identity helpers
+# ---------------------------------------------------------------------------
+
+def _load_catalog_readonly(
+    storage: Path,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str] | None, str]:
+    """Read the existing Asset Catalog without creating or mutating anything.
+
+    ``asset_catalog.list_assets()`` is deliberately NOT used: its call chain
+    reaches ``library_root()``, which creates the storage root and ``assets/``.
+    This reads ``assets/catalog.json`` with the same redirect/regular-file
+    validation and no write side effects.
+    """
+    assets_dir = storage / "assets"
+    catalog_path = assets_dir / "catalog.json"
+    try:
+        asset_catalog._ensure_library_path_has_no_redirects(storage)
+        asset_catalog._ensure_library_path_has_no_redirects(assets_dir)
+    except asset_catalog.AssetLibraryError:
+        return {}, {"status": _ASSET_UNSAFE_PATH, "reason": "CATALOG_PATH_UNSAFE"}, "UNSAFE_PATH"
+    except OSError:
+        return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_UNREADABLE"}, "UNREADABLE"
+    try:
+        storage_info = storage.lstat()
+    except FileNotFoundError:
+        return {}, None, "ABSENT"
+    except OSError:
+        return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_UNREADABLE"}, "UNREADABLE"
+    if _is_reparse_point(storage_info) or not stat.S_ISDIR(storage_info.st_mode):
+        return {}, {"status": _ASSET_UNSAFE_PATH, "reason": "CATALOG_PATH_UNSAFE"}, "UNSAFE_PATH"
+    try:
+        assets_info = assets_dir.lstat()
+    except FileNotFoundError:
+        return {}, None, "ABSENT"
+    except OSError:
+        return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_UNREADABLE"}, "UNREADABLE"
+    if _is_reparse_point(assets_info) or not stat.S_ISDIR(assets_info.st_mode):
+        return {}, {"status": _ASSET_UNSAFE_PATH, "reason": "CATALOG_PATH_UNSAFE"}, "UNSAFE_PATH"
+    try:
+        info = catalog_path.lstat()
+    except FileNotFoundError:
+        return {}, None, "ABSENT"
+    except OSError:
+        return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_UNREADABLE"}, "UNREADABLE"
+    if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
+        return {}, {"status": _ASSET_UNSAFE_PATH, "reason": "CATALOG_PATH_UNSAFE"}, "UNSAFE_PATH"
+    try:
+        asset_catalog._ensure_library_path_has_no_redirects(catalog_path)
+        text = asset_catalog._read_catalog_text_verified(catalog_path)
+        data = json.loads(text)
+    except asset_catalog.AssetLibraryError as exc:
+        code = getattr(exc, "code", "CATALOG_UNREADABLE") or "CATALOG_UNREADABLE"
+        status = (
+            _ASSET_UNSAFE_PATH
+            if code in {"CATALOG_UNSAFE", "CATALOG_PATH_INVALID", "ASSET_PATH_INVALID"}
+            else _ASSET_UNREADABLE
+        )
+        return {}, {"status": status, "reason": code}, status
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_CORRUPT"}, "UNREADABLE"
+    if not isinstance(data, dict):
+        return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_CORRUPT"}, "UNREADABLE"
+    assets: dict[str, dict[str, Any]] = {}
+    for key, item in data.items():
+        if not isinstance(item, dict):
+            continue
+        asset_id = item.get("asset_id") or key
+        if isinstance(asset_id, str) and asset_id:
+            assets[asset_id] = item
+    return assets, None, "PRESENT"
+
+
+def _hash_constraints(obj: Any) -> list[tuple[str, str]]:
+    if not isinstance(obj, dict):
+        return []
+    constraints: list[tuple[str, str]] = []
+    sha = obj.get("sha256")
+    if isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{64}", sha.strip()):
+        constraints.append(("full", sha.strip().lower()))
+    content_hash = obj.get("content_hash")
+    if isinstance(content_hash, str):
+        value = content_hash.strip().lower()
+        if re.fullmatch(r"[0-9a-f]{64}", value):
+            constraints.append(("full", value))
+        elif re.fullmatch(r"[0-9a-f]{24}", value):
+            constraints.append(("prefix", value))
+    return constraints
+
+
+def _effective_hash(constraints: list[tuple[str, str]]) -> tuple[bool, str | None, str | None]:
+    fulls = [value for kind, value in constraints if kind == "full"]
+    prefixes = [value for kind, value in constraints if kind == "prefix"]
+    if len(set(fulls)) > 1:
+        return True, None, None
+    full = fulls[0] if fulls else None
+    prefix: str | None = None
+    for value in prefixes:
+        if full is not None and not full.startswith(value):
+            return True, None, None
+        if prefix is None:
+            prefix = value
+        else:
+            common = min(len(prefix), len(value))
+            if prefix[:common] != value[:common]:
+                return True, None, None
+            if len(value) > len(prefix):
+                prefix = value
+    return False, full, prefix
+
+
+def _expected_hash_mismatch(left: list[tuple[str, str]], right: list[tuple[str, str]]) -> bool:
+    left_conflict, left_full, left_prefix = _effective_hash(left)
+    right_conflict, right_full, right_prefix = _effective_hash(right)
+    if left_conflict or right_conflict:
+        return True
+    if left_full and right_full:
+        return left_full != right_full
+    if left_full and right_prefix:
+        return not left_full.startswith(right_prefix)
+    if right_full and left_prefix:
+        return not right_full.startswith(left_prefix)
+    if left_prefix and right_prefix:
+        common = min(len(left_prefix), len(right_prefix))
+        return left_prefix[:common] != right_prefix[:common]
+    return False
+
+
+def _actual_hash_mismatch(constraints: list[tuple[str, str]], actual: str) -> bool:
+    conflict, full, prefix = _effective_hash(constraints)
+    if conflict:
+        return True
+    if full is not None and actual != full:
+        return True
+    return bool(prefix is not None and not actual.startswith(prefix))
+
+
+def _norm_path(path: Path) -> str:
+    try:
+        return os.path.normcase(str(path.resolve(strict=False)))
+    except (OSError, RuntimeError, ValueError):
+        return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _manifest_record_path(root: Path, record: dict[str, Any] | None) -> Path | None:
+    if not record:
+        return None
+    bucket = record.get("bucket")
+    if bucket == "local":
+        ref = record.get("ref")
+        return root / ref if isinstance(ref, str) and ref else None
+    if bucket == "external":
+        raw = record.get("raw") or record.get("ref")
+        if not isinstance(raw, str) or not raw:
+            return None
+        candidate = Path(raw)
+        if candidate.is_absolute():
+            return candidate
+        if raw.startswith(("//", "data:", "blob:")) or _SCHEME_RE.match(raw):
+            return None
+        return None
+    return None
+
+
+def _manifest_catalog_mismatch_reason(
+    root: Path,
+    record: dict[str, Any],
+    catalog_entry: dict[str, Any],
+    payload_path: Path,
+) -> str | None:
+    manifest_path = _manifest_record_path(root, record)
+    if manifest_path is None or _norm_path(manifest_path) != _norm_path(payload_path):
+        return "MANIFEST_CATALOG_FILE_MISMATCH"
+    manifest_type = record.get("type")
+    catalog_type = catalog_entry.get("type")
+    if (
+        isinstance(manifest_type, str)
+        and isinstance(catalog_type, str)
+        and manifest_type.strip().lower()
+        and catalog_type.strip().lower()
+        and manifest_type.strip().lower() != catalog_type.strip().lower()
+    ):
+        return "MANIFEST_CATALOG_TYPE_MISMATCH"
+    if _expected_hash_mismatch(_hash_constraints(record), _hash_constraints(catalog_entry)):
+        return "MANIFEST_CATALOG_HASH_MISMATCH"
+    return None
+
+
+def _locate_catalog_payload(
+    asset_id: str,
+    entry: dict[str, Any],
+    storage: Path,
+) -> tuple[Path | None, str | None, str | None]:
+    """Validate a catalog payload path and return (path, status, reason)."""
+    raw = entry.get("file")
+    if not isinstance(raw, str) or not raw.strip():
+        return None, _STATUS_MISSING, "CATALOG_FILE_MISSING"
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        return None, _ASSET_UNSAFE_PATH, "UNSAFE_PATH_NOT_ABSOLUTE"
+    try:
+        if asset_catalog._is_library_redirect(candidate):
+            return None, _ASSET_UNSAFE_PATH, "UNSAFE_PATH_SYMLINK_OR_REPARSE"
+        asset_catalog._ensure_library_path_has_no_redirects(candidate)
+    except asset_catalog.AssetLibraryError:
+        return None, _ASSET_UNSAFE_PATH, "UNSAFE_PATH_SYMLINK_OR_REPARSE"
+    except (OSError, RuntimeError, ValueError):
+        return None, _ASSET_UNSAFE_PATH, "UNSAFE_PATH_OR_REDIRECT"
+    try:
+        info = candidate.lstat()
+    except FileNotFoundError:
+        return None, _STATUS_MISSING, "CATALOG_FILE_MISSING"
+    except OSError:
+        return None, _ASSET_UNREADABLE, "READ_FAILED"
+    if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
+        return None, _ASSET_UNSAFE_PATH, "UNSAFE_PATH_NOT_REGULAR"
+    try:
+        resolved = candidate.resolve(strict=True)
+    except FileNotFoundError:
+        return None, _STATUS_MISSING, "CATALOG_FILE_MISSING"
+    except OSError:
+        return None, _ASSET_UNREADABLE, "READ_FAILED"
+    if os.path.normcase(str(candidate.absolute())) != os.path.normcase(str(resolved)):
+        return None, _ASSET_UNSAFE_PATH, "UNSAFE_PATH_SYMLINK_OR_REPARSE"
+    library_root = storage / "assets"
+    allowed = {
+        os.path.normcase(str((library_root / zone).resolve(strict=False)))
+        for zone in ("local", "generated", "stock")
+    }
+    if os.path.normcase(str(resolved.parent)) not in allowed:
+        return None, _ASSET_UNSAFE_PATH, "UNSAFE_PATH_OUTSIDE_LIBRARY"
+    if resolved.stem != asset_id:
+        return None, _ASSET_UNSAFE_PATH, "UNSAFE_PATH_ASSET_ID_MISMATCH"
+    # The checks above already prove a regular payload inside an allowed
+    # Library zone with a matching asset stem.  Do not call
+    # asset_catalog._validated_asset_payload_path() here: its library_root()
+    # would create the storage root/assets directory during a read-only scan.
+    return resolved, None, None
+
+
+def _storage_scope_for_path(root: Path, storage: Path, path: Path) -> str:
+    resolved = path.resolve(strict=False)
+    if _contained_relative(root, resolved) is not None:
+        return "project"
+    if _contained_relative(storage / "assets", resolved) is not None:
+        return "asset_library"
+    if _contained_relative(storage / "audio_library", resolved) is not None:
+        return "audio_library"
+    return "unknown"
+
+
+def _lexical_catalog_scope(root: Path, storage: Path, entry: dict[str, Any]) -> str:
+    raw = entry.get("file")
+    if not isinstance(raw, str) or not raw.strip():
+        return "unknown"
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        return "unknown"
+    resolved = candidate.resolve(strict=False)
+    if _contained_relative(root, resolved) is not None:
+        return "project"
+    if _contained_relative(storage / "assets", resolved) is not None:
+        return "asset_library"
+    if _contained_relative(storage / "audio_library", resolved) is not None:
+        return "audio_library"
+    return "unknown"
+
+
+def _infer_asset_type_from_ref(ref: str | None) -> str | None:
+    if not isinstance(ref, str) or not ref:
+        return None
+    suffix = Path(ref).suffix.lower()
+    if suffix in _VIDEO_SUFFIXES:
+        return "video"
+    if suffix in _IMAGE_SUFFIXES:
+        return "image"
+    if suffix in _AUDIO_SUFFIXES:
+        return "audio"
+    if suffix in _LUT_SUFFIXES:
+        return "lut"
+    return None
+
+
+def _resource_type(
+    ref: str,
+    manifest_type: str | None,
+    plugin_seed_keys: set[str],
+) -> str:
+    normalized = ref.replace("\\", "/").lstrip("/")
+    if normalized == MANIFEST_REF:
+        return "manifest"
+    if normalized == REVIEW_STATE_REF:
+        return "review_state"
+    if normalized.startswith(".video-director/reviews/screenshots/"):
+        return "review_screenshot"
+    if normalized in plugin_seed_keys or normalized.startswith("plugins/"):
+        return "plugin_persistent"
+    if isinstance(manifest_type, str):
+        mapped = _MANIFEST_TYPE_RESOURCE.get(manifest_type.strip().lower())
+        if mapped:
+            return mapped
+    suffix = Path(normalized).suffix.lower()
+    if suffix in {".html", ".htm"}:
+        return "scene"
+    if suffix == ".css":
+        return "css"
+    if suffix in {".js", ".mjs"}:
+        return "js"
+    if suffix in _FONT_SUFFIXES:
+        return "font"
+    if suffix in _LUT_SUFFIXES:
+        return "lut"
+    if suffix in _SUBTITLE_SUFFIXES:
+        return "subtitle"
+    if suffix in _VIDEO_SUFFIXES:
+        return "media"
+    if suffix in _IMAGE_SUFFIXES:
+        return "image"
+    if suffix in _AUDIO_SUFFIXES:
+        return "audio"
+    return "other"
+
+
+def _asset_graph_file_status(
+    node: dict[str, Any],
+) -> tuple[str | None, str | None]:
+    """Map legacy closure file statuses to explicit Asset Graph statuses."""
+    status = node.get("status")
+    reason = node.get("reason")
+    reason_text = str(reason or "")
+    if status == _STATUS_INVALID and (
+        reason_text == "NOT_A_REGULAR_FILE"
+        or "UNSAFE" in reason_text
+        or "NOT_REGULAR" in reason_text
+    ):
+        return _ASSET_UNSAFE_PATH, reason
+    if status == _STATUS_UNKNOWN:
+        if "CHANGED_DURING_READ" in reason_text:
+            return _ASSET_CHANGED_DURING_READ, reason
+        if "READ_FAILED" in reason_text:
+            return _ASSET_UNREADABLE, "READ_FAILED"
+    return status, reason
+
+
+def _asset_node(
+    asset_id: str,
+    *,
+    status: str,
+    reason: str | None,
+    sha256: str | None,
+    size_bytes: int | None,
+    asset_type: str | None,
+    storage_scope: str,
+    catalog_content_hash: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": f"asset:{asset_id}",
+        "node_type": "asset",
+        "asset_id": asset_id,
+        "status": status,
+        "reason": reason,
+        "sha256": sha256,
+        "size_bytes": size_bytes,
+        "asset_type": asset_type,
+        "storage_scope": storage_scope,
+        "catalog_content_hash": catalog_content_hash,
+    }
+
+
+def _manifest_external_is_shared_library(
+    storage: Path, record: dict[str, Any] | None
+) -> bool:
+    if not record or record.get("bucket") != "external":
+        return False
+    raw = record.get("raw") or record.get("ref")
+    if not isinstance(raw, str) or not raw:
+        return False
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        return False
+    resolved = candidate.resolve(strict=False)
+    return _contained_relative(storage / "assets", resolved) is not None
+
+
+def _manifest_unresolved_reason(record: dict[str, Any]) -> str:
+    reason = record.get("reason")
+    if reason == "MANIFEST_PATH_ESCAPES_PROJECT":
+        return "UNSAFE_PATH_TRAVERSAL"
+    return "UNSAFE_PATH_OR_REDIRECT"
+
+
+def _resolve_asset_node(
+    asset_id: str,
+    manifest_record: dict[str, Any] | None,
+    catalog_assets: dict[str, dict[str, Any]],
+    catalog_issue: dict[str, str] | None,
+    root: Path,
+    storage: Path,
+    file_nodes_by_ref: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Resolve one business asset id into an explicit Asset Graph node."""
+    manifest_type = (
+        manifest_record.get("type") if manifest_record else None
+    )
+    if isinstance(manifest_type, str):
+        manifest_type = manifest_type.strip().lower() or None
+    catalog_entry = catalog_assets.get(asset_id)
+    file_node: dict[str, Any] | None = None
+    if manifest_record and manifest_record.get("bucket") == "local":
+        ref = manifest_record.get("ref")
+        if isinstance(ref, str) and ref:
+            file_node = file_nodes_by_ref.get(ref)
+    storage_scope = (
+        "project" if file_node is not None
+        else "asset_library"
+        if manifest_record and _manifest_external_is_shared_library(storage, manifest_record)
+        else "external" if manifest_record and manifest_record.get("bucket") == "external"
+        else "unknown"
+    )
+    asset_type = manifest_type
+    sha256: str | None = None
+    size_bytes: int | None = None
+    if file_node is not None:
+        if file_node["status"] == _STATUS_PRESENT:
+            sha256 = file_node.get("sha256")
+            size_bytes = file_node.get("size_bytes")
+        asset_type = asset_type or _infer_asset_type_from_ref(file_node.get("ref"))
+    if manifest_type is None and manifest_record and manifest_record.get("bucket") == "external":
+        asset_type = _infer_asset_type_from_ref(manifest_record.get("raw"))
+
+    # An explicit manifest traversal/escape is an unsafe path before any catalog
+    # lookup or file read.
+    if manifest_record and manifest_record.get("bucket") == "unresolved":
+        return _asset_node(
+            asset_id,
+            status=_ASSET_UNSAFE_PATH,
+            reason=_manifest_unresolved_reason(manifest_record),
+            sha256=sha256,
+            size_bytes=size_bytes,
+            asset_type=asset_type,
+            storage_scope=storage_scope,
+        )
+
+    if catalog_issue is not None:
+        status = (
+            _ASSET_UNSAFE_PATH
+            if catalog_issue.get("status") == _ASSET_UNSAFE_PATH
+            else _ASSET_UNREADABLE
+        )
+        return _asset_node(
+            asset_id,
+            status=status,
+            reason=catalog_issue.get("reason") or "CATALOG_UNREADABLE",
+            sha256=sha256,
+            size_bytes=size_bytes,
+            asset_type=asset_type,
+            storage_scope=storage_scope,
+        )
+
+    if catalog_entry is None:
+        status = _ASSET_CATALOG_MISSING
+        reason = "CATALOG_ENTRY_MISSING"
+        if file_node is not None:
+            file_status = file_node.get("status")
+            file_reason = str(file_node.get("reason") or "")
+            if file_status == _STATUS_UNKNOWN and "CHANGED_DURING_READ" in file_reason:
+                status, reason = _ASSET_CHANGED_DURING_READ, "CHANGED_DURING_READ"
+            elif file_status == _STATUS_UNKNOWN and "READ_FAILED" in file_reason:
+                status, reason = _ASSET_UNREADABLE, "READ_FAILED"
+            elif file_status == _STATUS_INVALID:
+                status, reason = _ASSET_UNSAFE_PATH, "UNSAFE_PATH_NOT_REGULAR"
+        return _asset_node(
+            asset_id,
+            status=status,
+            reason=reason,
+            sha256=sha256,
+            size_bytes=size_bytes,
+            asset_type=asset_type,
+            storage_scope=storage_scope,
+        )
+
+    catalog_type = catalog_entry.get("type")
+    if isinstance(catalog_type, str):
+        catalog_type = catalog_type.strip().lower() or None
+    else:
+        catalog_type = None
+    asset_type = catalog_type or asset_type
+    catalog_content_hash = (
+        catalog_entry.get("content_hash")
+        if isinstance(catalog_entry.get("content_hash"), str)
+        else None
+    )
+    payload_path, payload_status, payload_reason = _locate_catalog_payload(
+        asset_id, catalog_entry, storage
+    )
+    if payload_status == _ASSET_UNSAFE_PATH:
+        return _asset_node(
+            asset_id,
+            status=_ASSET_UNSAFE_PATH,
+            reason=payload_reason or "UNSAFE_PATH",
+            sha256=None,
+            size_bytes=None,
+            asset_type=asset_type,
+            storage_scope=_lexical_catalog_scope(root, storage, catalog_entry),
+        )
+    if payload_status == _STATUS_MISSING:
+        return _asset_node(
+            asset_id,
+            status=_STATUS_MISSING,
+            reason=payload_reason or "CATALOG_FILE_MISSING",
+            sha256=None,
+            size_bytes=None,
+            asset_type=asset_type,
+            storage_scope=_lexical_catalog_scope(root, storage, catalog_entry),
+            catalog_content_hash=catalog_content_hash,
+        )
+    if payload_status == _ASSET_UNREADABLE or payload_path is None:
+        return _asset_node(
+            asset_id,
+            status=_ASSET_UNREADABLE,
+            reason=payload_reason or "READ_FAILED",
+            sha256=None,
+            size_bytes=None,
+            asset_type=asset_type,
+            storage_scope=_lexical_catalog_scope(root, storage, catalog_entry),
+            catalog_content_hash=catalog_content_hash,
+        )
+
+    storage_scope = _storage_scope_for_path(root, storage, payload_path)
+    mismatch_reason = (
+        _manifest_catalog_mismatch_reason(root, manifest_record, catalog_entry, payload_path)
+        if manifest_record is not None
+        else None
+    )
+    try:
+        snapshot = _snapshot(payload_path)
+    except OSError:
+        return _asset_node(
+            asset_id,
+            status=_ASSET_UNREADABLE,
+            reason="READ_FAILED",
+            sha256=None,
+            size_bytes=None,
+            asset_type=asset_type,
+            storage_scope=storage_scope,
+            catalog_content_hash=catalog_content_hash,
+        )
+    if not snapshot["stable"]:
+        return _asset_node(
+            asset_id,
+            status=_ASSET_CHANGED_DURING_READ,
+            reason="CHANGED_DURING_READ",
+            sha256=None,
+            size_bytes=snapshot["size"],
+            asset_type=asset_type,
+            storage_scope=storage_scope,
+            catalog_content_hash=catalog_content_hash,
+        )
+    actual_sha = snapshot["sha256"]
+    size_bytes = snapshot["size"]
+    manifest_expected = _hash_constraints(manifest_record) if manifest_record else []
+    catalog_expected = _hash_constraints(catalog_entry)
+    manifest_actual_mismatch = bool(manifest_expected) and _actual_hash_mismatch(
+        manifest_expected, actual_sha
+    )
+    catalog_actual_mismatch = bool(catalog_expected) and _actual_hash_mismatch(
+        catalog_expected, actual_sha
+    )
+    if mismatch_reason:
+        status, reason = _ASSET_MANIFEST_MISMATCH, mismatch_reason
+    elif manifest_actual_mismatch:
+        status, reason = _ASSET_MANIFEST_MISMATCH, "MANIFEST_CONTENT_MISMATCH"
+    elif catalog_actual_mismatch:
+        status, reason = _ASSET_CONTENT_MISMATCH, "CATALOG_CONTENT_HASH_MISMATCH"
+    else:
+        status, reason = _STATUS_PRESENT, None
+    return _asset_node(
+        asset_id,
+        status=status,
+        reason=reason,
+        sha256=actual_sha,
+        size_bytes=size_bytes,
+        asset_type=asset_type,
+        storage_scope=storage_scope,
+        catalog_content_hash=catalog_content_hash,
+    )
+
+
+def _parse_clip_grade(attrs: dict[str, Any]) -> dict[str, Any] | None:
+    if "data-film-grade" not in attrs:
+        return None
+    raw = attrs.get("data-film-grade")
+    if isinstance(raw, dict):
+        value: Any = raw
+    elif isinstance(raw, str):
+        try:
+            value = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return {"invalid": True, "lut_asset_id": None}
+    else:
+        return {"invalid": True, "lut_asset_id": None}
+    if not isinstance(value, dict):
+        return {"invalid": True, "lut_asset_id": None}
+    lut_asset_id = None
+    lut = value.get("lut")
+    if isinstance(lut, dict) and isinstance(lut.get("asset_id"), str):
+        candidate = lut["asset_id"].strip()
+        if candidate:
+            lut_asset_id = candidate
+    return {"invalid": False, "lut_asset_id": lut_asset_id}
+
+
+def _build_asset_graph(
+    *,
+    project_id: str,
+    root: Path,
+    storage: Path,
+    film_status: str,
+    film_sha: str | None,
+    film_revision: str | None,
+    doc: dict[str, Any] | None,
+    closure_nodes: dict[str, dict[str, Any]],
+    closure_edges: list[dict[str, str]],
+    manifest_records: list[dict[str, Any]],
+    catalog_assets: dict[str, dict[str, Any]],
+    catalog_issue: dict[str, str] | None,
+    catalog_status: str,
+    plugin_seed_keys: set[str],
+) -> dict[str, Any]:
+    graph_nodes: dict[str, dict[str, Any]] = {}
+    edges: set[tuple[str, str, str]] = set()
+
+    manifest_type_by_ref: dict[str, str] = {}
+    manifest_records_by_id: dict[str, dict[str, Any]] = {}
+    for record in manifest_records:
+        ref = record.get("ref")
+        if record.get("bucket") == "local" and isinstance(ref, str) and ref:
+            record_type = record.get("type")
+            if isinstance(record_type, str) and record_type and ref not in manifest_type_by_ref:
+                manifest_type_by_ref[ref] = record_type
+        asset_id = record.get("id")
+        if isinstance(asset_id, str) and asset_id and asset_id not in manifest_records_by_id:
+            manifest_records_by_id[asset_id] = record
+
+    file_nodes_by_ref: dict[str, dict[str, Any]] = {}
+    for ref in sorted(closure_nodes):
+        node = closure_nodes[ref]
+        resource_type = _resource_type(
+            ref, manifest_type_by_ref.get(ref), plugin_seed_keys
+        )
+        file_status, file_reason = _asset_graph_file_status(node)
+        file_node = {
+            "id": f"file:{ref}",
+            "node_type": "file",
+            "ref": ref,
+            "resource_type": resource_type,
+            "status": file_status,
+            "reason": file_reason,
+            "sha256": node.get("sha256"),
+            "size_bytes": node.get("size_bytes"),
+            "storage_scope": "project",
+        }
+        graph_nodes[file_node["id"]] = file_node
+        file_nodes_by_ref[ref] = file_node
+
+    project_node_id = f"project:{project_id}"
+    graph_nodes[project_node_id] = {
+        "id": project_node_id,
+        "node_type": "project",
+        "project_id": project_id,
+    }
+    film_node_id = f"film:{project_id}"
+    graph_nodes[film_node_id] = {
+        "id": film_node_id,
+        "node_type": "film_document",
+        "project_id": project_id,
+        "ref": fd.FILM_NAME,
+        "status": film_status,
+        "revision": film_revision,
+        "sha256": film_sha,
+    }
+    edges.add((project_node_id, "contains", film_node_id))
+    if f"file:{fd.FILM_NAME}" in graph_nodes:
+        edges.add((film_node_id, "references", f"file:{fd.FILM_NAME}"))
+    if f"file:{MANIFEST_REF}" in graph_nodes:
+        edges.add((project_node_id, "references", f"file:{MANIFEST_REF}"))
+    if f"file:{REVIEW_STATE_REF}" in graph_nodes:
+        edges.add((project_node_id, "references", f"file:{REVIEW_STATE_REF}"))
+
+    asset_refs: dict[str, dict[str, Any]] = {}
+    for asset_id, record in manifest_records_by_id.items():
+        asset_refs[asset_id] = {
+            "clips": [],
+            "grades": [],
+            "manifest": record,
+        }
+
+    grade_issues: list[dict[str, Any]] = []
+    if doc is not None:
+        for track in doc.get("tracks", []) or []:
+            track_id = str(track.get("id") or "")
+            if not track_id:
+                continue
+            track_node_id = f"track:{track_id}"
+            graph_nodes[track_node_id] = {
+                "id": track_node_id,
+                "node_type": "track",
+                "track_id": track_id,
+            }
+            edges.add((film_node_id, "contains", track_node_id))
+            for clip in track.get("clips", []) or []:
+                clip_id = str(clip.get("id") or "")
+                if not clip_id:
+                    continue
+                clip_node_id = f"clip:{clip_id}"
+                clip_tag = str(clip.get("tag") or "")
+                graph_nodes[clip_node_id] = {
+                    "id": clip_node_id,
+                    "node_type": "clip",
+                    "clip_id": clip_id,
+                    "tag": clip_tag,
+                    "track_id": track_id,
+                }
+                edges.add((track_node_id, "contains", clip_node_id))
+                attrs = clip.get("attrs") or {}
+                src = str(attrs.get("src") or "").split("#", 1)[0].strip()
+                if src:
+                    key = _resolve_local(src, fd.FILM_NAME, project_id)
+                    if key and f"file:{key}" in graph_nodes:
+                        edges.add((clip_node_id, "references", f"file:{key}"))
+                asset_id = str(attrs.get("data-asset-id") or "").strip()
+                if asset_id:
+                    ref_info = asset_refs.setdefault(
+                        asset_id, {"clips": [], "grades": [], "manifest": None}
+                    )
+                    if clip_id not in ref_info["clips"]:
+                        ref_info["clips"].append(clip_id)
+                grade = _parse_clip_grade(attrs)
+                if grade is not None:
+                    grade_node_id = f"grade:{clip_id}"
+                    graph_nodes[grade_node_id] = {
+                        "id": grade_node_id,
+                        "node_type": "grade",
+                        "clip_id": clip_id,
+                        "status": "INVALID" if grade["invalid"] else _STATUS_PRESENT,
+                        "reason": "GRADE_INVALID" if grade["invalid"] else None,
+                        "lut_asset_id": grade.get("lut_asset_id"),
+                    }
+                    edges.add((clip_node_id, "renders-with", grade_node_id))
+                    if grade["invalid"]:
+                        grade_issues.append({
+                            "node_id": grade_node_id,
+                            "asset_id": None,
+                            "ref": clip_id,
+                            "status": _STATUS_INVALID,
+                            "reason": "GRADE_INVALID",
+                        })
+                    lut_asset_id = grade.get("lut_asset_id")
+                    if lut_asset_id:
+                        ref_info = asset_refs.setdefault(
+                            lut_asset_id, {"clips": [], "grades": [], "manifest": None}
+                        )
+                        if clip_id not in ref_info["grades"]:
+                            ref_info["grades"].append(clip_id)
+                        edges.add((grade_node_id, "renders-with", f"asset:{lut_asset_id}"))
+
+    for asset_id in sorted(asset_refs):
+        info = asset_refs[asset_id]
+        manifest_record = info.get("manifest") or manifest_records_by_id.get(asset_id)
+        asset_node = _resolve_asset_node(
+            asset_id,
+            manifest_record,
+            catalog_assets,
+            catalog_issue,
+            root,
+            storage,
+            file_nodes_by_ref,
+        )
+        graph_nodes[asset_node["id"]] = asset_node
+        manifest_file_node = f"file:{MANIFEST_REF}"
+        if manifest_record is not None and manifest_file_node in graph_nodes:
+            if _hash_constraints(manifest_record):
+                edges.add((manifest_file_node, "version-pins", asset_node["id"]))
+            else:
+                edges.add((manifest_file_node, "references", asset_node["id"]))
+            if manifest_record.get("bucket") == "local":
+                ref = manifest_record.get("ref")
+                if isinstance(ref, str) and ref and f"file:{ref}" in graph_nodes:
+                    edges.add((asset_node["id"], "references", f"file:{ref}"))
+        for clip_id in info.get("clips", []):
+            clip_node_id = f"clip:{clip_id}"
+            if clip_node_id in graph_nodes:
+                edges.add((clip_node_id, "references", asset_node["id"]))
+        for clip_id in info.get("grades", []):
+            grade_node_id = f"grade:{clip_id}"
+            if grade_node_id in graph_nodes:
+                edges.add((grade_node_id, "renders-with", asset_node["id"]))
+
+    # Map legacy closure edges into the Asset Graph vocabulary.
+    for edge in closure_edges:
+        parent_ref = edge.get("from")
+        child_ref = edge.get("to")
+        relation = edge.get("relation")
+        if parent_ref not in file_nodes_by_ref or child_ref not in file_nodes_by_ref:
+            continue
+        parent_id = f"file:{parent_ref}"
+        child_id = f"file:{child_ref}"
+        child_type = file_nodes_by_ref[child_ref].get("resource_type")
+        if relation == "review":
+            if child_type == "review_screenshot":
+                edges.add((child_id, "sidecar-of", parent_id))
+            else:
+                edges.add((parent_id, "references", child_id))
+        elif relation == "manifest":
+            edges.add((parent_id, "references", child_id))
+        elif relation in {"references", "imports"}:
+            if child_type == "subtitle":
+                edges.add((child_id, "sidecar-of", parent_id))
+            else:
+                edges.add((parent_id, relation, child_id))
+        else:
+            edges.add((parent_id, "references", child_id))
+
+    for ref, file_node in file_nodes_by_ref.items():
+        if file_node.get("resource_type") == "plugin_persistent":
+            edges.add((project_node_id, "references", f"file:{ref}"))
+
+    asset_nodes_sorted = sorted(
+        (node for node in graph_nodes.values() if node.get("node_type") == "asset"),
+        key=lambda node: node["id"],
+    )
+    content_digests: dict[str, list[str]] = {}
+    for node in graph_nodes.values():
+        if node.get("node_type") not in {"file", "asset"}:
+            continue
+        digest = node.get("sha256")
+        if isinstance(digest, str) and digest:
+            content_digests.setdefault(digest, []).append(node["id"])
+
+    issues: list[dict[str, Any]] = []
+    if catalog_issue is not None:
+        issues.append({
+            "node_id": "catalog",
+            "asset_id": None,
+            "ref": "asset_catalog",
+            "status": catalog_issue.get("status"),
+            "reason": catalog_issue.get("reason"),
+        })
+    for node in asset_nodes_sorted:
+        if node.get("status") != _STATUS_PRESENT:
+            issues.append({
+                "node_id": node["id"],
+                "asset_id": node.get("asset_id"),
+                "ref": None,
+                "status": node.get("status"),
+                "reason": node.get("reason"),
+            })
+    issues.extend(grade_issues)
+    issues.sort(key=lambda item: (
+        str(item.get("status") or ""),
+        str(item.get("reason") or ""),
+        str(item.get("node_id") or ""),
+        str(item.get("asset_id") or ""),
+    ))
+
+    graph_edges = [
+        {"from": source, "to": target, "relation": relation}
+        for source, relation, target in sorted(edges)
+        if relation in _ASSET_RELATIONS
+    ]
+    nodes_sorted = [graph_nodes[key] for key in sorted(graph_nodes)]
+    return {
+        "schema_version": 1,
+        "catalog": {
+            "status": catalog_status,
+            "reason": catalog_issue.get("reason") if catalog_issue else None,
+        },
+        "node_count": len(nodes_sorted),
+        "edge_count": len(graph_edges),
+        "asset_count": len(asset_nodes_sorted),
+        "nodes": nodes_sorted,
+        "edges": graph_edges,
+        "issues": issues,
+        "duplicate_content": {
+            digest: sorted(ids)
+            for digest, ids in sorted(content_digests.items())
+            if len(ids) > 1
+        },
+    }
+
+
 def compute_dependency_closure(
     project_id: str,
     *,
     seed_sources: Iterable[str] | None = None,
     max_nodes: int = 5000,
 ) -> dict[str, Any]:
-    """Compute the read-only local dependency closure of one project film.
+    """Compute the read-only local dependency closure and Asset Graph of a film.
 
     ``seed_sources`` may add explicit project-relative references (e.g. plugin
     persistent resources) on top of ``film.html`` and its parsed clip sources.
     Returns a report; never writes to the project.
     """
     pid = fd.validate_project_id(project_id)
-    root = fd._project_root(pid)  # project-scoped, traversal-checked root
+    storage = _readonly_storage_root().resolve()
+    root = _readonly_project_root(pid, storage)  # read-only, never mkdirs
 
     nodes: dict[str, dict[str, Any]] = {}
     edges: list[dict[str, str]] = []
@@ -424,18 +1530,40 @@ def compute_dependency_closure(
             else:
                 film_status = _STATUS_UNKNOWN
 
+    doc = _parse_film_document(film_text)
+    film_revision = (
+        fd.revision_of(film_text)
+        if film_text is not None and film_status == _STATUS_PRESENT
+        else None
+    )
+
     queue: list[tuple[str, str, str | None]] = []
     seeds: list[str] = []
     if film_status == _STATUS_PRESENT:
         seeds.append(fd.FILM_NAME)
     # Clip seeds come from the exact film snapshot that produced the hash.
-    seeds.extend(_film_seed_sources(pid, root, film_text))
+    if doc is not None:
+        for track in doc.get("tracks", []) or []:
+            for clip in track.get("clips", []) or []:
+                src = str((clip.get("attrs") or {}).get("src") or "").split("#", 1)[0].strip()
+                if src and src not in seeds:
+                    seeds.append(src)
+    plugin_seed_keys: set[str] = set()
     if seed_sources:
-        seeds.extend(str(item).split("#", 1)[0].strip() for item in seed_sources)
+        for item in seed_sources:
+            raw = str(item).split("#", 1)[0].strip()
+            if not raw:
+                continue
+            seeds.append(raw)
+            key = _resolve_local(raw, fd.FILM_NAME, pid)
+            if key:
+                plugin_seed_keys.add(key)
     for item in seeds:
-        key = _resolve_local(item, fd.FILM_NAME) if item else None
+        key = _resolve_local(item, fd.FILM_NAME, pid) if item else None
         if key:
             queue.append((key, "seed", None))
+
+    catalog_assets, catalog_issue, catalog_status = _load_catalog_readonly(storage)
 
     manifest_state, manifest_reason = _manifest_state(root)
     if manifest_state == "PRESENT":
@@ -450,8 +1578,8 @@ def compute_dependency_closure(
             "reason": manifest_reason or "MANIFEST_NOT_REGULAR",
         }
 
-    review_exists, _review_screenshots, review_error = (
-        review_state.review_state_dependencies(pid)
+    review_exists, _review_local, _review_externals, _review_unresolved, review_error = (
+        _review_state_readonly(pid, root)
     )
     if review_error:
         nodes[REVIEW_STATE_REF] = {
@@ -466,6 +1594,7 @@ def compute_dependency_closure(
         queue.append((REVIEW_STATE_REF, "seed", None))
 
     duplicate_bytes: dict[str, list[str]] = {}
+    manifest_records: list[dict[str, Any]] = []
 
     while queue:
         key, relation, parent = queue.pop(0)
@@ -491,7 +1620,7 @@ def compute_dependency_closure(
         if _is_rebuildable(key):
             size = None
             try:
-                size = fd.media_path_for_src(pid, key).stat().st_size
+                size = _readonly_media_path(pid, key, root, storage).stat().st_size
             except (fd.FilmError, OSError):
                 pass
             nodes[key] = {
@@ -506,7 +1635,7 @@ def compute_dependency_closure(
                 edges.append({"from": parent, "to": key, "relation": relation})
             continue
         try:
-            path = fd.media_path_for_src(pid, key)
+            path = _readonly_media_path(pid, key, root, storage)
         except fd.FilmError as exc:
             status = _STATUS_UNRESOLVED if int(getattr(exc, "status", 0) or 0) == 403 else _STATUS_MISSING
             nodes[key] = {
@@ -534,14 +1663,14 @@ def compute_dependency_closure(
             continue
         try:
             snapshot = _snapshot(path)
-        except OSError as exc:
+        except OSError:
             nodes[key] = {
                 "ref": key,
                 "kind": "unreadable",
                 "status": _STATUS_UNKNOWN,
                 "size_bytes": None,
                 "sha256": None,
-                "reason": f"READ_FAILED: {exc}",
+                "reason": "READ_FAILED",
             }
             if parent is not None:
                 edges.append({"from": parent, "to": key, "relation": relation})
@@ -563,38 +1692,78 @@ def compute_dependency_closure(
         if key == MANIFEST_REF:
             if not stable:
                 continue
-            manifest_refs, manifest_externals, manifest_unresolved, manifest_error = (
-                _manifest_declared_references(root, snapshot["data"])
-            )
+            (
+                _manifest_refs,
+                _manifest_externals,
+                _manifest_unresolved,
+                manifest_error,
+                manifest_records,
+            ) = _manifest_declared_references(root, snapshot["data"])
             if manifest_error:
                 nodes[key]["status"] = _STATUS_INVALID
                 nodes[key]["reason"] = manifest_error
+                manifest_records = []
                 continue
-            externals.extend(manifest_externals)
-            unresolved.extend(manifest_unresolved)
-            for child in manifest_refs:
-                if child == key:
-                    continue
-                if child not in nodes:
-                    queue.append((child, "manifest", key))
-                else:
-                    edges.append({"from": key, "to": child, "relation": "manifest"})
+            seen_local: set[str] = set()
+            for record in manifest_records:
+                bucket = record.get("bucket")
+                if bucket == "external":
+                    record_id = record.get("id")
+                    if (
+                        isinstance(record_id, str)
+                        and record_id in catalog_assets
+                    ) or _manifest_external_is_shared_library(storage, record):
+                        # Catalog-owned shared library assets are represented as
+                        # Asset Catalog Asset nodes, never as plain externals.
+                        continue
+                    externals.append({
+                        "ref": record.get("ref"),
+                        "discovered_from": key,
+                    })
+                elif bucket == "unresolved":
+                    unresolved.append({
+                        "ref": record.get("ref"),
+                        "discovered_from": key,
+                        "reason": record.get("reason") or "UNRESOLVABLE_REFERENCE",
+                    })
+                elif bucket == "local":
+                    child = record.get("ref")
+                    if not isinstance(child, str) or not child or child == key:
+                        continue
+                    if child in seen_local:
+                        continue
+                    seen_local.add(child)
+                    if child not in nodes:
+                        queue.append((child, "manifest", key))
+                    else:
+                        edges.append({"from": key, "to": child, "relation": "manifest"})
             continue
         if key == REVIEW_STATE_REF:
             if not stable:
                 continue
-            _exists, screenshots, review_parse_error = (
-                review_state.review_state_dependencies(pid)
+            _exists, review_local, review_externals, review_unresolved, review_parse_error = (
+                _review_state_readonly(pid, root)
             )
             if review_parse_error:
                 nodes[key]["status"] = _STATUS_INVALID
                 nodes[key]["reason"] = review_parse_error
                 continue
-            for child in screenshots:
+            for external_ref in review_externals:
+                externals.append({
+                    "ref": external_ref,
+                    "discovered_from": key,
+                })
+            for unresolved_ref, unresolved_reason in review_unresolved:
+                unresolved.append({
+                    "ref": unresolved_ref,
+                    "discovered_from": key,
+                    "reason": unresolved_reason,
+                })
+            for child, child_relation in review_local:
                 if child not in nodes:
-                    queue.append((child, "review", key))
+                    queue.append((child, child_relation, key))
                 else:
-                    edges.append({"from": key, "to": child, "relation": "review"})
+                    edges.append({"from": key, "to": child, "relation": child_relation})
             continue
         suffix = path.suffix.lower()
         # Only a stable snapshot may contribute dependency edges: hashing one
@@ -605,7 +1774,7 @@ def compute_dependency_closure(
             except UnicodeDecodeError:
                 nodes[key]["reason"] = "NON_UTF8_DISCOVERY_SKIPPED"
                 continue
-            for child, child_relation in _discover(key, suffix, text):
+            for child, child_relation in _discover(key, suffix, text, pid):
                 if child_relation == "external":
                     externals.append({"ref": child, "discovered_from": key})
                     continue
@@ -616,16 +1785,44 @@ def compute_dependency_closure(
                         "reason": "UNRESOLVABLE_REFERENCE",
                     })
                     continue
+                if child_relation == "unsafe":
+                    unresolved.append({
+                        "ref": child,
+                        "discovered_from": key,
+                        "reason": "UNSAFE_REFERENCE",
+                    })
+                    continue
                 if child not in nodes:
                     queue.append((child, child_relation, key))
                 else:
                     edges.append({"from": key, "to": child, "relation": child_relation})
 
     present = [n for n in nodes.values() if n["status"] == _STATUS_PRESENT]
+    asset_graph = _build_asset_graph(
+        project_id=pid,
+        root=root,
+        storage=storage,
+        film_status=film_status,
+        film_sha=film_sha,
+        film_revision=film_revision,
+        doc=doc,
+        closure_nodes=nodes,
+        closure_edges=edges,
+        manifest_records=manifest_records,
+        catalog_assets=catalog_assets,
+        catalog_issue=catalog_issue,
+        catalog_status=catalog_status,
+        plugin_seed_keys=plugin_seed_keys,
+    )
     return {
         "schema_version": 1,
         "project_id": pid,
-        "film": {"name": fd.FILM_NAME, "status": film_status, "sha256": film_sha},
+        "film": {
+            "name": fd.FILM_NAME,
+            "status": film_status,
+            "sha256": film_sha,
+            "revision": film_revision,
+        },
         "node_count": len(nodes),
         "edge_count": len(edges),
         "present_count": len(present),
@@ -641,4 +1838,5 @@ def compute_dependency_closure(
         "duplicate_content": {
             digest: sorted(refs) for digest, refs in sorted(duplicate_bytes.items()) if len(refs) > 1
         },
+        "asset_graph": asset_graph,
     }
