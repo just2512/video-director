@@ -1390,3 +1390,110 @@ def test_asset_manifest_metadata_is_validated(project, monkeypatch):
                 "p1", project["version_id"], ["media/clip.mp4"], project["run_root"])
         assert info.value.code == "CORRUPT_MANIFEST"
         assert _leftovers(project["run_root"]) == []
+
+
+# ------------------- Batch IV: real B1+B2 save -> replace/delete Library -> snapshot
+
+
+_REAL_B1_FILM = """<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=160,height=90"></head>
+<body><section id="clip-track" data-label="clip">
+<video id="v1" src="media/clip.mp4#t=0,2" at="0" data-asset-id="lib-clip"
+ style="left:0px;top:0px;width:160px;height:90px"></video>
+</section></body></html>"""
+
+
+def _real_b1_project(tmp_path, monkeypatch, *, library: bytes = b"library-video-v1"):
+    storage = _storage(tmp_path, monkeypatch)
+    root = storage / "p1"
+    (root / "media").mkdir(parents=True)
+    (root / "film.html").write_text(_REAL_B1_FILM, encoding="utf-8")
+    (root / "media" / "clip.mp4").write_bytes(b"clip-bytes")
+    library_dir = storage / "assets" / "local"
+    library_dir.mkdir(parents=True)
+    payload = library_dir / "lib-clip.mp4"
+    payload.write_bytes(library)
+    catalog_path = storage / "assets" / "catalog.json"
+    catalog = {
+        "lib-clip": {
+            "asset_id": "lib-clip",
+            "type": "video",
+            "source": "user",
+            "file": str(payload),
+            "content_hash": _sha(library),
+            "tags": [],
+            "description": "",
+            "created_at": 1,
+        }
+    }
+    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+    return root, payload, catalog_path, library, _run_root(tmp_path)
+
+
+def test_real_b1_save_then_library_replace_delete_renders_historical_cas(
+        tmp_path, monkeypatch):
+    root, payload, catalog_path, library, run_root = _real_b1_project(
+        tmp_path, monkeypatch)
+    saved = _save("p1")
+    version_id = saved["version_id"]
+    assert saved["closure_status"] == "COMPLETE"
+    entry = next(item for item in saved["entries"]
+                 if item.get("entry_type") == "asset_id")
+    assert entry["asset_id"] == "lib-clip"
+    assert entry["sha256"] == _sha(library)
+    assert entry["size_bytes"] == len(library)
+
+    # Replace the live Library file and catalog row after the save.
+    new_library = b"library-video-v2-replaced"
+    payload.write_bytes(new_library)
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    catalog["lib-clip"]["content_hash"] = _sha(new_library)
+    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+    library_before = (payload.read_bytes(), catalog_path.read_bytes())
+    root_before = _fingerprint(root)
+
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", version_id, ["media/clip.mp4#t=0,2"], run_root)
+    try:
+        asset_path = snapshot.path_for("asset-id/lib-clip")
+        assert asset_path is not None
+        assert asset_path.read_bytes() == library
+        assert snapshot.path_for("media/clip.mp4").read_bytes() == b"clip-bytes"
+        report = snapshot.report()
+        asset_item = next(item for item in report["resources"]
+                          if item["src"] == "asset-id/lib-clip")
+        assert asset_item["sha256"] == _sha(library)
+        assert asset_item["size_bytes"] == len(library)
+        snapshot.validate_sources()
+        assert (payload.read_bytes(), catalog_path.read_bytes()) == library_before
+        assert _fingerprint(root) == root_before
+    finally:
+        snapshot.cleanup()
+
+    # Deleting the live Library file must not affect historical rendering.
+    payload.unlink()
+    snapshot2 = snapshot_module.build_history_render_snapshot(
+        "p1", version_id, ["media/clip.mp4#t=0,2"], run_root)
+    try:
+        assert snapshot2.path_for("asset-id/lib-clip").read_bytes() == library
+        assert not payload.exists()
+    finally:
+        snapshot2.cleanup()
+
+    # Corrupt and then missing CAS objects fail closed with typed errors.
+    cas_path = _cas_path("p1", entry)
+    original_cas = cas_path.read_bytes()
+    cas_path.write_bytes(b"corrupt-cas-bytes")
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "p1", version_id, ["media/clip.mp4#t=0,2"], run_root)
+    assert info.value.code in {"CORRUPT_OBJECT", "CORRUPT_MANIFEST"}
+    assert _leftovers(run_root) == []
+
+    cas_path.write_bytes(original_cas)
+    cas_path.unlink()
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info2:
+        snapshot_module.build_history_render_snapshot(
+            "p1", version_id, ["media/clip.mp4#t=0,2"], run_root)
+    assert info2.value.code in {"MISSING_OBJECT", "CORRUPT_OBJECT"}
+    assert _leftovers(run_root) == []
