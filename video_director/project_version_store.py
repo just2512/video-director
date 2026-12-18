@@ -198,7 +198,12 @@ def _shared_asset_nodes(closure: dict) -> tuple[list[dict], list[dict]]:
             raise HistoryError("Asset Graph 节点结构不合法，拒绝保存工程版本")
         if node.get("node_type") != "asset":
             continue
-        if node.get("storage_scope") != _ASSET_SCOPE_LIBRARY:
+        scope = node.get("storage_scope")
+        # Real B1 graph nodes resolve an unresolved Asset ID reference (for
+        # example a clip data-asset-id with no catalog entry) as scope
+        # ``unknown``.  Those are shared Asset references too; degrade them
+        # instead of silently omitting the dependency.
+        if scope not in (_ASSET_SCOPE_LIBRARY, "unknown"):
             continue
         asset_id = node.get("asset_id")
         if not isinstance(asset_id, str) or not ASSET_ID_RE.fullmatch(asset_id):
@@ -206,7 +211,7 @@ def _shared_asset_nodes(closure: dict) -> tuple[list[dict], list[dict]]:
         if asset_id in seen:
             raise HistoryError(f"Asset Graph 重复的共享资产节点：{asset_id}")
         seen.add(asset_id)
-        if node.get("status") == "PRESENT":
+        if scope == _ASSET_SCOPE_LIBRARY and node.get("status") == "PRESENT":
             present.append(node)
         else:
             degraded.append(node)

@@ -2385,3 +2385,153 @@ def test_legacy_manifest_without_entry_type_remains_readable(tmp_path, monkeypat
     with pytest.raises(history.HistoryError):
         store.read_asset_bytes(commit_id, "lib-clip")
     assert store.verify()["problems"] == []
+
+
+# ------------------------------- Batch IV: real B1 Asset Graph + B2 CAS integration
+
+
+_REAL_B1_FILM = """<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=160,height=90"></head>
+<body><section id="clip-track" data-label="clip">
+<video id="v1" src="media/clip.mp4#t=0,2" at="0" data-asset-id="lib-clip"
+ style="left:0px;top:0px;width:160px;height:90px"></video>
+</section></body></html>"""
+
+
+def _real_b1_library_project(
+    tmp_path, monkeypatch, *, catalog_mode: str = "present",
+    library_data: bytes = b"library-video-v1",
+):
+    """Real project + real storage/assets catalog for genuine B1 closure tests."""
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p1"
+    (root / "media").mkdir(parents=True)
+    (root / "film.html").write_text(_REAL_B1_FILM, encoding="utf-8")
+    (root / "media" / "clip.mp4").write_bytes(b"clip-bytes")
+    library_dir = storage / "assets" / "local"
+    library_dir.mkdir(parents=True)
+    payload = library_dir / "lib-clip.mp4"
+    payload.write_bytes(library_data)
+    digest = hashlib.sha256(library_data).hexdigest()
+    if catalog_mode != "absent":
+        content_hash = "0" * 64 if catalog_mode == "mismatch" else digest
+        catalog = {
+            "lib-clip": {
+                "asset_id": "lib-clip",
+                "type": "video",
+                "source": "user",
+                "file": str(payload),
+                "content_hash": content_hash,
+                "tags": [],
+                "description": "",
+                "created_at": 1,
+            }
+        }
+        (storage / "assets" / "catalog.json").write_text(
+            json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+    return storage, root, payload, library_data
+
+
+def _real_b1_asset_node(project_id: str) -> dict:
+    closure = store_module.compute_dependency_closure(project_id)
+    return next(
+        node for node in closure["asset_graph"]["nodes"]
+        if node.get("node_type") == "asset" and node.get("asset_id") == "lib-clip"
+    )
+
+
+def test_real_b1_graph_to_b2_cas_reads_old_bytes_after_library_replacement(
+        tmp_path, monkeypatch):
+    storage, root, payload, library_data = _real_b1_library_project(
+        tmp_path, monkeypatch)
+    node = _real_b1_asset_node("p1")
+    assert node["status"] == "PRESENT"
+    assert node["storage_scope"] == "asset_library"
+    assert node["sha256"] == hashlib.sha256(library_data).hexdigest()
+    assert node["size_bytes"] == len(library_data)
+
+    store = history.ProjectVersionStore("p1")
+    saved = store.save(label="real-b1-v1")
+
+    assert saved["closure_status"] == "COMPLETE"
+    entry = _asset_entry(saved)
+    assert entry["asset_id"] == "lib-clip"
+    assert entry["sha256"] == hashlib.sha256(library_data).hexdigest()
+    assert entry["size_bytes"] == len(library_data)
+    assert entry["storage_scope"] == "asset_library"
+    assert entry["asset_type"] == "video"
+    cas_path = history._object_path("p1", entry["kind"], entry["cas"])
+    assert cas_path.read_bytes() == library_data
+    assert store.verify()["problems"] == []
+
+    # Replace the real current Library file and update the real catalog row.
+    new_library = b"library-video-v2-replaced"
+    payload.write_bytes(new_library)
+    new_digest = hashlib.sha256(new_library).hexdigest()
+    catalog_path = storage / "assets" / "catalog.json"
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    catalog["lib-clip"]["content_hash"] = new_digest
+    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+    before_library = {
+        "payload": payload.read_bytes(),
+        "catalog": catalog_path.read_bytes(),
+    }
+
+    assert store.read_asset_bytes(saved["version_id"], "lib-clip") == library_data
+    loaded = store.load(saved["version_id"])
+    assert _asset_entry(loaded)["sha256"] == entry["sha256"]
+    assert store.verify()["problems"] == []
+    result = store.restore(saved["version_id"])
+    assert result["asset_entries"] == 1
+    assert result["restore_status"] == "COMPLETE"
+    assert (root / "media" / "clip.mp4").read_bytes() == b"clip-bytes"
+    assert payload.read_bytes() == before_library["payload"] == new_library
+    assert catalog_path.read_bytes() == before_library["catalog"]
+
+    # Deleting the current Library file cannot affect historical CAS bytes.
+    payload.unlink()
+    assert store.read_asset_bytes(saved["version_id"], "lib-clip") == library_data
+    assert store.verify()["problems"] == []
+
+
+def test_real_b1_missing_shared_catalog_degrades_without_asset_entry(
+        tmp_path, monkeypatch):
+    _storage_path, _root, _payload, _data = _real_b1_library_project(
+        tmp_path, monkeypatch, catalog_mode="absent")
+    node = _real_b1_asset_node("p1")
+    assert node["status"] == "CATALOG_ENTRY_MISSING"
+    assert node["storage_scope"] == "unknown"
+
+    store = history.ProjectVersionStore("p1")
+    saved = store.save()
+
+    assert saved["closure_status"] == "MISSING_ASSETS"
+    assert not any(entry.get("entry_type") == "asset_id"
+                   for entry in saved["entries"])
+    assert "asset:lib-clip" in saved["closure_summary"]["missing"]
+    result = store.restore(saved["version_id"])
+    assert result["restore_status"] == "PARTIAL_MISSING_ASSETS"
+    assert result["complete"] is False
+    assert result["asset_entries"] == 0
+
+
+def test_real_b1_content_mismatch_degrades_invalid_without_asset_entry(
+        tmp_path, monkeypatch):
+    _storage_path, _root, _payload, _data = _real_b1_library_project(
+        tmp_path, monkeypatch, catalog_mode="mismatch")
+    node = _real_b1_asset_node("p1")
+    assert node["status"] == "CONTENT_MISMATCH"
+    assert node["storage_scope"] == "asset_library"
+
+    store = history.ProjectVersionStore("p1")
+    saved = store.save()
+
+    assert saved["closure_status"] == "INVALID_ASSETS"
+    assert not any(entry.get("entry_type") == "asset_id"
+                   for entry in saved["entries"])
+    assert any(item["ref"] == "asset:lib-clip"
+               for item in saved["closure_summary"]["invalid"])
+    result = store.restore(saved["version_id"])
+    assert result["restore_status"] == "PARTIAL_INVALID_ASSETS"
+    assert result["complete"] is False
