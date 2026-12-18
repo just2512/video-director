@@ -538,6 +538,229 @@ def test_init_repository_rejects_preplanted_git_target_links(
         _unlink_directory_link(target)
 
 
+# ------------------------------------------------- git deeper layout guards
+
+
+def _blob_id(data: bytes) -> str:
+    return hashlib.sha1(
+        b"blob " + str(len(data)).encode("ascii") + b"\0" + data
+    ).hexdigest()
+
+
+def _fresh_blob(git_dir: Path, prefix: str) -> tuple[bytes, str]:
+    """Return bytes whose loose-object fan-out directory does not exist yet."""
+    objects = git_dir / "objects"
+    for index in range(1000):
+        data = f"{prefix}-{index}".encode()
+        blob_id = _blob_id(data)
+        if not (objects / blob_id[:2]).exists():
+            return data, blob_id
+    pytest.fail(f"could not find a free object fan-out directory for {prefix}")
+
+
+def _outside_with_sentinel(tmp_path: Path, name: str) -> Path:
+    outside = tmp_path / name
+    outside.mkdir()
+    (outside / "keep.txt").write_bytes(b"outside-must-survive")
+    return outside
+
+
+def test_git_object_fanout_junction_blocks_real_hash_object_write(
+        tmp_path, monkeypatch):
+    """A junction at objects/<2-hex> rejects a real hash-object -w write."""
+    _storage_path, _root, _store, _saved = _saved_project(tmp_path, monkeypatch)
+    git_dir = history._git_dir("p1")
+    work_tree = history._project_root("p1")
+    data, blob_id = _fresh_blob(git_dir, "escape-object")
+    assert git_store.run_git(
+        git_dir, work_tree, "hash-object", "--stdin", stdin=data
+    ).stdout.decode("utf-8").strip() == blob_id
+    fanout = git_dir / "objects" / blob_id[:2]
+    assert not fanout.exists()
+    outside = _outside_with_sentinel(tmp_path, "outside-git-fanout")
+    outside_before = _files_state(outside)
+    _link_directory(fanout, outside)
+    try:
+        _assert_reparse_point(fanout)
+        with pytest.raises(git_store.GitStoreError):
+            git_store.run_git(
+                git_dir, work_tree, "hash-object", "-w", "--stdin",
+                stdin=data)
+        with pytest.raises(git_store.GitStoreError):
+            git_store.write_blob(git_dir, work_tree, data)
+        assert _files_state(outside) == outside_before
+        assert sorted(item.name for item in outside.iterdir()) == ["keep.txt"]
+        assert not (outside / blob_id[2:]).exists()
+    finally:
+        _unlink_directory_link(fanout)
+
+
+@pytest.mark.parametrize("relative,ref", [
+    ("refs/heads", "refs/heads/escape"),
+    ("refs/heads/nested", "refs/heads/nested/escape"),
+])
+def test_git_ref_namespace_junction_blocks_real_update_ref(
+        tmp_path, monkeypatch, relative, ref):
+    """A junction at refs/heads or a nested namespace rejects update-ref."""
+    _storage_path, _root, _store, saved = _saved_project(tmp_path, monkeypatch)
+    git_dir = history._git_dir("p1")
+    work_tree = history._project_root("p1")
+    target = git_dir / relative
+    target.mkdir(exist_ok=True)
+    assert target.is_dir(), f"expected a real {relative} directory"
+    real = target.with_name(target.name + "-real")
+    target.rename(real)
+    outside = _outside_with_sentinel(
+        tmp_path, f"outside-git-ref-{relative.replace('/', '-')}")
+    outside_before = _files_state(outside)
+    _link_directory(target, outside)
+    try:
+        _assert_reparse_point(target)
+        with pytest.raises(git_store.GitStoreError):
+            git_store.update_ref(git_dir, work_tree, ref, saved["version_id"])
+        with pytest.raises(git_store.GitStoreError):
+            git_store.run_git(
+                git_dir, work_tree, "update-ref", ref, saved["version_id"])
+        assert _files_state(outside) == outside_before
+        assert sorted(item.name for item in outside.iterdir()) == ["keep.txt"]
+        assert not (outside / "escape").exists()
+    finally:
+        _unlink_directory_link(target)
+        real.rename(target)
+
+
+@pytest.mark.parametrize("name,command", [
+    ("info", ("update-server-info",)),
+    ("pack", ("repack", "-a", "-d")),
+])
+def test_git_objects_info_and_pack_links_block_real_commands(
+        tmp_path, monkeypatch, name, command):
+    """Links at objects/info and objects/pack reject commands that write them."""
+    _storage_path, _root, _store, _saved = _saved_project(tmp_path, monkeypatch)
+    git_dir = history._git_dir("p1")
+    work_tree = history._project_root("p1")
+    target = git_dir / "objects" / name
+    assert target.is_dir()
+    real = target.with_name(name + "-real")
+    target.rename(real)
+    outside = _outside_with_sentinel(tmp_path, f"outside-git-objects-{name}")
+    outside_before = _files_state(outside)
+    _link_directory(target, outside)
+    try:
+        _assert_reparse_point(target)
+        with pytest.raises(git_store.GitStoreError):
+            git_store.run_git(git_dir, work_tree, *command)
+        with pytest.raises(git_store.GitStoreError):
+            git_store.write_blob(git_dir, work_tree, b"escape-info-pack")
+        assert _files_state(outside) == outside_before
+        assert sorted(item.name for item in outside.iterdir()) == ["keep.txt"]
+    finally:
+        _unlink_directory_link(target)
+        real.rename(target)
+
+
+@pytest.mark.parametrize("relative", [
+    "objects/info", "objects/pack", "objects/ab", "refs/heads", "refs/tags",
+])
+def test_git_expected_subdirectory_that_is_a_file_fails_closed(
+        tmp_path, monkeypatch, relative):
+    """A regular file where Git expects a directory fails closed."""
+    _storage_path, _root, _store, saved = _saved_project(tmp_path, monkeypatch)
+    git_dir = history._git_dir("p1")
+    work_tree = history._project_root("p1")
+    target = git_dir / relative
+    real = None
+    if target.exists():
+        real = target.with_name(target.name + "-real")
+        target.rename(real)
+    target.write_bytes(b"not-a-directory")
+    try:
+        with pytest.raises(git_store.GitStoreError):
+            git_store.write_blob(git_dir, work_tree, b"escape-nondir")
+        with pytest.raises(git_store.GitStoreError):
+            git_store.update_ref(
+                git_dir, work_tree, "refs/heads/escape", saved["version_id"])
+    finally:
+        target.unlink()
+        if real is not None:
+            real.rename(target)
+
+
+def test_git_object_fanout_symlink_fails_closed(tmp_path, monkeypatch):
+    """A directory symlink at objects/<2-hex> fails closed when permitted."""
+    _storage_path, _root, _store, _saved = _saved_project(tmp_path, monkeypatch)
+    git_dir = history._git_dir("p1")
+    work_tree = history._project_root("p1")
+    data, blob_id = _fresh_blob(git_dir, "symlink-object")
+    fanout = git_dir / "objects" / blob_id[:2]
+    outside = _outside_with_sentinel(tmp_path, "outside-git-fanout-symlink")
+    outside_before = _files_state(outside)
+    try:
+        os.symlink(outside, fanout, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314 or exc.errno in (
+                errno.EPERM, errno.EACCES):
+            pytest.skip(f"OS denies directory symlink creation: {exc}")
+        raise
+    try:
+        with pytest.raises(git_store.GitStoreError):
+            git_store.write_blob(git_dir, work_tree, data)
+        assert _files_state(outside) == outside_before
+        assert sorted(item.name for item in outside.iterdir()) == ["keep.txt"]
+    finally:
+        _unlink_directory_link(fanout)
+
+
+def test_git_ref_heads_symlink_fails_closed(tmp_path, monkeypatch):
+    """A directory symlink at refs/heads fails closed when permitted."""
+    _storage_path, _root, _store, saved = _saved_project(tmp_path, monkeypatch)
+    git_dir = history._git_dir("p1")
+    work_tree = history._project_root("p1")
+    target = git_dir / "refs" / "heads"
+    real = target.with_name("heads-real")
+    target.rename(real)
+    outside = _outside_with_sentinel(tmp_path, "outside-git-heads-symlink")
+    outside_before = _files_state(outside)
+    try:
+        os.symlink(outside, target, target_is_directory=True)
+    except OSError as exc:
+        real.rename(target)
+        if getattr(exc, "winerror", None) == 1314 or exc.errno in (
+                errno.EPERM, errno.EACCES):
+            pytest.skip(f"OS denies directory symlink creation: {exc}")
+        raise
+    try:
+        with pytest.raises(git_store.GitStoreError):
+            git_store.update_ref(
+                git_dir, work_tree, "refs/heads/escape", saved["version_id"])
+        assert _files_state(outside) == outside_before
+        assert sorted(item.name for item in outside.iterdir()) == ["keep.txt"]
+    finally:
+        _unlink_directory_link(target)
+        real.rename(target)
+
+
+def test_git_real_nested_directories_allow_object_and_ref_writes(
+        tmp_path, monkeypatch):
+    """Normal real directories still permit hash-object -w and update-ref."""
+    _storage_path, _root, _store, saved = _saved_project(tmp_path, monkeypatch)
+    git_dir = history._git_dir("p1")
+    work_tree = history._project_root("p1")
+
+    data = b"positive-object-write"
+    blob_id = git_store.write_blob(git_dir, work_tree, data)
+    assert blob_id == _blob_id(data)
+    loose = git_dir / "objects" / blob_id[:2] / blob_id[2:]
+    assert loose.is_file()
+    assert git_store.read_blob(git_dir, work_tree, blob_id) == data
+
+    ref = "refs/heads/positive/nested"
+    git_store.update_ref(git_dir, work_tree, ref, saved["version_id"])
+    ref_file = git_dir / "refs" / "heads" / "positive" / "nested"
+    assert ref_file.is_file()
+    assert git_store.read_ref(git_dir, work_tree, ref) == saved["version_id"]
+
+
 def test_object_path_rejects_non_digest_cas_names(tmp_path, monkeypatch):
     """A forged cas field must not become a traversal/absolute path."""
     _saved_project(tmp_path, monkeypatch)

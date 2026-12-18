@@ -22,6 +22,16 @@ class GitStoreError(RuntimeError):
 
 _REPARSE_POINT_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
+_OBJECT_FANOUT_NAMES = frozenset(f"{value:02x}" for value in range(256))
+_OBJECT_DIRECTORY_NAMES = _OBJECT_FANOUT_NAMES | {"info", "pack"}
+_REF_DIRECTORY_NAMES = frozenset({"heads", "tags"})
+
+
+def _is_link_or_reparse(metadata: os.stat_result) -> bool:
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        int(getattr(metadata, "st_file_attributes", 0) or 0)
+        & _REPARSE_POINT_ATTRIBUTE)
+
 
 def _require_ready_directory(git_dir: Path) -> None:
     """Require an already-existing, real, non-reparse git directory.
@@ -41,9 +51,7 @@ def _require_ready_directory(git_dir: Path) -> None:
         raise GitStoreError(
             f"history git directory is missing or unreadable: {git_dir}: "
             f"{exc}") from exc
-    if stat.S_ISLNK(metadata.st_mode) or bool(
-            int(getattr(metadata, "st_file_attributes", 0) or 0)
-            & _REPARSE_POINT_ATTRIBUTE):
+    if _is_link_or_reparse(metadata):
         raise GitStoreError(
             f"history git directory is a link or reparse point: {git_dir}")
     if not stat.S_ISDIR(metadata.st_mode):
@@ -51,15 +59,66 @@ def _require_ready_directory(git_dir: Path) -> None:
             f"history git directory is not a directory: {git_dir}")
 
 
+def _validate_git_subtree(
+        directory: Path,
+        *,
+        expected_directories: frozenset[str] = frozenset()) -> None:
+    """Recursively reject links or reparse points below an existing directory.
+
+    Git writes by path into deeper targets than ``objects`` and ``refs``:
+    two-hex object fan-out directories, ``objects/info``, ``objects/pack`` and
+    nested ref namespaces such as ``refs/heads``.  A pre-planted link at any of
+    those paths would redirect the write outside the project while the
+    top-level check still passes, so every existing entry is inspected and a
+    link anywhere in the tree fails closed.  Missing entries are allowed:
+    ``git init`` creates them and a later write creates a fan-out directory.
+
+    Non-directory entries are allowed at the leaves (loose objects and ref
+    files), but names that Git requires to be directories (``objects/info``,
+    ``objects/pack``, ``objects/<2-hex>``, ``refs/heads``, ``refs/tags``) must
+    be real directories when present.
+
+    TOCTOU (not closed): a link planted after this scan and before the Git
+    subprocess runs is not blocked.
+    """
+    try:
+        entries = list(os.scandir(directory))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise GitStoreError(
+            f"history git directory is unreadable: {directory}: {exc}") from exc
+    for entry in entries:
+        child = directory / entry.name
+        try:
+            metadata = child.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise GitStoreError(
+                f"history git entry is unreadable: {child}: {exc}") from exc
+        if _is_link_or_reparse(metadata):
+            raise GitStoreError(
+                f"history git entry is a link or reparse point: {child}")
+        is_directory = stat.S_ISDIR(metadata.st_mode)
+        if not is_directory and entry.name in expected_directories:
+            raise GitStoreError(
+                f"history git entry is not a directory: {child}")
+        if is_directory:
+            _validate_git_subtree(child)
+
+
 def _assert_layout_safe(git_dir: Path) -> None:
     """Require the private Git write targets to be real directories.
 
     Git writes objects under ``<git>/objects`` and refs under ``<git>/refs`` by
-    path.  A pre-planted junction/symlink at either target redirects those
-    writes outside the project while every check of ``git_dir`` itself still
-    passes, so both targets are validated before any subprocess runs.  Missing
-    targets are allowed here: ``git init`` creates them and a later command
-    fails on its own when the database is incomplete.
+    path, including nested fan-out/``info``/``pack`` and ref-namespace
+    directories.  A pre-planted junction/symlink at any of those targets
+    redirects writes outside the project while every check of ``git_dir``
+    itself still passes, so all existing targets are validated recursively
+    before any subprocess runs.  Missing targets are allowed here: ``git init``
+    creates them and a later command fails on its own when the database is
+    incomplete.
     """
     _require_ready_directory(git_dir)
     for name in ("objects", "refs"):
@@ -72,15 +131,16 @@ def _assert_layout_safe(git_dir: Path) -> None:
             raise GitStoreError(
                 f"history git {name} directory is missing or unreadable: "
                 f"{child}: {exc}") from exc
-        if stat.S_ISLNK(metadata.st_mode) or bool(
-                int(getattr(metadata, "st_file_attributes", 0) or 0)
-                & _REPARSE_POINT_ATTRIBUTE):
+        if _is_link_or_reparse(metadata):
             raise GitStoreError(
                 f"history git {name} directory is a link or reparse point: "
                 f"{child}")
         if not stat.S_ISDIR(metadata.st_mode):
             raise GitStoreError(
                 f"history git {name} is not a directory: {child}")
+        expected = (_OBJECT_DIRECTORY_NAMES if name == "objects"
+                    else _REF_DIRECTORY_NAMES)
+        _validate_git_subtree(child, expected_directories=expected)
 
 
 def _git_env() -> dict[str, str]:
