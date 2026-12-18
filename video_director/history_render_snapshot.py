@@ -11,8 +11,9 @@ Every byte comes from :func:`history_read_service.read_version_file` for the
 requested version.  There is no live-project fallback, no ``media_path_for_src``
 call, no download and no write to the project or to History: the only writes
 are the snapshot files under a fresh unique directory inside ``temp_root``.
-Dependency discovery reuses the runtime URL resolver and the existing HTML/CSS
-regular expressions, so it cannot drift from ``SceneResourceSnapshot``.
+Dependency discovery and reference classification come from
+:mod:`video_director.film_resource_references`, the single shared grammar, so
+this materializer cannot drift from ``SceneResourceSnapshot``.
 
 Fail-closed cases raise :class:`HistoryRenderSnapshotError` with a stable
 ``code``: an unsafe reference, an unrecorded reference, a missing/corrupt CAS
@@ -31,24 +32,22 @@ import shutil
 import stat
 import tempfile
 import time
-from html.parser import HTMLParser
 from pathlib import Path
 from typing import Self
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import unquote
 
 from video_director import film_document as fd
 from video_director import history_read_service as read_service
 from video_director import project_history as history_store
-from video_director.film_resource_snapshot import ResourceSnapshotError, _source_key
-from video_director.film_scene_runtime import (
-    _CSS_IMPORT_RE,
-    _CSS_URL_RE,
-    _asset_url,
+from video_director.film_resource_references import (
+    classify_reference,
+    discover_css,
+    discover_html,
+    source_key,
 )
+from video_director.film_resource_snapshot import ResourceSnapshotError
 
 _VERSION_ID = re.compile(r"[0-9a-f]{40}")
-_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
-_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _SAFE_SUFFIX = re.compile(r"\.[a-z0-9]{1,12}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _TEXT_SUFFIXES = frozenset({".html", ".htm", ".css"})
@@ -57,26 +56,6 @@ _ROUTE = "/history-render-snapshot"
 _ASSET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,127}$")
 _ASSET_REF_PREFIX = "asset-id/"
 _POINTER_KINDS = frozenset({"object", "media"})
-_IMAGE_SET_RE = re.compile(r"(?:-webkit-)?image-set\(\s*([^)]*)\)", re.IGNORECASE | re.DOTALL)
-_QUOTED_RE = re.compile(r"(['\"])(.*?)\1", re.DOTALL)
-# Only real resource-bearing tags/attributes: navigation (a/area/form) and
-# script/string contents are deliberately excluded.
-_TAG_RESOURCE_ATTRS: dict[str, tuple[str, ...]] = {
-    "audio": ("src",),
-    "embed": ("src",),
-    "iframe": ("src",),
-    "image": ("href", "xlink:href"),
-    "img": ("src", "data-src"),
-    "input": ("src",),
-    "link": ("href",),
-    "object": ("data",),
-    "script": ("src",),
-    "source": ("src",),
-    "track": ("src",),
-    "use": ("href", "xlink:href"),
-    "video": ("src", "poster"),
-}
-_SRCSET_TAGS = frozenset({"img", "source"})
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _REPARSE_POINT_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
@@ -148,169 +127,56 @@ def _unsafe_ref(page_src: str, reason: str) -> HistoryRenderSnapshotError:
     )
 
 
-def _safe_local_key(key: str, page_src: str) -> str:
-    """Reject a resolved key that is still an absolute/UNC/URI reference.
-
-    ``_asset_url``/``_source_key`` unquote percent-encoded input, so a form
-    like ``C%3A/Users/...`` is only visibly a drive path after resolution.
-    """
-    if "\\" in key:
-        raise _unsafe_ref(page_src, "backslash")
-    if key.startswith("//"):
-        raise _unsafe_ref(page_src, "UNC")
-    if _DRIVE_PREFIX.match(key):
-        raise _unsafe_ref(page_src, "drive")
-    if key.startswith("/"):
-        raise _unsafe_ref(page_src, "absolute path")
-    if _SCHEME.match(key):
-        raise _unsafe_ref(page_src, "URI")
-    return key
-
-
-def _classify_reference(value: str, page_src: str, project_id: str):
-    """Classify one HTML/CSS reference.
+def _apply_reference_policy(value: str, page_src: str, project_id: str):
+    """Map the shared classification onto this materializer's fail-closed policy.
 
     Returns ``("local", key)``, ``("external", raw)`` or ``None`` for a
-    non-resource fragment.  Everything the canonical resolver cannot turn into
-    a safe project-relative local key (traversal, drive, UNC, backslash, a
-    malformed URI) fails closed instead of being silently dropped or treated
-    as external.
+    non-resource fragment.  Every unsafe or unresolvable reference fails closed
+    instead of being silently dropped or treated as external.  Protocol-relative
+    references are unsafe here, matching the renderer's historical contract.
     """
     raw = html.unescape(str(value or "")).strip()
     if not raw or raw.startswith("#"):
         return None
-    # Check the unquoted form too: ``C%3A/...`` and ``%2F%2Fserver`` are
-    # absolute/UNC only after percent-decoding, and the raw form must never be
-    # echoed in an error.
+    # Reject unsafe forms that only become visible after percent-decoding;
+    # ``file%3A///etc/passwd`` and ``%2F%2Fserver/share`` must not fall through
+    # to the shared classifier as a relative local key.
     unquoted = unquote(raw)
     if "\\" in unquoted:
         raise _unsafe_ref(page_src, "backslash")
     if unquoted.startswith("//"):
         raise _unsafe_ref(page_src, "UNC")
-    if _DRIVE_PREFIX.match(unquoted):
+    if re.match(r"^[A-Za-z]:", unquoted):
         raise _unsafe_ref(page_src, "drive")
-    unquoted_scheme = _SCHEME.match(unquoted)
-    if unquoted_scheme and unquoted_scheme.group(0).lower() == "file:":
+    if unquoted.lower().startswith("file:"):
         raise _unsafe_ref(page_src, "file URI")
-    rewritten = _asset_url(raw, project_id, page_src, _ROUTE)
-    if rewritten:
-        sources = parse_qs(urlsplit(rewritten).query).get("src") or []
-        if sources:
-            key = _source_key(sources[0])
-            if key:
-                return ("local", _safe_local_key(key, page_src))
-    scheme = _SCHEME.match(raw)
-    if scheme:
-        if raw.split(":", 1)[0].lower() == "file":
-            raise _unsafe_ref(page_src, "file URI")
-        return ("external", raw)
-    raise _unsafe_ref(page_src, "unresolved local path")
+    reference = classify_reference(
+        value, project_id, page_src, _ROUTE, protocol_relative="unsafe")
+    if reference is None:
+        return None
+    relation, target = reference
+    if relation == "external":
+        return ("external", target)
+    if relation == "local":
+        return ("local", target)
+    raise _unsafe_ref(
+        page_src,
+        "unresolved local path" if relation == "unresolved" else "unsafe path")
 
 
-def _srcset_urls(value: str) -> list[str]:
-    """Extract candidate URLs from ``srcset`` without guessing at data URLs."""
-    text = str(value or "").strip()
-    if not text:
-        return []
-    if "data:" in text.lower():
-        # A data URL may contain commas; keep only the data payload(s) so a
-        # comma split cannot fabricate a local reference.
-        return re.findall(r"data:[^\s]+", text)
-    urls: list[str] = []
-    for candidate in text.split(","):
-        candidate = candidate.strip()
-        if candidate:
-            urls.append(candidate.split()[0])
-    return urls
-
-
-class _HtmlResourceParser(HTMLParser):
-    """Collect only real resource references; never navigation or script text."""
-
-    def __init__(self, page_src: str):
-        super().__init__(convert_charrefs=False)
-        self.page_src = page_src
-        self.values: list[str] = []
-        self._style_chunks: list[str] | None = None
-
-    def _add_tag(self, tag: str, attrs) -> None:
-        attributes = {name.lower(): value for name, value in attrs
-                      if value is not None}
-        if tag == "base":
-            if attributes.get("href") is not None:
-                raise HistoryRenderSnapshotError(
-                    "UNSUPPORTED_BASE",
-                    f"<base href> changes scene resolution: {self.page_src}",
-                    ref="<base>", discovered_from=self.page_src)
-            return
-        for name in _TAG_RESOURCE_ATTRS.get(tag, ()):
-            value = attributes.get(name)
-            if value is not None:
-                self.values.append(value)
-        if tag in _SRCSET_TAGS:
-            srcset = attributes.get("srcset")
-            if srcset is not None:
-                self.values.extend(_srcset_urls(srcset))
-        style = attributes.get("style")
-        if style is not None:
-            self.values.extend(_discover_css(style))
-
-    def handle_starttag(self, tag, attrs):
-        tag = tag.lower()
-        if tag == "style":
-            self._style_chunks = []
-            return
-        self._add_tag(tag, attrs)
-
-    def handle_startendtag(self, tag, attrs):
-        tag = tag.lower()
-        if tag == "style":
-            self._style_chunks = None
-            return
-        self._add_tag(tag, attrs)
-
-    def handle_endtag(self, tag):
-        if tag.lower() != "style" or self._style_chunks is None:
-            return
-        chunks, self._style_chunks = self._style_chunks, None
-        if chunks:
-            self.values.extend(_discover_css("".join(chunks)))
-
-    def handle_data(self, data):
-        if self._style_chunks is not None:
-            self._style_chunks.append(data)
-
-    def handle_entityref(self, name):
-        if self._style_chunks is not None:
-            self._style_chunks.append(f"&{name};")
-
-    def handle_charref(self, name):
-        if self._style_chunks is not None:
-            self._style_chunks.append(f"&#{name};")
-
-
-def _discover_html(source_text: str, page_src: str) -> list[str]:
-    parser = _HtmlResourceParser(page_src)
-    parser.feed(source_text)
-    parser.close()
-    return parser.values
-
-
-def _discover_css(source_text: str) -> list[str]:
-    values = [match.group(2) for match in _CSS_URL_RE.finditer(source_text)]
-    values.extend(match.group(3) for match in _CSS_IMPORT_RE.finditer(source_text))
-    for match in _IMAGE_SET_RE.finditer(source_text):
-        values.extend(quoted.group(2)
-                      for quoted in _QUOTED_RE.finditer(match.group(1)))
-    return values
-
-
-def _discover(ref: str, text: str) -> list[str]:
+def _page_references(ref: str, text: str) -> list[str]:
+    """Return raw resource values for one HTML/CSS page via the shared grammar."""
     suffix = Path(ref).suffix.lower()
     if suffix in {".html", ".htm"}:
-        return _discover_html(text, ref)
+        discovery = discover_html(text, ref)
+        if discovery.base_href is not None:
+            raise HistoryRenderSnapshotError(
+                "UNSUPPORTED_BASE",
+                f"<base href> changes scene resolution: {ref}",
+                ref="<base>", discovered_from=ref)
+        return [reference.value for reference in discovery.references]
     if suffix == ".css":
-        return _discover_css(text)
+        return [reference.value for reference in discover_css(text, ref)]
     return []
 
 
@@ -443,13 +309,13 @@ class HistoryRenderSnapshot:
     def _lookup_key(self, raw_path: str) -> str | None:
         """Normalize a renderer ref to a materialized key, or None.
 
-        The renderer's ``_source_key`` (unquote + strip ``#fragment``) is the
+        The shared ``source_key`` (strip raw query/fragment before decode) is the
         base contract.  A cache-busting query, ``./`` and internal ``..``
         spellings are additionally folded to the canonical project-relative
         key produced during discovery; an unknown form is never resolved
         against the live workspace.
         """
-        key = _source_key(raw_path)
+        key = source_key(raw_path)
         if key in self._files:
             return key
         without_query = key.split("?", 1)[0]
@@ -815,7 +681,7 @@ class HistoryRenderSnapshot:
         self._manifest = manifest
 
         for item in initial_sources:
-            reference = _classify_reference(item, fd.FILM_NAME, self.project_id)
+            reference = _apply_reference_policy(item, fd.FILM_NAME, self.project_id)
             if reference is None:
                 continue
             relation, target = reference
@@ -875,8 +741,8 @@ class HistoryRenderSnapshot:
         edges: dict[str, set[str]] = {}
         for ref in sorted(texts):
             children = edges.setdefault(ref, set())
-            for value in _discover(ref, texts[ref]):
-                reference = _classify_reference(value, ref, self.project_id)
+            for value in _page_references(ref, texts[ref]):
+                reference = _apply_reference_policy(value, ref, self.project_id)
                 if reference is None:
                     continue
                 relation, target = reference

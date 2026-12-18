@@ -887,14 +887,47 @@ def test_tag_aware_html_discovery_ignores_navigation_and_scripts():
         '<video><source src="f.mp4"></video>'
     )
     discovered = set()
-    for value in snapshot_module._discover("scenes/a.html", text):
-        reference = snapshot_module._classify_reference(
+    for value in snapshot_module._page_references("scenes/a.html", text):
+        reference = snapshot_module._apply_reference_policy(
             value, "scenes/a.html", "p1")
         if reference and reference[0] == "local":
             discovered.add(reference[1])
     assert discovered == {
         "scenes/a.png", "scenes/b.png", "scenes/c.png", "scenes/d.png",
         "scenes/e.css", "scenes/f.mp4"}
+
+
+def test_srcset_and_image_set_targets_are_materialized_and_served(project):
+    """Saved srcset/image-set candidates are real dependencies, not just text."""
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], _SEEDS, project["run_root"])
+    try:
+        # <img srcset="../img/photo.jpg 1x, ../img/bg.png 2x">
+        assert snapshot.path_for("img/photo.jpg").read_bytes() == b"photo-bytes"
+        assert snapshot.path_for("img/bg.png").read_bytes() == b"bg-bytes"
+        # style="background-image:image-set('../img/bg2.png' 1x)"
+        assert snapshot.path_for("img/bg2.png").read_bytes() == b"bg2-bytes"
+        snapshot.validate_sources()
+    finally:
+        snapshot.cleanup()
+
+
+def test_navigation_and_script_text_are_not_dependencies(project):
+    """<a href> and script source text are not render dependencies."""
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "p1", project["version_id"], _SEEDS, project["run_root"])
+    try:
+        # The fixture references these only from <a href> and script text; the
+        # version never recorded them, so a build that treated them as
+        # dependencies would fail with UNRECORDED_REFERENCE.
+        assert snapshot.path_for("missing-page.html") is None
+        assert snapshot.path_for("missing-script.png") is None
+        values = snapshot_module._page_references(
+            "scenes/a.html", _SCENE.decode("utf-8"))
+        assert all("missing-page" not in value for value in values)
+        assert all("missing-script" not in value for value in values)
+    finally:
+        snapshot.cleanup()
 
 
 def test_base_href_fails_closed(tmp_path, monkeypatch):
