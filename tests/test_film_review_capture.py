@@ -423,3 +423,130 @@ def test_capture_rejects_project_root_junction(tmp_path, monkeypatch):
         film_render.capture_film_frame("alias", revision, 1.0)
 
     assert raised.value.code == "LOOK_PROJECT_ROOT_UNSAFE"
+
+
+def _fs_snapshot(root: Path) -> list[tuple[str, str, int]]:
+    if not root.exists():
+        return []
+    out: list[tuple[str, str, int]] = []
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        kind = "dir" if path.is_dir() else "file"
+        out.append((rel, kind, info.st_size if kind == "file" else 0))
+    return out
+
+
+def test_rejected_screenshot_requests_leave_no_filesystem_byproducts(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage)
+    revision = fd.read_project_film("p1")["rev"]
+    png_bytes = _png_bytes()
+    before_storage = _fs_snapshot(storage)
+    before_project = _fs_snapshot(project)
+    cases = [
+        ({"expected_revision": "0" * 40, "time": 2.0, "png_bytes": png_bytes},
+         "REVISION_CONFLICT"),
+        ({"expected_revision": revision, "time": 4.0, "png_bytes": png_bytes},
+         "INVALID_REVIEW_SCREENSHOT"),
+        ({"expected_revision": revision, "time": -1.0, "png_bytes": png_bytes},
+         "INVALID_REVIEW_SCREENSHOT"),
+        ({"expected_revision": revision, "time": 2.0, "png_bytes": b"not-a-png"},
+         "INVALID_REVIEW_SCREENSHOT"),
+    ]
+    for kwargs, expected_code in cases:
+        with pytest.raises(review_state.ReviewStateError) as raised:
+            review_state.save_review_screenshot("p1", **kwargs)
+        assert raised.value.code == expected_code
+        assert _fs_snapshot(storage) == before_storage
+        assert _fs_snapshot(project) == before_project
+        assert not (project / "plans").exists()
+        assert not (project / ".video-director").exists()
+
+
+def test_save_review_screenshot_missing_storage_root_creates_nothing(tmp_path, monkeypatch):
+    storage = tmp_path / "missing-storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+
+    with pytest.raises(review_state.ReviewStateError):
+        review_state.save_review_screenshot(
+            "p1", expected_revision="0" * 40, time=1.0, png_bytes=_png_bytes())
+
+    assert not storage.exists()
+
+
+def test_append_review_item_rejects_mismatched_item_film_revision_without_writes(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage)
+    revision = fd.read_project_film("p1")["rev"]
+    before_storage = _fs_snapshot(storage)
+
+    with pytest.raises(review_state.ReviewStateError) as raised:
+        review_state.append_review_item_for_revision("p1", revision, {
+            "id": "review-wrong-revision",
+            "type": "annotation",
+            "film_revision": "0" * 40,
+            "clip_id": "i1",
+            "time": 2.0,
+            "geometry": {"kind": "point", "x": 0.5, "y": 0.5},
+        })
+
+    assert raised.value.code == "REVISION_CONFLICT"
+    assert _fs_snapshot(storage) == before_storage
+    assert not (project / "plans").exists()
+    assert not (project / ".video-director").exists()
+
+
+def test_append_review_item_stale_expected_revision_leaves_no_byproducts(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage)
+    before_storage = _fs_snapshot(storage)
+
+    with pytest.raises(review_state.ReviewStateError) as raised:
+        review_state.append_review_item_for_revision("p1", "0" * 40, {
+            "id": "review-stale",
+            "type": "annotation",
+            "film_revision": "0" * 40,
+            "clip_id": "i1",
+            "time": 2.0,
+            "geometry": {"kind": "point", "x": 0.5, "y": 0.5},
+        })
+
+    assert raised.value.code == "REVISION_CONFLICT"
+    assert _fs_snapshot(storage) == before_storage
+    assert not (project / "plans").exists()
+
+
+def test_capture_failure_paths_leave_no_filesystem_byproducts(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage, film=FILM_CAPTURE)
+    revision = fd.read_project_film("p1")["rev"]
+    before_storage = _fs_snapshot(storage)
+    before_project = _fs_snapshot(project)
+
+    with pytest.raises(film_render.FilmRenderError) as raised:
+        film_render.capture_film_frame("p1", "0" * 40, 1.0)
+    assert raised.value.code == "REVISION_CONFLICT"
+    with pytest.raises(film_render.FilmRenderError) as raised:
+        film_render.capture_film_frame("p1", revision, 99.0)
+    assert raised.value.code == "INVALID_CAPTURE_TIME"
+    with pytest.raises(film_render.FilmRenderError) as raised:
+        film_render.capture_film_frame("p1", revision, 1.0, clip_id="missing-clip")
+    assert raised.value.code == "CLIP_NOT_FOUND"
+
+    assert _fs_snapshot(storage) == before_storage
+    assert _fs_snapshot(project) == before_project
+    assert not (project / "plans").exists()
+
+
+def test_capture_film_frame_missing_storage_root_creates_nothing(tmp_path, monkeypatch):
+    storage = tmp_path / "missing-storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+
+    with pytest.raises(film_render.FilmRenderError):
+        film_render.capture_film_frame("p1", "0" * 40, 1.0)
+
+    assert not storage.exists()

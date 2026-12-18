@@ -1889,16 +1889,25 @@ def _assert_real_directory(path: Path, root: Path) -> None:
             "LOOK_CACHE_UNSAFE", "Look cache 路径逃逸当前项目。", 500) from exc
 
 
+def _readonly_storage_root() -> Path:
+    """Mirror ``config.composer_storage_root`` without creating directories."""
+    configured = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path(config.__file__).resolve().parent.parent / "storage" / "composer"
+
+
 def _validated_project_root(project_id: str) -> Path:
     """Validate the *unresolved* project root before any storage-root resolve().
 
     ``fd._project_root()`` resolves first, which would erase the reparse
     attribute of a project directory junctioned to another project.  This
     helper checks the configured storage root and the raw project entry with
-    lstat before accepting the resolved path.
+    lstat before accepting the resolved path.  The storage root is resolved
+    without mkdir, so a failed capture/look leaves no directories behind.
     """
     pid = fd.validate_project_id(project_id)
-    raw_storage = Path(config.composer_storage_root())
+    raw_storage = _readonly_storage_root()
     _assert_real_directory(raw_storage, raw_storage)
     raw_project = raw_storage / pid
     try:
@@ -1927,7 +1936,11 @@ def _validated_project_root(project_id: str) -> Path:
     if resolved.name.casefold() != pid.casefold():
         raise FilmRenderError(
             "LOOK_PROJECT_ROOT_UNSAFE", "项目根目录解析到另一个项目，已拒绝 Look。", 500)
-    expected = fd._project_root(pid)
+    try:
+        expected = (resolved_storage / pid).resolve(strict=True)
+    except OSError as exc:
+        raise FilmRenderError(
+            "LOOK_PROJECT_ROOT_UNSAFE", f"项目根目录不可解析：{exc}", 500) from exc
     if os.path.normcase(str(expected)) != os.path.normcase(str(resolved)):
         raise FilmRenderError(
             "LOOK_PROJECT_ROOT_UNSAFE", "项目根目录归属不一致，已拒绝 Look。", 500)
@@ -2656,8 +2669,22 @@ def capture_film_frame(project_id: str, expected_revision: str, time: float, *,
             f"影片文档已变化：提交版本 {revision}，当前版本 {state['rev']}；请重新载入后再截帧。",
             409,
         )
-    payload = fd.film_payload(pid, state)
-    clips = [clip for track in payload["tracks"] for clip in track["clips"]]
+    # Build the clip list from the already-read FilmDocument state without
+    # calling fd.film_payload(): film_payload reads the project manifest via
+    # project_manifest.read_project_manifest(), which acquires project_lock and
+    # creates plans/project.lock even when this capture is later rejected.
+    clips = []
+    for track in (state.get("doc") or {}).get("tracks", []) or []:
+        for clip in track.get("clips", []) or []:
+            attrs = clip.get("attrs") or {}
+            clips.append({
+                "id": str(clip.get("id") or ""),
+                "tag": str(clip.get("tag") or ""),
+                "attrs": attrs,
+                "at": float(attrs.get("at", 0) or 0),
+                "duration": fd.clip_duration(clip),
+                "end": fd.clip_end(clip),
+            })
     if not clips:
         raise FilmRenderError("EMPTY_FILM", "影片文档没有片段，无法截取画面。", 422)
     missing = [clip["id"] for clip in clips if clip.get("duration") is None]
