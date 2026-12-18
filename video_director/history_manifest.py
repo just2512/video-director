@@ -7,6 +7,9 @@ import re
 import time
 from pathlib import Path
 
+ENTRY_TYPE_PROJECT_FILE = "project_file"
+ENTRY_TYPE_ASSET_ID = "asset_id"
+
 
 def migrate_format(project_id: str) -> dict:
     """Create, validate or migrate the history store format descriptor.
@@ -276,10 +279,19 @@ def _restore_report(version_id: str, manifest: dict) -> dict:
         restore_status = "PARTIAL_UNRESOLVED_DEPENDENCIES"
     else:
         restore_status = "PARTIAL_EXTERNAL_DEPENDENCIES"
+    entries = [
+        entry for entry in (manifest.get("entries") or [])
+        if isinstance(entry, dict)
+    ]
+    asset_entries = sum(
+        1 for entry in entries
+        if entry.get("entry_type") == ENTRY_TYPE_ASSET_ID
+    )
     return {
         "version_id": version_id,
         "film_revision": manifest.get("film_revision"),
-        "restored_entries": len(manifest.get("entries") or []),
+        "restored_entries": len(entries) - asset_entries,
+        "asset_entries": asset_entries,
         "restore_status": restore_status,
         "complete": complete,
         "missing": missing,

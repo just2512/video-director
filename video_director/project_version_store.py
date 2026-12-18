@@ -1,11 +1,15 @@
 """ProjectVersionStore: private-Git-DAG project versions for one project."""
 from __future__ import annotations
 
+import json
+import os
 import re
+import stat
 import time
 from pathlib import Path
 from typing import Any
 
+from video_director import config
 from video_director import film_document as fd
 from video_director import history_git_store as git_store
 from video_director import history_manifest as manifest_codec
@@ -30,6 +34,285 @@ from video_director.project_history import (
 # Every saved version is pinned under its own ref so restoring an old version
 # and saving again can never make the discarded tip unreachable.
 VERSION_REF_PREFIX = "refs/heads/version"
+
+# Shared Library assets live in the Asset Catalog, never inside the project
+# root, so their manifest entry needs its own identity separate from project
+# file refs.  The tree path is prefixed and the asset id syntax matches the
+# catalog's own id contract.
+ASSET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,127}$")
+_ASSET_ENTRY_PREFIX = "asset-id/"
+_ASSET_SCOPE_LIBRARY = "asset_library"
+_ASSET_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_SCOPE_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_ORIGINAL_COMPOSER_STORAGE_ROOT = config.composer_storage_root
+_POINTER_KINDS = ("object", "media")
+
+_ASSET_MISSING_STATUSES = frozenset({"MISSING", "CATALOG_ENTRY_MISSING"})
+_ASSET_INVALID_STATUSES = frozenset({
+    "UNSAFE_PATH", "CONTENT_MISMATCH", "MANIFEST_CATALOG_MISMATCH", "INVALID",
+})
+_CLOSURE_STATUS_RANK = {
+    "MISSING_FILM": 0,
+    "MISSING_ASSETS": 1,
+    "INVALID_ASSETS": 2,
+    "UNKNOWN_ASSETS": 3,
+    "UNRESOLVED_ASSETS": 4,
+    "COMPLETE_WITH_EXTERNALS": 5,
+    "COMPLETE": 6,
+}
+
+
+def _asset_entry_ref(asset_id: str) -> str:
+    return f"{_ASSET_ENTRY_PREFIX}{asset_id}"
+
+
+def _is_link_stat(info: os.stat_result) -> bool:
+    mask = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(info.st_mode) or bool(
+        int(getattr(info, "st_file_attributes", 0) or 0) & mask
+    )
+
+
+def _readonly_storage_root() -> Path:
+    """Mirror ``config.composer_storage_root`` without creating directories."""
+    if config.composer_storage_root is not _ORIGINAL_COMPOSER_STORAGE_ROOT:
+        return Path(config.composer_storage_root())
+    configured = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path(config.__file__).resolve().parent.parent / "storage" / "composer"
+
+
+def _load_catalog_readonly(storage: Path) -> dict[str, dict]:
+    """Read ``assets/catalog.json`` without mkdir, locks or sidecars."""
+    from video_director import asset_catalog
+
+    assets_dir = storage / "assets"
+    catalog_path = assets_dir / "catalog.json"
+    try:
+        asset_catalog._ensure_library_path_has_no_redirects(storage)
+        asset_catalog._ensure_library_path_has_no_redirects(assets_dir)
+        if (asset_catalog._is_library_redirect(storage)
+                or asset_catalog._is_library_redirect(assets_dir)
+                or asset_catalog._is_library_redirect(catalog_path)):
+            raise asset_catalog.AssetLibraryError(
+                "CATALOG_UNSAFE", "Asset Catalog path is redirected")
+        storage_info = storage.lstat()
+        assets_info = assets_dir.lstat()
+        catalog_info = catalog_path.lstat()
+    except FileNotFoundError as exc:
+        raise HistoryError("共享素材台账不存在，拒绝保存历史版本") from exc
+    except asset_catalog.AssetLibraryError as exc:
+        code = getattr(exc, "code", "CATALOG_UNSAFE") or "CATALOG_UNSAFE"
+        raise HistoryError(f"共享素材台账路径不安全，拒绝保存历史版本：{code}") from exc
+    except OSError as exc:
+        raise HistoryError("共享素材台账不可读，拒绝保存历史版本") from exc
+    if (not stat.S_ISDIR(storage_info.st_mode)
+            or not stat.S_ISDIR(assets_info.st_mode)
+            or not stat.S_ISREG(catalog_info.st_mode)):
+        raise HistoryError("共享素材台账不是可信的普通文件，拒绝保存历史版本")
+    try:
+        text = asset_catalog._read_catalog_text_verified(catalog_path)
+        data = json.loads(text)
+    except asset_catalog.AssetLibraryError as exc:
+        code = getattr(exc, "code", "CATALOG_UNSAFE") or "CATALOG_UNSAFE"
+        raise HistoryError(f"共享素材台账不可信，拒绝保存历史版本：{code}") from exc
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise HistoryError("共享素材台账损坏，拒绝保存历史版本") from exc
+    if not isinstance(data, dict):
+        raise HistoryError("共享素材台账损坏，拒绝保存历史版本")
+    assets: dict[str, dict] = {}
+    for key, item in data.items():
+        if not isinstance(item, dict):
+            continue
+        asset_id = item.get("asset_id") or key
+        if isinstance(asset_id, str) and asset_id:
+            assets[asset_id] = item
+    return assets
+
+
+def _resolve_library_payload(
+    asset_id: str, catalog: dict[str, dict], storage: Path,
+) -> Path:
+    """Validate a catalog entry's payload path without writing anything."""
+    from video_director import asset_catalog
+
+    entry = catalog.get(asset_id)
+    if not isinstance(entry, dict):
+        raise HistoryError(f"共享素材缺少 Asset Catalog 条目：{asset_id}")
+    recorded_id = entry.get("asset_id")
+    if isinstance(recorded_id, str) and recorded_id and recorded_id != asset_id:
+        raise HistoryError(f"共享素材 Catalog 条目 ID 不一致：{asset_id}")
+    raw = entry.get("file")
+    if not isinstance(raw, str) or not raw.strip():
+        raise HistoryError(f"共享素材 Catalog 条目缺少文件路径：{asset_id}")
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        raise HistoryError(f"共享素材文件路径不是绝对路径：{asset_id}")
+    try:
+        if asset_catalog._is_library_redirect(candidate):
+            raise HistoryError(f"共享素材文件路径包含链接或重定向：{asset_id}")
+        asset_catalog._ensure_library_path_has_no_redirects(candidate)
+        info = candidate.lstat()
+    except FileNotFoundError as exc:
+        raise HistoryError(f"共享素材文件缺失：{asset_id}") from exc
+    except asset_catalog.AssetLibraryError as exc:
+        raise HistoryError(f"共享素材文件路径不安全：{asset_id}") from exc
+    except OSError as exc:
+        raise HistoryError(f"共享素材文件不可读：{asset_id}") from exc
+    if _is_link_stat(info) or not stat.S_ISREG(info.st_mode):
+        raise HistoryError(f"共享素材文件不是普通文件：{asset_id}")
+    try:
+        resolved = candidate.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise HistoryError(f"共享素材文件缺失：{asset_id}") from exc
+    except OSError as exc:
+        raise HistoryError(f"共享素材文件无法解析：{asset_id}") from exc
+    if os.path.normcase(str(candidate.absolute())) != os.path.normcase(str(resolved)):
+        raise HistoryError(f"共享素材文件路径包含链接或重定向：{asset_id}")
+    library_root = storage / "assets"
+    allowed = {
+        os.path.normcase(str((library_root / zone).resolve(strict=False)))
+        for zone in ("local", "generated", "stock")
+    }
+    if os.path.normcase(str(resolved.parent)) not in allowed:
+        raise HistoryError(f"共享素材文件不在 Library 分区内：{asset_id}")
+    if resolved.stem != asset_id:
+        raise HistoryError(f"共享素材文件名与 asset_id 不一致：{asset_id}")
+    return resolved
+
+
+def _shared_asset_nodes(closure: dict) -> tuple[list[dict], list[dict]]:
+    """Split B1 ``asset_graph`` shared-library nodes into stored/degraded."""
+    graph = closure.get("asset_graph")
+    if graph is None:
+        return [], []
+    if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
+        raise HistoryError("Asset Graph 结构不合法，拒绝保存工程版本")
+    present: list[dict] = []
+    degraded: list[dict] = []
+    seen: set[str] = set()
+    for node in graph["nodes"]:
+        if not isinstance(node, dict):
+            raise HistoryError("Asset Graph 节点结构不合法，拒绝保存工程版本")
+        if node.get("node_type") != "asset":
+            continue
+        scope = node.get("storage_scope")
+        # Real B1 graph nodes resolve an unresolved Asset ID reference (for
+        # example a clip data-asset-id with no catalog entry) as scope
+        # ``unknown``.  Those are shared Asset references too; degrade them
+        # instead of silently omitting the dependency.
+        if scope not in (_ASSET_SCOPE_LIBRARY, "unknown"):
+            continue
+        asset_id = node.get("asset_id")
+        if not isinstance(asset_id, str) or not ASSET_ID_RE.fullmatch(asset_id):
+            raise HistoryError("Asset Graph 共享资产节点缺少合法 asset_id")
+        if asset_id in seen:
+            raise HistoryError(f"Asset Graph 重复的共享资产节点：{asset_id}")
+        seen.add(asset_id)
+        if scope == _ASSET_SCOPE_LIBRARY and node.get("status") == "PRESENT":
+            present.append(node)
+        else:
+            degraded.append(node)
+    return present, degraded
+
+
+def _asset_degradation_bucket(status: Any) -> tuple[str, str]:
+    if status in _ASSET_MISSING_STATUSES:
+        return "missing", "MISSING_ASSETS"
+    if status in _ASSET_INVALID_STATUSES:
+        return "invalid", "INVALID_ASSETS"
+    return "unknown", "UNKNOWN_ASSETS"
+
+
+def _degrade_closure_status(base: str, extra: str) -> str:
+    base_rank = _CLOSURE_STATUS_RANK.get(base)
+    extra_rank = _CLOSURE_STATUS_RANK.get(extra)
+    if base_rank is None or extra_rank is None:
+        return extra if base_rank is None else base
+    return base if base_rank <= extra_rank else extra
+
+
+def _normalize_entry(entry: Any, version_id: str) -> dict:
+    """Validate and normalize one manifest entry (legacy or asset entry)."""
+    if not isinstance(entry, dict):
+        raise HistoryError(f"version manifest entry is not an object: {version_id}")
+    ref = entry.get("ref")
+    if not isinstance(ref, str) or not ref:
+        raise HistoryError(f"version manifest entry has no ref: {version_id}")
+    entry_type = entry.get("entry_type", manifest_codec.ENTRY_TYPE_PROJECT_FILE)
+    if entry_type not in (
+        manifest_codec.ENTRY_TYPE_PROJECT_FILE,
+        manifest_codec.ENTRY_TYPE_ASSET_ID,
+    ):
+        raise HistoryError(f"version manifest entry has an unknown type: {version_id}: {ref}")
+    kind = entry.get("kind")
+    if kind not in _POINTER_KINDS:
+        raise HistoryError(f"version manifest entry has an invalid kind: {version_id}: {ref}")
+    sha = entry.get("sha256", entry.get("cas"))
+    cas = entry.get("cas", sha)
+    if (not isinstance(sha, str) or not _HEX64_RE.fullmatch(sha)
+            or not isinstance(cas, str) or not _HEX64_RE.fullmatch(cas)
+            or cas != sha):
+        raise HistoryError(f"version manifest entry has an invalid digest: {version_id}: {ref}")
+    size = entry.get("size_bytes")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise HistoryError(f"version manifest entry has an invalid size: {version_id}: {ref}")
+    source = entry.get("source", "closure")
+    if not isinstance(source, str):
+        source = "closure"
+    normalized: dict[str, Any] = {
+        "ref": ref,
+        "entry_type": entry_type,
+        "kind": kind,
+        "sha256": sha,
+        "size_bytes": size,
+        "cas": cas,
+        "source": source,
+    }
+    if entry_type == manifest_codec.ENTRY_TYPE_ASSET_ID:
+        asset_id = entry.get("asset_id")
+        if not isinstance(asset_id, str) or not ASSET_ID_RE.fullmatch(asset_id):
+            raise HistoryError(
+                f"version asset entry has an invalid asset_id: {version_id}: {ref}")
+        if ref != _asset_entry_ref(asset_id):
+            raise HistoryError(
+                f"version asset entry ref does not match asset_id: {version_id}: {ref}")
+        asset_type = entry.get("asset_type")
+        if not isinstance(asset_type, str) or not _ASSET_TYPE_RE.fullmatch(asset_type):
+            raise HistoryError(
+                f"version asset entry has an invalid asset_type: {version_id}: {ref}")
+        storage_scope = entry.get("storage_scope")
+        if not isinstance(storage_scope, str) or not _SCOPE_RE.fullmatch(storage_scope):
+            raise HistoryError(
+                f"version asset entry has an invalid storage_scope: {version_id}: {ref}")
+        normalized.update({
+            "asset_id": asset_id,
+            "asset_type": asset_type,
+            "storage_scope": storage_scope,
+        })
+    elif "asset_id" in entry and entry.get("asset_id") not in (None, ""):
+        raise HistoryError(
+            f"version project entry must not carry asset_id: {version_id}: {ref}")
+    return normalized
+
+
+def _manifest_entry_record(ref: str, item: dict) -> dict:
+    entry_type = item.get("entry_type", manifest_codec.ENTRY_TYPE_PROJECT_FILE)
+    record = {
+        "ref": ref,
+        "entry_type": entry_type,
+        "kind": item["kind"],
+        "sha256": item["sha256"],
+        "size_bytes": item["size_bytes"],
+        "cas": item["cas"],
+    }
+    if entry_type == manifest_codec.ENTRY_TYPE_ASSET_ID:
+        record["asset_id"] = item["asset_id"]
+        record["asset_type"] = item["asset_type"]
+        record["storage_scope"] = item["storage_scope"]
+    return record
 
 
 class ProjectVersionStore:
@@ -139,7 +422,17 @@ class ProjectVersionStore:
         # git tree is the content pointer.  Cross-check them so neither drifts:
         # every ref must exist in both, and every tree blob must be a CAS
         # pointer naming exactly the manifest entry's kind, digest and size.
-        recorded = {entry["ref"]: entry for entry in manifest.get("entries", [])}
+        manifest_entries = manifest.get("entries", [])
+        if not isinstance(manifest_entries, list):
+            raise HistoryError(f"version manifest has no entry list: {version_id}")
+        recorded: dict[str, dict] = {}
+        for raw_entry in manifest_entries:
+            entry = _normalize_entry(raw_entry, version_id)
+            if entry["ref"] in recorded:
+                raise HistoryError(
+                    f"version manifest repeats a reference: {version_id}: {entry['ref']}"
+                )
+            recorded[entry["ref"]] = entry
         if set(recorded) != set(tree_files):
             raise HistoryError(
                 f"version manifest and git tree disagree: {version_id}"
@@ -149,20 +442,13 @@ class ProjectVersionStore:
             entry = recorded[ref]
             pointer = _parse_pointer(
                 git_store.read_blob(self.git_dir, self.work_tree, blob_id))
-            if (pointer["kind"] != entry.get("kind", "object")
-                    or pointer["sha256"] != entry.get("sha256", entry.get("cas"))
-                    or pointer["size_bytes"] != entry.get("size_bytes")):
+            if (pointer["kind"] != entry["kind"]
+                    or pointer["sha256"] != entry["sha256"]
+                    or pointer["size_bytes"] != entry["size_bytes"]):
                 raise HistoryError(
                     f"version manifest and CAS pointer disagree: {version_id}: {ref}"
                 )
-            entries.append({
-                "ref": ref,
-                "kind": pointer["kind"],
-                "sha256": pointer["sha256"],
-                "size_bytes": pointer["size_bytes"],
-                "cas": entry.get("cas", pointer["sha256"]),
-                "source": entry.get("source", "closure"),
-            })
+            entries.append(entry)
         manifest = dict(manifest)
         manifest.update({
             "version_id": version_id,
@@ -170,6 +456,52 @@ class ProjectVersionStore:
             "entries": entries,
         })
         return manifest
+
+    def _read_cas_entry_bytes(self, entry: dict) -> bytes:
+        """Read one entry's CAS object after path, identity, size and SHA checks."""
+        kind = entry.get("kind")
+        cas = entry.get("cas")
+        if kind not in _POINTER_KINDS or not isinstance(cas, str) or not _HEX64_RE.fullmatch(cas):
+            raise HistoryError(f"工程版本 CAS 引用不合法：{entry.get('ref')}")
+        object_path = _object_path(self.project_id, kind, cas)
+        try:
+            info = object_path.lstat()
+        except FileNotFoundError as exc:
+            raise HistoryError(f"工程版本对象缺失：{entry.get('ref')}") from exc
+        except OSError as exc:
+            raise HistoryError(f"工程版本对象不可读：{entry.get('ref')}") from exc
+        if _is_link_stat(info) or not stat.S_ISREG(info.st_mode):
+            raise HistoryError(f"工程版本对象不是普通文件：{entry.get('ref')}")
+        try:
+            data = _read_stable(object_path, str(entry.get("ref") or ""))
+        except OSError as exc:
+            raise HistoryError(f"工程版本对象不可读：{entry.get('ref')}") from exc
+        digest = _sha256_bytes(data)
+        if (digest != entry.get("sha256") or digest != cas
+                or len(data) != entry.get("size_bytes")):
+            raise HistoryError(f"工程版本对象校验失败：{entry.get('ref')}")
+        return data
+
+    def read_asset_bytes(self, version_id: str, asset_id: str) -> bytes:
+        """Return the exact historical CAS bytes for one shared Library asset.
+
+        Read-only: the global Asset Catalog is never consulted or modified.
+        """
+        self._ensure_git()
+        if not _commit_id(version_id):
+            raise HistoryError(f"invalid version id: {version_id}")
+        if not isinstance(asset_id, str) or not ASSET_ID_RE.fullmatch(asset_id):
+            raise HistoryError("invalid asset id")
+        manifest = self.load(version_id)
+        entry = next((
+            item for item in manifest["entries"]
+            if item.get("entry_type") == manifest_codec.ENTRY_TYPE_ASSET_ID
+            and item.get("asset_id") == asset_id
+        ), None)
+        if entry is None:
+            raise HistoryError(
+                f"version has no shared asset entry: {version_id}: {asset_id}")
+        return self._read_cas_entry_bytes(entry)
 
     # -------------------------------------------------------------------- save
 
@@ -196,6 +528,22 @@ class ProjectVersionStore:
         if closure_film_sha != film_digest:
             raise HistoryError("film.html 在闭包计算与保存之间发生变化，请重试")
         closure_status = _closure_status(closure)
+        present_assets, degraded_assets = _shared_asset_nodes(closure)
+        asset_missing: list[str] = []
+        asset_invalid: list[dict] = []
+        asset_unknown: list[dict] = []
+        for node in degraded_assets:
+            asset_id = node["asset_id"]
+            node_ref = f"asset:{asset_id}"
+            reason = node.get("reason")
+            bucket, degraded_status = _asset_degradation_bucket(node.get("status"))
+            closure_status = _degrade_closure_status(closure_status, degraded_status)
+            if bucket == "missing":
+                asset_missing.append(node_ref)
+            elif bucket == "invalid":
+                asset_invalid.append({"ref": node_ref, "reason": reason})
+            else:
+                asset_unknown.append({"ref": node_ref, "reason": reason})
 
         tree_entries: dict[str, str] = {}
         cas_index: dict[str, dict] = {}
@@ -241,6 +589,51 @@ class ProjectVersionStore:
             }
             total += len(data)
 
+        if present_assets:
+            storage = _readonly_storage_root().resolve()
+            catalog = _load_catalog_readonly(storage)
+            for node in present_assets:
+                asset_id = node["asset_id"]
+                asset_sha = node.get("sha256")
+                asset_size = node.get("size_bytes")
+                if not isinstance(asset_sha, str) or not _HEX64_RE.fullmatch(asset_sha):
+                    raise HistoryError(
+                        f"共享资产 {asset_id} 的图谱 SHA-256 不合法，拒绝保存工程版本")
+                if (not isinstance(asset_size, int) or isinstance(asset_size, bool)
+                        or asset_size < 0):
+                    raise HistoryError(
+                        f"共享资产 {asset_id} 的图谱大小不合法，拒绝保存工程版本")
+                asset_type = node.get("asset_type")
+                if isinstance(asset_type, str):
+                    asset_type = asset_type.strip().lower()
+                if not isinstance(asset_type, str) or not _ASSET_TYPE_RE.fullmatch(asset_type):
+                    asset_type = "other"
+                payload_path = _resolve_library_payload(asset_id, catalog, storage)
+                ref = _asset_entry_ref(asset_id)
+                if ref in tree_entries or ref in cas_index:
+                    raise HistoryError(f"共享素材引用与项目文件冲突：{asset_id}")
+                data = _read_stable(payload_path, ref)
+                digest = _sha256_bytes(data)
+                if digest != asset_sha or len(data) != asset_size:
+                    raise HistoryError(f"共享素材在闭包计算与保存之间发生变化：{asset_id}")
+                kind, cas_digest = _store_object(self.project_id, data)
+                blob_id = git_store.write_blob(
+                    self.git_dir, self.work_tree,
+                    _pointer_bytes(kind, cas_digest, len(data)),
+                )
+                tree_entries[ref] = blob_id
+                cas_index[ref] = {
+                    "kind": kind,
+                    "sha256": digest,
+                    "size_bytes": len(data),
+                    "cas": cas_digest,
+                    "entry_type": manifest_codec.ENTRY_TYPE_ASSET_ID,
+                    "asset_id": asset_id,
+                    "asset_type": asset_type,
+                    "storage_scope": _ASSET_SCOPE_LIBRARY,
+                }
+                total += len(data)
+
         # The new commit's parent is the current head itself, so the DAG grows
         # even when the head is a restored (non-linear) version.
         head = self.head()
@@ -254,30 +647,24 @@ class ProjectVersionStore:
             "label": str(label) if label else None,
             "created_ns": time.time_ns(),
             "entries": [
-                {
-                    "ref": ref,
-                    "kind": cas_index[ref]["kind"],
-                    "sha256": cas_index[ref]["sha256"],
-                    "size_bytes": cas_index[ref]["size_bytes"],
-                    "cas": cas_index[ref]["cas"],
-                }
+                _manifest_entry_record(ref, cas_index[ref])
                 for ref in sorted(tree_entries)
             ],
             "total_bytes": total,
             "closure_status": closure_status,
             "closure_summary": {
                 "node_count": closure["node_count"],
-                "missing": [item["ref"] for item in closure["missing"]],
+                "missing": [item["ref"] for item in closure["missing"]] + asset_missing,
                 "external": [item["ref"] for item in closure["external"]],
                 "unresolved": [item["ref"] for item in closure["unresolved"]],
                 "invalid": [
                     {"ref": node["ref"], "reason": node.get("reason")}
                     for node in closure["nodes"] if node["status"] == "INVALID"
-                ],
+                ] + asset_invalid,
                 "unknown": [
                     {"ref": node["ref"], "reason": node.get("reason")}
                     for node in closure["nodes"] if node["status"] == "UNKNOWN"
-                ],
+                ] + asset_unknown,
                 "duplicate_content": closure["duplicate_content"],
             },
         }
@@ -358,6 +745,9 @@ class ProjectVersionStore:
                 if _sha256_bytes(data) != entry["sha256"]:
                     problems.append({"version_id": version["version_id"], "ref": entry["ref"],
                                      "problem": "DIGEST_MISMATCH"})
+                elif len(data) != entry["size_bytes"]:
+                    problems.append({"version_id": version["version_id"], "ref": entry["ref"],
+                                     "problem": "SIZE_MISMATCH"})
         fsck_problems = [
             line for line in git_store.fsck(self.git_dir, self.work_tree)
             if "dangling" not in line and "notice:" not in line
@@ -512,9 +902,24 @@ class ProjectVersionStore:
             raise HistoryError(f"invalid version id: {version_id}")
         manifest = self.load(version_id)
 
+        # Shared Library asset entries are read-only history content: restore
+        # verifies their CAS objects but never writes them into the project or
+        # over the global Asset Catalog.
+        asset_entries = [
+            entry for entry in manifest["entries"]
+            if entry.get("entry_type") == manifest_codec.ENTRY_TYPE_ASSET_ID
+        ]
+        project_entries = [
+            entry for entry in manifest["entries"]
+            if entry.get("entry_type", manifest_codec.ENTRY_TYPE_PROJECT_FILE)
+            == manifest_codec.ENTRY_TYPE_PROJECT_FILE
+        ]
+        for entry in asset_entries:
+            self._read_cas_entry_bytes(entry)
+
         transaction_id = journal.new_transaction_id()
         operations: list[dict[str, Any]] = []
-        for entry in manifest["entries"]:
+        for entry in project_entries:
             destination = self._restore_destination(entry["ref"])
             if _is_symlink(destination):
                 raise HistoryError(f"恢复目标不是普通文件：{entry['ref']}")
