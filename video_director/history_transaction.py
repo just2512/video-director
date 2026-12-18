@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -101,17 +102,44 @@ def validate_ref_set(refs: Any, *, case_insensitive: bool | None = None) -> list
 
 
 def _transactions_root(project_id: str) -> Path:
-    from video_director.project_history import _history_root
+    from video_director.project_history import (
+        HISTORY_DIRNAME,
+        HistoryError,
+        _safe_directory,
+    )
 
-    path = _history_root(project_id) / "transactions"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    try:
+        root = _safe_directory(
+            project_id, *HISTORY_DIRNAME.split("/"), "transactions", create=True)
+    except HistoryError as exc:
+        raise TransactionError(str(exc)) from exc
+    if root is None:  # pragma: no cover - create=True never returns None
+        raise TransactionError("transaction directory is missing")
+    return root
+
+
+def _check_journal_file(path: Path) -> None:
+    """Reject a journal entry that is a link/reparse point or not a file."""
+    from video_director.project_history import _is_linked_entry
+
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise TransactionError(
+            f"transaction journal unreadable: {path.name}: {exc}") from exc
+    if _is_linked_entry(metadata) or not stat.S_ISREG(metadata.st_mode):
+        raise TransactionError(
+            f"transaction journal is not a regular file: {path.name}")
 
 
 def _transaction_path(project_id: str, transaction_id: str) -> Path:
     if not _SAFE_ID.match(transaction_id):
         raise TransactionError(f"invalid transaction id: {transaction_id}")
-    return _transactions_root(project_id) / f"{transaction_id}.json"
+    path = _transactions_root(project_id) / f"{transaction_id}.json"
+    _check_journal_file(path)
+    return path
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
@@ -250,6 +278,7 @@ def _load_records(project_id: str) -> list[dict[str, Any]]:
         if not _SAFE_ID.match(path.stem):
             raise TransactionError(
                 f"transaction journal has an unrecognized file name: {path.name}")
+        _check_journal_file(path)
         try:
             raw = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:

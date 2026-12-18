@@ -21,20 +21,22 @@ def migrate_format(project_id: str) -> dict:
     from video_director import history_git_store as git_store
     from video_director.project_history import (
         FORMAT_VERSION,
+        HISTORY_DIRNAME,
         HistoryError,
         _format_path,
         _git_dir,
         _history_root,
+        _read_regular_text,
+        _safe_directory,
         _write_atomic_bytes,
     )
 
     path = _format_path(project_id)
-    if path.is_symlink():
-        raise HistoryError("history format file is a symlink; refusing to use it")
-    if path.is_file():
+    raw = _read_regular_text(path, missing_ok=True)
+    if raw is not None:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
             raise HistoryError(f"history format file corrupt: {exc}") from exc
         version = data.get("format_version")
         if not isinstance(version, int):
@@ -51,7 +53,8 @@ def migrate_format(project_id: str) -> dict:
     git_store.init_repository(_git_dir(project_id), _history_root(project_id).parent)
     # The journal directory exists from the first save so a later crash is
     # always recoverable, even before the first version is written.
-    (_history_root(project_id) / "transactions").mkdir(parents=True, exist_ok=True)
+    _safe_directory(
+        project_id, *HISTORY_DIRNAME.split("/"), "transactions", create=True)
     return descriptor
 
 
@@ -74,23 +77,33 @@ def read_head_ref(project_id: str) -> tuple[str | None, str]:
     exists but does not resolve to a commit).
     """
     from video_director import history_git_store as git_store
-    from video_director.project_history import HEAD_REF, _git_dir, _project_root
+    from video_director.project_history import (
+        HEAD_REF,
+        HistoryError,
+        _git_dir,
+        _project_root,
+        _read_regular_text,
+    )
 
     loose = _head_ref_path(project_id)
-    if loose.is_symlink():
+    try:
+        raw = _read_regular_text(loose, missing_ok=True)
+    except HistoryError:
         return None, "corrupt"
-    if not loose.exists():
+    if raw is None:
         packed = _git_dir(project_id) / "packed-refs"
-        if packed.is_file():
-            for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            packed_text = _read_regular_text(
+                packed, missing_ok=True, errors="replace")
+        except HistoryError:
+            return None, "corrupt"
+        if packed_text is not None:
+            for line in packed_text.splitlines():
                 parts = line.split()
                 if len(parts) == 2 and parts[1] == HEAD_REF:
                     return parts[0], "ok"
         return None, "missing"
-    try:
-        raw = loose.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeError):
-        return None, "corrupt"
+    raw = raw.strip()
     if not raw:
         return None, "corrupt"
     commit_id = git_store.read_ref(_git_dir(project_id), _project_root(project_id), HEAD_REF)
@@ -155,8 +168,10 @@ def _backup_before_bytes(project_id: str, transaction_id: str, ref: str,
     if data is None:
         return None
     from video_director.project_history import (
-        _history_root,
+        HISTORY_DIRNAME,
+        HistoryError,
         _is_symlink,
+        _safe_directory,
         _sha256_bytes,
         _write_atomic_bytes,
     )
@@ -164,8 +179,14 @@ def _backup_before_bytes(project_id: str, transaction_id: str, ref: str,
     if not re.fullmatch(r"[0-9a-zA-Z._-]{1,128}", str(transaction_id or "")):
         raise RuntimeError("invalid transaction id for backup")
     digest = _sha256_bytes(data)
-    directory = _history_root(project_id) / "backups" / transaction_id
-    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        directory = _safe_directory(
+            project_id, *HISTORY_DIRNAME.split("/"), "backups", transaction_id,
+            create=True)
+    except HistoryError as exc:
+        raise RuntimeError(str(exc)) from exc
+    if directory is None:  # pragma: no cover - create=True never returns None
+        raise RuntimeError("backup directory is missing")
     path = directory / f"{_safe_slug(ref)}.{digest}"
     if path.is_file() and not _is_symlink(path):
         return str(path)
@@ -175,7 +196,13 @@ def _backup_before_bytes(project_id: str, transaction_id: str, ref: str,
 
 def _validated_backup(project_id: str, record: dict, operation: dict) -> Path:
     """Return a backup path only when it is this transaction's and matches its digest."""
-    from video_director.project_history import _history_root, _is_symlink, _sha256_bytes
+    from video_director.project_history import (
+        HISTORY_DIRNAME,
+        HistoryError,
+        _is_linked_entry,
+        _safe_directory,
+        _sha256_bytes,
+    )
 
     backup = operation.get("before_backup")
     if not isinstance(backup, str) or not backup:
@@ -186,15 +213,30 @@ def _validated_backup(project_id: str, record: dict, operation: dict) -> Path:
     transaction_id = str(record.get("transaction_id") or "")
     if not re.fullmatch(r"[0-9a-zA-Z._-]{1,128}", transaction_id):
         raise RuntimeError("journal transaction id is invalid")
-    directory = (_history_root(project_id) / "backups" / transaction_id).resolve()
+    try:
+        directory = _safe_directory(
+            project_id, *HISTORY_DIRNAME.split("/"), "backups", transaction_id,
+            create=False)
+    except HistoryError as exc:
+        raise RuntimeError(str(exc)) from exc
+    if directory is None:
+        raise RuntimeError(
+            f"journal backup directory missing: {operation['ref']}")
     path = Path(backup)
+    try:
+        metadata = path.lstat()
+    except OSError as exc:
+        raise RuntimeError(f"journal backup path unreadable: {exc}") from exc
+    if _is_linked_entry(metadata) or not stat.S_ISREG(metadata.st_mode):
+        raise RuntimeError(
+            f"journal backup is not a regular file: {operation['ref']}")
     try:
         resolved = path.resolve()
     except OSError as exc:
         raise RuntimeError(f"journal backup path unreadable: {exc}") from exc
-    if resolved.parent != directory or path.name != resolved.name:
+    if resolved.parent != directory.resolve() or path.name != resolved.name:
         raise RuntimeError(f"journal backup path outside this transaction: {operation['ref']}")
-    if not resolved.is_file() or _is_symlink(resolved):
+    if not resolved.is_file():
         raise RuntimeError(f"journal backup missing: {operation['ref']}")
     if _sha256_bytes(resolved.read_bytes()) != expected:
         raise RuntimeError(f"journal backup checksum mismatch: {operation['ref']}")
@@ -335,51 +377,36 @@ def _restore_report(version_id: str, manifest: dict) -> dict:
     }
 
 
-def _is_real_directory(path: Path) -> bool:
-    """True only for an existing directory that is neither a link nor a reparse point."""
-    reparse_mask = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    try:
-        info = path.lstat()
-    except OSError:
-        return False
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        return False
-    return not int(getattr(info, "st_file_attributes", 0) or 0) & reparse_mask
-
-
 def _cleanup_backups(project_id: str, transaction_id: str) -> None:
     """Delete one transaction's before-copy directory after a terminal state.
 
     The copies exist only to undo this transaction, so once COMMITTED or
-    ROLLED_BACK is durable they are dead weight.  Every ancestor from the
-    project root down (``.video-director``, ``history``, ``backups`` and the
-    transaction directory) must be a real directory; a missing ancestor means
-    there is nothing to clean and nothing is created.  A symlink, junction or
-    unexpected entry leaves the whole tree untouched.  Nothing is removed
-    recursively, so a planted reparse point cannot redirect deletion outside
-    the project.
+    ROLLED_BACK is durable they are dead weight.  The transaction directory is
+    resolved through the shared safe-directory walk, so a symlink, junction or
+    reparse point anywhere from the project root down leaves the whole tree
+    untouched and nothing is created or read through the link.  Nothing is
+    removed recursively, so a planted reparse point cannot redirect deletion
+    outside the project.
     """
-    from video_director.project_history import HISTORY_DIRNAME, _project_root
+    from video_director.project_history import (
+        HISTORY_DIRNAME,
+        HistoryError,
+        _safe_directory,
+    )
 
     if not re.fullmatch(r"[0-9a-zA-Z._-]{1,128}", str(transaction_id or "")):
         return
-    # Build the lexical path without creating any directory.  Every ancestor is
-    # lstat'ed itself: ``.video-director/history`` alone would follow a junction
-    # planted at ``.video-director`` before the final component is inspected.
-    current = _project_root(project_id)
-    directories = []
-    for part in HISTORY_DIRNAME.split("/"):
-        current = current / part
-        directories.append(current)
-    backups = current / "backups"
-    directory = backups / transaction_id
-    directories.extend([backups, directory])
-    for path in directories:
-        if not _is_real_directory(path):
-            return
+    try:
+        directory = _safe_directory(
+            project_id, *HISTORY_DIRNAME.split("/"), "backups", transaction_id,
+            create=False)
+    except HistoryError:
+        return
+    if directory is None:
+        return
     try:
         resolved = directory.resolve()
-        if resolved.parent != backups.resolve() or resolved.name != transaction_id:
+        if resolved.parent != directory.parent.resolve() or resolved.name != transaction_id:
             return
         entries = list(os.scandir(resolved))
     except OSError:
@@ -428,23 +455,28 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
     )
     from video_director.project_history import (
         HEAD_REF,
+        HISTORY_DIRNAME,
         VERSION_REF_PREFIX,
         HistoryError,
+        _git_dir,
         _history_root,
         _object_path,
         _parse_pointer,
         _pointer_bytes,
         _project_root,
+        _read_regular_text,
+        _safe_directory,
         _sha256_bytes,
         _write_atomic_bytes,
     )
 
     root = _history_root(project_id)
-    snapshots = root / "snapshots"
-    git_dir = root / "git"
+    git_dir = _git_dir(project_id)
     work_tree = _project_root(project_id)
     if not (git_dir / "HEAD").is_file():
         git_store.init_repository(git_dir, work_tree)
+    snapshots = _safe_directory(
+        project_id, *HISTORY_DIRNAME.split("/"), "snapshots", create=False)
 
     def validated_entries(manifest: dict, version_id: str) -> dict[str, dict]:
         """Validate one legacy manifest's entries against the legacy CAS.
@@ -581,7 +613,7 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
                             json.dumps(migrated, ensure_ascii=False).encode("utf-8"))
         return migrated
 
-    if not snapshots.is_dir():
+    if snapshots is None:
         # Nothing to import (a v2 database downgraded to a v1 descriptor, or a
         # v1 descriptor created before the first save).  Existing refs stay.
         return switch_format(0, {})
@@ -590,8 +622,8 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
     manifests: dict[str, dict] = {}
     for path in sorted(snapshots.glob("*.json")):
         try:
-            manifest = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            manifest = json.loads(_read_regular_text(path))
+        except json.JSONDecodeError as exc:
             raise HistoryError(f"legacy snapshot unreadable: {path.name}: {exc}") from exc
         if not isinstance(manifest, dict):
             raise HistoryError(f"legacy snapshot is not an object: {path.name}")
@@ -629,10 +661,11 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
     # closed instead of being silently dropped or misapplied.
     migration_path = root / "migration.json"
     mapping: dict[str, str] = {}
-    if migration_path.is_file():
+    raw_migration = _read_regular_text(migration_path, missing_ok=True)
+    if raw_migration is not None:
         try:
-            saved = json.loads(migration_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            saved = json.loads(raw_migration)
+        except json.JSONDecodeError as exc:
             raise HistoryError(f"history migration journal unreadable: {exc}") from exc
         if not isinstance(saved, dict) or saved.get("source_format") != 1:
             raise HistoryError("history migration journal has an unsupported format")
@@ -701,10 +734,11 @@ def _migrate_v1_to_v2(project_id: str, descriptor: dict) -> dict:
     # fall back to the graph, and only when that graph has exactly one tip.
     head_old: str | None = None
     head_path = root / "head.json"
-    if head_path.is_file():
+    raw_head = _read_regular_text(head_path, missing_ok=True)
+    if raw_head is not None:
         try:
-            head_data = json.loads(head_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            head_data = json.loads(raw_head)
+        except json.JSONDecodeError as exc:
             raise HistoryError(f"legacy head unreadable: {exc}") from exc
         if not isinstance(head_data, dict) or not head_data.get("version_id"):
             raise HistoryError("legacy head exists but does not name a version")
