@@ -71,6 +71,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import posixpath
 import re
 from urllib.parse import unquote
 
@@ -79,6 +80,9 @@ from video_director import history_read_service as read_service
 
 STATUS_COMPARABLE = "COMPARABLE"
 STATUS_NOT_COMPARABLE = "NOT_COMPARABLE"
+_UNSAFE_SOURCE = "<redacted>"
+_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
+_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 _VERSION_ID = re.compile(r"[0-9a-f]{40}")
 _Z_LIMIT = 1_000_000
@@ -307,9 +311,56 @@ def _paint_sort_key(entry: dict) -> tuple[int, int, int]:
     return (2, z, entry["clip_index"])
 
 
+def _premerge_source_key(raw: str) -> str:
+    """Temporary pre-merge spelling of the shared canonical source key.
+
+    Once ``film_resource_references`` is present (B1/#483 merges), the shared
+    ``source_key`` below is used instead; this branch-local fallback only keeps
+    the independent PR testable while B1 is still unmerged.
+    """
+    cut = len(raw)
+    for separator in ("?", "#"):
+        index = raw.find(separator)
+        if index != -1 and index < cut:
+            cut = index
+    decoded = unquote(raw[:cut])
+    if not decoded:
+        return ""
+    if "\\" in decoded or decoded.startswith("//"):
+        return decoded
+    normalized = posixpath.normpath(decoded)
+    return "" if normalized == "." else normalized
+
+
+def _canonical_source_key(src: str) -> str:
+    raw = str(src or "").strip()
+    try:
+        from video_director.film_resource_references import source_key as shared_key
+    except ImportError:
+        shared_key = None
+    if shared_key is not None:
+        return shared_key(raw)
+    return _premerge_source_key(raw)
+
+
+def _is_safe_local_key(key: str) -> bool:
+    if not isinstance(key, str) or not key:
+        return False
+    if "\\" in key or ":" in key:
+        return False
+    if key.startswith("/"):
+        return False
+    if _DRIVE_PREFIX.match(key) or _SCHEME.match(key):
+        return False
+    return all(part not in ("", ".", "..") for part in key.split("/"))
+
+
 def _source_ref(src: str) -> str:
-    """Project-relative source path, stripping the ``#t=`` fragment."""
-    return unquote(str(src).split("#", 1)[0]).strip()
+    """Canonical project-relative source key; unsafe refs use a safe marker."""
+    key = _canonical_source_key(src)
+    if not _is_safe_local_key(key):
+        return _UNSAFE_SOURCE
+    return key
 
 
 def _clip_at(clip: dict) -> float:
@@ -555,6 +606,12 @@ def _verify_sources(project_id: str, version_id: str, manifest: dict,
     """Each visible source must be recorded and readable from that version's CAS."""
     recorded = {entry.get("ref") for entry in manifest.get("entries") or []}
     for ref in sorted({entry["source"] for entry in entries if entry.get("source")}):
+        if ref == _UNSAFE_SOURCE:
+            reasons.append({
+                "code": "SOURCE_UNSAFE", "side": side, "source": _UNSAFE_SOURCE,
+                "message": "active clip source is unsafe or escapes the project root",
+            })
+            continue
         if ref not in recorded:
             reasons.append({
                 "code": "SOURCE_NOT_IN_VERSION", "side": side, "source": ref,

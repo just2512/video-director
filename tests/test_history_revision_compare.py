@@ -1123,3 +1123,133 @@ def test_uninitialized_project_fails_closed_and_writes_nothing(
 
     assert not (root / ".video-director").exists()
     assert _fingerprint(root) == before
+
+
+# ------------------------------------------ Batch III source identity/redaction
+
+
+def _craft_film_version(pid: str, film: str, files: dict[str, bytes]) -> str:
+    """Pin one hand-built version whose manifest records ``files`` + film.html."""
+    git_dir, work_tree = _git(pid)
+    film_bytes = film.encode("utf-8")
+    data_entries = {"film.html": film_bytes, **files}
+    tree_entries: dict[str, str] = {}
+    entries: list[dict] = []
+    for ref, data in sorted(data_entries.items()):
+        kind, cas = history._store_object(pid, data)
+        digest = _sha(data)
+        tree_entries[ref] = git_store.write_blob(
+            git_dir, work_tree,
+            history._pointer_bytes(kind, digest, len(data)))
+        entries.append({
+            "ref": ref,
+            "kind": kind,
+            "sha256": digest,
+            "size_bytes": len(data),
+            "cas": cas,
+        })
+    tree = git_store.build_tree(git_dir, work_tree, tree_entries)
+    message = manifest_codec._message_from_manifest({
+        "parents": [],
+        "film_revision": fd.revision_of(film),
+        "film_sha256": _sha(film_bytes),
+        "entries": entries,
+    })
+    commit_id = git_store.commit_tree(
+        git_dir, work_tree, tree, message=message, parents=[])
+    git_store.update_ref(
+        git_dir, work_tree, f"{history.VERSION_REF_PREFIX}/{commit_id}", commit_id)
+    return commit_id
+
+
+@pytest.mark.parametrize("variant_src", [
+    "media/clip.mp4?v=1#t=0,1",
+    "media/clip.mp4#t=0,1",
+    "./media/clip.mp4#t=0,1",
+    "media/sub/../clip.mp4#t=0,1",
+])
+def test_source_spelling_variants_share_identity(tmp_path, monkeypatch, variant_src):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage)
+    _save()
+    files = {
+        "scenes/a.html": (root / "scenes/a.html").read_bytes(),
+        "media/clip.mp4": b"clip-bytes",
+    }
+    base_film = _film(_scene_track() + _clip_track(src="media/clip.mp4#t=0,1"))
+    variant_film = _film(_scene_track() + _clip_track(src=variant_src))
+    first = _craft_film_version("p1", base_film, files)
+    second = _craft_film_version("p1", variant_film, files)
+    before = _fingerprint(history._project_root("p1"))
+
+    result = compare.plan_revision_comparison("p1", first, second, 0.5)
+
+    assert result["comparable"] is True, result["reasons"]
+    clip_pair = next(pair for pair in result["mapping"] if pair["clip_id"] == "clip")
+    assert clip_pair["base"]["source"] == "media/clip.mp4"
+    assert clip_pair["target"]["source"] == "media/clip.mp4"
+    assert _fingerprint(history._project_root("p1")) == before
+
+
+def test_source_percent_space_identity(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project("p1", storage)
+    _save()
+    files = {
+        "scenes/a.html": b"<html><head></head><body>scene</body></html>",
+        "media/my photo.png": b"space-bytes",
+    }
+    base_film = _film(_scene_track() + _clip_track(src="media/my photo.png#t=0,1"))
+    encoded_film = _film(_scene_track() + _clip_track(src="media/my%20photo.png?v=2#t=0,1"))
+    first = _craft_film_version("p1", base_film, files)
+    second = _craft_film_version("p1", encoded_film, files)
+
+    result = compare.plan_revision_comparison("p1", first, second, 0.5)
+
+    assert result["comparable"] is True, result["reasons"]
+    assert compare._source_ref("media/my%20photo.png?v=2#t=0,1") == "media/my photo.png"
+
+
+def test_source_ref_keeps_encoded_delimiters_and_rejects_escapes():
+    assert compare._source_ref("media/a%3Fb.png?v=2#t=0,1") == "media/a?b.png"
+    assert compare._source_ref("media/a%23b.png#t=0,1") == "media/a#b.png"
+    assert compare._source_ref("./media/clip.mp4?x=1#t=0,1") == "media/clip.mp4"
+    assert compare._source_ref("media/sub/../clip.mp4") == "media/clip.mp4"
+    for bad in (
+        "../../escape.mp4#t=0,1",
+        "%2e%2e/%2e%2e/encoded.png",
+        r"C:\secret\drive.mp4",
+        "C%3A%5Csecret%5Cdrive.mp4",
+        "//server/share/unc.mp4",
+        "file:///etc/passwd",
+        "/absolute/root.mp4",
+    ):
+        assert compare._source_ref(bad) == compare._UNSAFE_SOURCE, bad
+
+
+@pytest.mark.parametrize("bad_src", [
+    "../../escape.mp4#t=0,1",
+    "%2e%2e/%2e%2e/encoded.mp4#t=0,1",
+])
+def test_unsafe_source_fails_closed_without_raw_ref_leak(
+        tmp_path, monkeypatch, bad_src):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _make_project("p1", storage)
+    _save()
+    files = {
+        "scenes/a.html": (root / "scenes/a.html").read_bytes(),
+        "media/clip.mp4": b"clip-bytes",
+    }
+    film = _film(_scene_track() + _clip_track(src=bad_src))
+    version = _craft_film_version("p1", film, files)
+
+    result = compare.plan_revision_comparison("p1", version, version, 0.5)
+
+    assert result["comparable"] is False
+    assert "SOURCE_UNSAFE" in _codes(result)
+    serialized = json.dumps(result, ensure_ascii=False)
+    assert "escape.mp4" not in serialized
+    assert "encoded.mp4" not in serialized
+    for reason in result["reasons"]:
+        if reason["code"] == "SOURCE_UNSAFE":
+            assert reason["source"] == compare._UNSAFE_SOURCE
