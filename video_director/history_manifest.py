@@ -3,7 +3,9 @@ CAS reads, backups and the v1→v2 layout migration."""
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import time
 from pathlib import Path
 
@@ -232,17 +234,60 @@ def _complete_journal(project_id: str, record: dict,
 
 
 def _rollback_journal(project_id: str, record: dict,
-                      resolve_destination) -> None:
-    """Restore the journaled ``before`` state for every touched destination."""
-    from video_director.project_history import _write_atomic_bytes
+                      resolve_destination) -> dict:
+    """Restore the journaled ``before`` state for every touched destination.
 
+    Every operation is attempted independently, in the exact reverse order of
+    the journal: one blocked or unsafe path must not strand the other already
+    safe files.  A file restored from a backup is re-hashed and a deletion is
+    verified absent, so a partial external repair is detected instead of being
+    reported as a successful rollback.  The caller keeps the journal unless
+    every operation succeeded.
+    """
+    successes: list[str] = []
+    failures: list[dict] = []
     for operation in reversed(list(record.get("operations", []))):
-        destination = resolve_destination(operation["ref"])
-        if operation.get("before_exists") is False:
-            destination.unlink(missing_ok=True)
-            continue
-        backup = _validated_backup(project_id, record, operation)
-        _write_atomic_bytes(destination, backup.read_bytes())
+        ref = str(operation.get("ref") or "")
+        try:
+            _rollback_operation(project_id, record, operation, resolve_destination)
+        except Exception as exc:  # noqa: BLE001 - isolate each operation
+            failures.append({"ref": ref, "error": f"{type(exc).__name__}: {exc}"})
+        else:
+            successes.append(ref)
+    return {
+        "result": "ROLLED_BACK" if not failures else "ROLLBACK_INCOMPLETE",
+        "successes": successes,
+        "failures": failures,
+        "failed_refs": [failure["ref"] for failure in failures],
+    }
+
+
+def _rollback_operation(project_id: str, record: dict, operation: dict,
+                        resolve_destination) -> None:
+    """Restore one destination and prove the recorded before-state holds."""
+    from video_director.project_history import _sha256_bytes, _write_atomic_bytes
+
+    ref = operation["ref"]
+    destination = resolve_destination(ref)
+    if operation.get("before_exists") is False:
+        destination.unlink(missing_ok=True)
+        try:
+            destination.lstat()
+        except FileNotFoundError:
+            return
+        raise RuntimeError(f"回滚后文件仍然存在：{ref}")
+    backup = _validated_backup(project_id, record, operation)
+    data = backup.read_bytes()
+    expected = operation["before_sha"]
+    if _sha256_bytes(data) != expected:
+        raise RuntimeError(f"回滚备份校验失败：{ref}")
+    _write_atomic_bytes(destination, data)
+    try:
+        restored = destination.read_bytes() if destination.is_file() else None
+    except OSError as exc:
+        raise RuntimeError(f"回滚后文件不可读：{ref}: {exc}") from exc
+    if restored is None or _sha256_bytes(restored) != expected:
+        raise RuntimeError(f"回滚后文件校验失败：{ref}")
 
 
 def _restore_report(version_id: str, manifest: dict) -> dict:
@@ -288,6 +333,69 @@ def _restore_report(version_id: str, manifest: dict) -> dict:
         "invalid": invalid,
         "unknown": unknown,
     }
+
+
+def _is_real_directory(path: Path) -> bool:
+    """True only for an existing directory that is neither a link nor a reparse point."""
+    reparse_mask = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return False
+    return not int(getattr(info, "st_file_attributes", 0) or 0) & reparse_mask
+
+
+def _cleanup_backups(project_id: str, transaction_id: str) -> None:
+    """Delete one transaction's before-copy directory after a terminal state.
+
+    The copies exist only to undo this transaction, so once COMMITTED or
+    ROLLED_BACK is durable they are dead weight.  Every ancestor from the
+    project root down (``.video-director``, ``history``, ``backups`` and the
+    transaction directory) must be a real directory; a missing ancestor means
+    there is nothing to clean and nothing is created.  A symlink, junction or
+    unexpected entry leaves the whole tree untouched.  Nothing is removed
+    recursively, so a planted reparse point cannot redirect deletion outside
+    the project.
+    """
+    from video_director.project_history import HISTORY_DIRNAME, _project_root
+
+    if not re.fullmatch(r"[0-9a-zA-Z._-]{1,128}", str(transaction_id or "")):
+        return
+    # Build the lexical path without creating any directory.  Every ancestor is
+    # lstat'ed itself: ``.video-director/history`` alone would follow a junction
+    # planted at ``.video-director`` before the final component is inspected.
+    current = _project_root(project_id)
+    directories = []
+    for part in HISTORY_DIRNAME.split("/"):
+        current = current / part
+        directories.append(current)
+    backups = current / "backups"
+    directory = backups / transaction_id
+    directories.extend([backups, directory])
+    for path in directories:
+        if not _is_real_directory(path):
+            return
+    try:
+        resolved = directory.resolve()
+        if resolved.parent != backups.resolve() or resolved.name != transaction_id:
+            return
+        entries = list(os.scandir(resolved))
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                return
+        except OSError:
+            return
+    try:
+        for entry in entries:
+            os.unlink(entry.path)
+        os.rmdir(resolved)
+    except OSError:
+        return
 
 
 def _safe_slug(ref: str) -> str:

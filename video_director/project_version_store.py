@@ -1,6 +1,7 @@
 """ProjectVersionStore: private-Git-DAG project versions for one project."""
 from __future__ import annotations
 
+import logging
 import os
 import re
 import stat
@@ -33,6 +34,8 @@ from video_director.project_history import (
 # Every saved version is pinned under its own ref so restoring an old version
 # and saving again can never make the discarded tip unreachable.
 VERSION_REF_PREFIX = "refs/heads/version"
+
+logger = logging.getLogger(__name__)
 
 
 class ProjectVersionStore:
@@ -401,16 +404,45 @@ class ProjectVersionStore:
         try:
             journal.mark_state(self.project_id, transaction_id, "COMMITTED")
             journal.clear(self.project_id, transaction_id)
-            return True
         except Exception:  # noqa: BLE001 - terminal bookkeeping keeps journal pending
             return False
+        try:
+            manifest_codec._cleanup_backups(self.project_id, transaction_id)
+        except Exception as exc:  # noqa: BLE001 - a stale backup copy is not a correctness failure
+            logger.warning(
+                f"history backup cleanup failed for {transaction_id}: {exc}")
+        return True
 
     def _rollback_transaction(self, transaction_id: str, record: dict) -> dict:
-        manifest_codec._rollback_journal(
+        outcome = manifest_codec._rollback_journal(
             self.project_id, record, self._restore_destination)
+        if outcome["result"] != "ROLLED_BACK":
+            # Some destinations could not be restored (blocked link, failed
+            # write, unreadable backup).  Keep the journal for a retry and never
+            # claim ROLLED_BACK; the caller surfaces the failed relative refs.
+            return {
+                "transaction_id": transaction_id,
+                "result": "ROLLBACK_INCOMPLETE",
+                "failed_refs": outcome["failed_refs"],
+                "rolled_back_refs": outcome["successes"],
+                "errors": outcome["failures"],
+            }
         journal.mark_state(self.project_id, transaction_id, "ROLLED_BACK")
         journal.clear(self.project_id, transaction_id)
+        try:
+            manifest_codec._cleanup_backups(self.project_id, transaction_id)
+        except Exception as exc:  # noqa: BLE001 - a stale backup copy is not a correctness failure
+            logger.warning(
+                f"history backup cleanup failed for {transaction_id}: {exc}")
         return {"transaction_id": transaction_id, "result": "ROLLED_BACK"}
+
+    def _rollback_after_failure(self, transaction_id: str,
+                                cause: BaseException) -> None:
+        """Roll back a failed restore; raise when the rollback is incomplete."""
+        record = journal.read(self.project_id, transaction_id)
+        outcome = self._rollback_transaction(transaction_id, record)
+        if outcome["result"] != "ROLLED_BACK":
+            raise HistoryError(_rollback_incomplete_message([outcome])) from cause
 
     def recover_interrupted(self) -> dict:
         """Resume or roll back a journaled restore that never finished.
@@ -426,14 +458,22 @@ class ProjectVersionStore:
 
         A terminal record left over from a crash between "committed" and
         "cleared" is simply removed.  A journal that cannot be interpreted
-        raises; it is never skipped.
+        raises; it is never skipped.  A rollback that cannot restore every file
+        keeps its journal and raises ``ROLLBACK_INCOMPLETE`` after the other
+        independent transactions were processed.
         """
         self._ensure_git()
         outcomes = []
+        incomplete: list[dict] = []
         for record in journal.list_records(self.project_id):
             transaction_id = record["transaction_id"]
             if record["state"] in {"COMMITTED", "ROLLED_BACK"}:
                 journal.clear(self.project_id, transaction_id)
+                try:
+                    manifest_codec._cleanup_backups(self.project_id, transaction_id)
+                except Exception as exc:  # noqa: BLE001 - stale backup copy only
+                    logger.warning(
+                        f"history backup cleanup failed for {transaction_id}: {exc}")
                 outcomes.append({"transaction_id": transaction_id,
                                  "result": "CLEARED_TERMINAL"})
                 continue
@@ -446,7 +486,10 @@ class ProjectVersionStore:
                 manifest_codec._complete_journal(
                     self.project_id, record, self._restore_destination)
             except Exception:  # noqa: BLE001 - materialization failure rolls back
-                outcomes.append(self._rollback_transaction(transaction_id, record))
+                outcome = self._rollback_transaction(transaction_id, record)
+                outcomes.append(outcome)
+                if outcome["result"] == "ROLLBACK_INCOMPLETE":
+                    incomplete.append(outcome)
                 continue
 
             # Phase 2: commit point.  Validate first, then move HEAD.
@@ -457,7 +500,10 @@ class ProjectVersionStore:
                 # If the ref already points at the version, the restore is
                 # committed and a file rollback would contradict HEAD.
                 if self._head_ref() != version_id:
-                    outcomes.append(self._rollback_transaction(transaction_id, record))
+                    outcome = self._rollback_transaction(transaction_id, record)
+                    outcomes.append(outcome)
+                    if outcome["result"] == "ROLLBACK_INCOMPLETE":
+                        incomplete.append(outcome)
                 else:
                     outcomes.append({"transaction_id": transaction_id,
                                      "result": "HEAD_COMMITTED_JOURNAL_PENDING"})
@@ -469,6 +515,10 @@ class ProjectVersionStore:
             else:
                 outcomes.append({"transaction_id": transaction_id,
                                  "result": "HEAD_COMMITTED_JOURNAL_INCOMPLETE"})
+        if incomplete:
+            error = HistoryError(_rollback_incomplete_message(incomplete))
+            error.outcome = {"recovered": outcomes}
+            raise error
         return {"recovered": outcomes}
 
     def _restore_destination(self, ref: str) -> Path:
@@ -534,6 +584,22 @@ class ProjectVersionStore:
             elif not stat.S_ISDIR(info.st_mode):
                 raise HistoryError(f"恢复目标的父路径不是目录：{ref}")
 
+        # Defense in depth after the walk: Windows also resolves 8.3 short names
+        # (``HISTOR~1``) and case aliases, so the literal comparison above can
+        # miss the metadata tree.  Resolve only now, once every existing
+        # component was proven not to be a link/reparse point.
+        try:
+            resolved = destination.resolve()
+            history_root = (root / HISTORY_DIRNAME).resolve()
+        except OSError as exc:
+            raise HistoryError(f"工程版本引用无法解析：{ref}") from exc
+        try:
+            resolved.relative_to(history_root)
+        except ValueError:
+            pass
+        else:
+            raise HistoryError(f"工程版本引用指向历史元数据目录，拒绝恢复：{ref}")
+
         if raw != fd.FILM_NAME:
             try:
                 fd._assert_media_path_allowed(self.project_id, destination)
@@ -556,6 +622,14 @@ class ProjectVersionStore:
         if not _commit_id(version_id):
             raise HistoryError(f"invalid version id: {version_id}")
         manifest = self.load(version_id)
+        # Set-level preflight before any before-read, backup or journal write:
+        # a parent/child pair (``media`` + ``media/clip.mp4``) can pass per-ref
+        # validation and then fail only after the journal exists.  Reject it
+        # while the project is still untouched.
+        try:
+            journal.validate_ref_set([entry["ref"] for entry in manifest["entries"]])
+        except journal.TransactionError as exc:
+            raise HistoryError(f"工程版本引用集合不合法：{exc}") from exc
 
         transaction_id = journal.new_transaction_id()
         operations: list[dict[str, Any]] = []
@@ -598,12 +672,8 @@ class ProjectVersionStore:
                 if (not destination.is_file()
                         or _sha256_bytes(destination.read_bytes()) != operation["after_sha"]):
                     raise HistoryError(f"恢复后文件校验失败：{operation['ref']}")
-        except Exception:
-            manifest_codec._rollback_journal(
-                self.project_id, journal.read(self.project_id, transaction_id),
-                self._restore_destination)
-            journal.mark_state(self.project_id, transaction_id, "ROLLED_BACK")
-            journal.clear(self.project_id, transaction_id)
+        except Exception as exc:
+            self._rollback_after_failure(transaction_id, exc)
             raise
 
         # Phase 2: validate the target commit, then move HEAD.  A failure here
@@ -611,12 +681,8 @@ class ProjectVersionStore:
         try:
             self._validate_version_commit(version_id)
             self._write_head(version_id)
-        except Exception:
-            manifest_codec._rollback_journal(
-                self.project_id, journal.read(self.project_id, transaction_id),
-                self._restore_destination)
-            journal.mark_state(self.project_id, transaction_id, "ROLLED_BACK")
-            journal.clear(self.project_id, transaction_id)
+        except Exception as exc:
+            self._rollback_after_failure(transaction_id, exc)
             raise
 
         # Phase 3: HEAD is durable.  A terminal-bookkeeping failure must not
@@ -627,6 +693,14 @@ class ProjectVersionStore:
 
 
 _40_HEX = None
+
+
+def _rollback_incomplete_message(incomplete: list[dict]) -> str:
+    """One clear message listing the sanitized relative refs still not restored."""
+    refs = sorted({str(ref) for outcome in incomplete
+                   for ref in outcome.get("failed_refs") or []})
+    return ("ROLLBACK_INCOMPLETE：以下文件未能回滚，事务日志已保留以便重试："
+            + ", ".join(refs))
 
 
 def _is_reparse_point(info: Any) -> bool:
