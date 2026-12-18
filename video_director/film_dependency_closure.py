@@ -119,8 +119,15 @@ REVIEWS_REL = ".video-director/reviews"
 _REVIEW_STATE_NAME = "review-state.json"
 
 
+_ORIGINAL_COMPOSER_STORAGE_ROOT = config.composer_storage_root
+
+
 def _readonly_storage_root() -> Path:
     """Mirror ``config.composer_storage_root`` without creating directories."""
+    if config.composer_storage_root is not _ORIGINAL_COMPOSER_STORAGE_ROOT:
+        # Tests/audit bind an explicit, already-validated root and expect it
+        # to be honored; the patch itself is the side-effect-free override.
+        return Path(config.composer_storage_root())
     configured = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT", "").strip()
     if configured:
         return Path(configured).expanduser()
