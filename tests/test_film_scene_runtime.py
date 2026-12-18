@@ -461,3 +461,142 @@ def test_scene_frame_primitives_repeat_for_the_same_requested_time():
         assert draws[0]["performanceNow"] == 2750
         assert len(set(draws[0]["random"])) == 3
         browser.close()
+
+
+def test_srcset_candidates_are_rewritten_and_descriptors_are_preserved():
+    source = (
+        '<html><body><img srcset="../assets/one.png 1x, ../assets/two.png 2x, '
+        'https://example.com/remote.png 3x, data:image/png;base64,AA 1x"></body></html>'
+    )
+    result = inject_scene_runtime(source, "film-test", "scenes/title.html")
+    assert (
+        'srcset="/api/editor/film/media?project_id=film-test&amp;src=assets%2Fone.png 1x, '
+        '/api/editor/film/media?project_id=film-test&amp;src=assets%2Ftwo.png 2x, '
+        'https://example.com/remote.png 3x, data:image/png;base64,AA 1x"'
+    ) in result
+
+
+def test_image_set_bare_string_and_url_forms_are_rewritten():
+    source = (
+        '.a{background-image:image-set("assets/a.png" 1x, url("assets/b.png") 2x)}'
+        '.b{background:-webkit-image-set("assets/c.png" 1x, url(assets/d.png) 2x)}'
+    )
+    result = inject_scene_css(source, "film-test", "scenes/css/theme.css", "/media")
+    assert "url('/media?project_id=film-test&src=scenes%2Fcss%2Fassets%2Fa.png') 1x" in result
+    assert "url('/media?project_id=film-test&src=scenes%2Fcss%2Fassets%2Fb.png') 2x" in result
+    assert "url('/media?project_id=film-test&src=scenes%2Fcss%2Fassets%2Fc.png') 1x" in result
+    assert "url('/media?project_id=film-test&src=scenes%2Fcss%2Fassets%2Fd.png') 2x" in result
+
+
+def test_navigation_links_and_script_text_are_left_untouched():
+    source = (
+        '<html><body><a href="page.html">next</a>'
+        '<script>var asset = "assets/script.png";</script>'
+        '<img src="assets/logo.png"></body></html>'
+    )
+    result = inject_scene_runtime(source, "film-test", "scenes/title.html")
+    assert 'href="page.html"' in result
+    assert 'var asset = "assets/script.png";' in result
+    assert 'src="/api/editor/film/media?project_id=film-test&amp;src=scenes%2Fassets%2Flogo.png"' in result
+
+
+def test_a_rewritten_route_is_never_rewritten_again():
+    css = '.a{background:url("assets/bg.png")}'
+    once = inject_scene_css(css, "film-test", "scenes/theme.css")
+    assert inject_scene_css(once, "film-test", "scenes/theme.css") == once
+
+    first = inject_scene_runtime(
+        '<img src="assets/logo.png">', "film-test", "scenes/title.html")
+    second = inject_scene_runtime(first, "film-test", "scenes/title.html")
+    assert "src=scenes%2Fassets%2Flogo.png" in second
+    assert "resource_query=" not in second
+    assert second.count("src=scenes%2Fassets%2Flogo.png") == 1
+
+
+def test_rewritten_scene_fetches_srcset_and_image_set_from_the_media_route():
+    import base64
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlsplit
+
+    from playwright.sync_api import sync_playwright
+
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNgYAAAAAMAASsJTYQAAAAASUVORK5CYII="
+    )
+    scene = inject_scene_runtime(
+        """<!doctype html><html><head><style>
+        #bg{width:20px;height:20px;background-image:-webkit-image-set("assets/bg.png" 1x)}
+        </style></head><body><img id="photo" srcset="assets/photo.png 1x"
+        width="20" height="20"><div id="bg"></div></body></html>""",
+        "film-test",
+        "scenes/title.html",
+        "/media",
+    )
+    served: list[str] = []
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            parts = urlsplit(self.path)
+            if parts.path == "/":
+                body = scene.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parts.path == "/media":
+                src = (parse_qs(parts.query).get("src") or [""])[0]
+                with lock:
+                    served.append(src)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(png)))
+                self.end_headers()
+                self.wfile.write(png)
+                return
+            self.send_error(404)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/"
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            page = browser.new_page()
+            page.goto(url, wait_until="networkidle")
+            page.wait_for_function(
+                "document.images[0] && document.images[0].complete", timeout=10000)
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    with lock:
+        fetched = set(served)
+    assert "scenes/assets/photo.png" in fetched
+    assert "scenes/assets/bg.png" in fetched
+
+
+def test_runtime_rewrite_with_many_references_is_idempotent():
+    """A second pass must not corrupt route URLs at 10+ references."""
+    import re
+
+    source = "<html><body>" + "".join(
+        f'<img src="img/{index}.png">' for index in range(12)) + "</body></html>"
+    once = inject_scene_runtime(source, "p", "scenes/a.html", "/media")
+    first_urls = re.findall(r'src="([^"]+)"', once)
+    twice = inject_scene_runtime(once, "p", "scenes/a.html", "/media")
+    second_urls = re.findall(r'src="([^"]+)"', twice)
+    assert first_urls == second_urls
+    assert len(first_urls) == 12
+    assert all("src=scenes%2Fimg%2F" in url for url in first_urls)
+    assert "1.png0" not in twice
+    assert "1.png1" not in twice

@@ -113,6 +113,57 @@ def test_react_clip_inspector_is_wired_through_film_studio_bridge():
     assert "keyframes" in component
 
 
+def test_react_clip_attribute_copy_contract_is_checkbox_driven_and_fail_closed():
+    root = Path(__file__).resolve().parents[1]
+    component = (root / "remotion_runtime" / "src" / "StudioCanvasInspector.tsx").read_text(encoding="utf-8")
+
+    assert "export const FILM_CLIP_COPY_FIELDS" in component
+    assert "export const buildClipAttributeCopy" in component
+    assert "export const buildClipAttributeApply" in component
+    assert "let filmClipAttributeClipboard" in component
+    assert "filmClipAttributeClipboard = result.clipboard;" in component
+    assert "buildClipAttributeCopy(" in component
+    assert "buildClipAttributeApply(targets, filmClipAttributeClipboard)" in component
+    assert 'filmStore.getField("selectedIds")' in component
+    assert "id === clip.id" in component
+
+    copy_start = component.index("export const FILM_CLIP_COPY_FIELDS = [")
+    copy_end = component.index("] as const;", copy_start)
+    copy_block = component[copy_start:copy_end]
+    for field in (
+        "speed", "volume", "muted", "fade", "title",
+        "data-film-grade", "data-film-keyframes",
+    ):
+        assert f'"{field}"' in copy_block, f"copyable field missing: {field}"
+    for forbidden in (
+        "id", "src", "at", "duration", "class", "alt", "lang", "dir", "size",
+        "style", "overrides", "volume_envelope", "data-clip-locked", "data-asset-id",
+    ):
+        assert f'"{forbidden}"' not in copy_block, f"identity field must not be copied: {forbidden}"
+
+    assert 'data-clip-attribute-copy="true"' in component
+    for field in (
+        "speed", "volume", "muted", "fade", "title",
+        "data-film-grade", "data-film-keyframes",
+    ):
+        assert 'id={"fs-copy-field-" + field}' in component or f'id="fs-copy-field-{field}"' in component
+    assert 'id="fs-copy-attributes"' in component
+    assert 'id="fs-apply-attributes-selected"' in component
+    assert 'id="fs-copy-attributes-feedback"' in component
+    assert "已复制 " in component
+    assert "属性没有变化" in component
+    assert "整批已拒绝，未提交" in component
+    assert "所在轨道已锁定；整批已拒绝，未提交。" in component
+    assert "已锁定；整批已拒绝，未提交。" in component
+    assert "commit(result.ops)" in component
+    for token in (
+        'tag === "video" || tag === "audio"',
+        'tag === "video" || tag === "img"',
+        'tag !== "audio" && tag !== "unmatched" && tag !== "gap"',
+    ):
+        assert token in component, f"missing compatibility guard: {token}"
+
+
 def test_react_film_operation_contract_covers_the_supported_editor_operations():
     from pathlib import Path
 
