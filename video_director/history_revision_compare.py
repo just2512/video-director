@@ -71,12 +71,11 @@ from __future__ import annotations
 
 import hashlib
 import math
-import posixpath
 import re
-from urllib.parse import unquote
 
 from video_director import film_document as fd
 from video_director import history_read_service as read_service
+from video_director.film_resource_references import source_key
 
 STATUS_COMPARABLE = "COMPARABLE"
 STATUS_NOT_COMPARABLE = "NOT_COMPARABLE"
@@ -311,38 +310,6 @@ def _paint_sort_key(entry: dict) -> tuple[int, int, int]:
     return (2, z, entry["clip_index"])
 
 
-def _premerge_source_key(raw: str) -> str:
-    """Temporary pre-merge spelling of the shared canonical source key.
-
-    Once ``film_resource_references`` is present (B1/#483 merges), the shared
-    ``source_key`` below is used instead; this branch-local fallback only keeps
-    the independent PR testable while B1 is still unmerged.
-    """
-    cut = len(raw)
-    for separator in ("?", "#"):
-        index = raw.find(separator)
-        if index != -1 and index < cut:
-            cut = index
-    decoded = unquote(raw[:cut])
-    if not decoded:
-        return ""
-    if "\\" in decoded or decoded.startswith("//"):
-        return decoded
-    normalized = posixpath.normpath(decoded)
-    return "" if normalized == "." else normalized
-
-
-def _canonical_source_key(src: str) -> str:
-    raw = str(src or "").strip()
-    try:
-        from video_director.film_resource_references import source_key as shared_key
-    except ImportError:
-        shared_key = None
-    if shared_key is not None:
-        return shared_key(raw)
-    return _premerge_source_key(raw)
-
-
 def _is_safe_local_key(key: str) -> bool:
     if not isinstance(key, str) or not key:
         return False
@@ -357,7 +324,7 @@ def _is_safe_local_key(key: str) -> bool:
 
 def _source_ref(src: str) -> str:
     """Canonical project-relative source key; unsafe refs use a safe marker."""
-    key = _canonical_source_key(src)
+    key = source_key(str(src or ""))
     if not _is_safe_local_key(key):
         return _UNSAFE_SOURCE
     return key
