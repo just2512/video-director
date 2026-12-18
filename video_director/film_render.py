@@ -1889,8 +1889,13 @@ def _assert_real_directory(path: Path, root: Path) -> None:
             "LOOK_CACHE_UNSAFE", "Look cache 路径逃逸当前项目。", 500) from exc
 
 
+_ORIGINAL_COMPOSER_STORAGE_ROOT = config.composer_storage_root
+
+
 def _readonly_storage_root() -> Path:
     """Mirror ``config.composer_storage_root`` without creating directories."""
+    if config.composer_storage_root is not _ORIGINAL_COMPOSER_STORAGE_ROOT:
+        return Path(config.composer_storage_root())
     configured = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT", "").strip()
     if configured:
         return Path(configured).expanduser()
