@@ -235,7 +235,9 @@ jobs:
             tests/test_shot_index_cache_publication.py \
             tests/test_film_scopes.py \
             tests/test_film_scopes_runtime_browser.py \
-            tests/test_film_scopes_api.py
+            tests/test_film_scopes_api.py \
+            tests/test_film_dependency_closure.py \
+            tests/test_film_resource_references.py
 
   shotcraft-ui:
     if: startsWith(github.ref, 'refs/heads/work/w8-')
