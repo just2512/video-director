@@ -45,6 +45,7 @@ $oldTemp = $env:TEMP
 $oldTmp = $env:TMP
 $oldTmpDir = $env:TMPDIR
 $oldRunTemp = $env:VIDEO_DIRECTOR_RUN_TEMP
+$oldRunId = $env:VIDEO_DIRECTOR_RUN_ID
 $oldPipeline = $env:VIDEO_DIRECTOR_RUN_PIPELINE
 
 New-Item -ItemType Directory -Path $runTemp -Force | Out-Null
@@ -99,6 +100,7 @@ $env:TEMP = $runTemp
 $env:TMP = $runTemp
 $env:TMPDIR = $runTemp
 $env:VIDEO_DIRECTOR_RUN_TEMP = $runTemp
+$env:VIDEO_DIRECTOR_RUN_ID = $runId
 
 function Invoke-BranchCleanup {
     param([string]$Phase)
@@ -315,6 +317,8 @@ try {
     $env:TMP = $oldTmp
     $env:TMPDIR = $oldTmpDir
     $env:VIDEO_DIRECTOR_RUN_TEMP = $oldRunTemp
+if ($null -eq $oldRunId) { Remove-Item Env:\VIDEO_DIRECTOR_RUN_ID -ErrorAction SilentlyContinue }
+else { $env:VIDEO_DIRECTOR_RUN_ID = $oldRunId }
     if ($null -eq $oldPipeline) { Remove-Item Env:\VIDEO_DIRECTOR_RUN_PIPELINE -ErrorAction SilentlyContinue }
     else { $env:VIDEO_DIRECTOR_RUN_PIPELINE = $oldPipeline }
 }
