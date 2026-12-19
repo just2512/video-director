@@ -1388,3 +1388,445 @@ def test_review_ui_rejects_mismatched_get_revision(tmp_path, monkeypatch):
         await page.unroute("**/api/editor/film/review-state*")
 
     _run_async_studio(tmp_path, monkeypatch, {"review-a": FILM_IMAGE}, scenario)
+
+
+def _film_with_fps(fps: int, film: str = FILM_IMAGE) -> str:
+    return film.replace(
+        '<meta charset="utf-8">',
+        f'<meta charset="utf-8"><meta name="film-fps" content="{fps}">',
+        1,
+    )
+
+
+def _fmt_time(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    remain = seconds - minutes * 60
+    return f"{minutes:02d}:{remain:06.3f}"
+
+
+async def _wait_studio_film(page, project_id: str, fps: int) -> None:
+    await page.wait_for_function(
+        """({pid, fps}) => {
+          const s = window.filmStudioStore?.getSnapshot?.();
+          return !!s && s.projectId === pid && !!s.film && s.film.exists === true &&
+            s.film.fps === fps && !!s.revision && s.revision === s.film.rev &&
+            Number(s.duration) >= 4;
+        }""",
+        arg={"pid": project_id, "fps": fps},
+        timeout=15000,
+    )
+
+
+async def _switch_film_project(page, project_id: str, fps: int) -> None:
+    await page.evaluate("""(pid) => {
+      const select = document.querySelector('#editor-project');
+      if (![...select.options].find(item => item.value === pid)) {
+        select.add(new Option(pid, pid));
+      }
+      select.value = pid;
+    }""", project_id)
+    await page.evaluate("window.filmStudioLoad(true)")
+    await _wait_studio_film(page, project_id, fps)
+    await page.evaluate("window.filmStudioSeek(0)")
+    await page.wait_for_function(
+        "() => document.querySelector('#fs-monitor-time')?.textContent === '00:00.000'"
+    )
+
+
+async def _frame_position_state(page) -> dict:
+    return await page.evaluate("""() => {
+      const s = window.filmStudioStore.getSnapshot();
+      return {
+        playhead: Number(s.playhead),
+        playing: s.playing === true,
+        duration: Number(s.duration),
+        revision: s.revision,
+        monitor: document.querySelector('#fs-monitor-time')?.textContent || '',
+        label: document.querySelector('#fs-playhead-value')?.textContent || '',
+        slider: Number(document.querySelector('#fs-playhead')?.value),
+        sliderStep: document.querySelector('#fs-playhead')?.getAttribute('step') || '',
+        sliderMax: Number(document.querySelector('#fs-playhead')?.getAttribute('max')),
+      };
+    }""")
+
+
+async def _wait_frame_position(page, fps: int, frame: int) -> dict:
+    expected_time = frame / fps
+    expected_text = _fmt_time(expected_time)
+    await page.wait_for_function(
+        """({fps, frame, text}) => {
+          const s = window.filmStudioStore?.getSnapshot?.();
+          if (!s) return false;
+          const monitor = document.querySelector('#fs-monitor-time');
+          const label = document.querySelector('#fs-playhead-value');
+          const slider = document.querySelector('#fs-playhead');
+          return Math.abs(Number(s.playhead) * fps - frame) < 1e-6 &&
+            monitor?.textContent === text &&
+            label?.textContent === text &&
+            !!slider && Math.abs(Number(slider.value) - frame / fps) < 1e-6;
+        }""",
+        arg={"fps": fps, "frame": frame, "text": expected_text},
+        timeout=5000,
+    )
+    state = await _frame_position_state(page)
+    assert abs(state["playhead"] * fps - frame) < 1e-6, state
+    assert state["monitor"] == expected_text, state
+    assert state["label"] == expected_text, state
+    assert abs(state["slider"] - expected_time) < 1e-6, state
+    assert abs(float(state["sliderStep"]) - 1 / fps) < 1e-12, state
+    return state
+
+
+def test_program_monitor_frame_step_uses_document_fps_24_25_30_60(tmp_path, monkeypatch):
+    rates = (24, 25, 30, 60)
+    films = {f"fps-{fps}": _film_with_fps(fps) for fps in rates}
+
+    async def scenario(page, storage, port):
+        await _open_studio_async(page, port, "fps-24")
+        for fps in rates:
+            project_id = f"fps-{fps}"
+            if fps == 24:
+                await _wait_studio_film(page, project_id, fps)
+                await page.evaluate("window.filmStudioSeek(0)")
+            else:
+                await _switch_film_project(page, project_id, fps)
+            project = storage / project_id
+            before_bytes = _film_bytes(project)
+            before_rev = fd.read_project_film(project_id)["rev"]
+            await _wait_frame_position(page, fps, 0)
+            next_button = page.locator('[data-film-action="frame-next"]:visible')
+            prev_button = page.locator('[data-film-action="frame-prev"]:visible')
+            await next_button.wait_for(state="visible", timeout=5000)
+            await prev_button.wait_for(state="visible", timeout=5000)
+
+            await next_button.click()
+            await _wait_frame_position(page, fps, 1)
+            await next_button.click()
+            await _wait_frame_position(page, fps, 2)
+            await prev_button.click()
+            await _wait_frame_position(page, fps, 1)
+            await prev_button.click()
+            await _wait_frame_position(page, fps, 0)
+
+            await page.keyboard.press("ArrowRight")
+            await _wait_frame_position(page, fps, 1)
+            await page.keyboard.press("ArrowRight")
+            await _wait_frame_position(page, fps, 2)
+            await page.keyboard.press("ArrowLeft")
+            await _wait_frame_position(page, fps, 1)
+            await page.keyboard.press("Shift+ArrowRight")
+            await _wait_frame_position(page, fps, 11)
+            await page.keyboard.press("Shift+ArrowLeft")
+            state = await _wait_frame_position(page, fps, 1)
+            assert state["sliderMax"] >= 3.999, state
+            assert state["revision"] == before_rev, state
+            assert _film_bytes(project) == before_bytes
+            assert fd.read_project_film(project_id)["rev"] == before_rev
+
+    _run_async_studio(tmp_path, monkeypatch, films, scenario)
+
+
+def test_program_monitor_timecode_seek_validates_format_range_and_revision(
+        tmp_path, monkeypatch):
+    films = {"tc-24": _film_with_fps(24), "tc-30": _film_with_fps(30)}
+
+    async def scenario(page, storage, port):
+        writes: list[str] = []
+
+        def record_write(request):
+            if request.method == "POST" and (
+                    "/api/editor/film/edit" in request.url or
+                    "/api/editor/film/apply-proposal" in request.url):
+                writes.append(request.url)
+
+        page.on("request", record_write)
+        await _open_studio_async(page, port, "tc-24")
+        await _wait_studio_film(page, "tc-24", 24)
+        await page.evaluate("window.filmStudioSeek(0)")
+        bytes_24 = _film_bytes(storage / "tc-24")
+        rev_24 = fd.read_project_film("tc-24")["rev"]
+
+        async def submit_timecode(text: str, *, enter: bool = True) -> None:
+            field = page.locator("#fs-timecode-input")
+            await field.fill(text)
+            if enter:
+                await field.press("Enter")
+            else:
+                await page.locator('[data-film-action="timecode-seek"]').click()
+
+        async def expect_time(value: float) -> None:
+            text = _fmt_time(value)
+            await page.wait_for_function(
+                """({time, text}) => {
+                  const s = window.filmStudioStore?.getSnapshot?.();
+                  return Math.abs(Number(s?.playhead) - time) < 1e-6 &&
+                    document.querySelector('#fs-monitor-time')?.textContent === text &&
+                    document.querySelector('#fs-playhead-value')?.textContent === text;
+                }""",
+                arg={"time": value, "text": text},
+                timeout=5000,
+            )
+            assert await page.locator("#fs-monitor-time").text_content() == text
+            assert await page.locator("#fs-playhead-value").text_content() == text
+            assert await page.locator("#fs-timecode-error").text_content() == ""
+            assert await page.locator("#fs-timecode-input").get_attribute(
+                "aria-invalid") == "false"
+
+        async def expect_rejected(part: str, expected_time: float) -> None:
+            await page.wait_for_function(
+                """(part) => {
+                  const inline = document.querySelector('#fs-timecode-error')?.textContent || '';
+                  const banner = document.querySelector('#film-studio-alert-text')?.textContent || '';
+                  return inline.includes(part) && banner.includes(part) &&
+                    document.querySelector('#fs-timecode-input')?.getAttribute('aria-invalid') === 'true';
+                }""",
+                arg=part,
+                timeout=5000,
+            )
+            playhead = await page.evaluate(
+                "() => Number(window.filmStudioStore.getSnapshot().playhead)")
+            assert abs(playhead - expected_time) < 1e-6, (part, playhead, expected_time)
+            assert await page.locator("#fs-monitor-time").text_content() == _fmt_time(expected_time)
+            assert await page.locator("#fs-playhead-value").text_content() == _fmt_time(expected_time)
+            feedback = await page.locator("#fs-timecode-error").text_content()
+            banner = await page.locator("#film-studio-alert-text").text_content()
+            assert part in feedback and part in banner, (feedback, banner)
+
+        await submit_timecode("00:02.500")
+        await expect_time(2.5)
+        assert await page.locator("#fs-timecode-input").input_value() == "00:02.500"
+
+        await submit_timecode("00:01:06", enter=False)
+        await expect_time(1.25)
+        assert await page.locator("#fs-timecode-input").input_value() == "00:01.250"
+
+        await submit_timecode("1.25")
+        await expect_rejected("格式无效", 1.25)
+        await submit_timecode("00:60.000")
+        await expect_rejected("格式无效", 1.25)
+        await submit_timecode("00:00:24")
+        await expect_rejected("帧号超出", 1.25)
+        assert "24 FPS" in await page.locator("#fs-timecode-error").text_content()
+        await submit_timecode("00:04.000")
+        await expect_rejected("超出有效范围", 1.25)
+        await submit_timecode("00:05.000")
+        await expect_rejected("超出有效范围", 1.25)
+
+        await submit_timecode("00:00:12")
+        await expect_time(0.5)
+        assert await page.locator("#fs-timecode-input").input_value() == "00:00.500"
+
+        await page.evaluate(
+            "window.filmStudioStore.setField('pendingExternalRevision', 'stale-revision-probe')")
+        await submit_timecode("00:01.000")
+        await expect_rejected("revision 已过期", 0.5)
+        await page.evaluate("window.filmStudioStore.setField('pendingExternalRevision', '')")
+        await submit_timecode("00:01.000")
+        await expect_time(1.0)
+
+        assert _film_bytes(storage / "tc-24") == bytes_24
+        assert fd.read_project_film("tc-24")["rev"] == rev_24
+
+        await _switch_film_project(page, "tc-30", 30)
+        bytes_30 = _film_bytes(storage / "tc-30")
+        rev_30 = fd.read_project_film("tc-30")["rev"]
+        await submit_timecode("00:00:24")
+        await expect_time(0.8)
+        assert await page.locator("#fs-timecode-input").input_value() == "00:00.800"
+        await submit_timecode("00:00:30")
+        await expect_rejected("帧号超出", 0.8)
+        assert "30 FPS" in await page.locator("#fs-timecode-error").text_content()
+        assert _film_bytes(storage / "tc-30") == bytes_30
+        assert fd.read_project_film("tc-30")["rev"] == rev_30
+        assert writes == [], writes
+
+    _run_async_studio(tmp_path, monkeypatch, films, scenario)
+
+
+def test_fullscreen_program_monitor_controls_play_pause_step_and_seek(
+        tmp_path, monkeypatch):
+    films = {"fs-full": _film_with_fps(25)}
+
+    async def scenario(page, storage, port):
+        writes: list[str] = []
+
+        def record_write(request):
+            if request.method == "POST" and (
+                    "/api/editor/film/edit" in request.url or
+                    "/api/editor/film/apply-proposal" in request.url):
+                writes.append(request.url)
+
+        page.on("request", record_write)
+        await _open_studio_async(page, port, "fs-full")
+        await _wait_studio_film(page, "fs-full", 25)
+        await page.evaluate("window.filmStudioSeek(0)")
+        await _wait_frame_position(page, 25, 0)
+        project = storage / "fs-full"
+        before_bytes = _film_bytes(project)
+        before_rev = fd.read_project_film("fs-full")["rev"]
+        runtime = _runtime_frame(page)
+        await runtime.evaluate("""() => {
+          window.__parentMessages = [];
+          window.addEventListener('message', (event) => {
+            if (event.source === parent) window.__parentMessages.push(event.data || {});
+          });
+        }""")
+
+        async def wait_runtime_message(message_type: str, time: float | None = None) -> None:
+            predicate = """({type, time}) => (window.__parentMessages || []).some((message) =>
+              message && message.type === type &&
+              (time === null || Math.abs(Number(message.time) - time) < 1e-6))"""
+            await runtime.wait_for_function(
+                predicate, arg={"type": message_type, "time": time}, timeout=5000)
+
+        await page.locator('[data-film-action="monitor-fullscreen"]').click()
+        await page.wait_for_function("() => !!document.fullscreenElement", timeout=5000)
+        assert await page.evaluate(
+            "() => document.fullscreenElement?.classList.contains('fs-monitor-pane')")
+        assert (await page.locator(
+            '[data-film-action="monitor-fullscreen"]').inner_text()).strip() == "退出全屏"
+
+        next_button = page.locator('[data-film-action="frame-next"]:visible')
+        prev_button = page.locator('[data-film-action="frame-prev"]:visible')
+        await next_button.click()
+        await _wait_frame_position(page, 25, 1)
+        await next_button.click()
+        await _wait_frame_position(page, 25, 2)
+        await prev_button.click()
+        state = await _wait_frame_position(page, 25, 1)
+        assert abs(float(state["sliderStep"]) - 1 / 25) < 1e-12
+        assert await page.evaluate("() => !!document.fullscreenElement")
+
+        await page.evaluate("() => document.activeElement?.blur?.()")
+        await page.keyboard.press("ArrowRight")
+        await _wait_frame_position(page, 25, 2)
+        assert await page.evaluate("() => !!document.fullscreenElement")
+
+        play_button = page.locator('[data-film-action="play-toggle"]:visible')
+        await play_button.click()
+        await page.wait_for_function("""() => {
+          const state = window.filmStudioStore.getSnapshot();
+          const button = document.querySelector('#fs-play-toggle');
+          return state.playing === true && button?.getAttribute('aria-pressed') === 'true' &&
+            button?.textContent.trim() === '暂停';
+        }""", timeout=5000)
+        await wait_runtime_message("film-runtime:play")
+        assert await page.evaluate(
+            "() => document.fullscreenElement?.classList.contains('fs-monitor-pane')")
+
+        await play_button.click()
+        await page.wait_for_function("""() => {
+          const state = window.filmStudioStore.getSnapshot();
+          const button = document.querySelector('#fs-play-toggle');
+          return state.playing === false && button?.getAttribute('aria-pressed') === 'false' &&
+            button?.textContent.trim() === '播放';
+        }""", timeout=5000)
+        await wait_runtime_message("film-runtime:pause")
+
+        await play_button.click()
+        await page.wait_for_function(
+            "() => window.filmStudioStore.getSnapshot().playing === true", timeout=5000)
+        field = page.locator("#fs-timecode-input")
+        await field.fill("00:01.000")
+        await field.press("Enter")
+        await page.wait_for_function("""() => {
+          const state = window.filmStudioStore.getSnapshot();
+          return state.playing === false && Math.abs(Number(state.playhead) - 1) < 1e-6 &&
+            document.querySelector('#fs-monitor-time')?.textContent === '00:01.000' &&
+            document.querySelector('#fs-playhead-value')?.textContent === '00:01.000';
+        }""", timeout=5000)
+        await wait_runtime_message("film-runtime:seek-pause", 1.0)
+        assert await page.evaluate("() => !!document.fullscreenElement")
+
+        await field.fill("00:09.000")
+        await field.press("Enter")
+        await page.wait_for_function(
+            "() => (document.querySelector('#fs-timecode-error')?.textContent || '').includes('超出有效范围')",
+            timeout=5000)
+        assert await page.evaluate(
+            "() => Number(window.filmStudioStore.getSnapshot().playhead)") == 1.0
+        assert await page.locator("#fs-monitor-time").text_content() == "00:01.000"
+        await page.wait_for_timeout(50)
+        seek_messages = await runtime.evaluate(
+            "() => (window.__parentMessages || []).filter(m => m && m.type === 'film-runtime:seek' && Math.abs(Number(m.time) - 9) < 1e-6).length")
+        assert seek_messages == 0
+
+        await page.evaluate("() => document.activeElement?.blur?.()")
+        await page.keyboard.press("ArrowLeft")
+        await _wait_frame_position(page, 25, 24)
+        await wait_runtime_message("film-runtime:seek", 0.96)
+
+        await field.fill("00:02:05")
+        await field.press("Enter")
+        await _wait_frame_position(page, 25, 55)
+        await wait_runtime_message("film-runtime:seek", 2.2)
+
+        await page.locator('[data-film-action="monitor-fullscreen"]').click()
+        await page.wait_for_function("() => !document.fullscreenElement", timeout=5000)
+        assert (await page.locator(
+            '[data-film-action="monitor-fullscreen"]').inner_text()).strip() == "全屏"
+        assert _film_bytes(project) == before_bytes
+        assert fd.read_project_film("fs-full")["rev"] == before_rev
+        assert writes == [], writes
+
+    _run_async_studio(tmp_path, monkeypatch, films, scenario)
+
+
+def test_static_fallback_frame_step_and_timecode_use_document_fps(tmp_path, monkeypatch):
+    films = {"static-fps": _film_with_fps(24)}
+
+    async def scenario(page, storage, port):
+        await page.route("**/static/js/film-studio-react.js", lambda route: route.abort())
+        await _open_studio_async(page, port, "static-fps")
+        await page.wait_for_function("""() => {
+          const slider = document.querySelector('#fs-static-scrub-row #fs-playhead');
+          const row = document.querySelector('#fs-static-scrub-row');
+          return !!slider && !!row && row.style.display !== 'none' &&
+            document.querySelector('#fs-monitor-time')?.textContent === '00:00.000' &&
+            document.querySelector('#fs-playhead-value')?.textContent === '00:00.000';
+        }""", timeout=15000)
+
+        async def expect_static_time(value: float) -> None:
+            text = _fmt_time(value)
+            await page.wait_for_function("""({value, text}) => {
+              const slider = document.querySelector('#fs-static-scrub-row #fs-playhead');
+              return !!slider && Math.abs(Number(slider.value) - value) < 1e-6 &&
+                document.querySelector('#fs-monitor-time')?.textContent === text &&
+                document.querySelector('#fs-playhead-value')?.textContent === text;
+            }""", arg={"value": value, "text": text}, timeout=5000)
+
+        next_button = page.locator('#fs-static-scrub-row [data-film-action="frame-next"]')
+        prev_button = page.locator('#fs-static-scrub-row [data-film-action="frame-prev"]')
+        await next_button.click()
+        await expect_static_time(1 / 24)
+        assert abs(float(await page.locator(
+            "#fs-static-scrub-row #fs-playhead").get_attribute("step")) - 1 / 24) < 1e-12
+        await prev_button.click()
+        await expect_static_time(0)
+        await page.keyboard.press("ArrowRight")
+        await expect_static_time(1 / 24)
+
+        field = page.locator("#fs-timecode-input")
+        await field.fill("00:01:06")
+        await field.press("Enter")
+        await expect_static_time(1.25)
+        await field.fill("abc")
+        await field.press("Enter")
+        await page.wait_for_function(
+            "() => (document.querySelector('#fs-timecode-error')?.textContent || '').includes('格式无效')",
+            timeout=5000)
+        await expect_static_time(1.25)
+
+        play_button = page.locator("#fs-static-scrub-row #fs-play-toggle")
+        await play_button.click()
+        await page.wait_for_function("""() => {
+          const button = document.querySelector('#fs-static-scrub-row #fs-play-toggle');
+          return window.filmStudioPlaying === true && button?.textContent.trim() === '暂停';
+        }""", timeout=5000)
+        await play_button.click()
+        await page.wait_for_function("""() => {
+          const button = document.querySelector('#fs-static-scrub-row #fs-play-toggle');
+          return window.filmStudioPlaying === false && button?.textContent.trim() === '播放';
+        }""", timeout=5000)
+
+    _run_async_studio(tmp_path, monkeypatch, films, scenario)
