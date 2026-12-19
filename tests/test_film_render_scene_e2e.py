@@ -1447,3 +1447,441 @@ def test_composition_asset_metadata_is_preserved_on_migrated_clip_without_raw_pa
     assert preserved == {"type": "image", **metadata}
     assert "file" not in preserved
     assert "assets/still.png" not in json.dumps(preserved)
+
+
+_EDIT_PARITY_KEYFRAMES = (
+    '[{"property":"x","keyframes":['
+    '{"at":0,"value":0.125,"easing":"linear"},'
+    '{"at":1,"value":0.875,"easing":"linear"}]}]'
+)
+_EDIT_PARITY_TRANSFORM = (
+    '{"x":0.125,"y":0.5,"scale":1,"rotation":0,"opacity":1,'
+    '"anchor":"center","stage_width":160,"stage_height":90,'
+    '"base_width":20,"base_height":20}'
+)
+_EDIT_PARITY_RED_STYLE = "left:10px;top:35px;width:20px;height:20px;object-fit:fill"
+_EDIT_PARITY_GREEN_STYLE = "left:0px;top:0px;width:160px;height:90px;object-fit:fill"
+
+
+def _write_edit_parity_fixture(tmp_path, monkeypatch, *, project_id, include_target=False):
+    from video_director import config, renderer
+    from video_director import film_document as fd
+
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(tmp_path / "composer"))
+    project = config.project_dir(project_id)
+    assets = project / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    ffmpeg = renderer._ffmpeg()
+    for name, color in (("red.webm", "red"), ("green.webm", "lime")):
+        generated = subprocess.run(
+            [
+                ffmpeg, "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", f"color=c={color}:s=160x90:r=10:d=1",
+                "-an", "-c:v", "libvpx", "-deadline", "realtime",
+                "-cpu-used", "8", "-b:v", "100k", str(assets / name),
+            ],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        assert generated.returncode == 0, generated.stderr[-1000:]
+        assert (assets / name).is_file() and (assets / name).stat().st_size > 0
+    target = ""
+    if include_target:
+        target = (
+            '<section id="target-track" data-label="目标轨道">'
+            '<video id="clip-b" src="assets/green.webm#t=0,0.2" at="0.4" '
+            f'style="{_EDIT_PARITY_GREEN_STYLE}"></video></section>'
+        )
+    film_html = (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=160,height=90">'
+        '<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}</style>'
+        '</head><body>'
+        '<section id="video-main" data-label="主画面">'
+        '<video id="clip-a" src="assets/red.webm#t=0,1" at="0" '
+        f"data-film-transform='{_EDIT_PARITY_TRANSFORM}' "
+        f"data-film-keyframes='{_EDIT_PARITY_KEYFRAMES}' "
+        f'style="{_EDIT_PARITY_RED_STYLE}"></video>'
+        '</section>'
+        f'{target}</body></html>'
+    )
+    (project / fd.FILM_NAME).write_text(film_html, encoding="utf-8")
+    state = fd.read_project_film(project_id)
+    assert state["exists"], state
+    return project_id, state["rev"], project
+
+
+def _edit_parity_clips(project_id):
+    from video_director import film_document as fd
+
+    state = fd.read_project_film(project_id)
+    assert state["exists"], state
+    return {
+        clip["id"]: clip
+        for track in state["doc"]["tracks"]
+        for clip in track["clips"]
+    }, state["rev"]
+
+
+def _edit_parity_keyframes(clip):
+    return json.loads(clip["attrs"]["data-film-keyframes"])[0]["keyframes"]
+
+
+def _edit_parity_red_stats(image):
+    pixels = image.load()
+    count = 0
+    sum_x = 0.0
+    sum_y = 0.0
+    for y in range(image.height):
+        for x in range(image.width):
+            r, g, b = pixels[x, y]
+            if r >= 120 and r - max(g, b) >= 80:
+                count += 1
+                sum_x += x
+                sum_y += y
+    if not count:
+        return None
+    return {
+        "count": count,
+        "cx": round(sum_x / count, 2),
+        "cy": round(sum_y / count, 2),
+    }
+
+
+def _edit_parity_mean_abs_diff(left, right):
+    left_pixels = left.load()
+    right_pixels = right.load()
+    total = 0
+    for y in range(left.height):
+        for x in range(left.width):
+            a = left_pixels[x, y]
+            b = right_pixels[x, y]
+            total += abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
+    return round(total / (left.width * left.height * 3), 3)
+
+
+def _edit_parity_analyze(image, spec, label):
+    color, expected_cx = spec
+    center_pixel = image.getpixel((80, 45))
+    if color == "green":
+        assert center_pixel[1] > 220 and center_pixel[0] < 45 and center_pixel[2] < 45, (
+            label, center_pixel)
+        stats = _edit_parity_red_stats(image)
+        assert stats is None or stats["count"] <= 5, (label, "unexpected red layer", stats)
+        return {"kind": "green", "center_pixel": list(center_pixel)}
+    stats = _edit_parity_red_stats(image)
+    assert stats is not None, (label, "red keyframe layer missing", expected_cx)
+    assert abs(stats["cx"] - expected_cx) <= 5.0, (
+        label, "red centroid x", stats, expected_cx)
+    assert abs(stats["cy"] - 45.0) <= 5.0, (label, "red centroid y", stats)
+    assert 150 <= stats["count"] <= 650, (label, "red pixel area", stats)
+    box_pixel = image.getpixel((round(expected_cx), 45))
+    assert box_pixel[0] >= 120 and box_pixel[1] < 80 and box_pixel[2] < 80, (
+        label, "expected red keyframe position", box_pixel)
+    background_x = 150 if expected_cx < 80 else 5
+    background_pixel = image.getpixel((background_x, 45))
+    assert max(background_pixel) <= 35, (
+        label, "expected black background away from keyframed layer",
+        background_x, background_pixel)
+    return {
+        "kind": "red",
+        "centroid": [stats["cx"], stats["cy"]],
+        "count": stats["count"],
+        "box_pixel": list(box_pixel),
+        "background_pixel": list(background_pixel),
+    }
+
+
+def _assert_edit_look_and_mp4_parity(
+        tmp_path, monkeypatch, project_id, revision, sample_times,
+        expected, *, fps=10, expected_duration=None):
+    from video_director import film_render, prober, renderer
+
+    assert len(sample_times) == 4 and len(expected) == 4, (sample_times, expected)
+
+    look = film_render.look_project_film(
+        project_id, expected_revision=revision, times=sample_times)
+    assert look["ok"] is True, look
+    assert look["revision"] == revision
+    assert look["determinism_status"] == "PASS"
+    assert look["sample_times"] == sample_times
+    resampling = getattr(Image, "Resampling", Image)
+    crops = [
+        (0, 0, 640, 360),
+        (640, 0, 1280, 360),
+        (1280, 0, 1920, 360),
+        (0, 388, 640, 748),
+    ]
+    with Image.open(look["image_path"]) as contact_sheet:
+        sheet = contact_sheet.convert("RGB")
+        look_tiles = [
+            sheet.crop(crop).resize((160, 90), resampling.BOX)
+            for crop in crops[:len(sample_times)]
+        ]
+    look_analysis = [
+        _edit_parity_analyze(tile, spec, ("browser_look", timestamp))
+        for timestamp, tile, spec in zip(sample_times, look_tiles, expected)
+    ]
+
+    result = film_render.render_project_film(project_id, revision, fps=fps)
+    output = Path(result["mp4_path"])
+    assert result["ok"] is True, result
+    assert result["rendered_revision"] == revision
+    assert result["current"] is True
+    assert result["fps"] == fps
+    assert result["qc_status"] in {"PASS", "WARNING"}, result
+    assert Path(result["qc_report_path"]).is_file()
+    assert output.is_file() and output.stat().st_size > 0
+    if expected_duration is not None:
+        assert result["duration"] == pytest.approx(expected_duration, abs=0.15)
+    probe = prober.probe_media(str(output))
+    assert probe.has_video_stream is True
+    if expected_duration is not None:
+        assert probe.duration is not None
+        assert abs(float(probe.duration) - expected_duration) <= 0.15
+
+    frame_indices = [round(timestamp * fps) for timestamp in sample_times]
+    selection = "+".join(f"eq(n\\,{index})" for index in frame_indices)
+    pattern = tmp_path / f"{project_id}-edit-parity-export-%02d.png"
+    extracted = subprocess.run(
+        [
+            renderer._ffmpeg(), "-y", "-loglevel", "error", "-i", str(output),
+            "-vf", f"select={selection}", "-fps_mode", "passthrough",
+            "-frames:v", str(len(frame_indices)), str(pattern),
+        ],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert extracted.returncode == 0, extracted.stderr[-2000:]
+    exported_analysis = []
+    look_vs_mp4 = []
+    for position, (timestamp, look_tile, spec) in enumerate(
+            zip(sample_times, look_tiles, expected), start=1):
+        frame_path = tmp_path / f"{project_id}-edit-parity-export-{position:02d}.png"
+        assert frame_path.is_file() and frame_path.stat().st_size > 0, {
+            "timestamp": timestamp,
+            "files": sorted(path.name for path in tmp_path.glob(
+                f"{project_id}-edit-parity-export-*.png"))}
+        with Image.open(frame_path) as frame:
+            exported = frame.convert("RGB")
+            assert exported.size == (160, 90), exported.size
+        mp4_info = _edit_parity_analyze(exported, spec, ("exported_mp4", timestamp))
+        exported_analysis.append(mp4_info)
+        look_info = look_analysis[position - 1]
+        mean_diff = _edit_parity_mean_abs_diff(look_tile, exported)
+        comparison = {
+            "timestamp": timestamp,
+            "frame_index": frame_indices[position - 1],
+            "mean_abs_diff": mean_diff,
+        }
+        if spec[0] == "red":
+            centroid_diff = [
+                abs(a - b) for a, b in zip(look_info["centroid"], mp4_info["centroid"])
+            ]
+            comparison["centroid_diff"] = [round(value, 2) for value in centroid_diff]
+            assert max(centroid_diff) <= 3.5, (
+                "look/mp4 red centroid mismatch", comparison, look_info, mp4_info)
+            box_diff = max(
+                abs(a - b) for a, b in zip(look_info["box_pixel"], mp4_info["box_pixel"])
+            )
+            bg_diff = max(
+                abs(a - b)
+                for a, b in zip(look_info["background_pixel"], mp4_info["background_pixel"])
+            )
+            comparison["box_pixel_diff"] = box_diff
+            comparison["background_pixel_diff"] = bg_diff
+            assert box_diff <= 30, (
+                "look/mp4 keyframe box pixel mismatch", comparison, look_info, mp4_info)
+            assert bg_diff <= 25, (
+                "look/mp4 background pixel mismatch", comparison, look_info, mp4_info)
+        else:
+            center_diff = max(
+                abs(a - b)
+                for a, b in zip(look_info["center_pixel"], mp4_info["center_pixel"])
+            )
+            comparison["center_pixel_diff"] = center_diff
+            assert center_diff <= 25, (
+                "look/mp4 green clip pixel mismatch", comparison, look_info, mp4_info)
+        assert mean_diff <= 8.0, (
+            "look/mp4 frame mean pixel mismatch", comparison)
+        look_vs_mp4.append(comparison)
+
+    evidence = {
+        "project_id": project_id,
+        "revision": revision,
+        "fps": fps,
+        "sample_times": sample_times,
+        "expected": [
+            {"kind": color, **({} if cx is None else {"center_x": cx})}
+            for color, cx in expected
+        ],
+        "look_analysis": look_analysis,
+        "mp4_analysis": exported_analysis,
+        "look_vs_mp4": look_vs_mp4,
+        "qc_status": result["qc_status"],
+        "duration": result["duration"],
+    }
+    print("EDIT_PARITY_EVIDENCE " + json.dumps(evidence, ensure_ascii=False))
+    return result, look, evidence
+
+
+def test_insert_ripple_keyframes_match_browser_look_and_real_mp4(tmp_path, monkeypatch):
+    pytest.importorskip("playwright.sync_api")
+    from video_director import film_document as fd
+    from video_director import renderer
+
+    try:
+        renderer._ffmpeg()
+    except Exception as exc:  # pragma: no cover - environment-dependent binary
+        pytest.skip(f"FFmpeg is unavailable in this environment: {exc}")
+
+    project_id, revision, _project = _write_edit_parity_fixture(
+        tmp_path, monkeypatch, project_id="edit-parity-insert")
+    result = fd.edit_project_film(project_id, revision, [{
+        "op": "insert_ripple", "track_id": "video-main", "at": 0.4,
+        "clip": {
+            "id": "inserted-green", "tag": "video",
+            "attrs": {
+                "src": "assets/green.webm#t=0,0.2", "at": "0.4",
+                "style": _EDIT_PARITY_GREEN_STYLE,
+            },
+        },
+    }], require_base=True, source="edit-parity-insert-test")
+    clips, current_rev = _edit_parity_clips(project_id)
+    assert current_rev == result["rev"]
+    right_id = result["ops"][0]["split_ids"]["clip-a"]
+    assert _edit_parity_keyframes(clips["clip-a"]) == [
+        {"at": 0.0, "value": 0.125, "easing": "linear"},
+        {"at": 0.4, "value": 0.425, "easing": "linear"},
+    ]
+    assert _edit_parity_keyframes(clips[right_id]) == [
+        {"at": 0.0, "value": 0.425, "easing": "linear"},
+        {"at": 0.6, "value": 0.875, "easing": "linear"},
+    ]
+    assert float(clips[right_id]["attrs"]["at"]) == pytest.approx(0.6)
+    assert clips["inserted-green"]["attrs"]["at"] == "0.4"
+    _assert_edit_look_and_mp4_parity(
+        tmp_path, monkeypatch, project_id, result["rev"],
+        [0.2, 0.5, 0.7, 0.9],
+        [("red", 44.0), ("green", None), ("red", 80.0), ("red", 104.0)],
+        expected_duration=1.2,
+    )
+
+
+def test_overwrite_keyframes_match_browser_look_and_real_mp4(tmp_path, monkeypatch):
+    pytest.importorskip("playwright.sync_api")
+    from video_director import film_document as fd
+    from video_director import renderer
+
+    try:
+        renderer._ffmpeg()
+    except Exception as exc:  # pragma: no cover - environment-dependent binary
+        pytest.skip(f"FFmpeg is unavailable in this environment: {exc}")
+
+    project_id, revision, _project = _write_edit_parity_fixture(
+        tmp_path, monkeypatch, project_id="edit-parity-overwrite")
+    state = fd.read_project_film(project_id)
+    new_clip = {
+        "id": "overwrite-green", "tag": "video",
+        "attrs": {
+            "src": "assets/green.webm#t=0,0.2", "at": "0.4",
+            "style": _EDIT_PARITY_GREEN_STYLE,
+        },
+    }
+    operations = fd.build_overwrite_operations(state["doc"], "video-main", new_clip, 0.4)
+    result = fd.edit_project_film(project_id, revision, operations,
+                                  require_base=True, source="edit-parity-overwrite-test")
+    clips, current_rev = _edit_parity_clips(project_id)
+    assert current_rev == result["rev"]
+    assert _edit_parity_keyframes(clips["clip-a"]) == [
+        {"at": 0.0, "value": 0.125, "easing": "linear"},
+        {"at": 0.4, "value": 0.425, "easing": "linear"},
+    ]
+    assert clips["overwrite-green"]["attrs"]["at"] == "0.4"
+    right = next(
+        clip for clip in clips.values()
+        if clip["attrs"].get("src", "").endswith("#t=0.6,1")
+        and clip["attrs"].get("at") == "0.6"
+    )
+    assert _edit_parity_keyframes(right) == [
+        {"at": 0.0, "value": 0.575, "easing": "linear"},
+        {"at": 0.4, "value": 0.875, "easing": "linear"},
+    ]
+    _assert_edit_look_and_mp4_parity(
+        tmp_path, monkeypatch, project_id, result["rev"],
+        [0.2, 0.5, 0.7, 0.9],
+        [("red", 44.0), ("green", None), ("red", 104.0), ("red", 128.0)],
+        expected_duration=1.0,
+    )
+
+
+def test_ripple_delete_keyframes_match_browser_look_and_real_mp4(tmp_path, monkeypatch):
+    pytest.importorskip("playwright.sync_api")
+    from video_director import film_document as fd
+    from video_director import renderer
+
+    try:
+        renderer._ffmpeg()
+    except Exception as exc:  # pragma: no cover - environment-dependent binary
+        pytest.skip(f"FFmpeg is unavailable in this environment: {exc}")
+
+    project_id, revision, _project = _write_edit_parity_fixture(
+        tmp_path, monkeypatch, project_id="edit-parity-ripple", include_target=True)
+    result = fd.edit_project_film(project_id, revision, [{
+        "op": "ripple_delete", "clip": "clip-b", "scope": "all",
+        "split_ids": {"clip-a": "clip-a-right"},
+    }], require_base=True, source="edit-parity-ripple-test")
+    clips, current_rev = _edit_parity_clips(project_id)
+    assert current_rev == result["rev"]
+    assert "clip-b" not in clips
+    assert _edit_parity_keyframes(clips["clip-a"]) == [
+        {"at": 0.0, "value": 0.125, "easing": "linear"},
+        {"at": 0.4, "value": 0.425, "easing": "linear"},
+    ]
+    right = clips["clip-a-right"]
+    assert float(right["attrs"]["at"]) == pytest.approx(0.4)
+    assert right["attrs"]["src"].endswith("#t=0.6,1")
+    assert _edit_parity_keyframes(right) == [
+        {"at": 0.0, "value": 0.575, "easing": "linear"},
+        {"at": 0.4, "value": 0.875, "easing": "linear"},
+    ]
+    _assert_edit_look_and_mp4_parity(
+        tmp_path, monkeypatch, project_id, result["rev"],
+        [0.2, 0.4, 0.5, 0.7],
+        [("red", 44.0), ("red", 92.0), ("red", 104.0), ("red", 128.0)],
+        expected_duration=0.8,
+    )
+
+
+def test_cross_clip_split_keyframes_match_browser_look_and_real_mp4(tmp_path, monkeypatch):
+    pytest.importorskip("playwright.sync_api")
+    from video_director import film_document as fd
+    from video_director import renderer
+
+    try:
+        renderer._ffmpeg()
+    except Exception as exc:  # pragma: no cover - environment-dependent binary
+        pytest.skip(f"FFmpeg is unavailable in this environment: {exc}")
+
+    project_id, revision, _project = _write_edit_parity_fixture(
+        tmp_path, monkeypatch, project_id="edit-parity-split")
+    result = fd.edit_project_film(project_id, revision, [{
+        "op": "split", "clip": "clip-a", "at": 0.4, "new_id": "clip-a-right",
+    }], require_base=True, source="edit-parity-split-test")
+    clips, current_rev = _edit_parity_clips(project_id)
+    assert current_rev == result["rev"]
+    assert _edit_parity_keyframes(clips["clip-a"]) == [
+        {"at": 0.0, "value": 0.125, "easing": "linear"},
+        {"at": 0.4, "value": 0.425, "easing": "linear"},
+    ]
+    right = clips["clip-a-right"]
+    assert float(right["attrs"]["at"]) == pytest.approx(0.4)
+    assert right["attrs"]["src"].endswith("#t=0.4,1")
+    assert _edit_parity_keyframes(right) == [
+        {"at": 0.0, "value": 0.425, "easing": "linear"},
+        {"at": 0.6, "value": 0.875, "easing": "linear"},
+    ]
+    _assert_edit_look_and_mp4_parity(
+        tmp_path, monkeypatch, project_id, result["rev"],
+        [0.2, 0.5, 0.7, 0.9],
+        [("red", 44.0), ("red", 80.0), ("red", 104.0), ("red", 128.0)],
+        expected_duration=1.0,
+    )
