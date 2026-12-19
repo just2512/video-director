@@ -441,7 +441,10 @@ def test_init_repository_rejects_a_missing_directory_without_creating_it(
 
 def test_init_repository_rejects_a_junction_at_the_git_directory(
         tmp_path, monkeypatch):
-    _storage_path, _root, store, _saved = _saved_project(tmp_path, monkeypatch)
+    _storage_path, root, store, saved = _saved_project(tmp_path, monkeypatch)
+    film_before = (root / "film.html").read_bytes()
+    scene_before = (root / "scenes" / "a.html").read_bytes()
+    head_before = store.head()
     git_dir = history._git_dir("p1")
     real = git_dir.with_name("git-real")
     git_dir.rename(real)
@@ -463,11 +466,16 @@ def test_init_repository_rejects_a_junction_at_the_git_directory(
     finally:
         _unlink_directory_link(git_dir)
         real.rename(git_dir)
+    _assert_rejected_write_preserved(
+        root, store, saved, film_before, scene_before, head_before)
 
 
 def test_git_objects_junction_blocks_all_object_writes(tmp_path, monkeypatch):
     """A junction at git/objects must stop blob, tree and commit writes."""
-    _storage_path, _root, _store, _saved = _saved_project(tmp_path, monkeypatch)
+    _storage_path, root, store, saved = _saved_project(tmp_path, monkeypatch)
+    film_before = (root / "film.html").read_bytes()
+    scene_before = (root / "scenes" / "a.html").read_bytes()
+    head_before = store.head()
     git_dir = history._git_dir("p1")
     work_tree = history._project_root("p1")
     objects = git_dir / "objects"
@@ -489,11 +497,16 @@ def test_git_objects_junction_blocks_all_object_writes(tmp_path, monkeypatch):
     finally:
         _unlink_directory_link(objects)
         real.rename(objects)
+    _assert_rejected_write_preserved(
+        root, store, saved, film_before, scene_before, head_before)
 
 
 def test_git_refs_junction_blocks_ref_updates(tmp_path, monkeypatch):
     """A junction at git/refs must stop ref writes before Git runs."""
-    _storage_path, _root, _store, saved = _saved_project(tmp_path, monkeypatch)
+    _storage_path, root, store, saved = _saved_project(tmp_path, monkeypatch)
+    film_before = (root / "film.html").read_bytes()
+    scene_before = (root / "scenes" / "a.html").read_bytes()
+    head_before = store.head()
     git_dir = history._git_dir("p1")
     work_tree = history._project_root("p1")
     refs = git_dir / "refs"
@@ -512,6 +525,8 @@ def test_git_refs_junction_blocks_ref_updates(tmp_path, monkeypatch):
     finally:
         _unlink_directory_link(refs)
         real.rename(refs)
+    _assert_rejected_write_preserved(
+        root, store, saved, film_before, scene_before, head_before)
 
 
 @pytest.mark.parametrize("name", ["objects", "refs"])
@@ -565,10 +580,22 @@ def _outside_with_sentinel(tmp_path: Path, name: str) -> Path:
     return outside
 
 
+def _assert_rejected_write_preserved(
+        root: Path, store, saved: dict, film_before: bytes,
+        scene_before: bytes, head_before: str) -> None:
+    assert (root / "film.html").read_bytes() == film_before
+    assert (root / "scenes" / "a.html").read_bytes() == scene_before
+    assert store.head() == head_before == saved["version_id"]
+    assert journal.list_records("p1") == []
+
+
 def test_git_object_fanout_junction_blocks_real_hash_object_write(
         tmp_path, monkeypatch):
     """A junction at objects/<2-hex> rejects a real hash-object -w write."""
-    _storage_path, _root, _store, _saved = _saved_project(tmp_path, monkeypatch)
+    _storage_path, root, store, saved = _saved_project(tmp_path, monkeypatch)
+    film_before = (root / "film.html").read_bytes()
+    scene_before = (root / "scenes" / "a.html").read_bytes()
+    head_before = store.head()
     git_dir = history._git_dir("p1")
     work_tree = history._project_root("p1")
     data, blob_id = _fresh_blob(git_dir, "escape-object")
@@ -593,6 +620,8 @@ def test_git_object_fanout_junction_blocks_real_hash_object_write(
         assert not (outside / blob_id[2:]).exists()
     finally:
         _unlink_directory_link(fanout)
+    _assert_rejected_write_preserved(
+        root, store, saved, film_before, scene_before, head_before)
 
 
 @pytest.mark.parametrize("relative,ref", [
@@ -602,7 +631,10 @@ def test_git_object_fanout_junction_blocks_real_hash_object_write(
 def test_git_ref_namespace_junction_blocks_real_update_ref(
         tmp_path, monkeypatch, relative, ref):
     """A junction at refs/heads or a nested namespace rejects update-ref."""
-    _storage_path, _root, _store, saved = _saved_project(tmp_path, monkeypatch)
+    _storage_path, root, store, saved = _saved_project(tmp_path, monkeypatch)
+    film_before = (root / "film.html").read_bytes()
+    scene_before = (root / "scenes" / "a.html").read_bytes()
+    head_before = store.head()
     git_dir = history._git_dir("p1")
     work_tree = history._project_root("p1")
     target = git_dir / relative
@@ -627,6 +659,8 @@ def test_git_ref_namespace_junction_blocks_real_update_ref(
     finally:
         _unlink_directory_link(target)
         real.rename(target)
+    _assert_rejected_write_preserved(
+        root, store, saved, film_before, scene_before, head_before)
 
 
 @pytest.mark.parametrize("name,command", [
@@ -636,7 +670,10 @@ def test_git_ref_namespace_junction_blocks_real_update_ref(
 def test_git_objects_info_and_pack_links_block_real_commands(
         tmp_path, monkeypatch, name, command):
     """Links at objects/info and objects/pack reject commands that write them."""
-    _storage_path, _root, _store, _saved = _saved_project(tmp_path, monkeypatch)
+    _storage_path, root, store, saved = _saved_project(tmp_path, monkeypatch)
+    film_before = (root / "film.html").read_bytes()
+    scene_before = (root / "scenes" / "a.html").read_bytes()
+    head_before = store.head()
     git_dir = history._git_dir("p1")
     work_tree = history._project_root("p1")
     target = git_dir / "objects" / name
@@ -657,6 +694,8 @@ def test_git_objects_info_and_pack_links_block_real_commands(
     finally:
         _unlink_directory_link(target)
         real.rename(target)
+    _assert_rejected_write_preserved(
+        root, store, saved, film_before, scene_before, head_before)
 
 
 @pytest.mark.parametrize("relative", [
