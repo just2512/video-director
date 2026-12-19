@@ -943,6 +943,7 @@
     if(backgroundToggle)backgroundToggle.checked=!isTransparentBackground(String(styles.backgroundColor||'transparent'));
   }
   function renderMigration() {
+    resetSourceMonitor();
     // #fs-timeline is a React portal target when the verified bundle is loaded.
     // Unmount that portal before legacy migration markup mutates its DOM children.
     var timelineBridge=window.filmStudioReactTimeline;
@@ -1027,12 +1028,264 @@
     $('fs-assets-list').innerHTML=supported.map(function(a){
       var id=String(a.asset_id||a.id||''),kind=String(a.type||'').toLowerCase(),label=a.description||a.name||a.filename||id;
       var meta=kind.toUpperCase()+(a.duration?' · '+Number(a.duration).toFixed(2)+'s':'')+(a.source?' · '+String(a.source):'');
-      return '<div class="fs-asset-item"><span class="fs-asset-icon">'+esc(kind.toUpperCase())+'</span><span class="fs-asset-name" title="'+esc(label)+'">'+esc(label)+'<span class="fs-asset-meta">'+esc(meta)+'</span></span><button type="button" class="fs-btn fs-primary" data-add-asset="'+esc(id)+'" title="在播放头位置新建轨道并添加">添加</button></div>';
+      var sourceButton=kind==='video'||kind==='image'
+        ?'<button type="button" class="fs-btn" data-source-asset="'+esc(id)+'" title="在源监视器中查看并标记入点/出点">源</button>':'';
+      return '<div class="fs-asset-item"><span class="fs-asset-icon">'+esc(kind.toUpperCase())+'</span><span class="fs-asset-name" title="'+esc(label)+'">'+esc(label)+'<span class="fs-asset-meta">'+esc(meta)+'</span></span>'+sourceButton+'<button type="button" class="fs-btn fs-primary" data-add-asset="'+esc(id)+'" title="在播放头位置新建轨道并添加">添加</button></div>';
     }).join('');
     $('fs-assets-list').querySelectorAll('[data-add-asset]').forEach(function(el){
       el.addEventListener('click',function(e){e.stopPropagation();window.filmStudioAddAsset(el.getAttribute('data-add-asset'));});
     });
+    $('fs-assets-list').querySelectorAll('[data-source-asset]').forEach(function(el){
+      el.addEventListener('click',function(e){e.stopPropagation();window.filmStudioOpenSource(el.getAttribute('data-source-asset'));});
+    });
   }
+  // ---------------------------------------------------------------------------
+  // Source Monitor: read-only source playback + In/Out → one revision-safe
+  // insert into the authoritative FilmDocument. No ED.comp / legacy Source
+  // Monitor commands are used here.
+  // ---------------------------------------------------------------------------
+  function sourceFps(){return Math.max(1,Math.min(120,num(S.data&&S.data.fps,30)));}
+  function snapSourceTime(value){var fps=sourceFps();return Math.round(num(value,0)*fps)/fps;}
+  function fmtSourceTime(value){
+    var fps=Math.round(sourceFps()),frames=Math.max(0,Math.round(num(value,0)*fps));
+    var f=frames%fps,sec=Math.floor(frames/fps),s=sec%60,m=Math.floor(sec/60);
+    return String(m).padStart(2,'0')+':'+String(s).padStart(2,'0')+':'+String(f).padStart(2,'0');
+  }
+  function isVisualSourceTrack(track){
+    var kind=String((track.attrs||{})['data-kind']||'').toLowerCase();
+    if(kind)return kind!=='audio';
+    return (track.clips||[]).some(function(clip){return clip.tag!=='audio';});
+  }
+  function installSourceMonitor(){
+    if($('fs-source-monitor'))return;
+    var pane=document.querySelector('.fs-assets-pane');
+    if(!pane)return;
+    var section=document.createElement('section');
+    section.id='fs-source-monitor';section.className='fs-source-monitor';section.hidden=true;
+    section.setAttribute('aria-label','源监视器');
+    section.innerHTML=
+      '<div class="fs-source-head"><strong>源监视器</strong><span id="fs-source-title" class="fs-source-title">未选择素材</span></div>'+
+      '<div class="fs-source-stage">'+
+        '<video id="fs-source-video" playsinline muted hidden></video>'+
+        '<img id="fs-source-image" alt="" hidden>'+
+        '<div id="fs-source-hint" class="fs-source-hint">在素材库点「源」选择视频或图片，然后标记入点/出点。</div>'+
+      '</div>'+
+      '<div class="fs-source-transport">'+
+        '<button class="fs-btn" id="fs-source-play" type="button" disabled>播放</button>'+
+        '<input id="fs-source-seek" type="range" min="0" max="0" step="0.033333" value="0" aria-label="源时间轴">'+
+        '<span id="fs-source-time">00:00:00</span>'+
+      '</div>'+
+      '<div class="fs-source-marks">'+
+        '<button class="fs-btn" id="fs-source-mark-in" type="button" disabled>标记入点</button>'+
+        '<span id="fs-source-in-time">入 —</span>'+
+        '<button class="fs-btn" id="fs-source-mark-out" type="button" disabled>标记出点</button>'+
+        '<span id="fs-source-out-time">出 —</span>'+
+      '</div>'+
+      '<label class="fs-source-field" for="fs-source-track">目标画面轨 <select id="fs-source-track"></select></label>'+
+      '<label class="fs-source-field" id="fs-source-still-row" for="fs-source-still" hidden>图片时长（秒） <input id="fs-source-still" type="number" min="0.25" max="600" step="0.1" value="5"></label>'+
+      '<button class="fs-btn fs-primary" id="fs-source-insert" type="button" disabled>插入到时间线</button>';
+    var tabs=pane.querySelector('.fs-asset-tabs');
+    if(tabs&&tabs.nextSibling)pane.insertBefore(section,tabs.nextSibling);
+    else pane.insertBefore(section,pane.firstChild);
+    var video=$('fs-source-video'),seek=$('fs-source-seek');
+    video.addEventListener('timeupdate',function(){syncSourceTimeDisplay();});
+    video.addEventListener('loadedmetadata',function(){syncSourceSeekBounds();syncSourceTimeDisplay();});
+    video.addEventListener('ended',function(){setSourcePlaying(false);});
+    $('fs-source-play').addEventListener('click',function(){toggleSourcePlayback();});
+    seek.addEventListener('input',function(){
+      var at=snapSourceTime(seek.value);
+      if(video&&!video.hidden){try{video.currentTime=at;}catch(_){}}
+      syncSourceTimeDisplay();
+    });
+    $('fs-source-mark-in').addEventListener('click',function(){markSourcePoint('in');});
+    $('fs-source-mark-out').addEventListener('click',function(){markSourcePoint('out');});
+    $('fs-source-track').addEventListener('change',function(){syncSourceInsertEnabled();});
+    $('fs-source-still').addEventListener('input',function(){
+      if(S.source&&S.source.kind==='image'){S.source.still=num($('fs-source-still').value,5);S.source.out=S.source.still;syncSourceTimeDisplay();syncSourceInsertEnabled();}
+    });
+    $('fs-source-insert').addEventListener('click',function(){window.filmStudioInsertSource();});
+  }
+  function sourceCurrentTime(){
+    var video=$('fs-source-video');
+    if(video&&!video.hidden&&Number.isFinite(video.currentTime))return video.currentTime;
+    return num($('fs-source-seek')&&$('fs-source-seek').value,0);
+  }
+  function setSourcePlaying(playing){
+    var video=$('fs-source-video'),button=$('fs-source-play'),hint=$('fs-source-hint');
+    if(!S.source||S.source.kind!=='video'||!video||video.hidden)return;
+    S.source.playing=!!playing;
+    if(button)button.textContent=playing?'暂停':'播放';
+    if(playing){var p=video.play();if(p&&typeof p.catch==='function')p.catch(function(){});}
+    else video.pause();
+    if(hint)hint.hidden=true;
+  }
+  function toggleSourcePlayback(){
+    if(!S.source||S.source.kind!=='video')return;
+    setSourcePlaying(!S.source.playing);
+  }
+  function syncSourceSeekBounds(){
+    var seek=$('fs-source-seek'),video=$('fs-source-video');
+    if(!seek||!S.source)return;
+    var fps=sourceFps(),duration=num(S.source.duration,0);
+    seek.min='0';seek.max=String(Math.max(0,duration));seek.step=String(1/fps);
+    if(video&&!video.hidden&&Number.isFinite(video.duration)&&video.duration>0&&(!duration||Math.abs(video.duration-duration)>0.2)){
+      // The server-probed duration stays authoritative for validation; the
+      // browser duration only refines the seek bar within that authority.
+      seek.max=String(Math.min(video.duration,duration||video.duration));
+    }
+  }
+  function syncSourceTimeDisplay(){
+    var at=sourceCurrentTime(),time=$('fs-source-time'),seek=$('fs-source-seek');
+    if(time)time.textContent=fmtSourceTime(at);
+    if(seek&&!(S.source&&S.source.playing))seek.value=String(Math.max(0,Math.min(num(seek.max,0),at)));
+    if(S.source&&S.source.kind==='image'){if(time)time.textContent=fmtSourceTime(0);}
+  }
+  function sourcePanelVisible(show){
+    var panel=$('fs-source-monitor');if(panel)panel.hidden=!show;
+  }
+  function populateSourceTracks(){
+    var select=$('fs-source-track');
+    if(!select)return;
+    var previous=select.value;
+    var tracks=((S.data&&S.data.tracks)||[]).filter(isVisualSourceTrack);
+    select.innerHTML=tracks.map(function(track){
+      var locked=Object.prototype.hasOwnProperty.call(track.attrs||{},'locked');
+      var label=String((track.attrs||{})['data-label']||track.id);
+      return '<option value="'+esc(track.id)+'"'+(locked?' disabled':'')+'>'+esc(label)+(locked?'（已锁定）':'')+'</option>';
+    }).join('');
+    var available=tracks.filter(function(track){return !Object.prototype.hasOwnProperty.call(track.attrs||{},'locked');});
+    if(previous&&available.some(function(track){return track.id===previous;}))select.value=previous;
+    else select.value=available.length?available[0].id:'';
+    syncSourceInsertEnabled();
+  }
+  function syncSourceInsertEnabled(){
+    var button=$('fs-source-insert'),select=$('fs-source-track');
+    if(!button)return;
+    var valid=false;
+    if(S.source&&!S.busy){
+      var selected=select&&select.value?select.selectedOptions&&select.selectedOptions[0]:null;
+      var trackOk=!!(selected&&!selected.disabled);
+      if(S.source.kind==='image')valid=trackOk&&num($('fs-source-still').value,0)>0;
+      else valid=trackOk&&num(S.source.out,0)>num(S.source.in,0);
+    }
+    button.disabled=!valid;
+  }
+  function markSourcePoint(edge){
+    if(!S.source)return;
+    var at=snapSourceTime(sourceCurrentTime());
+    if(S.source.kind==='image'){if(edge==='in')S.source.in=0;return;}
+    if(edge==='in')S.source.in=at;else S.source.out=at;
+    $('fs-source-in-time').textContent='入 '+fmtSourceTime(S.source.in);
+    $('fs-source-out-time').textContent='出 '+fmtSourceTime(S.source.out);
+    syncSourceTimeDisplay();syncSourceInsertEnabled();
+  }
+  window.filmStudioOpenSource=async function(assetId){
+    var aid=String(assetId||'').trim();
+    if(!aid)return false;
+    if(!S.data||!S.data.exists){showStatus('请先初始化影片文档，再打开源监视器。','error');return false;}
+    var requestProject=String(S.projectId||''),requestLoadGeneration=S.loadGeneration;
+    var generation=(S.sourceRequest||0)+1;S.sourceRequest=generation;
+    var response=await apiGet('/api/editor/film/asset-info?project_id='+encodeURIComponent(S.projectId)+'&asset_id='+encodeURIComponent(aid));
+    if(generation!==S.sourceRequest
+        || String(S.projectId||'')!==requestProject
+        || S.loadGeneration!==requestLoadGeneration)return false;
+    if(!response||!response.ok){showStatus((response&&response.error)||'读取源素材失败。','error');return false;}
+    var stillDefault=5;
+    S.source={assetId:aid,kind:response.kind,title:response.title||aid,duration:num(response.duration,0),url:response.url,in:0,out:num(response.duration,0),still:stillDefault,playing:false};
+    var panel=$('fs-source-monitor'),video=$('fs-source-video'),image=$('fs-source-image'),hint=$('fs-source-hint');
+    sourcePanelVisible(true);
+    $('fs-source-title').textContent=String(S.source.title)+' · '+(S.source.kind==='image'?'图片':'视频');
+    $('fs-source-still-row').hidden=S.source.kind!=='image';
+    if(S.source.kind==='image'){
+      // Reset the visible still input with the state so opening another image
+      // cannot leave a stale value that insert would otherwise read.
+      S.source.out=stillDefault;S.source.still=stillDefault;
+      $('fs-source-still').value=String(stillDefault);
+      if(video){video.pause();video.hidden=true;video.removeAttribute('src');}
+      if(image){image.hidden=false;image.src=response.url;}
+      if(hint)hint.hidden=true;
+    }else{
+      if(image){image.hidden=true;image.removeAttribute('src');}
+      if(video){video.hidden=false;video.src=response.url;try{video.load();}catch(_){}}
+      if(hint)hint.hidden=false;
+    }
+    var seek=$('fs-source-seek');if(seek){seek.value='0';seek.max=String(S.source.kind==='image'?0:S.source.duration);seek.step=String(1/sourceFps());}
+    $('fs-source-in-time').textContent='入 '+fmtSourceTime(S.source.in);
+    $('fs-source-out-time').textContent='出 '+fmtSourceTime(S.source.out);
+    $('fs-source-play').disabled=S.source.kind!=='video';
+    $('fs-source-mark-in').disabled=S.source.kind!=='video';
+    $('fs-source-mark-out').disabled=S.source.kind!=='video';
+    $('fs-source-play').textContent='播放';
+    syncSourceTimeDisplay();populateSourceTracks();
+    return true;
+  };
+  window.filmStudioSourceState=function(){
+    return S.source?{assetId:S.source.assetId,kind:S.source.kind,duration:S.source.duration,in:S.source.in,out:S.source.out,still:S.source.still,fps:sourceFps()}:null;
+  };
+  window.filmStudioInsertSource=async function(){
+    if(!S.source||!S.data||!S.data.exists||S.busy)return false;
+    if(hasUncommittedInspectorEdits()){showStatus('请先应用 Inspector 属性草稿，或重新载入并确认丢弃，再插入源素材。','error');return false;}
+    var select=$('fs-source-track'),option=select&&select.value?select.selectedOptions&&select.selectedOptions[0]:null;
+    if(!option||option.disabled||!select.value){showStatus('请选择一个未锁定的目标画面轨。','error');return false;}
+    var image=S.source.kind==='image',still=num($('fs-source-still').value,5);
+    var sourceIn=image?0:snapSourceTime(S.source.in),sourceOut=image?still:snapSourceTime(S.source.out);
+    if(!(sourceOut>sourceIn)){showStatus('入点/出点无效：出点必须大于入点，本次未写入。','error');return false;}
+    var request={project_id:S.projectId,base:S.rev,asset_id:S.source.assetId,at:S.playhead,still_duration:still,
+      placement_mode:'ripple',track_id:select.value,source_in:sourceIn,source_out:sourceOut};
+    var transactionOperation={op:'insert-asset',asset_id:String(S.source.assetId),placement_mode:'ripple',
+      at:S.playhead,track_id:select.value,source_in:sourceIn,source_out:sourceOut};
+    setSourcePlaying(false);
+    try{
+      return await dispatchStudioTransaction('source-monitor-insert',S.rev,[transactionOperation],async function(){
+        var response=await apiPost('/api/editor/film/insert-asset',request);
+        if(!response||!response.ok){
+          if(response&&response.code==='REVISION_CONFLICT'){
+            if(!S.pendingExternalRevision)S.pendingExternalRevision='__reload__';
+            pendingRevisionSource='';
+            showStatus('影片 revision 已变化；本次源监视器插入未写入，正在重新载入最新版本。','error');
+          }else{
+            showStatus((response&&response.error)||'源监视器插入失败，本次未写入。','error');
+          }
+          return false;
+        }
+        S.data=response;S.rev=response.rev;S.selectedId=response.inserted_clip_id||'';
+        render();
+        showStatus('源监视器插入完成：'+fmtSourceTime(sourceOut-sourceIn)+' 已加入目标画面轨，可撤销。','success');
+        return true;
+      });
+    }catch(error){
+      var code=error&&error.code||'';
+      if(code==='FILM_REVISION_CONFLICT'||code==='FILM_EXTERNAL_REVISION_PENDING'){
+        if(!S.pendingExternalRevision)S.pendingExternalRevision='__reload__';
+        pendingRevisionSource='';
+        showStatus('影片 revision 已变化；本次源监视器插入未写入，正在重新载入最新版本。','error');
+      }else{
+        showStatus('源监视器插入失败：'+String(error&&error.message||error),'error');
+      }
+      return false;
+    }finally{flushPendingExternalRevision();syncSourceInsertEnabled();}
+  };
+  function resetSourceMonitor(){
+    var video=$('fs-source-video');
+    if(video){try{video.pause();}catch(_){}}
+    S.source=null;S.sourceRequest=(S.sourceRequest||0)+1;
+    sourcePanelVisible(false);
+  }
+  installSourceMonitor();
+  // React owns the asset list rendering. Opening the Source Monitor by clicking
+  // a library asset name keeps the same item layout; the trailing add button
+  // still performs the quick new-track insert.
+  document.addEventListener('click', function(event){
+    var item=event.target&&event.target.closest?event.target.closest('[data-react-library-asset]'):null;
+    if(!item||(event.target.closest&&event.target.closest('button')))return;
+    var assetId=item.getAttribute('data-react-library-asset')||'';
+    var asset=(S.libraryAssets||[]).find(function(entry){
+      return String(entry.asset_id||entry.id||'')===assetId;
+    });
+    var kind=String(asset&&asset.type||'').toLowerCase();
+    if(kind==='video'||kind==='image')window.filmStudioOpenSource(assetId);
+  });
+
   function syncAssetPaneMode(){
     var mode=S.assetMode==='director'?'director':(S.assetMode==='library'?'library':'clips');
     var list=$('fs-assets-list'),director=$('fs-director-planning-host');
@@ -2354,6 +2607,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
     if(S.selectedIds.indexOf(S.selectedId)<0&&S.selectedId)S.selectedIds.push(S.selectedId);
     if(!S.selectedIds.length&&S.selectedId)S.selectedIds=[S.selectedId];
     renderAssets();renderTimeline();renderInspector();setPlayheadVisual();previewCurrent();scheduleFilmStrip();
+    if(S.source){populateSourceTracks();syncSourceTimeDisplay();}
     renderReviewOverlay();updateReviewStatus();
     var migrationWarnings=S.data.migration&&S.data.migration.warnings||[];
     var filmWarnings=S.data.warnings||[];
@@ -2438,6 +2692,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
       S.aiLiveMessageIndex=-1;S.aiRequestId='';S.aiController=null;
       S.data=null;S.rev='';S.runtimeRev='';S.runtimeCommand='';S.migration=null;
       clearReviewState();
+      resetSourceMonitor();
       S.selectedId='';S.selectedIds=[];S.selectionAnchor='';S.selectedElement=null;
       var elementBox=$('fs-element-selection');if(elementBox)elementBox.hidden=true;
       clearFilmProposalTimelinePreview();
@@ -3631,6 +3886,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
       resetInspectorDraft();
     }
     S.open=false;if(S.poll){clearInterval(S.poll);S.poll=null;}
+    resetSourceMonitor();
     clearFilmStrip();
     // The React timeline menu is portaled to document.body, outside the hidden Studio panel.
     // Tear down the timeline surface so no menu or pointer-gesture state survives close.

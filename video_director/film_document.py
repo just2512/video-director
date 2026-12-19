@@ -13,7 +13,7 @@ import re
 import time
 import uuid
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlencode
 
 from video_director import config
 from video_director.project_lock import project_lock, validate_project_id
@@ -4350,8 +4350,8 @@ def _safe_storage_uri(project_id: str, source_file: str | Path) -> str:
     return quote(os.path.relpath(p, root).replace("\\", "/"), safe="/-._~")
 
 
-def library_asset_clip(project_id: str, asset_id: str, at: float, still_duration: float = 5.0) -> dict:
-    """Resolve an approved library/project asset into a safe film clip descriptor."""
+def _library_asset_entry(project_id: str, asset_id: str) -> tuple[str, str, dict, str, Any, str]:
+    """Resolve one approved library/project asset entry to trusted server-side data."""
     pid = validate_project_id(project_id)
     aid = str(asset_id or "").strip()
     if not aid or len(aid) > 160:
@@ -4391,15 +4391,104 @@ def library_asset_clip(project_id: str, asset_id: str, at: float, still_duration
     if not file_value:
         raise FilmError("ASSET_FILE_MISSING", f"素材 {aid} 没有可用文件路径", 422)
     src_uri = _safe_storage_uri(pid, file_value)
+    return pid, aid, entry, kind, file_value, src_uri
+
+
+def _probed_video_duration(project_id: str, src_uri: str) -> float:
+    """Trust only the real media duration when a source interval is requested."""
+    from video_director import prober
+    path = media_path_for_src(project_id, src_uri)
+    try:
+        probe = prober.probe_media(str(path))
+    except prober.ProbeError as exc:
+        raise FilmError("SOURCE_PROBE_FAILED", f"无法验证素材 {Path(src_uri).name} 的真实时长：{exc}", 422) from None
+    if not probe.has_video_stream:
+        raise FilmError("VIDEO_STREAM_MISSING", "所选素材没有视频流，不能作为视频源区间插入", 422)
+    if probe.duration is None or not math.isfinite(float(probe.duration)) or float(probe.duration) <= 0:
+        raise FilmError("SOURCE_DURATION_UNKNOWN", "无法确认素材的真实时长，已拒绝源区间插入", 422)
+    return float(probe.duration)
+
+
+def _validated_source_range(
+    asset_duration: float, source_in: Any, source_out: Any, fps: Any,
+) -> tuple[float, float]:
+    """Validate a browser-requested source range against the server-probed duration."""
+    start = _number(0 if source_in is None else source_in, "source_in", 0)
+    end = _number(asset_duration if source_out is None else source_out, "source_out", 0)
+    if end <= start + 0.001:
+        raise FilmError("INVALID_SOURCE_RANGE", "source_out 必须大于 source_in", 422)
+    if end > asset_duration + 0.05:
+        raise FilmError(
+            "SOURCE_RANGE_OUT_OF_BOUNDS",
+            f"源出点 {end:.3f}s 超出素材时长 {asset_duration:.3f}s",
+            422,
+        )
+    if fps is not None:
+        rate = _number(fps, "fps", 1, 60)
+        start = round(start * rate) / rate
+        end = round(end * rate) / rate
+        if end > asset_duration + 0.001:
+            end = asset_duration
+        if end <= start + 0.0005:
+            raise FilmError("INVALID_SOURCE_RANGE", "帧对齐后源区间为空，请重新标记入点/出点", 422)
+    return start, end
+
+
+def library_asset_info(project_id: str, asset_id: str) -> dict:
+    """Read-only metadata for the Studio Source Monitor; no timeline write."""
+    pid, aid, entry, kind, file_value, src_uri = _library_asset_entry(project_id, asset_id)
+    if kind == "audio":
+        raise FilmError("ASSET_TYPE_UNSUPPORTED", "源监视器只支持视频或图片素材", 422)
+    title = str(entry.get("description") or Path(str(file_value)).name)[:200]
+    if kind == "image":
+        duration = None
+    else:
+        duration = _probed_video_duration(pid, src_uri)
+    return {
+        "ok": True,
+        "project_id": pid,
+        "asset_id": aid,
+        "kind": "image" if kind == "image" else "video",
+        "title": title,
+        "duration": duration,
+        "src": src_uri,
+        "url": "/api/editor/film/media?" + urlencode({"project_id": pid, "src": src_uri}),
+    }
+
+
+def library_asset_clip(
+    project_id: str, asset_id: str, at: float, still_duration: float = 5.0, *,
+    source_in: Any = None, source_out: Any = None, fps: Any = None,
+) -> dict:
+    """Resolve an approved library/project asset into a safe film clip descriptor.
+
+    Optional source_in/source_out (video only) are validated against the real
+    media duration, never against a browser-supplied duration. Images accept
+    only source_in==0 and source_out==still_duration.
+    """
+    pid, aid, entry, kind, file_value, src_uri = _library_asset_entry(project_id, asset_id)
     at_value = _fmt(_number(at, "at", 0))
     if kind == "image":
         duration = _number(still_duration, "图片片段时长", 0.25, 600)
         tag = "img"
+        if source_in is not None and abs(_number(source_in, "source_in", 0)) > 0.001:
+            raise FilmError("INVALID_SOURCE_RANGE", "图片素材的 source_in 必须为 0", 422)
+        if source_out is not None and abs(_number(source_out, "source_out", 0) - duration) > 0.001:
+            raise FilmError("INVALID_SOURCE_RANGE", "图片素材的 source_out 必须等于静帧时长", 422)
+        src_start, src_end = 0.0, duration
     else:
-        duration = _number(entry.get("duration"), "素材时长", 0.001)
         tag = "audio" if kind == "audio" else "video"
+        if source_in is not None or source_out is not None:
+            if kind != "video":
+                raise FilmError("ASSET_TYPE_UNSUPPORTED", "只有视频素材支持源区间插入", 422)
+            asset_duration = _probed_video_duration(pid, src_uri)
+            src_start, src_end = _validated_source_range(asset_duration, source_in, source_out, fps)
+            duration = src_end - src_start
+        else:
+            duration = _number(entry.get("duration"), "素材时长", 0.001)
+            src_start, src_end = 0.0, duration
     clip_id = "clip-" + hashlib.sha1(f"{aid}|{time.time_ns()}".encode("utf-8")).hexdigest()[:16]
-    attrs = {"id": clip_id, "src": f"{src_uri}#t=0,{_fmt(duration)}", "at": at_value,
+    attrs = {"id": clip_id, "src": f"{src_uri}#t={_fmt(src_start)},{_fmt(src_end)}", "at": at_value,
              "title": str(entry.get("description") or Path(str(file_value)).name)[:200], "data-asset-id": aid}
     if tag in {"video", "audio"}:
         attrs["volume"] = "1"

@@ -980,7 +980,8 @@ class Handler(BaseHTTPRequestHandler):
     def _film_document_api(self, method, parsed):
         """OpenFilm-inspired film.html API with explicit migration and revision-safe edits."""
         route = parsed.path
-        get_routes = {"/api/editor/film", "/api/editor/film/media", "/api/editor/film/review-state"}
+        get_routes = {"/api/editor/film", "/api/editor/film/media", "/api/editor/film/asset-info",
+                      "/api/editor/film/review-state"}
         post_routes = {"/api/editor/film/initialize", "/api/editor/film/insert-asset", "/api/editor/film/edit",
                        "/api/editor/film/undo", "/api/editor/film/redo",
                        "/api/editor/film/command", "/api/editor/film/command/cancel",
@@ -1022,6 +1023,10 @@ class Handler(BaseHTTPRequestHandler):
                         "revision": snapshot["revision"],
                         "state": snapshot["state"],
                     })
+                    return True
+                if route == "/api/editor/film/asset-info":
+                    asset_id = (qs.get("asset_id", [""])[0] or "").strip()
+                    self._send_json(fd.library_asset_info(pid, asset_id))
                     return True
                 if route == "/api/editor/film/media":
                     media_src = qs.get("src", [""])[0]
@@ -1564,9 +1569,25 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(data)
                     return True
 
-                clip = fd.library_asset_clip(
-                    pid, str(payload.get("asset_id") or ""),
-                    payload.get("at", 0), payload.get("still_duration", 5))
+                asset_id = str(payload.get("asset_id") or "")
+                source_requested = payload.get("source_in") is not None or payload.get("source_out") is not None
+                if source_requested:
+                    clip = fd.library_asset_clip(
+                        pid, asset_id, payload.get("at", 0), payload.get("still_duration", 5),
+                        source_in=payload.get("source_in"), source_out=payload.get("source_out"),
+                        fps=state["doc"].get("fps", vd_config.DEFAULT_FPS),
+                    )
+                else:
+                    clip = fd.library_asset_clip(
+                        pid, asset_id, payload.get("at", 0), payload.get("still_duration", 5))
+                if placement_mode in {"ripple", "overwrite"}:
+                    target_id = str(payload.get("track_id") or "")
+                    target = next((t for t in state["doc"].get("tracks", []) if t.get("id") == target_id), None)
+                    if target_id and target is None:
+                        raise fd.FilmError("TRACK_NOT_FOUND", f"目标轨道不存在：{target_id}", 422)
+                    target_kind = str((target.get("attrs") or {}).get("data-kind") or "").lower() if target else ""
+                    if target_kind == "audio" and clip["tag"] != "audio":
+                        raise fd.FilmError("INSERT_TRACK_KIND_MISMATCH", "视频/图片素材不能插入音频轨道", 422)
                 if placement_mode == "ripple":
                     track_id = str(payload.get("track_id") or "")
                     if not track_id:
