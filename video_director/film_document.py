@@ -2161,6 +2161,7 @@ def _apply_ripple_delete(doc: dict, clip_id: str, requested_split_ids: Any = Non
                     raise FilmError("RIPPLE_RANGE_INVALID", f"片段 {cid} 的左侧源区间无效", 422)
                 left["attrs"]["src"] = _with_source_range(str(left["attrs"]["src"]), source_in, left_source_out)
                 _slice_volume_envelope(left["attrs"], 0.0, left_duration)
+                _slice_film_keyframes(left["attrs"], 0.0, left_duration)
                 _store_fade(left["attrs"], left_fade)
                 rewritten.append(left)
 
@@ -2172,6 +2173,7 @@ def _apply_ripple_delete(doc: dict, clip_id: str, requested_split_ids: Any = Non
                 right["attrs"]["src"] = _with_source_range(str(right["attrs"]["src"]), right_source_in, source_out)
                 right["attrs"]["at"] = _fmt(cut_start)
                 _slice_volume_envelope(right["attrs"], cut_end - at, clip_duration(clip))
+                _slice_film_keyframes(right["attrs"], cut_end - at, original_duration)
                 _store_fade(right["attrs"], right_fade)
                 if left_duration > eps:
                     new_id = requested_split_ids.get(cid, "")
@@ -2459,6 +2461,8 @@ def _insert_ripple(doc: dict, track_id: str, raw_clip: Any, at_value: Any) -> di
             if "volume_envelope" in clip_attrs:
                 _slice_volume_envelope(clip_attrs, 0.0, offset)
                 _slice_volume_envelope(right_attrs, offset, old_duration)
+            _slice_film_keyframes(clip_attrs, 0.0, offset)
+            _slice_film_keyframes(right_attrs, offset, old_duration)
             _store_fade(clip_attrs, left_fade)
             _store_fade(right_attrs, right_fade)
             split_ids[clip["id"]] = right_id

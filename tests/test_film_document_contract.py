@@ -3883,3 +3883,351 @@ def test_multi_operation_sequence_replays_after_document_round_trip():
     assert [item["op"] for item in normalized] == ["move", "set", "split", "set"]
     assert replayed_normalized == normalized
     assert fd.serialize_film(replayed) == serialized
+
+
+_KEYFRAME_OPACITY = [{
+    "property": "opacity",
+    "keyframes": [
+        {"at": 0, "value": 0, "easing": "linear"},
+        {"at": 2, "value": 1, "easing": "ease_in"},
+        {"at": 4, "value": 0.5, "easing": "linear"},
+        {"at": 6, "value": 0.8, "easing": "ease_out"},
+        {"at": 10, "value": 0.2, "easing": "ease_in_out"},
+    ],
+}]
+
+
+def _keyframe_film(*, fps=25, clip_at=0, clip_duration=10, target_at=5,
+                   target_duration=1):
+    keyframes = json.dumps(_KEYFRAME_OPACITY, separators=(",", ":"))
+    return (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=160,height=90">'
+        f'<meta name="film-fps" content="{fps}"></head><body>'
+        '<section id="video-main" data-label="主画面">'
+        f'<video id="clip-a" src="../assets/a.mp4#t=0,{clip_duration}" '
+        f'at="{clip_at}" fade="0.5,0.5" '
+        'volume_envelope=\'[{"t":0,"v":1},{"t":10,"v":0.2}]\' '
+        f"data-film-keyframes='{keyframes}'></video>"
+        '</section>'
+        '<section id="video-target" data-label="目标轨道">'
+        f'<video id="clip-b" src="../assets/b.mp4#t=0,{target_duration}" '
+        f'at="{target_at}"></video>'
+        '</section></body></html>'
+    )
+
+
+_INSERT_KEYFRAME_EXPECTED = {
+    2.0: (
+        [{"at": 0.0, "value": 0.0, "easing": "linear"},
+         {"at": 2.0, "value": 1.0, "easing": "ease_in"}],
+        [{"at": 0.0, "value": 1.0, "easing": "ease_in"},
+         {"at": 2.0, "value": 0.5, "easing": "linear"},
+         {"at": 4.0, "value": 0.8, "easing": "ease_out"},
+         {"at": 8.0, "value": 0.2, "easing": "ease_in_out"}],
+    ),
+    3.0: (
+        [{"at": 0.0, "value": 0.0, "easing": "linear"},
+         {"at": 2.0, "value": 1.0, "easing": "ease_in"},
+         {"at": 3.0, "value": 0.75, "easing": "linear"}],
+        [{"at": 0.0, "value": 0.75, "easing": "linear"},
+         {"at": 1.0, "value": 0.5, "easing": "linear"},
+         {"at": 3.0, "value": 0.8, "easing": "ease_out"},
+         {"at": 7.0, "value": 0.2, "easing": "ease_in_out"}],
+    ),
+    4.0: (
+        [{"at": 0.0, "value": 0.0, "easing": "linear"},
+         {"at": 2.0, "value": 1.0, "easing": "ease_in"},
+         {"at": 4.0, "value": 0.5, "easing": "linear"}],
+        [{"at": 0.0, "value": 0.5, "easing": "linear"},
+         {"at": 2.0, "value": 0.8, "easing": "ease_out"},
+         {"at": 6.0, "value": 0.2, "easing": "ease_in_out"}],
+    ),
+    5.0: (
+        [{"at": 0.0, "value": 0.0, "easing": "linear"},
+         {"at": 2.0, "value": 1.0, "easing": "ease_in"},
+         {"at": 4.0, "value": 0.5, "easing": "linear"},
+         {"at": 5.0, "value": 0.725, "easing": {
+             "type": "window", "preset": "ease_out", "start": 0.0, "end": 0.5}}],
+        [{"at": 0.0, "value": 0.725, "easing": "linear"},
+         {"at": 1.0, "value": 0.8, "easing": {
+             "type": "window", "preset": "ease_out", "start": 0.5, "end": 1.0}},
+         {"at": 5.0, "value": 0.2, "easing": "ease_in_out"}],
+    ),
+}
+
+
+def _clip_keyframes(clip):
+    return json.loads(clip["attrs"]["data-film-keyframes"])
+
+
+def _assert_clip_timeline_consistency(clip):
+    duration = fd.clip_duration(clip)
+    assert duration is not None and duration > 0
+    points = _clip_keyframes(clip)[0]["keyframes"]
+    assert all(0 <= point["at"] <= duration + 1e-6 for point in points)
+    envelope = json.loads(clip["attrs"]["volume_envelope"])
+    assert all(0 <= point["t"] <= duration + 1e-6 for point in envelope)
+    assert envelope[-1]["t"] == pytest.approx(duration)
+    fade_in, fade_out = (float(value) for value in clip["attrs"]["fade"].split(","))
+    assert fade_in + fade_out <= duration + 1e-6
+    source_in, source_out = fd._source_range(clip["attrs"]["src"])
+    speed = float(clip["attrs"].get("speed", 1))
+    assert (source_out - source_in) / speed == pytest.approx(duration)
+
+
+@pytest.mark.parametrize("fps", [24, 25, 30, 60])
+@pytest.mark.parametrize("cut", [2.0, 3.0, 4.0, 5.0])
+def test_insert_ripple_slices_film_keyframes_at_boundary_and_interior(fps, cut):
+    doc = fd.parse_film(_keyframe_film(fps=fps))
+    assert doc["fps"] == fps
+    inserted, normalized = fd.apply_ops(doc, [{
+        "op": "insert_ripple", "track_id": "video-main", "at": cut,
+        "clip": {
+            "id": "inserted", "tag": "video",
+            "attrs": {"src": "../assets/n.mp4#t=0,1", "at": "0"},
+        },
+    }])
+    clips = {clip["id"]: clip for track in inserted["tracks"] for clip in track["clips"]}
+    right_id = normalized[0]["split_ids"]["clip-a"]
+    left, right = clips["clip-a"], clips[right_id]
+    expected_left, expected_right = _INSERT_KEYFRAME_EXPECTED[cut]
+    assert _clip_keyframes(left) == [{"property": "opacity", "keyframes": expected_left}]
+    assert _clip_keyframes(right) == [{"property": "opacity", "keyframes": expected_right}]
+    assert left["attrs"]["src"].endswith(f"#t=0,{cut:g}")
+    assert right["attrs"]["src"].endswith(f"#t={cut:g},10")
+    assert float(right["attrs"]["at"]) == pytest.approx(cut + 1)
+    assert left["attrs"]["fade"] == "0.5,0"
+    assert right["attrs"]["fade"] == "0,0.5"
+    cut_value = round(1.0 - 0.08 * cut, 6)
+    left_env = json.loads(left["attrs"]["volume_envelope"])
+    right_env = json.loads(right["attrs"]["volume_envelope"])
+    assert [point["t"] for point in left_env] == [0.0, cut]
+    assert left_env[-1]["v"] == pytest.approx(cut_value)
+    assert [point["t"] for point in right_env] == [0.0, pytest.approx(10 - cut)]
+    assert right_env[0]["v"] == pytest.approx(cut_value)
+    assert right_env[-1]["v"] == pytest.approx(0.2)
+    _assert_clip_timeline_consistency(left)
+    _assert_clip_timeline_consistency(right)
+    serialized = fd.serialize_film(inserted)
+    assert not fd.validate_film(serialized)
+    reparsed = fd.parse_film(serialized)
+    reparsed_clips = {clip["id"]: clip for track in reparsed["tracks"] for clip in track["clips"]}
+    assert _clip_keyframes(reparsed_clips["clip-a"]) == _clip_keyframes(left)
+    assert _clip_keyframes(reparsed_clips[right_id]) == _clip_keyframes(right)
+
+
+_RIPPLE_KEYFRAME_CASES = [
+    ("both_5_6", 0.0, 10.0, 5.0, 1.0, "clip-a-right",
+     [{"at": 0.0, "value": 0.0, "easing": "linear"},
+      {"at": 2.0, "value": 1.0, "easing": "ease_in"},
+      {"at": 4.0, "value": 0.5, "easing": "linear"},
+      {"at": 5.0, "value": 0.725, "easing": {
+          "type": "window", "preset": "ease_out", "start": 0.0, "end": 0.5}}],
+     [{"at": 0.0, "value": 0.8, "easing": "ease_out"},
+      {"at": 4.0, "value": 0.2, "easing": "ease_in_out"}]),
+    ("left_only", 0.0, 10.0, 8.0, 3.0, None,
+     [{"at": 0.0, "value": 0.0, "easing": "linear"},
+      {"at": 2.0, "value": 1.0, "easing": "ease_in"},
+      {"at": 4.0, "value": 0.5, "easing": "linear"},
+      {"at": 6.0, "value": 0.8, "easing": "ease_out"},
+      {"at": 8.0, "value": 0.5, "easing": {
+          "type": "window", "preset": "ease_in_out", "start": 0.0, "end": 0.5}}],
+     None),
+    ("right_only", 4.0, 10.0, 3.0, 2.0, None,
+     None,
+     [{"at": 0.0, "value": 0.25, "easing": "linear"},
+      {"at": 1.0, "value": 1.0, "easing": {
+          "type": "window", "preset": "ease_in", "start": 0.5, "end": 1.0}},
+      {"at": 3.0, "value": 0.5, "easing": "linear"},
+      {"at": 5.0, "value": 0.8, "easing": "ease_out"},
+      {"at": 9.0, "value": 0.2, "easing": "ease_in_out"}]),
+    ("boundary_2_4", 0.0, 10.0, 2.0, 2.0, "clip-a-right",
+     [{"at": 0.0, "value": 0.0, "easing": "linear"},
+      {"at": 2.0, "value": 1.0, "easing": "ease_in"}],
+     [{"at": 0.0, "value": 0.5, "easing": "linear"},
+      {"at": 2.0, "value": 0.8, "easing": "ease_out"},
+      {"at": 6.0, "value": 0.2, "easing": "ease_in_out"}]),
+    ("boundary_6_7", 0.0, 10.0, 6.0, 1.0, "clip-a-right",
+     [{"at": 0.0, "value": 0.0, "easing": "linear"},
+      {"at": 2.0, "value": 1.0, "easing": "ease_in"},
+      {"at": 4.0, "value": 0.5, "easing": "linear"},
+      {"at": 6.0, "value": 0.8, "easing": "ease_out"}],
+     [{"at": 0.0, "value": 0.725, "easing": "linear"},
+      {"at": 3.0, "value": 0.2, "easing": {
+          "type": "window", "preset": "ease_in_out", "start": 0.25, "end": 1.0}}]),
+]
+
+
+@pytest.mark.parametrize(("name", "clip_at", "clip_duration", "target_at",
+                          "target_duration", "right_id", "expected_left",
+                          "expected_right"), _RIPPLE_KEYFRAME_CASES)
+def test_ripple_delete_slices_film_keyframes_for_left_right_and_both(
+        name, clip_at, clip_duration, target_at, target_duration, right_id,
+        expected_left, expected_right):
+    doc = fd.parse_film(_keyframe_film(
+        fps=25, clip_at=clip_at, clip_duration=clip_duration,
+        target_at=target_at, target_duration=target_duration))
+    op = {"op": "ripple_delete", "clip": "clip-b", "scope": "all"}
+    if right_id:
+        op["split_ids"] = {"clip-a": right_id}
+    removed, normalized = fd.apply_ops(doc, [op])
+    clips = {clip["id"]: clip for track in removed["tracks"] for clip in track["clips"]}
+    assert "clip-b" not in clips
+    left_id = "clip-a" if expected_left is not None else None
+    right_clip_id = (right_id or "clip-a") if expected_right is not None else None
+    if left_id is None and expected_right is None:
+        assert "clip-a" not in clips
+    if expected_right is None and right_id is not None:
+        assert right_id not in clips
+    for clip_id, expected_points in (
+            (left_id, expected_left), (right_clip_id, expected_right)):
+        if clip_id is None:
+            continue
+        clip = clips[clip_id]
+        assert _clip_keyframes(clip) == [{
+            "property": "opacity", "keyframes": expected_points}]
+        _assert_clip_timeline_consistency(clip)
+    if expected_left is not None:
+        assert clips[left_id]["attrs"]["fade"] == "0.5,0"
+    if expected_right is not None:
+        assert clips[right_clip_id]["attrs"]["fade"] == "0,0.5"
+    serialized = fd.serialize_film(removed)
+    assert not fd.validate_film(serialized)
+    assert fd.parse_film(serialized) == removed
+    assert normalized[0]["split_ids"] == ({"clip-a": right_id} if right_id else {})
+
+
+def _write_keyframe_project(tmp_path, monkeypatch, project_id):
+    storage = tmp_path / "composer"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / project_id
+    root.mkdir(parents=True)
+    film_path = root / fd.FILM_NAME
+    film_path.write_text(_keyframe_film(fps=25), encoding="utf-8")
+    return film_path
+
+
+def test_insert_ripple_keyframe_slicing_persists_and_undo_redo(tmp_path, monkeypatch):
+    film_path = _write_keyframe_project(tmp_path, monkeypatch, "keyframe-insert-persist")
+    project_id = "keyframe-insert-persist"
+    initial = fd.read_project_film(project_id)
+    initial_bytes = film_path.read_bytes()
+    result = fd.edit_project_film(project_id, initial["rev"], [{
+        "op": "insert_ripple", "track_id": "video-main", "at": 3,
+        "clip": {
+            "id": "inserted-persisted", "tag": "video",
+            "attrs": {"src": "../assets/n.mp4#t=0,1", "at": "0"},
+        },
+    }], require_base=True, source="keyframe-insert-persist-test")
+    persisted = fd.read_project_film(project_id)
+    assert persisted["rev"] == result["rev"]
+    assert persisted["doc"] == result["document"]
+    right_id = result["ops"][0]["split_ids"]["clip-a"]
+    clips = {clip["id"]: clip for track in persisted["doc"]["tracks"] for clip in track["clips"]}
+    assert _clip_keyframes(clips["clip-a"])[0]["keyframes"] == _INSERT_KEYFRAME_EXPECTED[3.0][0]
+    assert _clip_keyframes(clips[right_id])[0]["keyframes"] == _INSERT_KEYFRAME_EXPECTED[3.0][1]
+    edited_bytes = film_path.read_bytes()
+
+    undone = fd.undo_redo_project_film(project_id, result["rev"], "undo")
+    assert undone["rev"] == initial["rev"]
+    assert film_path.read_bytes() == initial_bytes
+    assert fd.read_project_film(project_id)["doc"] == initial["doc"]
+    redone = fd.undo_redo_project_film(project_id, undone["rev"], "redo")
+    assert redone["rev"] == result["rev"]
+    assert film_path.read_bytes() == edited_bytes
+    reopened = fd.read_project_film(project_id)
+    reopened_clips = {clip["id"]: clip for track in reopened["doc"]["tracks"] for clip in track["clips"]}
+    assert _clip_keyframes(reopened_clips[right_id])[0]["keyframes"] == _INSERT_KEYFRAME_EXPECTED[3.0][1]
+
+
+def test_ripple_delete_keyframe_slicing_persists_and_undo_redo(tmp_path, monkeypatch):
+    film_path = _write_keyframe_project(tmp_path, monkeypatch, "keyframe-ripple-persist")
+    project_id = "keyframe-ripple-persist"
+    initial = fd.read_project_film(project_id)
+    initial_bytes = film_path.read_bytes()
+    op = {"op": "ripple_delete", "clip": "clip-b", "scope": "all",
+          "split_ids": {"clip-a": "clip-a-right"}}
+    result = fd.edit_project_film(project_id, initial["rev"], [op],
+                                  require_base=True, source="keyframe-ripple-persist-test")
+    persisted = fd.read_project_film(project_id)
+    assert persisted["rev"] == result["rev"]
+    assert persisted["doc"] == result["document"]
+    clips = {clip["id"]: clip for track in persisted["doc"]["tracks"] for clip in track["clips"]}
+    assert "clip-b" not in clips
+    assert _clip_keyframes(clips["clip-a"])[0]["keyframes"] == _RIPPLE_KEYFRAME_CASES[0][6]
+    assert _clip_keyframes(clips["clip-a-right"])[0]["keyframes"] == _RIPPLE_KEYFRAME_CASES[0][7]
+    edited_bytes = film_path.read_bytes()
+
+    undone = fd.undo_redo_project_film(project_id, result["rev"], "undo")
+    assert undone["rev"] == initial["rev"]
+    assert film_path.read_bytes() == initial_bytes
+    assert fd.read_project_film(project_id)["doc"] == initial["doc"]
+    redone = fd.undo_redo_project_film(project_id, undone["rev"], "redo")
+    assert redone["rev"] == result["rev"]
+    assert film_path.read_bytes() == edited_bytes
+    assert fd.read_project_film(project_id)["doc"] == result["document"]
+
+
+def test_keyframe_slicing_replays_deterministically_and_rejects_repeat_atomically():
+    original = fd.parse_film(_keyframe_film(fps=25))
+    insert_op = {
+        "op": "insert_ripple", "track_id": "video-main", "at": 3,
+        "clip": {
+            "id": "inserted-replay", "tag": "video",
+            "attrs": {"src": "../assets/n.mp4#t=0,1", "at": "0"},
+        },
+    }
+    first, first_ops = fd.apply_ops(original, [insert_op])
+    second, second_ops = fd.apply_ops(fd.parse_film(_keyframe_film(fps=25)), [insert_op])
+    assert fd.serialize_film(first) == fd.serialize_film(second)
+    assert first_ops == second_ops
+    before = fd.serialize_film(first)
+    with pytest.raises(fd.FilmError) as duplicate:
+        fd.apply_ops(first, [insert_op])
+    assert duplicate.value.code == "DUPLICATE_CLIP_ID"
+    assert fd.serialize_film(first) == before
+
+    ripple_op = {"op": "ripple_delete", "clip": "clip-b", "scope": "all",
+                 "split_ids": {"clip-a": "clip-a-right"}}
+    ripple_first, ripple_ops = fd.apply_ops(original, [ripple_op])
+    ripple_second, ripple_ops_2 = fd.apply_ops(
+        fd.parse_film(_keyframe_film(fps=25)), [ripple_op])
+    assert fd.serialize_film(ripple_first) == fd.serialize_film(ripple_second)
+    assert ripple_ops == ripple_ops_2
+    ripple_before = fd.serialize_film(ripple_first)
+    with pytest.raises(fd.FilmError):
+        fd.apply_ops(ripple_first, [ripple_op])
+    assert fd.serialize_film(ripple_first) == ripple_before
+
+
+def test_keyframe_slicing_rejects_invalid_input_without_partial_mutation():
+    original = fd.parse_film(_keyframe_film(fps=25))
+    before = fd.serialize_film(original)
+    with pytest.raises(fd.FilmError) as invalid_insert:
+        fd.apply_ops(original, [
+            {"op": "set", "clip": "clip-a", "field": "volume", "value": "0.4"},
+            {"op": "insert_ripple", "track_id": "video-main", "at": 0.0005,
+             "clip": {
+                 "id": "too-close", "tag": "video",
+                 "attrs": {"src": "../assets/n.mp4#t=0,1", "at": "0"},
+             }},
+        ])
+    assert invalid_insert.value.code == "INSERT_SPLIT_TOO_CLOSE"
+    assert fd.serialize_film(original) == before
+
+    malformed = fd.parse_film(_keyframe_film(fps=25))
+    malformed["tracks"][0]["clips"][0]["attrs"]["data-film-keyframes"] = "{broken-json"
+    malformed_before = fd.serialize_film(malformed)
+    with pytest.raises(fd.FilmError):
+        fd.apply_ops(malformed, [{
+            "op": "ripple_delete", "clip": "clip-b", "scope": "all",
+            "split_ids": {"clip-a": "clip-a-right"},
+        }])
+    assert fd.serialize_film(malformed) == malformed_before
+    with pytest.raises(fd.FilmError):
+        fd.apply_ops(original, [{
+            "op": "ripple_delete", "clip": "clip-b", "scope": "all",
+            "split_ids": {"clip-a": "clip-a-right", "clip-b": "invalid"},
+        }])
+    assert fd.serialize_film(original) == before
