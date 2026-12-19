@@ -259,7 +259,36 @@ def test_image_source_rules_use_still_duration(source_env):
         assert body["code"] == code
 
 
+def test_locked_clip_and_wrong_track_kind_write_nothing(source_env):
+    locked = fd.edit_project_film(
+        PROJECT_ID, _state()["rev"],
+        [{"op": "clip_lock", "clip": "video-before", "locked": True}],
+        require_base=True, source="studio",
+    )
+    assert locked["ops"]
+    locked_rev = _state()["rev"]
+    locked_bytes = source_env["film_path"].read_bytes()
+
+    status, body = _insert(source_env, locked_rev)
+    assert status == 409, body
+    assert body["code"] == "CLIP_LOCKED"
+    assert _state()["rev"] == locked_rev
+    assert source_env["film_path"].read_bytes() == locked_bytes
+
+    status, body = _insert(source_env, locked_rev, track_id="audio-bed")
+    assert status == 422, body
+    assert body["code"] == "INSERT_TRACK_KIND_MISMATCH"
+    assert _state()["rev"] == locked_rev
+    assert source_env["film_path"].read_bytes() == locked_bytes
+
+
 def test_audio_source_range_is_rejected(source_env):
+    status, body = _request(
+        source_env, "GET",
+        f"/api/editor/film/asset-info?project_id={PROJECT_ID}&asset_id=source-audio",
+    )
+    assert status == 422, body
+    assert body["code"] == "ASSET_TYPE_UNSUPPORTED"
     status, body = _insert(
         source_env, _state()["rev"], asset_id="source-audio",
         source_in=0, source_out=1,
