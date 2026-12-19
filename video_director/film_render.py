@@ -1889,16 +1889,30 @@ def _assert_real_directory(path: Path, root: Path) -> None:
             "LOOK_CACHE_UNSAFE", "Look cache 路径逃逸当前项目。", 500) from exc
 
 
+_ORIGINAL_COMPOSER_STORAGE_ROOT = config.composer_storage_root
+
+
+def _readonly_storage_root() -> Path:
+    """Mirror ``config.composer_storage_root`` without creating directories."""
+    if config.composer_storage_root is not _ORIGINAL_COMPOSER_STORAGE_ROOT:
+        return Path(config.composer_storage_root())
+    configured = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path(config.__file__).resolve().parent.parent / "storage" / "composer"
+
+
 def _validated_project_root(project_id: str) -> Path:
     """Validate the *unresolved* project root before any storage-root resolve().
 
     ``fd._project_root()`` resolves first, which would erase the reparse
     attribute of a project directory junctioned to another project.  This
     helper checks the configured storage root and the raw project entry with
-    lstat before accepting the resolved path.
+    lstat before accepting the resolved path.  The storage root is resolved
+    without mkdir, so a failed capture/look leaves no directories behind.
     """
     pid = fd.validate_project_id(project_id)
-    raw_storage = Path(config.composer_storage_root())
+    raw_storage = _readonly_storage_root()
     _assert_real_directory(raw_storage, raw_storage)
     raw_project = raw_storage / pid
     try:
@@ -1927,7 +1941,11 @@ def _validated_project_root(project_id: str) -> Path:
     if resolved.name.casefold() != pid.casefold():
         raise FilmRenderError(
             "LOOK_PROJECT_ROOT_UNSAFE", "项目根目录解析到另一个项目，已拒绝 Look。", 500)
-    expected = fd._project_root(pid)
+    try:
+        expected = (resolved_storage / pid).resolve(strict=True)
+    except OSError as exc:
+        raise FilmRenderError(
+            "LOOK_PROJECT_ROOT_UNSAFE", f"项目根目录不可解析：{exc}", 500) from exc
     if os.path.normcase(str(expected)) != os.path.normcase(str(resolved)):
         raise FilmRenderError(
             "LOOK_PROJECT_ROOT_UNSAFE", "项目根目录归属不一致，已拒绝 Look。", 500)
@@ -2138,14 +2156,16 @@ def plan_film_look_frames(payload: dict, *, max_samples: int = MAX_LOOK_SAMPLES)
 def look_project_film(project_id: str, expected_revision: str | None = None,
                       times: list[float] | None = None, *,
                       include_scopes: bool = False,
-                      publish_sheet: bool = True) -> dict:
+                      publish_sheet: bool = True,
+                      include_frame_pngs: bool = False) -> dict:
     """Render a visual contact sheet and re-check sample timestamps in reverse order.
 
     This is the agent-facing fast feedback loop. It renders the authoritative
     film.html through the same browser runtime as MP4 export, but does not encode
     a complete video or touch CompositionIR.
     """
-    if not isinstance(include_scopes, bool) or not isinstance(publish_sheet, bool):
+    if (not isinstance(include_scopes, bool) or not isinstance(publish_sheet, bool)
+            or not isinstance(include_frame_pngs, bool)):
         raise FilmRenderError("INVALID_LOOK_OPTIONS", "look 选项必须是布尔值。", 422)
     pid = fd.validate_project_id(project_id)
     _validated_project_root(pid)
@@ -2583,7 +2603,7 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
                     409,
                 )
             output = _publish_contact_sheet_locked(pid, sheet, revision) if publish_sheet else None
-        return {
+        result = {
             "ok": True,
             "project_id": pid,
             "revision": revision,
@@ -2595,6 +2615,11 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
             "determinism_status": "PASS",
             "determinism_samples": len(samples),
         }
+        if include_frame_pngs:
+            # Internal single-frame capture path; unpublished contact sheets keep
+            # the full runtime screenshot for each sampled timestamp.
+            result["frame_pngs"] = dict(frame_pngs)
+        return result
     except FilmRenderError:
         raise
     except Exception as exc:
@@ -2612,4 +2637,137 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
             except Exception:
                 pass
         snapshot_temp.cleanup()
+
+
+def _capture_clip_title(clip: dict) -> str | None:
+    value = (clip.get("attrs") or {}).get("title")
+    return value if isinstance(value, str) and value else None
+
+
+def capture_film_frame(project_id: str, expected_revision: str, time: float, *,
+                       clip_id: str | None = None) -> dict:
+    """Capture one exact Film Runtime frame without publishing a contact sheet.
+
+    This is the Screening single-frame path: it reuses ``look_project_film``'s
+    Chromium runtime, resource snapshot, revision re-check and determinism
+    check, and exposes the already-captured runtime screenshot instead of a
+    contact-sheet thumbnail.  Clip activity is resolved from the authoritative
+    FilmDocument, never from browser timeline state.
+    """
+    pid = fd.validate_project_id(project_id)
+    if not isinstance(expected_revision, str) or not expected_revision.strip():
+        raise FilmRenderError(
+            "EXPECTED_REVISION_REQUIRED", "截帧需要明确的影片版本。", 422)
+    revision = expected_revision.strip()
+    if (isinstance(time, bool) or not isinstance(time, (int, float))
+            or not math.isfinite(float(time))):
+        raise FilmRenderError("INVALID_CAPTURE_TIME", "截帧时间必须是有限数字。", 422)
+    sample = round(float(time), 6)
+
+    _validated_project_root(pid)
+    state = fd.read_project_film(pid)
+    if not state.get("exists"):
+        raise FilmRenderError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html。", 409)
+    if state["rev"] != revision:
+        raise FilmRenderError(
+            "REVISION_CONFLICT",
+            f"影片文档已变化：提交版本 {revision}，当前版本 {state['rev']}；请重新载入后再截帧。",
+            409,
+        )
+    # Build the clip list from the already-read FilmDocument state without
+    # calling fd.film_payload(): film_payload reads the project manifest via
+    # project_manifest.read_project_manifest(), which acquires project_lock and
+    # creates plans/project.lock even when this capture is later rejected.
+    clips = []
+    for track in (state.get("doc") or {}).get("tracks", []) or []:
+        for clip in track.get("clips", []) or []:
+            attrs = clip.get("attrs") or {}
+            clips.append({
+                "id": str(clip.get("id") or ""),
+                "tag": str(clip.get("tag") or ""),
+                "attrs": attrs,
+                "at": float(attrs.get("at", 0) or 0),
+                "duration": fd.clip_duration(clip),
+                "end": fd.clip_end(clip),
+            })
+    if not clips:
+        raise FilmRenderError("EMPTY_FILM", "影片文档没有片段，无法截取画面。", 422)
+    missing = [clip["id"] for clip in clips if clip.get("duration") is None]
+    if missing:
+        raise FilmRenderError(
+            "SOURCE_RANGE_REQUIRED", "以下片段缺少明确源区间：" + "、".join(missing[:12]), 422)
+    duration = max(float(clip.get("end") or 0) for clip in clips)
+    if not math.isfinite(duration) or duration <= 0:
+        raise FilmRenderError("DURATION_LIMIT", "影片时长必须大于 0。", 422)
+    if sample < 0 or sample >= duration:
+        raise FilmRenderError(
+            "INVALID_CAPTURE_TIME",
+            f"截帧时间必须位于 [0, {duration:.3f}) 秒内。",
+            422,
+        )
+
+    visual = [clip for clip in clips if clip["tag"] in VISUAL_CLIP_TAGS]
+    active = [
+        clip for clip in visual
+        if float(clip["at"]) <= sample < float(clip["end"])
+    ]
+    active_info = [
+        {"clip_id": clip["id"], "kind": clip["tag"], "title": _capture_clip_title(clip)}
+        for clip in active
+    ]
+    primary = active[0] if len(active) == 1 else None
+    if clip_id is not None:
+        if not isinstance(clip_id, str) or not clip_id.strip():
+            raise FilmRenderError("INVALID_CLIP_ID", "clip_id 不能为空。", 422)
+        target_id = clip_id.strip()
+        matches = [clip for clip in clips if clip["id"] == target_id]
+        if not matches:
+            raise FilmRenderError(
+                "CLIP_NOT_FOUND", f"片段 {target_id} 不在当前影片文档中。", 422)
+        if len(matches) > 1:
+            raise FilmRenderError(
+                "CLIP_AMBIGUOUS", f"片段 ID {target_id} 在影片文档中不唯一。", 422)
+        primary = matches[0]
+        if primary["tag"] not in VISUAL_CLIP_TAGS:
+            raise FilmRenderError(
+                "CLIP_NOT_VISUAL", f"片段 {target_id} 不是可见画面片段。", 422)
+        if not (float(primary["at"]) <= sample < float(primary["end"])):
+            raise FilmRenderError(
+                "CLIP_NOT_ACTIVE",
+                f"片段 {target_id} 在 {sample:.3f}s 不是活动片段。",
+                422,
+            )
+
+    look = look_project_film(
+        pid,
+        expected_revision=revision,
+        times=[sample],
+        publish_sheet=False,
+        include_frame_pngs=True,
+    )
+    png_bytes = look["frame_pngs"].get(sample)
+    if not isinstance(png_bytes, bytes) or not png_bytes:
+        raise FilmRenderError(
+            "FRAME_CAPTURE_FAILED", "look 未返回请求时刻的画面字节。", 500)
+    primary_info = {
+        "clip_id": primary["id"],
+        "kind": primary["tag"],
+        "title": _capture_clip_title(primary),
+    } if primary is not None else {"clip_id": None, "kind": None, "title": None}
+    return {
+        "ok": True,
+        "project_id": pid,
+        "revision": look["revision"],
+        "time": sample,
+        "duration": duration,
+        "png_bytes": png_bytes,
+        "sha256": hashlib.sha256(png_bytes).hexdigest(),
+        "resource_snapshot": look["resource_snapshot"],
+        "active_clip_id": primary_info["clip_id"],
+        "active_clip_kind": primary_info["kind"],
+        "active_clip_title": primary_info["title"],
+        "active_clips": active_info,
+        "sample_times": look["sample_times"],
+        "determinism_status": look["determinism_status"],
+    }
 

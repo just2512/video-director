@@ -25,6 +25,7 @@ MAX_TEXT = 4000
 MAX_FREEHAND_POINTS = 1000
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _GEOMETRY_EPSILON = 1e-6
 
 
@@ -61,9 +62,22 @@ def _assert_real_directory(path: Path, root: Path) -> None:
         raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看路径逃逸当前项目。") from exc
 
 
+_ORIGINAL_COMPOSER_STORAGE_ROOT = config.composer_storage_root
+
+
+def _readonly_storage_root() -> Path:
+    """Mirror ``config.composer_storage_root`` without creating directories."""
+    if config.composer_storage_root is not _ORIGINAL_COMPOSER_STORAGE_ROOT:
+        return Path(config.composer_storage_root())
+    configured = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path(config.__file__).resolve().parent.parent / "storage" / "composer"
+
+
 def _validated_project_root(project_id: str) -> Path:
     pid = fd.validate_project_id(project_id)
-    raw_storage = Path(config.composer_storage_root())
+    raw_storage = _readonly_storage_root()
     _assert_real_directory(raw_storage, raw_storage)
     raw_project = raw_storage / pid
     try:
@@ -82,7 +96,10 @@ def _validated_project_root(project_id: str) -> Path:
         raise ReviewStateError("REVIEW_PATH_UNSAFE", "项目根目录不在当前 storage root 内。")
     if resolved.name.casefold() != pid.casefold():
         raise ReviewStateError("REVIEW_PATH_UNSAFE", "项目根目录解析到另一个项目。")
-    expected = fd._project_root(pid)
+    try:
+        expected = (resolved_storage / pid).resolve(strict=True)
+    except OSError as exc:
+        raise ReviewStateError("REVIEW_PATH_UNSAFE", f"项目根目录不可解析：{exc}") from exc
     if os.path.normcase(str(expected)) != os.path.normcase(str(resolved)):
         raise ReviewStateError("REVIEW_PATH_UNSAFE", "项目根目录归属不一致。")
     return resolved
@@ -108,6 +125,32 @@ def _reviews_dir(project_id: str, *, create: bool) -> Path | None:
         except OSError as exc:
             raise ReviewStateError("REVIEW_PATH_UNSAFE", f"审看目录不可验证：{exc}") from exc
         _assert_real_directory(current, root)
+    return current
+
+
+def _review_subdirectory(project_id: str, name: str, *, create: bool) -> Path | None:
+    """Create/validate one real subdirectory below the review-state directory."""
+    pid = fd.validate_project_id(project_id)
+    root = _validated_project_root(pid)
+    reviews = _reviews_dir(pid, create=create)
+    if reviews is None:
+        return None
+    current = reviews / name
+    try:
+        current.lstat()
+    except FileNotFoundError:
+        if not create:
+            return None
+        try:
+            current.mkdir()
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise ReviewStateError(
+                "REVIEW_PATH_UNSAFE", f"审看子目录创建失败：{exc}") from exc
+    except OSError as exc:
+        raise ReviewStateError("REVIEW_PATH_UNSAFE", f"审看子目录不可验证：{exc}") from exc
+    _assert_real_directory(current, root)
     return current
 
 
@@ -426,6 +469,20 @@ def append_review_item_for_revision(project_id: str, expected_revision: str,
     """
     pid = fd.validate_project_id(project_id)
     _validated_project_root(pid)
+    # Reject stale-revision requests before project_lock(): taking the lock
+    # creates plans/project.lock, which a rejected request must not leave
+    # behind.  The checks are repeated inside the lock below.
+    pre_state = fd.read_project_film(pid)
+    if not pre_state.get("exists"):
+        raise ReviewStateError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html")
+    if str(pre_state.get("rev") or "") != str(expected_revision):
+        raise ReviewStateError(
+            "REVISION_CONFLICT", "影片文档已变化；审看记录未写入，请重新载入。")
+    if (isinstance(item, dict) and isinstance(item.get("film_revision"), str)
+            and item["film_revision"].strip() != str(expected_revision).strip()):
+        raise ReviewStateError(
+            "REVISION_CONFLICT",
+            "审看记录声明的影片版本与当前版本不一致；审看记录未写入。")
     with project_lock(pid):
         _validated_project_root(pid)
         film_state = fd.read_project_film(pid)
@@ -435,6 +492,11 @@ def append_review_item_for_revision(project_id: str, expected_revision: str,
         if current_revision != str(expected_revision):
             raise ReviewStateError(
                 "REVISION_CONFLICT", "影片文档已变化；审看记录未写入，请重新载入。")
+        if (not isinstance(item, dict)
+                or str(item.get("film_revision") or "").strip() != current_revision):
+            raise ReviewStateError(
+                "REVISION_CONFLICT",
+                "审看记录声明的影片版本与当前版本不一致；审看记录未写入。")
         path = review_state_path(pid, create=True)
         if path is None:
             raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看目录不可用")
@@ -466,6 +528,91 @@ def save_review_state(project_id: str, state: dict) -> dict:
         if path is None:
             raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看目录不可用")
         return _write_review_state_locked(pid, path, state)
+
+
+def _validate_screenshot_target(pid: str, film_state: dict, revision: str,
+                                sample: float) -> None:
+    """Validate revision and authoritative time range without writing."""
+    if not film_state.get("exists"):
+        raise ReviewStateError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html")
+    if str(film_state.get("rev") or "") != revision:
+        raise ReviewStateError(
+            "REVISION_CONFLICT", "影片文档已变化；截图未写入，请重新载入。")
+    # Bind the screenshot to the authoritative timeline range as well.
+    # Use the pure FilmDocument clip helpers (never film_payload here: it
+    # takes project_lock again and would deadlock this critical section).
+    clips = [
+        clip
+        for track in (film_state.get("doc") or {}).get("tracks", [])
+        for clip in track.get("clips", [])
+    ]
+    if not clips:
+        raise ReviewStateError(
+            "INVALID_REVIEW_SCREENSHOT", "影片文档没有片段，无法绑定截图时间")
+    ends: list[float] = []
+    missing: list[str] = []
+    for clip in clips:
+        end = fd.clip_end(clip)
+        if end is None:
+            missing.append(clip["id"])
+        else:
+            ends.append(end)
+    if missing:
+        raise ReviewStateError(
+            "INVALID_REVIEW_SCREENSHOT",
+            "以下片段缺少明确源区间，无法绑定截图时间：" + "、".join(missing[:12]))
+    duration = max(ends)
+    if (not math.isfinite(duration) or duration <= 0
+            or sample < 0 or sample >= duration):
+        raise ReviewStateError(
+            "INVALID_REVIEW_SCREENSHOT",
+            f"截图时间必须位于 [0, {duration:.3f}) 秒内")
+
+
+def save_review_screenshot(project_id: str, *, expected_revision: str, time: float,
+                           png_bytes: bytes) -> dict:
+    """Persist one captured PNG under the review-state directory.
+
+    The write is revision- and time-bound and content-addressed by SHA-256, so
+    the same bytes are stored once and a stale revision or out-of-range time
+    never creates directories or writes anything.
+    """
+    pid = fd.validate_project_id(project_id)
+    if not isinstance(expected_revision, str) or not expected_revision.strip():
+        raise ReviewStateError("EXPECTED_REVISION_REQUIRED", "截图需要明确的影片版本")
+    revision = expected_revision.strip()
+    sample = _number(time, "time")
+    if not isinstance(png_bytes, bytes) or not png_bytes.startswith(_PNG_SIGNATURE):
+        raise ReviewStateError("INVALID_REVIEW_SCREENSHOT", "截图必须是 PNG 字节")
+    digest = hashlib.sha256(png_bytes).hexdigest()
+    rel_path = f"screenshots/{digest}.png"
+    _validated_project_root(pid)
+    # Reject stale/out-of-range requests before project_lock(): taking the lock
+    # creates plans/ and plans/project.lock, which a rejected request must not
+    # leave behind.  The same checks are repeated inside the lock below.
+    _validate_screenshot_target(pid, fd.read_project_film(pid), revision, sample)
+    with project_lock(pid):
+        _validated_project_root(pid)
+        _validate_screenshot_target(pid, fd.read_project_film(pid), revision, sample)
+        screenshots = _review_subdirectory(pid, "screenshots", create=True)
+        reviews = _reviews_dir(pid, create=False)
+        if screenshots is None or reviews is None:
+            raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看截图目录不可用")
+        path = screenshots / f"{digest}.png"
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            from video_director.project_history import _write_atomic_bytes
+            _write_atomic_bytes(path, png_bytes)
+        except OSError as exc:
+            raise ReviewStateError(
+                "REVIEW_PATH_UNSAFE", f"截图路径不可验证：{exc}") from exc
+        else:
+            if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
+                raise ReviewStateError("REVIEW_PATH_UNSAFE", "截图路径不是普通文件")
+        # Reuse or verify the exact content. A content-addressed file that does
+        # not hash to its own name fails closed instead of being overwritten.
+        return _validate_screenshot(reviews, {"path": rel_path, "sha256": digest})
 
 
 def append_review_item(project_id: str, item: dict) -> dict:
