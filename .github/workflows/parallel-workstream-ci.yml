@@ -182,7 +182,9 @@ jobs:
             tests/test_film_screening_browser.py \
             tests/test_film_scopes_inspector_browser.py \
             tests/test_film_grade_batch_browser.py \
-            tests/test_film_grade_v2_inspector_browser.py
+            tests/test_film_grade_v2_inspector_browser.py \
+            tests/test_film_source_range_api.py \
+            tests/test_film_studio_source_monitor_browser.py
 
   lifecycle-export:
     if: startsWith(github.ref, 'refs/heads/work/w3-')
@@ -240,7 +242,9 @@ jobs:
             tests/test_film_resource_references.py \
             tests/test_project_history.py \
             tests/test_history_revision_compare.py \
-            tests/test_history_render_snapshot.py
+            tests/test_history_render_snapshot.py \
+            tests/test_film_review_capture.py \
+            tests/test_history_metadata_residual_security.py
 
   shotcraft-ui:
     if: startsWith(github.ref, 'refs/heads/work/w8-')
