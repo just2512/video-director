@@ -316,7 +316,7 @@ def test_migration_marker_with_stale_composition_revision_is_blocked(tmp_path):
     assert item["reason_code"] == "MIGRATION_SOURCE_VERSION_MISMATCH"
 
 
-def test_migration_archive_must_match_current_persisted_composition_bytes(tmp_path):
+def test_migration_archive_must_match_current_persisted_composition_content(tmp_path):
     root = tmp_path / "composer"
     _create_db(root, ("web-migrated-stale-source",))
     project = root / "web-migrated-stale-source"
@@ -357,10 +357,10 @@ def test_migration_archive_must_match_current_persisted_composition_bytes(tmp_pa
     item = _project(payload, "web-migrated-stale-source")
     assert result.returncode == 0
     assert item["terminal_status"] == "BLOCKED"
-    assert item["reason_code"] == "MIGRATION_SOURCE_ARCHIVE_BYTE_MISMATCH"
+    assert item["reason_code"] == "MIGRATION_SOURCE_ARCHIVE_CONTENT_MISMATCH"
 
 
-def test_migration_archive_with_same_json_but_different_bytes_is_blocked(tmp_path):
+def test_migration_archive_with_same_json_but_different_bytes_is_normal_drift(tmp_path):
     root = tmp_path / "composer"
     _create_db(root, ("web-migrated-whitespace-source",))
     project = root / "web-migrated-whitespace-source"
@@ -400,8 +400,145 @@ def test_migration_archive_with_same_json_but_different_bytes_is_blocked(tmp_pat
 
     item = _project(payload, "web-migrated-whitespace-source")
     assert result.returncode == 0
+    # The legacy/UI migration archives a canonical JSON serialization of the
+    # exact source object, so byte identity with the original Composition file
+    # was never attainable. Semantic equality is the correct provenance proof.
+    assert item["terminal_status"] == "MIGRATED"
+    assert item["source_archive_verified"] is True
+    assert item["source_composition_bytes_match"] is False
+
+
+def test_raw_byte_archive_with_same_json_but_different_bytes_is_blocked(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root, ("web-migrated-raw-byte-source",))
+    project = root / "web-migrated-raw-byte-source"
+    plans = project / "plans"
+    plans.mkdir(parents=True)
+    source = _composition_bytes()
+    semantically_same = json.dumps(
+        json.loads(source.decode("utf-8")), ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    assert source != semantically_same
+    (plans / "composition.json").write_bytes(semantically_same)
+    (plans / "composition_version.json").write_text(json.dumps({"version": 4}), encoding="utf-8")
+    (project / "film.html").write_bytes(_film_bytes())
+    (project / "assets").mkdir()
+    (project / "assets" / "present.png").write_bytes(b"fixture-image")
+    (project / "migration").mkdir()
+    (project / "migration" / "source-composition.json").write_bytes(source)
+    from video_director.film_document import revision_of
+
+    film_text = (project / "film.html").read_bytes().decode("utf-8")
+    source_sha = hashlib.sha256(source).hexdigest()
+    marker = {
+        "format": "video-director-film-migration/1",
+        "source_composition_version": 4,
+        "selected_variant_id": None,
+        "warnings": [],
+        "document_revision": revision_of(film_text),
+        "source_snapshot_path": "migration/source-composition.json",
+        "source_snapshot_sha256": source_sha,
+        # A raw-byte archive promises the exact persisted bytes; a later
+        # reformat is real provenance loss and must stay BLOCKED.
+        "source_archive": {"path": "migration/source-composition.json",
+                           "sha256": source_sha, "status": "written",
+                           "raw_bytes": True},
+    }
+    (project / "film-migration.json").write_text(json.dumps(marker), encoding="utf-8")
+
+    result, payload = _run(root)
+
+    item = _project(payload, "web-migrated-raw-byte-source")
+    assert result.returncode == 0
     assert item["terminal_status"] == "BLOCKED"
     assert item["reason_code"] == "MIGRATION_SOURCE_ARCHIVE_BYTE_MISMATCH"
+
+
+def test_schema_invalid_archive_cannot_be_certified_as_migrated(tmp_path):
+    root = tmp_path / "composer"
+    project_id = "web-migrated-invalid-schema-source"
+    _create_db(root, (project_id,))
+    project = root / project_id
+    plans = project / "plans"
+    plans.mkdir(parents=True)
+    # Both the current file and the archive are syntactically valid JSON and
+    # semantically equal, but neither is a CompositionIR.
+    (plans / "composition.json").write_bytes(b"{}")
+    (plans / "composition_version.json").write_text(json.dumps({"version": 1}), encoding="utf-8")
+    (project / "film.html").write_bytes(_film_bytes())
+    (project / "assets").mkdir()
+    (project / "assets" / "present.png").write_bytes(b"fixture-image")
+    (project / "migration").mkdir()
+    archive = b"{}\n"
+    (project / "migration" / "source-composition.json").write_bytes(archive)
+    from video_director.film_document import revision_of
+
+    film_text = (project / "film.html").read_bytes().decode("utf-8")
+    archive_sha = hashlib.sha256(archive).hexdigest()
+    marker = {
+        "format": "video-director-film-migration/1",
+        "source_composition_version": 1,
+        "selected_variant_id": None,
+        "warnings": [],
+        "document_revision": revision_of(film_text),
+        "source_snapshot_path": "migration/source-composition.json",
+        "source_snapshot_sha256": archive_sha,
+        "source_archive": {"path": "migration/source-composition.json",
+                           "sha256": archive_sha, "status": "written"},
+    }
+    (project / "film-migration.json").write_text(json.dumps(marker), encoding="utf-8")
+
+    result, payload = _run(root)
+
+    item = _project(payload, project_id)
+    assert result.returncode == 0
+    assert item["composition_state"] == "INVALID"
+    assert item["terminal_status"] == "BLOCKED"
+    assert item["reason_code"] == "MIGRATION_SOURCE_ARCHIVE_INVALID_SCHEMA"
+
+
+def test_schema_invalid_current_composition_with_valid_archive_is_blocked(tmp_path):
+    root = tmp_path / "composer"
+    project_id = "web-migrated-invalid-current-source"
+    _create_db(root, (project_id,))
+    project = root / project_id
+    plans = project / "plans"
+    plans.mkdir(parents=True)
+    # Current source is syntactically valid JSON but not a CompositionIR.
+    (plans / "composition.json").write_bytes(b"{}")
+    (plans / "composition_version.json").write_text(
+        json.dumps({"version": 4}), encoding="utf-8")
+    (project / "film.html").write_bytes(_film_bytes())
+    (project / "assets").mkdir()
+    (project / "assets" / "present.png").write_bytes(b"fixture-image")
+    (project / "migration").mkdir()
+    archive = _composition_bytes()
+    (project / "migration" / "source-composition.json").write_bytes(archive)
+    from video_director.film_document import revision_of
+
+    film_text = (project / "film.html").read_bytes().decode("utf-8")
+    archive_sha = hashlib.sha256(archive).hexdigest()
+    marker = {
+        "format": "video-director-film-migration/1",
+        "source_composition_version": 4,
+        "selected_variant_id": None,
+        "warnings": [],
+        "document_revision": revision_of(film_text),
+        "source_snapshot_path": "migration/source-composition.json",
+        "source_snapshot_sha256": archive_sha,
+        "source_archive": {"path": "migration/source-composition.json",
+                           "sha256": archive_sha, "status": "written"},
+    }
+    (project / "film-migration.json").write_text(json.dumps(marker), encoding="utf-8")
+
+    result, payload = _run(root)
+
+    item = _project(payload, project_id)
+    assert result.returncode == 0
+    assert item["composition_state"] == "INVALID"
+    assert item["terminal_status"] == "BLOCKED"
+    assert item["source_archive_verified"] is False
+    assert item["source_composition_bytes_match"] is False
 
 
 def test_migration_marker_without_current_composition_source_is_blocked(tmp_path):

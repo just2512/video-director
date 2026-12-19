@@ -730,7 +730,14 @@ def _inspect_migration_record(
     if snapshot["sha256"] != snapshot_sha:
         return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_HASH_MISMATCH",
                 "warnings_count": len(warnings), "source_snapshot_verified": False}
-    if snapshot["sha256"] != composition_sha256:
+    # A raw-byte archive (B3 batch migrations set source_archive.raw_bytes)
+    # promises to hold the exact persisted Composition bytes. Legacy/UI
+    # migrations instead archive a canonical JSON serialization of the exact
+    # source object, whose bytes never match the original file; for those the
+    # semantic content check below is the correct evidence.
+    archive = payload.get("source_archive")
+    raw_byte_capture = isinstance(archive, dict) and archive.get("raw_bytes") is True
+    if raw_byte_capture and snapshot["sha256"] != composition_sha256:
         return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_BYTE_MISMATCH",
                 "warnings_count": len(warnings), "source_snapshot_verified": False}
     try:
@@ -738,12 +745,21 @@ def _inspect_migration_record(
     except (UnicodeDecodeError, json.JSONDecodeError):
         return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_INVALID_JSON",
                 "warnings_count": len(warnings), "source_snapshot_verified": False}
+    if isinstance(archived_composition, dict):
+        # The archive is migration provenance, not an arbitrary JSON blob: a
+        # syntactically valid but schema-invalid source must not be certified
+        # as MIGRATED just because it equals an equally invalid current file.
+        try:
+            from video_director.models import CompositionIR
+            CompositionIR.model_validate(archived_composition)
+        except Exception:  # noqa: BLE001 - schema validation failure is INVALID
+            return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_INVALID_SCHEMA",
+                    "warnings_count": len(warnings), "source_snapshot_verified": False}
     if (not isinstance(archived_composition, dict)
             or json.dumps(archived_composition, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             != json.dumps(composition_data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))):
         return {"state": "INVALID", "code": "MIGRATION_SOURCE_ARCHIVE_CONTENT_MISMATCH",
                 "warnings_count": len(warnings), "source_snapshot_verified": False}
-    archive = payload.get("source_archive")
     if not isinstance(archive, dict) or archive.get("status") != "written":
         return {"state": "INVALID", "code": "MIGRATION_ARCHIVE_STATE_INVALID",
                 "warnings_count": len(warnings), "source_snapshot_verified": False}
@@ -757,7 +773,7 @@ def _inspect_migration_record(
         "source_composition_version": source_version,
         "source_composition_revision_matches": True,
         "source_composition_content_matches": True,
-        "source_composition_bytes_match": True,
+        "source_composition_bytes_match": snapshot["sha256"] == composition_sha256,
         "selected_variant_present": payload.get("selected_variant_id") is not None,
     }
 
