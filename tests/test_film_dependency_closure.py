@@ -1000,3 +1000,165 @@ def test_closure_includes_review_resource_snapshot_resources_without_writes(tmp_
     assert any(item.get("ref") == "../outside.png" for item in report["unresolved"])
     assert not any(node.get("ref") == "../outside.png" for node in report["nodes"])
     assert _tree_state(storage) == before_storage
+
+
+def test_closure_fails_closed_on_base_href_page(tmp_path, monkeypatch):
+    root, _film = _project(tmp_path, monkeypatch)
+    _write(root, "scenes/a.html",
+           b'<html><head><base href="../elsewhere/"></head>'
+           b'<body><img src="pic.png"></body></html>')
+    _write(root, "scenes/pic.png", b"pic")
+    _write(root, "elsewhere/pic.png", b"pic")
+
+    report = compute_dependency_closure("p1")
+    nodes = _nodes(report)
+
+    assert nodes["scenes/a.html"]["status"] == "PRESENT"
+    assert {
+        "ref": "../elsewhere/",
+        "discovered_from": "scenes/a.html",
+        "reason": "UNSUPPORTED_BASE",
+    } in report["unresolved"]
+    assert "scenes/pic.png" not in nodes
+    assert "elsewhere/pic.png" not in nodes
+    assert not [
+        edge for edge in report["edges"] if edge["from"] == "scenes/a.html"
+    ]
+
+
+def test_live_and_history_snapshots_fail_closed_for_base_href(tmp_path, monkeypatch):
+    from video_director import project_version_store as store_module
+    from video_director.film_resource_snapshot import (
+        ResourceSnapshotError,
+        SceneResourceSnapshot,
+    )
+    from video_director.history_render_snapshot import (
+        HistoryRenderSnapshotError,
+        build_history_render_snapshot,
+    )
+
+    root, _film = _project(tmp_path, monkeypatch)
+    _write(
+        root,
+        "film.html",
+        b'<!doctype html><html><head><meta charset="utf-8">'
+        b'<meta name="viewport" content="width=160,height=90"></head><body>'
+        b'<section id="scene" data-label="scene"><iframe id="scene-frame" '
+        b'src="scenes/a.html#t=0,1" at="0" '
+        b'style="left:0px;top:0px;width:160px;height:90px"></iframe>'
+        b'</section></body></html>',
+    )
+    _write(root, "scenes/a.html",
+           b'<html><head><base href="../elsewhere/"></head>'
+           b'<body><img src="pic.png"></body></html>')
+    _write(root, "scenes/pic.png", b"pic")
+    saved = store_module.ProjectVersionStore("p1").save()
+    with pytest.raises(ResourceSnapshotError, match="UNSUPPORTED_BASE"):
+        SceneResourceSnapshot("p1", tmp_path / "snapshot").build(["film.html"])
+    history_temp = tmp_path / "history-temp"
+    history_temp.mkdir()
+    with pytest.raises(HistoryRenderSnapshotError) as info:
+        build_history_render_snapshot(
+            "p1", saved["version_id"], ["film.html"], history_temp)
+    assert info.value.code == "UNSUPPORTED_BASE"
+
+
+def test_three_consumers_share_one_local_reference_set(tmp_path, monkeypatch):
+    from video_director import project_version_store as store_module
+    from video_director.film_resource_snapshot import SceneResourceSnapshot
+    from video_director.history_render_snapshot import build_history_render_snapshot
+
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p1"
+    root.mkdir(parents=True)
+
+    def write(rel: str, data: bytes) -> None:
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    film = (
+        '<!doctype html><html><head><meta name="viewport" '
+        'content="width=160,height=90"></head><body>'
+        '<section id="scene" data-label="scene"><iframe id="scene-frame" '
+        'src="scenes/a.html#t=0,1" at="0"></iframe></section>'
+        '<section id="clip-track" data-label="clip"><video id="clip" '
+        'src="media/clip.mp4#t=0,1" at="0"></video></section></body></html>')
+    scene = (
+        '<html><head><link rel="stylesheet" href="../css/main.css">'
+        "<style>.bg{background-image:image-set('../img/bg1.png' 1x)}"
+        ".bg2{background-image:-webkit-image-set(url('../img/bg2.png') 2x)}"
+        '</style></head><body>'
+        '<img src="../img/base.png" '
+        'srcset="../img/small.png 1x, ../img/large.png 2x">'
+        '<object data="../obj/figure.svg"></object>'
+        '<a href="../nav/page.html">navigation</a>'
+        '<script src="../js/app.js"></script>'
+        '<script>var src = "../img/script.png";</script>'
+        '<img src="https://cdn.example.com/remote.png">'
+        '<img src="data:image/png;base64,AAAA"></body></html>')
+    files = {
+        "scenes/a.html": scene.encode(),
+        "css/main.css": (
+            b'/* url("../img/comment.png") */\n'
+            b'.x{content:"url(../img/string.png)";'
+            b'background:url("../img/css-bg.png")}'),
+        "js/app.js": (
+            b'// import "./fake.js";\n'
+            b'const fake = "import \'./fake.js\'";\n'
+            b'import "./helper.js";\n'),
+        "js/helper.js": b"export const ok = true;",
+        "js/fake.js": b"should not be a dependency",
+        "img/base.png": b"base",
+        "img/small.png": b"small",
+        "img/large.png": b"large",
+        "img/bg1.png": b"bg1",
+        "img/bg2.png": b"bg2",
+        "img/css-bg.png": b"cssbg",
+        "img/comment.png": b"comment fake",
+        "img/string.png": b"string fake",
+        "img/script.png": b"script fake",
+        "nav/page.html": b"navigation fake",
+        "obj/figure.svg": b"<svg/>",
+        "media/clip.mp4": b"clip",
+    }
+    write("film.html", film.encode())
+    for rel, data in files.items():
+        write(rel, data)
+    fd.parse_film(film)
+    version_id = store_module.ProjectVersionStore("p1").save()["version_id"]
+
+    closure = compute_dependency_closure("p1")
+    closure_local = {
+        node["ref"] for node in closure["nodes"] if node["status"] == "PRESENT"}
+
+    live = SceneResourceSnapshot("p1", tmp_path / "live-snapshot").build(
+        ["film.html"])
+    live_local = set(live.entries)
+
+    history_temp = tmp_path / "history-temp"
+    history_temp.mkdir()
+    history = build_history_render_snapshot(
+        "p1", version_id, ["film.html"], history_temp)
+    try:
+        history_local = {
+            item["src"] for item in history.report()["resources"]}
+        assert history.path_for("img/css-bg.png").read_bytes() == b"cssbg"
+        assert history.path_for("img/bg1.png").read_bytes() == b"bg1"
+    finally:
+        history.cleanup()
+
+    expected = {
+        "css/main.css", "film.html", "img/base.png", "img/bg1.png",
+        "img/bg2.png", "img/css-bg.png", "img/large.png", "img/small.png",
+        "js/app.js", "js/helper.js", "media/clip.mp4", "obj/figure.svg",
+        "scenes/a.html",
+    }
+    assert closure_local == live_local == history_local == expected
+    false_positives = {
+        "img/comment.png", "img/string.png", "img/script.png", "js/fake.js",
+        "nav/page.html",
+    }
+    assert false_positives.isdisjoint(closure_local)
+    assert all("cdn.example.com" not in item for item in closure_local)

@@ -519,18 +519,29 @@ def _resolve_local(value: str, page_src: str, project_id: str) -> str | None:
     )
 
 
-def _discover(ref: str, suffix: str, text: str, project_id: str) -> list[tuple[str, str]]:
+def _discover(
+    ref: str, suffix: str, text: str, project_id: str
+) -> list[tuple[str, str, str | None]]:
     """Discover references with the shared grammar, then apply closure policy.
 
-    Returns ``(target, bucket)`` where bucket is ``references``, ``imports``,
-    ``external``, ``unresolved`` or ``unsafe``.  ``imports`` is used for CSS
-    ``@import`` and JS module imports; every other local reference is
-    ``references``.
+    Returns ``(target, bucket, reason)`` where bucket is ``references``,
+    ``imports``, ``external``, ``unresolved`` or ``unsafe``.  ``imports`` is
+    used for CSS ``@import`` and JS module imports; every other local reference
+    is ``references``.  A page declaring ``<base href>`` changes resolution for
+    every relative reference on that page, so the closure fails closed with
+    ``UNSUPPORTED_BASE`` and follows no child from that page.
     """
     if suffix not in _DISCOVER_SUFFIXES:
         return []
-    found: list[tuple[str, str]] = []
-    for reference in resource_references.discover_references(ref, text):
+    if suffix in {".html", ".htm"}:
+        discovery = resource_references.discover_html(text, ref)
+        if discovery.base_href is not None:
+            return [(discovery.base_href, "unresolved", "UNSUPPORTED_BASE")]
+        references: Iterable = discovery.references
+    else:
+        references = resource_references.discover_references(ref, text)
+    found: list[tuple[str, str, str | None]] = []
+    for reference in references:
         classification = resource_references.classify_reference(
             reference.value, project_id, reference.page_src, _CLOSURE_ROUTE,
             protocol_relative="external",
@@ -544,13 +555,13 @@ def _discover(ref: str, suffix: str, text: str, project_id: str) -> list[tuple[s
                 if reference.kind in {"css_import", "js_import"}
                 else "references"
             )
-            found.append((target, relation))
+            found.append((target, relation, None))
         elif bucket == "external":
-            found.append((target, "external"))
+            found.append((target, "external", None))
         elif bucket == "unsafe":
-            found.append((target, "unsafe"))
+            found.append((target, "unsafe", None))
         else:
-            found.append((target, "unresolved"))
+            found.append((target, "unresolved", None))
     return found
 
 
@@ -1774,7 +1785,8 @@ def compute_dependency_closure(
             except UnicodeDecodeError:
                 nodes[key]["reason"] = "NON_UTF8_DISCOVERY_SKIPPED"
                 continue
-            for child, child_relation in _discover(key, suffix, text, pid):
+            for child, child_relation, child_reason in _discover(
+                    key, suffix, text, pid):
                 if child_relation == "external":
                     externals.append({"ref": child, "discovered_from": key})
                     continue
@@ -1782,7 +1794,7 @@ def compute_dependency_closure(
                     unresolved.append({
                         "ref": child,
                         "discovered_from": key,
-                        "reason": "UNRESOLVABLE_REFERENCE",
+                        "reason": child_reason or "UNRESOLVABLE_REFERENCE",
                     })
                     continue
                 if child_relation == "unsafe":
