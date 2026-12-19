@@ -1534,3 +1534,100 @@ def test_real_b1_save_then_library_replace_delete_renders_historical_cas(
             "p1", version_id, ["media/clip.mp4#t=0,2"], run_root)
     assert info2.value.code in {"MISSING_OBJECT", "CORRUPT_OBJECT"}
     assert _leftovers(run_root) == []
+
+
+# ------------------- Batch VI: real Chromium historical render HTTP snapshot
+
+
+def test_real_chromium_history_http_serves_srcset_image_set_from_cas(tmp_path, monkeypatch):
+    from io import BytesIO
+    from urllib.parse import parse_qs, urlsplit
+
+    from PIL import Image
+    from playwright.sync_api import sync_playwright
+
+    def make_png(color):
+        buffer = BytesIO()
+        Image.new("RGB", (8, 8), color).save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    storage = _storage(tmp_path, monkeypatch)
+    root = storage / "phttp"
+    film = (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=160,height=90"></head><body>'
+        '<section id="scene" data-label="scene"><iframe id="scene-frame" '
+        'src="scenes/a.html#t=0,1" at="0" '
+        'style="left:0px;top:0px;width:160px;height:90px"></iframe>'
+        '</section></body></html>')
+    scene = (
+        '<!doctype html><html><head><meta charset="utf-8"><style>'
+        'html,body{margin:0;width:100%;height:100%}'
+        '#bg{width:20px;height:20px;background-image:image-set("../assets/bg.png" 1x)}'
+        '</style></head><body>'
+        '<img id="photo" srcset="../assets/photo.png 1x" width="20" height="20">'
+        '<div id="bg"></div></body></html>')
+    photo = make_png((220, 30, 30))
+    bg = make_png((30, 30, 220))
+    _write(root, "film.html", film.encode("utf-8"))
+    _write(root, "scenes/a.html", scene.encode("utf-8"))
+    _write(root, "assets/photo.png", photo)
+    _write(root, "assets/bg.png", bg)
+    fd.parse_film(film)
+    saved = _save("phttp")
+    # Replace/delete the live files after the save; rendering must use CAS bytes.
+    _write(root, "assets/photo.png", make_png((1, 2, 3)))
+    (root / "assets" / "bg.png").unlink()
+    run_root = _run_root(tmp_path)
+    snapshot = snapshot_module.build_history_render_snapshot(
+        "phttp", saved["version_id"], ["film.html"], run_root)
+    server = film_render._RenderHTTPServer(("127.0.0.1", 0), "phttp", snapshot)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    captured = {}
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            try:
+                page = browser.new_page()
+                page.set_default_timeout(15000)
+                lock = threading.Lock()
+
+                def on_response(response):
+                    parts = urlsplit(response.url)
+                    if parts.path != "/media":
+                        return
+                    src = (parse_qs(parts.query).get("src") or [""])[0]
+                    if src in {"assets/photo.png", "assets/bg.png"}:
+                        with lock:
+                            captured[src] = response
+
+                page.on("response", on_response)
+                page.goto(
+                    f"{base}/media?project_id=phttp&src=film.html",
+                    wait_until="load", timeout=15000)
+                page.wait_for_timeout(1500)
+                photo_response = captured.get("assets/photo.png")
+                bg_response = captured.get("assets/bg.png")
+                assert photo_response is not None
+                assert bg_response is not None
+                assert photo_response.body() == photo
+                assert bg_response.body() == bg
+            finally:
+                browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        snapshot.cleanup()
+
+    # A missing historical CAS object for a dependency fails closed.
+    entry = _entry("phttp", saved["version_id"], "assets/photo.png")
+    cas_path = _cas_path("phttp", entry)
+    cas_path.unlink()
+    with pytest.raises(snapshot_module.HistoryRenderSnapshotError) as info:
+        snapshot_module.build_history_render_snapshot(
+            "phttp", saved["version_id"], ["film.html"], run_root)
+    assert info.value.code in {"MISSING_OBJECT", "CORRUPT_OBJECT"}
+    assert _leftovers(run_root) == []
