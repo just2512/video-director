@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -924,15 +925,51 @@ def _tree_state(root: Path) -> list[tuple[str, str, int]]:
     return state
 
 
-def test_closure_without_storage_root_creates_no_directory(tmp_path, monkeypatch):
+def test_closure_without_storage_root_creates_no_directory(tmp_path):
     storage = tmp_path / "missing-storage"
-    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
-
-    report = compute_dependency_closure("absent-project")
-
     assert not storage.exists()
-    assert report["film"]["status"] == "MISSING"
-    assert report["asset_graph"]["catalog"]["status"] == "ABSENT"
+    repo_root = Path(__file__).resolve().parents[1]
+    # The full W3 suite imports webui.server, whose process-wide
+    # FilmRevisionWatcher daemon polls registered projects every 50ms through
+    # fd._film_path -> config.composer_storage_root() (create=True). While this
+    # test changes the process-wide VIDEO_DIRECTOR_STORAGE_ROOT that background
+    # thread can create the missing directory. Run the read-only closure in a
+    # fresh process so no unrelated background task shares its environment.
+    child = (
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "storage = Path(os.environ['VIDEO_DIRECTOR_STORAGE_ROOT'])\n"
+        "before_exists = storage.exists()\n"
+        "from video_director.film_dependency_closure import compute_dependency_closure\n"
+        "report = compute_dependency_closure('absent-project')\n"
+        "after_exists = storage.exists()\n"
+        "print(json.dumps({\n"
+        "    'before_exists': before_exists,\n"
+        "    'after_exists': after_exists,\n"
+        "    'film_status': report['film']['status'],\n"
+        "    'catalog_status': report['asset_graph']['catalog']['status'],\n"
+        "}))\n"
+    )
+    env = os.environ.copy()
+    env["VIDEO_DIRECTOR_STORAGE_ROOT"] = str(storage)
+    result = subprocess.run(
+        [sys.executable, "-c", child],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+    assert payload == {
+        "before_exists": False,
+        "after_exists": False,
+        "film_status": "MISSING",
+        "catalog_status": "ABSENT",
+    }
+    assert not storage.exists()
 
 
 def test_closure_existing_project_without_catalog_creates_no_assets_or_lock(tmp_path, monkeypatch):
