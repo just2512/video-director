@@ -13,13 +13,17 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
+import logging
 import os
 import mimetypes
 import re
 import shutil
 import stat
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -40,6 +44,8 @@ from video_director import pipeline  # noqa: E402
 from video_director import prober as vd_prober  # noqa: E402
 from video_director import store as vd_store  # noqa: E402
 from video_director.http_byte_range import UnsatisfiableByteRange, parse_byte_range  # noqa: E402
+
+logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 # §五 测试/生产 storage 隔离：项目数据根统一走 config.composer_storage_root()
@@ -493,6 +499,356 @@ def _load_transition_proposals(project_id):
         return data if isinstance(data, list) else []
     except Exception:
         return []
+
+
+_HISTORY_AB_IMAGES_SCHEMA = "video-director-history-ab-images/1"
+_HISTORY_COMPARE_INTEGRITY_REASONS = frozenset({
+    "SOURCE_UNREADABLE", "SOURCE_NOT_IN_VERSION", "SOURCE_UNSAFE",
+})
+
+
+def _history_safe_error_text(value: object, project_id: str) -> str:
+    """Bound a diagnostic string and strip any absolute filesystem path."""
+    raw = str(value or "")
+    try:
+        storage = vd_config.composer_storage_root(create=False).resolve()
+    except Exception:
+        storage = None
+    candidates = []
+    if storage is not None:
+        candidates.extend([storage / project_id, storage])
+    run_temp = os.environ.get("VIDEO_DIRECTOR_RUN_TEMP", "").strip()
+    if run_temp:
+        candidates.append(Path(run_temp))
+    for candidate in candidates:
+        text = str(candidate)
+        for variant in sorted(
+                {text, text.replace("\\", "\\\\"), text.replace("\\", "/")},
+                key=len, reverse=True):
+            if variant:
+                raw = raw.replace(variant, "<path>")
+    raw = re.sub(r"[A-Za-z]:[\\/]+[^\s'\"]*", "<path>", raw).strip()
+    return raw[:240]
+
+
+def _history_image_side_ready(version_id: str, result: dict) -> dict:
+    png_bytes = result.get("png_bytes")
+    if not isinstance(png_bytes, bytes) or not png_bytes:
+        raise ValueError("historical render returned no PNG bytes")
+    digest = hashlib.sha256(png_bytes).hexdigest()
+    if digest != str(result.get("sha256") or ""):
+        raise ValueError("historical rendered PNG digest mismatch")
+    report = result.get("resource_snapshot")
+    return {
+        "version_id": version_id,
+        "status": "READY",
+        "code": "READY",
+        "error": None,
+        "revision": result.get("revision"),
+        "source": "history",
+        "provenance": "history",
+        "time": result.get("time"),
+        "image": {
+            "mime_type": "image/png",
+            "sha256": digest,
+            "byte_length": len(png_bytes),
+            "data_url": (
+                "data:image/png;base64,"
+                + base64.b64encode(png_bytes).decode("ascii")),
+        },
+        "resource_snapshot": report if isinstance(report, dict) else None,
+        "active_clip_id": result.get("active_clip_id"),
+        "active_clips": list(result.get("active_clips") or []),
+        "determinism_status": result.get("determinism_status"),
+        "snapshot_code": None,
+        "ref": None,
+    }
+
+
+def _history_image_side_blocked(version_id: str, revision: str | None, *,
+                                code: str, error: str,
+                                snapshot_code: str | None = None,
+                                ref: str | None = None) -> dict:
+    return {
+        "version_id": version_id,
+        "status": "BLOCKED",
+        "code": code,
+        "error": error,
+        "revision": revision,
+        "source": "history",
+        "provenance": "history",
+        "time": None,
+        "image": None,
+        "resource_snapshot": None,
+        "active_clip_id": None,
+        "active_clips": [],
+        "determinism_status": None,
+        "snapshot_code": snapshot_code,
+        "ref": ref,
+    }
+
+
+def _withhold_history_image(side: dict) -> dict:
+    withheld = dict(side)
+    withheld["image"] = None
+    withheld["image_withheld"] = True
+    return withheld
+
+
+def _plan_side_revision(plan_side: object) -> str | None:
+    if isinstance(plan_side, dict):
+        value = plan_side.get("film_revision")
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _render_history_compare_side(
+        project_id: str, version_id: str, time_seconds: float,
+        temp_root: Path, plan_side: object) -> tuple[dict, dict | None]:
+    """Render one side strictly from its saved version via History only."""
+    from video_director import film_history_render as history_render
+    from video_director import film_render as render_mod
+
+    revision = _plan_side_revision(plan_side)
+    try:
+        result = history_render.render_film_history_frame(
+            project_id, version_id, time_seconds, temp_root=temp_root)
+        return _history_image_side_ready(version_id, result), None
+    except history_render.HistoricalFilmRenderError as exc:
+        details = exc.details if isinstance(exc.details, dict) else {}
+        message = _history_safe_error_text(exc, project_id) or "historical render blocked"
+        logger.warning(
+            "history compare render blocked for version %s: %s", version_id, message)
+        side = _history_image_side_blocked(
+            version_id, revision,
+            code=history_render.HISTORICAL_RENDER_BLOCKED,
+            error=message,
+            snapshot_code=details.get("snapshot_code"),
+            ref=details.get("ref"),
+        )
+        return side, {
+            "http_status": 409,
+            "code": "HISTORICAL_AB_RENDER_BLOCKED",
+            "error": message,
+        }
+    except render_mod.FilmRenderError as exc:
+        details = exc.details if isinstance(exc.details, dict) else {}
+        message = _history_safe_error_text(exc, project_id) or exc.code
+        logger.warning(
+            "history compare render failed for version %s: %s", version_id, message)
+        if exc.code == "INVALID_CAPTURE_TIME":
+            side = _history_image_side_blocked(
+                version_id, revision,
+                code="INVALID_COMPARE_TIME", error=message,
+                snapshot_code=details.get("snapshot_code"),
+                ref=details.get("ref"),
+            )
+            return side, {
+                "http_status": 422,
+                "code": "INVALID_COMPARE_TIME",
+                "error": message,
+            }
+        side = _history_image_side_blocked(
+            version_id, revision,
+            code=exc.code or "HISTORICAL_RENDER_BLOCKED",
+            error=message,
+            snapshot_code=details.get("snapshot_code"),
+            ref=details.get("ref"),
+        )
+        return side, {
+            "http_status": 409,
+            "code": "HISTORICAL_AB_RENDER_BLOCKED",
+            "error": message,
+        }
+    except Exception as exc:
+        message = _history_safe_error_text(exc, project_id) or type(exc).__name__
+        logger.exception(
+            "history compare render raised an unexpected error for version %s", version_id)
+        side = _history_image_side_blocked(
+            version_id, revision,
+            code="HISTORICAL_RENDER_BLOCKED",
+            error=message,
+            snapshot_code="RENDER_FAILED",
+        )
+        return side, {
+            "http_status": 409,
+            "code": "HISTORICAL_AB_RENDER_BLOCKED",
+            "error": message,
+        }
+
+
+def _history_compare_temp_base() -> Path:
+    run_temp = os.environ.get("VIDEO_DIRECTOR_RUN_TEMP", "").strip()
+    if run_temp:
+        return Path(run_temp)
+    return Path(tempfile.gettempdir())
+
+
+def _history_compare_image_evidence(
+        project_id: str, version_a: str, version_b: str, plan: dict) -> dict:
+    """Render historical A/B frames strictly from each saved version's History.
+
+    Each side is rendered by :func:`film_history_render.render_film_history_frame`
+    from its own saved ``version_id`` and HistoryRenderSnapshot at the same
+    ``time_seconds``.  The live ``film.html`` and live project resources are
+    never read as a substitute.  Any blocked side withholds both images and
+    returns a non-2xx failure so callers never receive a fake success.
+    """
+    time_seconds = float(plan["time_seconds"])
+    if not plan.get("comparable"):
+        reasons = plan.get("reasons") or []
+        reason_codes = [
+            str(reason.get("code") or "")
+            for reason in reasons if isinstance(reason, dict)
+        ]
+        if "TIME_OUT_OF_RANGE" in reason_codes:
+            message = next(
+                (str(reason.get("message")) for reason in reasons
+                 if isinstance(reason, dict)
+                 and reason.get("code") == "TIME_OUT_OF_RANGE"
+                 and reason.get("message")),
+                "time 超出历史版本时间线",
+            )
+            message = _history_safe_error_text(message, project_id)
+            return {
+                "http_status": 422,
+                "code": "INVALID_COMPARE_TIME",
+                "error": message,
+                "images": {
+                    "schema": _HISTORY_AB_IMAGES_SCHEMA,
+                    "status": "BLOCKED",
+                    "code": "INVALID_COMPARE_TIME",
+                    "reason": message,
+                    "time_seconds": time_seconds,
+                    "base": None,
+                    "target": None,
+                },
+            }
+        if not any(
+                code in _HISTORY_COMPARE_INTEGRITY_REASONS
+                for code in reason_codes):
+            return {
+                "http_status": 200,
+                "code": None,
+                "error": None,
+                "images": {
+                    "schema": _HISTORY_AB_IMAGES_SCHEMA,
+                    "status": "NOT_APPLICABLE",
+                    "code": "NOT_COMPARABLE",
+                    "reason": "两份历史版本在该时刻不可比较，不生成 A/B 画面。",
+                    "time_seconds": time_seconds,
+                    "base": None,
+                    "target": None,
+                },
+            }
+
+    compare_root: Path | None = None
+    base_side: dict | None = None
+    target_side: dict | None = None
+    failure: dict | None = None
+    try:
+        temp_base = _history_compare_temp_base()
+        temp_base.mkdir(parents=True, exist_ok=True)
+        compare_root = Path(tempfile.mkdtemp(
+            prefix="vd-history-ab-", dir=str(temp_base)))
+        base_side, base_failure = _render_history_compare_side(
+            project_id, version_a, time_seconds, compare_root, plan.get("base"))
+        target_side, target_failure = _render_history_compare_side(
+            project_id, version_b, time_seconds, compare_root, plan.get("target"))
+        failure = base_failure or target_failure
+        if compare_root.exists() and any(compare_root.iterdir()):
+            logger.warning(
+                "history compare temp_root still has entries after render; "
+                "cleaning in finally")
+    except OSError as exc:
+        message = (
+            _history_safe_error_text(exc, project_id)
+            or "history compare temp root is unavailable")
+        logger.warning("history compare temp root failed: %s", message)
+        failure = {
+            "http_status": 409,
+            "code": "HISTORICAL_AB_RENDER_BLOCKED",
+            "error": message,
+        }
+        if base_side is None:
+            base_side = _history_image_side_blocked(
+                version_a, _plan_side_revision(plan.get("base")),
+                code="HISTORICAL_RENDER_BLOCKED", error=message,
+                snapshot_code="UNSAFE_TEMP_ROOT")
+        if target_side is None:
+            target_side = _history_image_side_blocked(
+                version_b, _plan_side_revision(plan.get("target")),
+                code="HISTORICAL_RENDER_BLOCKED", error=message,
+                snapshot_code="UNSAFE_TEMP_ROOT")
+    finally:
+        if compare_root is not None:
+            shutil.rmtree(compare_root, ignore_errors=True)
+
+    if base_side is None or target_side is None:
+        message = "history compare render produced no side result"
+        failure = failure or {
+            "http_status": 409,
+            "code": "HISTORICAL_AB_RENDER_BLOCKED",
+            "error": message,
+        }
+        base_side = base_side or _history_image_side_blocked(
+            version_a, _plan_side_revision(plan.get("base")),
+            code="HISTORICAL_RENDER_BLOCKED", error=message,
+            snapshot_code="RENDER_FAILED")
+        target_side = target_side or _history_image_side_blocked(
+            version_b, _plan_side_revision(plan.get("target")),
+            code="HISTORICAL_RENDER_BLOCKED", error=message,
+            snapshot_code="RENDER_FAILED")
+
+    if failure is None and not plan.get("comparable"):
+        reasons = plan.get("reasons") or []
+        message = next(
+            (str(reason.get("message")) for reason in reasons
+             if isinstance(reason, dict) and reason.get("message")),
+            "历史版本依赖不完整，无法生成 A/B 画面",
+        )
+        message = _history_safe_error_text(message, project_id)
+        failure = {
+            "http_status": 409,
+            "code": "HISTORICAL_AB_RENDER_BLOCKED",
+            "error": message,
+        }
+
+    if failure is None:
+        return {
+            "http_status": 200,
+            "code": None,
+            "error": None,
+            "images": {
+                "schema": _HISTORY_AB_IMAGES_SCHEMA,
+                "status": "READY",
+                "code": "READY",
+                "reason": "",
+                "time_seconds": time_seconds,
+                "base": base_side,
+                "target": target_side,
+            },
+        }
+
+    if base_side.get("status") == "READY":
+        base_side = _withhold_history_image(base_side)
+    if target_side.get("status") == "READY":
+        target_side = _withhold_history_image(target_side)
+    return {
+        "http_status": failure["http_status"],
+        "code": failure["code"],
+        "error": failure["error"],
+        "images": {
+            "schema": _HISTORY_AB_IMAGES_SCHEMA,
+            "status": "BLOCKED",
+            "code": failure["code"],
+            "reason": failure["error"],
+            "time_seconds": time_seconds,
+            "base": base_side,
+            "target": target_side,
+        },
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -981,13 +1337,14 @@ class Handler(BaseHTTPRequestHandler):
         """OpenFilm-inspired film.html API with explicit migration and revision-safe edits."""
         route = parsed.path
         get_routes = {"/api/editor/film", "/api/editor/film/media", "/api/editor/film/asset-info",
-                      "/api/editor/film/review-state"}
+                      "/api/editor/film/review-state", "/api/editor/film/history/versions"}
         post_routes = {"/api/editor/film/initialize", "/api/editor/film/insert-asset", "/api/editor/film/edit",
                        "/api/editor/film/undo", "/api/editor/film/redo",
                        "/api/editor/film/command", "/api/editor/film/command/cancel",
                        "/api/editor/film/apply-proposal", "/api/editor/film/render",
                        "/api/editor/film/look", "/api/editor/film/scopes",
-                       "/api/editor/film/review-state"}
+                       "/api/editor/film/review-state", "/api/editor/film/review-item",
+                       "/api/editor/film/history/compare"}
         if method in {"GET", "HEAD"} and route not in get_routes:
             return False
         if method == "HEAD" and route != "/api/editor/film/media":
@@ -1022,6 +1379,27 @@ class Handler(BaseHTTPRequestHandler):
                         "project_id": pid,
                         "revision": snapshot["revision"],
                         "state": snapshot["state"],
+                    })
+                    return True
+                if route == "/api/editor/film/history/versions":
+                    # Strictly read-only: list_versions() never creates or
+                    # initializes history Git, project .git or film.html.
+                    from video_director import history_read_service as read_service
+                    try:
+                        result = read_service.list_versions(pid)
+                    except read_service.HistoryReadError as exc:
+                        status = (
+                            409 if exc.code == read_service.HISTORY_READ_UNAVAILABLE else 422
+                        )
+                        self._send_json({
+                            "ok": False, "code": exc.code, "error": str(exc),
+                        }, status)
+                        return True
+                    self._send_json({
+                        "ok": True,
+                        "project_id": pid,
+                        "status": result["status"],
+                        "versions": result["versions"],
                     })
                     return True
                 if route == "/api/editor/film/asset-info":
@@ -1263,6 +1641,123 @@ class Handler(BaseHTTPRequestHandler):
                     "revision": outcome["revision"],
                     "items": outcome["state"]["items"],
                 })
+                return True
+            if route == "/api/editor/film/review-item":
+                from video_director import project_review_state as review_state
+                from video_director import film_render as film_render_mod
+                expected_revision = str(payload.get("expected_revision") or "").strip()
+                item = payload.get("item")
+                if not expected_revision or not isinstance(item, dict):
+                    self._send_json({
+                        "ok": False, "code": "INVALID_REVIEW_REQUEST",
+                        "error": "需要 expected_revision 和 item 对象",
+                    }, 400)
+                    return True
+                if "film_revision" in item and (
+                        not isinstance(item.get("film_revision"), str)
+                        or item["film_revision"].strip() != expected_revision):
+                    self._send_json({
+                        "ok": False, "code": "ITEM_REVISION_MISMATCH",
+                        "error": "审看条目的 film_revision 必须等于 expected_revision",
+                    }, 422)
+                    return True
+                try:
+                    outcome = review_state.create_review_item_for_revision(
+                        pid, expected_revision, item)
+                except review_state.ReviewStateError as exc:
+                    status = 422 if exc.code in {
+                        "INVALID_REVIEW_STATE", "INVALID_REVIEW_SCREENSHOT",
+                        "EXPECTED_REVISION_REQUIRED",
+                    } else (
+                        409 if exc.code in {
+                            "REVISION_CONFLICT", "FILM_NOT_INITIALIZED",
+                            "REVIEW_STATE_UNSAFE", "REVIEW_PATH_UNSAFE",
+                        } else 500
+                    )
+                    body = {"ok": False, "code": exc.code, "error": str(exc)}
+                    if exc.code == "REVISION_CONFLICT":
+                        latest = fd.read_project_film(pid)
+                        body["revision"] = latest.get("rev") if latest.get("exists") else None
+                    self._send_json(body, status)
+                    return True
+                except film_render_mod.FilmRenderError as exc:
+                    body = {"ok": False, "code": exc.code, "error": str(exc)}
+                    details = getattr(exc, "details", None)
+                    if isinstance(details, dict):
+                        body.update(details)
+                    self._send_json(body, exc.status)
+                    return True
+                self._send_json({
+                    "ok": True,
+                    "project_id": pid,
+                    "revision": outcome["revision"],
+                    "item": outcome["item"],
+                    "items": outcome["state"]["items"],
+                })
+                return True
+            if route == "/api/editor/film/history/compare":
+                from video_director import history_revision_compare as compare_mod
+                version_a = payload.get("version_a")
+                version_b = payload.get("version_b")
+                if "time" not in payload:
+                    self._send_json({
+                        "ok": False, "code": "INVALID_COMPARE_REQUEST",
+                        "error": "需要 version_a、version_b 和 time",
+                    }, 400)
+                    return True
+                raw_time = payload.get("time")
+                if (isinstance(raw_time, bool) or not isinstance(raw_time, (int, float))):
+                    self._send_json({
+                        "ok": False, "code": "INVALID_COMPARE_TIME",
+                        "error": "time 必须是有限数字",
+                    }, 422)
+                    return True
+                import math as _math
+                compare_time = float(raw_time)
+                if not _math.isfinite(compare_time) or compare_time < 0:
+                    self._send_json({
+                        "ok": False, "code": "INVALID_COMPARE_TIME",
+                        "error": "time 必须是非负有限数字",
+                    }, 422)
+                    return True
+                version_pattern = re.compile(r"[0-9a-f]{40}")
+                for label, value in (("version_a", version_a), ("version_b", version_b)):
+                    if not isinstance(value, str) or not version_pattern.fullmatch(value):
+                        self._send_json({
+                            "ok": False, "code": "INVALID_VERSION_ID",
+                            "error": f"{label} 必须是 40 位十六进制提交 ID",
+                        }, 422)
+                        return True
+                try:
+                    plan = compare_mod.plan_revision_comparison(
+                        pid, version_a, version_b, compare_time)
+                except compare_mod.RevisionCompareError as exc:
+                    self._send_json({
+                        "ok": False,
+                        "code": "HISTORY_VERSION_UNREADABLE",
+                        "error": str(exc),
+                    }, 409)
+                    return True
+                evidence = _history_compare_image_evidence(
+                    pid, version_a, version_b, plan)
+                http_status = evidence["http_status"]
+                body = {
+                    "ok": http_status == 200,
+                    "project_id": pid,
+                    "status": plan["status"],
+                    "comparable": plan["comparable"],
+                    "time_seconds": plan["time_seconds"],
+                    "base": plan["base"],
+                    "target": plan["target"],
+                    "mapping": plan["mapping"],
+                    "reasons": plan["reasons"],
+                    "ordering": plan["ordering"],
+                    "images": evidence["images"],
+                }
+                if http_status != 200:
+                    body["code"] = evidence["code"]
+                    body["error"] = evidence["error"]
+                self._send_json(body, http_status)
                 return True
             if route == "/api/editor/film/scopes":
                 from video_director import film_render as film_render_mod

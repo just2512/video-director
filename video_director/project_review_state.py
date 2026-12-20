@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 import stat
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from video_director import config
 from video_director import film_document as fd
 from video_director.project_lock import project_lock
+
+logger = logging.getLogger(__name__)
 
 REVIEW_STATE_SCHEMA = "video-director-review-state/1"
 REVIEW_STATE_REF = ".video-director/reviews/review-state.json"
@@ -341,7 +344,13 @@ def _validate_screenshot(reviews: Path, value: Any) -> dict:
     return {"path": raw_path, "sha256": digest}
 
 
-def _validate_item(reviews: Path, item: Any, seen_ids: set[str]) -> dict:
+def _validate_item_fields(item: Any, seen_ids: set[str], reviews: Path | None) -> dict:
+    """Validate one review item's fields.
+
+    ``reviews`` is ``None`` for pure pre-validation before any directory is
+    created: a client-supplied ``screenshot`` is then left unvalidated because
+    the geometry capture path replaces it with server-captured metadata.
+    """
     if not isinstance(item, dict):
         raise ReviewStateError("INVALID_REVIEW_STATE", "review item 必须是对象")
     allowed = {"id", "type", "film_revision", "clip_id", "time", "time_range",
@@ -394,13 +403,20 @@ def _validate_item(reviews: Path, item: Any, seen_ids: set[str]) -> dict:
     elif item_type in {"comment", "question"}:
         raise ReviewStateError("INVALID_REVIEW_STATE", "comment/question 必须包含 text")
     if "screenshot" in item:
-        record["screenshot"] = _validate_screenshot(reviews, item["screenshot"])
+        if reviews is None:
+            record["screenshot"] = item["screenshot"]
+        else:
+            record["screenshot"] = _validate_screenshot(reviews, item["screenshot"])
     if "resource_snapshot" in item:
         snapshot = item["resource_snapshot"]
         if not isinstance(snapshot, dict):
             raise ReviewStateError("INVALID_REVIEW_STATE", "resource_snapshot 必须是对象")
         record["resource_snapshot"] = snapshot
     return record
+
+
+def _validate_item(reviews: Path, item: Any, seen_ids: set[str]) -> dict:
+    return _validate_item_fields(item, seen_ids, reviews)
 
 
 def validate_review_state(project_id: str, state: Any) -> dict:
@@ -613,6 +629,185 @@ def save_review_screenshot(project_id: str, *, expected_revision: str, time: flo
         # Reuse or verify the exact content. A content-addressed file that does
         # not hash to its own name fails closed instead of being overwritten.
         return _validate_screenshot(reviews, {"path": rel_path, "sha256": digest})
+
+
+def _persist_screenshot_locked(
+        pid: str, film_state: dict, revision: str, sample: float,
+        png_bytes: bytes) -> tuple[Path | None, dict]:
+    """Persist one already-captured PNG; caller holds project_lock.
+
+    Returns the newly created path (or ``None`` when identical
+    content-addressed bytes already existed) and the screenshot record. An
+    existing content-addressed file is verified and reused, never overwritten
+    or deleted.
+    """
+    if not isinstance(png_bytes, bytes) or not png_bytes.startswith(_PNG_SIGNATURE):
+        raise ReviewStateError("INVALID_REVIEW_SCREENSHOT", "截图必须是 PNG 字节")
+    digest = hashlib.sha256(png_bytes).hexdigest()
+    rel_path = f"screenshots/{digest}.png"
+    _validate_screenshot_target(pid, film_state, revision, sample)
+    screenshots = _review_subdirectory(pid, "screenshots", create=True)
+    reviews = _reviews_dir(pid, create=False)
+    if screenshots is None or reviews is None:
+        raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看截图目录不可用")
+    path = screenshots / f"{digest}.png"
+    created: Path | None = None
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        from video_director.project_history import _write_atomic_bytes
+        _write_atomic_bytes(path, png_bytes)
+        created = path
+    except OSError as exc:
+        raise ReviewStateError(
+            "REVIEW_PATH_UNSAFE", f"截图路径不可验证：{exc}") from exc
+    else:
+        if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
+            raise ReviewStateError("REVIEW_PATH_UNSAFE", "截图路径不是普通文件")
+    try:
+        record = _validate_screenshot(reviews, {"path": rel_path, "sha256": digest})
+    except BaseException:
+        if created is not None:
+            try:
+                created.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("failed to remove unverified new review screenshot")
+        raise
+    return created, record
+
+
+def _rollback_created_screenshot(
+        pid: str, created_path: Path | None, record: dict) -> None:
+    """Remove only a screenshot file this call created and nothing references."""
+    if created_path is None:
+        return
+    try:
+        current = _load_review_state_unlocked(pid)
+    except ReviewStateError:
+        logger.warning("review screenshot rollback skipped: state unreadable")
+        return
+    for entry in current["items"]:
+        screenshot = entry.get("screenshot")
+        if isinstance(screenshot, dict) and screenshot.get("path") == record["path"]:
+            return
+    try:
+        info = created_path.lstat()
+        if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
+            return
+        if hashlib.sha256(created_path.read_bytes()).hexdigest() != record["sha256"]:
+            return
+        created_path.unlink()
+    except OSError:
+        logger.warning("review screenshot rollback failed for new screenshot")
+
+
+def create_review_item_for_revision(
+        project_id: str, expected_revision: str, item: dict, *,
+        capture_frame: Callable[..., dict] | None = None) -> dict:
+    """Capture (geometry annotations only) and append one review item atomically.
+
+    The browser capture runs outside ``project_lock`` because the shared render
+    path takes that same non-reentrant lock. One locked transaction then
+    re-checks the FilmDocument revision, persists the content-addressed
+    screenshot and writes the review item. If the item write fails, a newly
+    created unreferenced screenshot is rolled back; pre-existing identical
+    screenshots are never deleted or overwritten.
+    """
+    pid = fd.validate_project_id(project_id)
+    if not isinstance(expected_revision, str) or not expected_revision.strip():
+        raise ReviewStateError("EXPECTED_REVISION_REQUIRED", "审看记录需要明确的影片版本")
+    revision = expected_revision.strip()
+    if not isinstance(item, dict):
+        raise ReviewStateError("INVALID_REVIEW_STATE", "review item 必须是对象")
+    if "film_revision" in item:
+        declared = item.get("film_revision")
+        if not isinstance(declared, str) or declared.strip() != revision:
+            raise ReviewStateError(
+                "REVISION_CONFLICT",
+                "审看记录声明的影片版本与当前版本不一致；审看记录未写入。")
+    # Pure validation before capture or any filesystem activity.
+    pre_record = _validate_item_fields(item, set(), None)
+    _validated_project_root(pid)
+    pre_state = fd.read_project_film(pid)
+    if not pre_state.get("exists"):
+        raise ReviewStateError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html")
+    if str(pre_state.get("rev") or "") != revision:
+        raise ReviewStateError(
+            "REVISION_CONFLICT", "影片文档已变化；审看记录未写入，请重新载入。")
+    needs_capture = "geometry" in item
+    capture = None
+    sample = None
+    if needs_capture:
+        sample = pre_record["time"]
+        if capture_frame is None:
+            from video_director import film_render as film_render_mod
+            capture_frame = film_render_mod.capture_film_frame
+        clip_id_value = pre_record.get("clip_id")
+        capture = capture_frame(
+            pid, revision, sample,
+            clip_id=clip_id_value if isinstance(clip_id_value, str) else None,
+        )
+        if not isinstance(capture, dict):
+            raise ReviewStateError("INVALID_REVIEW_SCREENSHOT", "截帧未返回有效结果")
+        if str(capture.get("revision") or "") != revision:
+            raise ReviewStateError(
+                "REVISION_CONFLICT", "截帧期间影片文档已变化；审看记录未写入。")
+        png_bytes = capture.get("png_bytes")
+        if not isinstance(png_bytes, bytes) or not png_bytes.startswith(_PNG_SIGNATURE):
+            raise ReviewStateError("INVALID_REVIEW_SCREENSHOT", "截帧结果不是 PNG 字节")
+        if hashlib.sha256(png_bytes).hexdigest() != str(capture.get("sha256") or ""):
+            raise ReviewStateError("INVALID_REVIEW_SCREENSHOT", "截帧摘要不一致")
+        if not isinstance(capture.get("resource_snapshot"), dict):
+            raise ReviewStateError("INVALID_REVIEW_SCREENSHOT", "截帧缺少资源快照")
+    with project_lock(pid):
+        _validated_project_root(pid)
+        film_state = fd.read_project_film(pid)
+        if not film_state.get("exists"):
+            raise ReviewStateError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html")
+        current_revision = str(film_state.get("rev") or "")
+        if current_revision != revision:
+            raise ReviewStateError(
+                "REVISION_CONFLICT", "影片文档已变化；审看记录未写入，请重新载入。")
+        if capture is not None and str(capture.get("revision") or "") != current_revision:
+            raise ReviewStateError(
+                "REVISION_CONFLICT", "截帧期间影片文档已变化；审看记录未写入。")
+        current = _load_review_state_unlocked(pid)
+        new_item = dict(item)
+        new_item["film_revision"] = current_revision
+        if capture is not None:
+            active_clip_id = capture.get("active_clip_id")
+            if isinstance(active_clip_id, str) and active_clip_id:
+                new_item["clip_id"] = active_clip_id
+            if isinstance(pre_record.get("clip_id"), str) and pre_record["clip_id"]:
+                new_item["clip_id"] = pre_record["clip_id"]
+            new_item["resource_snapshot"] = capture["resource_snapshot"]
+            new_item["screenshot"] = {"path": "", "sha256": capture["sha256"]}
+        seen = {entry["id"] for entry in current["items"]}
+        _validate_item_fields(new_item, seen, None)
+        path = review_state_path(pid, create=True)
+        if path is None:
+            raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看目录不可用")
+        created_path = None
+        record = None
+        if capture is not None:
+            created_path, record = _persist_screenshot_locked(
+                pid, film_state, current_revision, sample, png_bytes)
+            new_item["screenshot"] = record
+        merged = {
+            "schema": current["schema"],
+            "items": list(current["items"]) + [new_item],
+        }
+        try:
+            normalized = _write_review_state_locked(pid, path, merged)
+        except BaseException:
+            if record is not None:
+                _rollback_created_screenshot(pid, created_path, record)
+            raise
+        return {
+            "revision": current_revision,
+            "state": normalized,
+            "item": normalized["items"][-1],
+        }
 
 
 def append_review_item(project_id: str, item: dict) -> dict:
