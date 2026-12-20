@@ -2153,90 +2153,37 @@ def plan_film_look_frames(payload: dict, *, max_samples: int = MAX_LOOK_SAMPLES)
     }
 
 
-def look_project_film(project_id: str, expected_revision: str | None = None,
-                      times: list[float] | None = None, *,
-                      include_scopes: bool = False,
-                      publish_sheet: bool = True,
-                      include_frame_pngs: bool = False) -> dict:
-    """Render a visual contact sheet and re-check sample timestamps in reverse order.
+def _capture_runtime_samples(
+    *,
+    project_id: str,
+    revision: str,
+    width: int,
+    height: int,
+    samples: list[float],
+    resource_snapshot,
+    runtime_payload_factory,
+    server_thread_name: str = "film-look-media",
+) -> dict:
+    """Capture samples through the shared deterministic Chromium runtime loop.
 
-    This is the agent-facing fast feedback loop. It renders the authoritative
-    film.html through the same browser runtime as MP4 export, but does not encode
-    a complete video or touch CompositionIR.
+    The caller supplies an already validated document state and immutable
+    resource snapshot plus a payload factory bound to the localhost base URL.
+    Live look and historical rendering use this single forward + reverse
+    browser loop so their frame/error/determinism behavior cannot drift.
     """
-    if (not isinstance(include_scopes, bool) or not isinstance(publish_sheet, bool)
-            or not isinstance(include_frame_pngs, bool)):
-        raise FilmRenderError("INVALID_LOOK_OPTIONS", "look 选项必须是布尔值。", 422)
-    pid = fd.validate_project_id(project_id)
-    _validated_project_root(pid)
-    state = fd.read_project_film(pid)
-    if not state.get("exists"):
-        raise FilmRenderError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html。", 409)
-    revision = state["rev"]
-    if expected_revision and expected_revision != revision:
-        raise FilmRenderError(
-            "REVISION_CONFLICT",
-            f"影片文档已变化：提交版本 {expected_revision}，当前版本 {revision}；请重新载入后再 look。",
-            409,
-        )
-    doc = state["doc"]
-    width, height = int(doc["stage"]["width"]), int(doc["stage"]["height"])
-    if not 16 <= width <= MAX_STAGE_EDGE or not 16 <= height <= MAX_STAGE_EDGE:
-        raise FilmRenderError("INVALID_STAGE_SIZE", f"画布尺寸 {width}×{height} 不在可检查范围内。", 422)
-    payload = fd.film_payload(pid, state)
-    clips = [clip for track in payload["tracks"] for clip in track["clips"]]
-    if not clips:
-        raise FilmRenderError("EMPTY_FILM", "影片文档没有片段，无法生成 look 接触表。", 422)
-    if any(clip.get("duration") is None for clip in clips):
-        missing = [clip["id"] for clip in clips if clip.get("duration") is None]
-        raise FilmRenderError("SOURCE_RANGE_REQUIRED", "以下片段缺少明确源区间：" + "、".join(missing[:12]), 422)
-    duration = max(float(clip.get("end") or 0) for clip in clips)
-    if not math.isfinite(duration) or duration <= 0 or duration > MAX_RENDER_SECONDS:
-        raise FilmRenderError("DURATION_LIMIT", f"影片时长必须大于 0 且不超过 {MAX_RENDER_SECONDS} 秒。", 422)
-    for track in doc["tracks"]:
-        for clip in track["clips"]:
-            if clip["tag"] == "iframe":
-                src = str(clip["attrs"].get("src") or "").split("#", 1)[0].replace("\\", "/")
-                if not src.lower().endswith((".html", ".htm")):
-                    raise FilmRenderError(
-                        "UNSUPPORTED_IFRAME_SOURCE",
-                        f"iframe 片段 {clip['id']} 必须引用工程内的 .html/.htm 镜头页面。",
-                        422,
-                    )
-
-    if times is None:
-        candidates = [0.0, duration * 0.25, duration * 0.5, duration * 0.75, max(0.0, duration - 1 / FPS_DEFAULT)]
-    else:
-        candidates = [float(value) for value in times]
-    samples = sorted(set(round(value, 6) for value in candidates))
-    if not samples or len(samples) > MAX_LOOK_SAMPLES:
-        raise FilmRenderError("INVALID_LOOK_TIMES", "look 至少需要 1 个、至多 24 个检查时刻。", 422)
-    if include_scopes and len(samples) != 1:
-        raise FilmRenderError("INVALID_SCOPE_TIMES", "Scopes 一次只分析一个明确时间点。", 422)
-    if any(not math.isfinite(value) or value < 0 or value >= duration for value in samples):
-        raise FilmRenderError("INVALID_LOOK_TIMES", f"look 检查时刻必须位于 [0, {duration:.3f}) 秒内。", 422)
-
-    if publish_sheet:
-        _look_cache_dir(pid, create=True)
-
     media_server = None
     browser = None
-    snapshot_temp = tempfile.TemporaryDirectory(prefix="film-look-resources-")
-    resource_snapshot = None
     diagnostic_dir_value = os.environ.get("VIDEO_DIRECTOR_FRAME_DIAGNOSTIC_DIR", "")
     video_diagnostics_enabled = os.environ.get("VIDEO_DIRECTOR_FRAME_DIAGNOSTICS") == "1"
     video_diagnostic_dir = Path(diagnostic_dir_value) if video_diagnostics_enabled and diagnostic_dir_value else None
     if video_diagnostic_dir is not None:
         video_diagnostic_dir.mkdir(parents=True, exist_ok=True)
     try:
-        resource_snapshot = _snapshot_project_resources(pid, doc, Path(snapshot_temp.name) / "resources")
-        _validate_source_ranges(pid, doc, resource_snapshot)
-        media_server = _RenderHTTPServer(("127.0.0.1", 0), pid, resource_snapshot)
-        server_thread = threading.Thread(target=media_server.serve_forever, name="film-look-media", daemon=True)
+        media_server = _RenderHTTPServer(("127.0.0.1", 0), project_id, resource_snapshot)
+        server_thread = threading.Thread(target=media_server.serve_forever, name=server_thread_name, daemon=True)
         server_thread.start()
         base_url = f"http://127.0.0.1:{media_server.server_address[1]}"
-        runtime_payload = _runtime_payload(pid, state, base_url, resource_snapshot)
-        runtime_payload["render_css"] = _style_blocks(doc.get("head_html", ""))
+        runtime_payload = runtime_payload_factory(base_url)
         from playwright.sync_api import sync_playwright
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
@@ -2559,6 +2506,109 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
                     )
             browser.close()
             browser = None
+        return {"frame_pngs": frame_pngs, "determinism_samples": len(samples)}
+    finally:
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+        if media_server is not None:
+            try:
+                media_server.shutdown()
+                media_server.server_close()
+            except Exception:
+                pass
+
+
+def look_project_film(project_id: str, expected_revision: str | None = None,
+                      times: list[float] | None = None, *,
+                      include_scopes: bool = False,
+                      publish_sheet: bool = True,
+                      include_frame_pngs: bool = False) -> dict:
+    """Render a visual contact sheet and re-check sample timestamps in reverse order.
+
+    This is the agent-facing fast feedback loop. It renders the authoritative
+    film.html through the same browser runtime as MP4 export, but does not encode
+    a complete video or touch CompositionIR.
+    """
+    if (not isinstance(include_scopes, bool) or not isinstance(publish_sheet, bool)
+            or not isinstance(include_frame_pngs, bool)):
+        raise FilmRenderError("INVALID_LOOK_OPTIONS", "look 选项必须是布尔值。", 422)
+    pid = fd.validate_project_id(project_id)
+    _validated_project_root(pid)
+    state = fd.read_project_film(pid)
+    if not state.get("exists"):
+        raise FilmRenderError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html。", 409)
+    revision = state["rev"]
+    if expected_revision and expected_revision != revision:
+        raise FilmRenderError(
+            "REVISION_CONFLICT",
+            f"影片文档已变化：提交版本 {expected_revision}，当前版本 {revision}；请重新载入后再 look。",
+            409,
+        )
+    doc = state["doc"]
+    width, height = int(doc["stage"]["width"]), int(doc["stage"]["height"])
+    if not 16 <= width <= MAX_STAGE_EDGE or not 16 <= height <= MAX_STAGE_EDGE:
+        raise FilmRenderError("INVALID_STAGE_SIZE", f"画布尺寸 {width}×{height} 不在可检查范围内。", 422)
+    payload = fd.film_payload(pid, state)
+    clips = [clip for track in payload["tracks"] for clip in track["clips"]]
+    if not clips:
+        raise FilmRenderError("EMPTY_FILM", "影片文档没有片段，无法生成 look 接触表。", 422)
+    if any(clip.get("duration") is None for clip in clips):
+        missing = [clip["id"] for clip in clips if clip.get("duration") is None]
+        raise FilmRenderError("SOURCE_RANGE_REQUIRED", "以下片段缺少明确源区间：" + "、".join(missing[:12]), 422)
+    duration = max(float(clip.get("end") or 0) for clip in clips)
+    if not math.isfinite(duration) or duration <= 0 or duration > MAX_RENDER_SECONDS:
+        raise FilmRenderError("DURATION_LIMIT", f"影片时长必须大于 0 且不超过 {MAX_RENDER_SECONDS} 秒。", 422)
+    for track in doc["tracks"]:
+        for clip in track["clips"]:
+            if clip["tag"] == "iframe":
+                src = str(clip["attrs"].get("src") or "").split("#", 1)[0].replace("\\", "/")
+                if not src.lower().endswith((".html", ".htm")):
+                    raise FilmRenderError(
+                        "UNSUPPORTED_IFRAME_SOURCE",
+                        f"iframe 片段 {clip['id']} 必须引用工程内的 .html/.htm 镜头页面。",
+                        422,
+                    )
+
+    if times is None:
+        candidates = [0.0, duration * 0.25, duration * 0.5, duration * 0.75, max(0.0, duration - 1 / FPS_DEFAULT)]
+    else:
+        candidates = [float(value) for value in times]
+    samples = sorted(set(round(value, 6) for value in candidates))
+    if not samples or len(samples) > MAX_LOOK_SAMPLES:
+        raise FilmRenderError("INVALID_LOOK_TIMES", "look 至少需要 1 个、至多 24 个检查时刻。", 422)
+    if include_scopes and len(samples) != 1:
+        raise FilmRenderError("INVALID_SCOPE_TIMES", "Scopes 一次只分析一个明确时间点。", 422)
+    if any(not math.isfinite(value) or value < 0 or value >= duration for value in samples):
+        raise FilmRenderError("INVALID_LOOK_TIMES", f"look 检查时刻必须位于 [0, {duration:.3f}) 秒内。", 422)
+
+    if publish_sheet:
+        _look_cache_dir(pid, create=True)
+
+    snapshot_temp = tempfile.TemporaryDirectory(prefix="film-look-resources-")
+    try:
+        resource_snapshot = _snapshot_project_resources(pid, doc, Path(snapshot_temp.name) / "resources")
+        _validate_source_ranges(pid, doc, resource_snapshot)
+
+        def build_look_payload(base_url: str) -> dict:
+            runtime_payload = _runtime_payload(pid, state, base_url, resource_snapshot)
+            runtime_payload["render_css"] = _style_blocks(doc.get("head_html", ""))
+            return runtime_payload
+
+        capture = _capture_runtime_samples(
+            project_id=pid,
+            revision=revision,
+            width=width,
+            height=height,
+            samples=samples,
+            resource_snapshot=resource_snapshot,
+            runtime_payload_factory=build_look_payload,
+            server_thread_name="film-look-media",
+        )
+        frame_pngs = capture["frame_pngs"]
+        determinism_samples = capture["determinism_samples"]
 
         scopes_result = None
         if include_scopes:
@@ -2625,17 +2675,6 @@ def look_project_film(project_id: str, expected_revision: str | None = None,
     except Exception as exc:
         raise FilmRenderError("FILM_LOOK_FAILED", f"look 检查失败：{exc}", 500) from exc
     finally:
-        if browser is not None:
-            try:
-                browser.close()
-            except Exception:
-                pass
-        if media_server is not None:
-            try:
-                media_server.shutdown()
-                media_server.server_close()
-            except Exception:
-                pass
         snapshot_temp.cleanup()
 
 
