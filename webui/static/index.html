@@ -177,7 +177,7 @@
         </aside>
         <div class="fs-pane-divider" data-divider="left" role="separator" aria-orientation="vertical" tabindex="0" title="拖动调整素材栏宽度"></div>
         <section class="fs-pane fs-monitor-pane">
-          <div class="fs-pane-title">节目监视器 <span id="fs-monitor-time">00:00.000</span><button type="button" class="fs-btn fs-monitor-fullscreen" data-film-action="monitor-fullscreen" title="全屏显示节目监视器（Esc 退出）">全屏</button></div>
+          <div class="fs-pane-title">节目监视器 <span id="fs-monitor-time">00:00.000</span><span id="fs-timecode-error" role="alert" aria-live="assertive" style="color:#cf6a5b;font-size:10px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span><input id="fs-timecode-input" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="00:00.000" title="输入时间码定位：分:秒.毫秒（如 00:02.500）或 分:秒:帧（如 00:02:12，按当前影片 FPS）" aria-label="输入时间码定位（分:秒.毫秒 或 分:秒:帧）" style="width:84px;box-sizing:border-box;background:#101010;color:#eee;border:1px solid #3c3c3c;border-radius:4px;padding:2px 5px;font-size:11px;font-variant-numeric:tabular-nums"><button type="button" class="fs-btn" id="fs-timecode-seek" data-film-action="timecode-seek" title="按当前影片 FPS 解析时间码并定位播放头">定位</button><button type="button" class="fs-btn fs-monitor-fullscreen" data-film-action="monitor-fullscreen" title="全屏显示节目监视器（Esc 退出）">全屏</button></div>
           <div class="fs-monitor-stage" id="fs-monitor-stage">
             <div class="fs-monitor-placeholder">选择项目并初始化影片文档</div>
             <iframe id="fs-preview-composition" title="多轨影片预览" src="/static/film-runtime.html" style="display:none" aria-label="多轨影片预览"></iframe>
@@ -187,7 +187,7 @@
           <div id="fs-static-scrub-row" class="fs-scrub-row" aria-label="兼容播放控制">
             <button class="fs-btn" type="button" data-film-action="frame-prev">上一帧</button>
             <button class="fs-btn" type="button" id="fs-play-toggle" data-film-action="play-toggle">播放</button>
-            <input id="fs-playhead" type="range" min="0" max="10" step="0.033333" value="0" oninput="filmStudioScrub(this.value)" onchange="filmStudioSeek(this.value)" aria-label="播放头">
+            <input id="fs-playhead" type="range" min="0" max="10" step="any" value="0" oninput="filmStudioScrub(this.value)" onchange="filmStudioSeek(this.value)" aria-label="播放头">
             <button class="fs-btn" type="button" data-film-action="frame-next">下一帧</button>
             <button class="fs-btn" id="fs-element-inspect-toggle" type="button" data-film-action="canvas-inspect" aria-pressed="false" title="在节目监视器中点选 HTML 镜头里的文字或图层">选择画面元素</button>
             <span id="fs-playhead-value">00:00.000</span>
