@@ -83,59 +83,403 @@ function Test-WorktreeClean {
 # than guessed at.
 # ---------------------------------------------------------------------------
 
-function Get-MergedPullRequests {
-    if ($env:VIDEO_DIRECTOR_CLEANUP_NO_GH -eq "1") {
-        Write-Warning "GitHub query disabled (VIDEO_DIRECTOR_CLEANUP_NO_GH=1); squash-merged branches cannot be proven."
-        return @()
-    }
+function Get-EnvDoubleSetting {
+    param([string]$Name, [double]$Default, [double]$Minimum)
+    $raw = [Environment]::GetEnvironmentVariable($Name)
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $Default }
+    $parsed = 0.0
+    $ok = [double]::TryParse(
+        $raw.Trim(),
+        [System.Globalization.NumberStyles]::Float,
+        [System.Globalization.CultureInfo]::InvariantCulture,
+        [ref]$parsed)
+    if ($ok -and $parsed -ge $Minimum) { return $parsed }
+    return $Default
+}
+
+function Get-EnvIntSetting {
+    param([string]$Name, [int]$Default, [int]$Minimum)
+    $raw = [Environment]::GetEnvironmentVariable($Name)
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $Default }
+    $parsed = 0
+    if ([int]::TryParse($raw.Trim(), [ref]$parsed) -and $parsed -ge $Minimum) { return $parsed }
+    return $Default
+}
+
+function ConvertTo-CommandLineArg {
+    param([string]$Value)
+    if ($null -eq $Value -or $Value.Length -eq 0) { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $escaped = $Value -replace '(\\*)"', '$1$1\"'
+    $escaped = $escaped -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
+function Invoke-GhCommand {
+    param([string[]]$Arguments, [double]$TimeoutSeconds)
     $gh = Get-Command gh -ErrorAction SilentlyContinue
     if ($null -eq $gh) {
-        Write-Warning "gh CLI unavailable; squash-merged branches cannot be proven and will be retained."
-        return @()
+        return [pscustomobject]@{ Started = $false; ExitCode = -1; Stdout = ""; Stderr = "gh CLI unavailable"; TimedOut = $false }
     }
-    # ``gh pr list --limit N`` truncates the index at N, and this repository has
-    # more closed PRs than any single page, so the REST list is followed with
-    # ``--paginate`` (unbounded) instead of a fixed --limit.  Each record is
-    # projected server-side to a few fields and emitted as one JSON object per
-    # line: piping full PR objects (multi-MB bodies) through PowerShell string
-    # handling corrupts the JSON.  Every closed PR is kept so merged-ness is
-    # filtered here -- state=closed alone never proves a merge.  A failure on
-    # any page makes gh exit non-zero and fails the whole proof (every unproven
-    # branch retained) instead of returning a partial index.
-    $projection = ".[] | {number, headRefOid: .head.sha, mergeCommit: {oid: .merge_commit_sha}, merged_at} | @json"
-    $all = New-Object System.Collections.Generic.List[object]
+    $source = if ($gh.Source) { [string]$gh.Source } else { [string]$gh.Path }
+    if (-not $source) {
+        return [pscustomobject]@{ Started = $false; ExitCode = -1; Stdout = ""; Stderr = "gh CLI path unresolved"; TimedOut = $false }
+    }
+    $fileName = $source
+    $commandArgs = New-Object System.Collections.Generic.List[string]
+    if ($source -like "*.ps1") {
+        # PowerShell test stubs are .ps1 scripts (a .cmd shim would split URLs on '&').
+        $hostPath = $null
+        try { $hostPath = [System.Environment]::ProcessPath } catch { }
+        if (-not $hostPath) { try { $hostPath = (Get-Process -Id $PID).Path } catch { } }
+        if (-not $hostPath) { $hostPath = "pwsh" }
+        $fileName = $hostPath
+        $commandArgs.Add("-NoProfile")
+        $commandArgs.Add("-ExecutionPolicy")
+        $commandArgs.Add("Bypass")
+        $commandArgs.Add("-File")
+        $commandArgs.Add($source)
+        foreach ($arg in @($Arguments)) { $commandArgs.Add([string]$arg) }
+    } elseif ($source -like "*.cmd" -or $source -like "*.bat") {
+        $fileName = if ($env:ComSpec) { $env:ComSpec } else { "cmd.exe" }
+        $commandArgs.Add("/d")
+        $commandArgs.Add("/s")
+        $commandArgs.Add("/c")
+        $commandArgs.Add($source)
+        foreach ($arg in @($Arguments)) { $commandArgs.Add([string]$arg) }
+    } else {
+        foreach ($arg in @($Arguments)) { $commandArgs.Add([string]$arg) }
+    }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $fileName
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    if ($psi.PSObject.Properties.Name -contains "ArgumentList") {
+        foreach ($arg in $commandArgs) { $psi.ArgumentList.Add($arg) }
+    } else {
+        $psi.Arguments = (@($commandArgs | ForEach-Object { ConvertTo-CommandLineArg -Value $_ }) -join " ")
+    }
+
+    $process = $null
+    try {
+        $process = [System.Diagnostics.Process]::Start($psi)
+    } catch {
+        return [pscustomobject]@{ Started = $false; ExitCode = -1; Stdout = ""; Stderr = $_.Exception.Message; TimedOut = $false }
+    }
+    if ($null -eq $process) {
+        return [pscustomobject]@{ Started = $false; ExitCode = -1; Stdout = ""; Stderr = "process did not start"; TimedOut = $false }
+    }
+
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    $timeoutMs = [int][Math]::Max(1, [Math]::Round($TimeoutSeconds * 1000))
+    $exited = $false
+    try { $exited = $process.WaitForExit($timeoutMs) } catch { $exited = $false }
+    if (-not $exited) {
+        # A hung gh call must never hang the cleanup session: kill the tree and fail closed.
+        try { $process.Kill($true) } catch { try { $process.Kill() } catch { } }
+        try { [void]$process.WaitForExit(2000) } catch { }
+        $stdout = ""
+        $stderr = ""
+        try { if ($stdoutTask.Wait(1000)) { $stdout = $stdoutTask.Result } } catch { }
+        try { if ($stderrTask.Wait(1000)) { $stderr = $stderrTask.Result } } catch { }
+        try { $process.Dispose() } catch { }
+        return [pscustomobject]@{ Started = $true; ExitCode = -1; Stdout = $stdout; Stderr = $stderr; TimedOut = $true }
+    }
+    try { [void]$stdoutTask.Wait(5000) } catch { }
+    try { [void]$stderrTask.Wait(5000) } catch { }
+    $stdout = if ($stdoutTask.IsCompleted) { $stdoutTask.Result } else { "" }
+    $stderr = if ($stderrTask.IsCompleted) { $stderrTask.Result } else { "" }
+    $exitCode = -1
+    try { $exitCode = $process.ExitCode } catch { }
+    try { $process.Dispose() } catch { }
+    return [pscustomobject]@{ Started = $true; ExitCode = $exitCode; Stdout = $stdout; Stderr = $stderr; TimedOut = $false }
+}
+
+function New-PageParseFailure {
+    param([string]$Message)
+    return [pscustomobject]@{ Ok = $false; Error = $Message; Records = @(); HasNextPage = $false; EndCursor = "" }
+}
+
+function ConvertTo-NormalizedPrRecord {
+    param($Record)
+    if ($null -eq $Record -or -not ($Record -is [System.Management.Automation.PSCustomObject])) {
+        return [pscustomobject]@{ Status = "Invalid"; Error = "record is not a JSON object"; Record = $null }
+    }
+    # Two accepted shapes: GraphQL (mergedAt) and REST JSONL (merged_at).
+    $mergedProp = $Record.PSObject.Properties["mergedAt"]
+    if ($null -eq $mergedProp) { $mergedProp = $Record.PSObject.Properties["merged_at"] }
+    if ($null -eq $mergedProp) {
+        return [pscustomobject]@{ Status = "Invalid"; Error = "record has no mergedAt/merged_at field"; Record = $null }
+    }
+    if ($null -eq $mergedProp.Value -or [string]::IsNullOrWhiteSpace([string]$mergedProp.Value)) {
+        # A closed-but-unmerged (or open) PR never proves a merge.
+        return [pscustomobject]@{ Status = "Skip"; Error = ""; Record = $null }
+    }
+
+    $numberProp = $Record.PSObject.Properties["number"]
+    if ($null -eq $numberProp -or $null -eq $numberProp.Value) {
+        return [pscustomobject]@{ Status = "Invalid"; Error = "merged record has no number"; Record = $null }
+    }
+
+    $headOid = ""
+    $headProp = $Record.PSObject.Properties["headRefOid"]
+    if ($null -ne $headProp -and $null -ne $headProp.Value) {
+        $headOid = [string]$headProp.Value
+    } else {
+        $headObjProp = $Record.PSObject.Properties["head"]
+        if ($null -ne $headObjProp -and $null -ne $headObjProp.Value) {
+            $headShaProp = $headObjProp.Value.PSObject.Properties["sha"]
+            if ($null -ne $headShaProp -and $null -ne $headShaProp.Value) { $headOid = [string]$headShaProp.Value }
+        }
+    }
+
+    $mergeOid = ""
+    $mergeCommitProp = $Record.PSObject.Properties["mergeCommit"]
+    if ($null -ne $mergeCommitProp -and $null -ne $mergeCommitProp.Value) {
+        $mergeOidProp = $mergeCommitProp.Value.PSObject.Properties["oid"]
+        if ($null -ne $mergeOidProp -and $null -ne $mergeOidProp.Value) { $mergeOid = [string]$mergeOidProp.Value }
+    }
+    if (-not $mergeOid) {
+        $mergeShaProp = $Record.PSObject.Properties["merge_commit_sha"]
+        if ($null -ne $mergeShaProp -and $null -ne $mergeShaProp.Value) { $mergeOid = [string]$mergeShaProp.Value }
+    }
+
+    if ($headOid -notmatch "^[0-9a-fA-F]{40,64}$" -or $mergeOid -notmatch "^[0-9a-fA-F]{40,64}$") {
+        return [pscustomobject]@{ Status = "Invalid"; Error = "merged record has invalid head/merge commit SHA"; Record = $null }
+    }
+
+    return [pscustomobject]@{
+        Status = "Merged"
+        Error = ""
+        Record = [pscustomobject]@{
+            number = $numberProp.Value
+            headRefOid = $headOid
+            mergeCommit = [pscustomobject]@{ oid = $mergeOid }
+            merged_at = [string]$mergedProp.Value
+            mergedAt = [string]$mergedProp.Value
+        }
+    }
+}
+
+function ConvertFrom-GraphQlPageResponse {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return New-PageParseFailure "empty response" }
+    $doc = $null
+    try { $doc = ConvertFrom-Json -InputObject $Text -ErrorAction Stop } catch {
+        return New-PageParseFailure "unparsable JSON response"
+    }
+    if ($null -eq $doc -or -not ($doc -is [System.Management.Automation.PSCustomObject])) {
+        return New-PageParseFailure "response is not a JSON object"
+    }
+    $errorsProp = $doc.PSObject.Properties["errors"]
+    if ($null -ne $errorsProp -and $null -ne $errorsProp.Value -and @($errorsProp.Value).Count -gt 0) {
+        return New-PageParseFailure "GraphQL response contains errors"
+    }
+    $dataProp = $doc.PSObject.Properties["data"]
+    if ($null -eq $dataProp -or $null -eq $dataProp.Value) { return New-PageParseFailure "missing data field" }
+    $repoProp = $dataProp.Value.PSObject.Properties["repository"]
+    if ($null -eq $repoProp -or $null -eq $repoProp.Value) { return New-PageParseFailure "missing repository field" }
+    $prsProp = $repoProp.Value.PSObject.Properties["pullRequests"]
+    if ($null -eq $prsProp -or $null -eq $prsProp.Value) { return New-PageParseFailure "missing pullRequests field" }
+    $prs = $prsProp.Value
+    $nodesProp = $prs.PSObject.Properties["nodes"]
+    if ($null -eq $nodesProp -or $null -eq $nodesProp.Value) {
+        return New-PageParseFailure "missing pullRequests.nodes field"
+    }
+    $pageInfoProp = $prs.PSObject.Properties["pageInfo"]
+    if ($null -eq $pageInfoProp -or $null -eq $pageInfoProp.Value) {
+        return New-PageParseFailure "missing pageInfo field"
+    }
+    $pageInfo = $pageInfoProp.Value
+    $hasNextProp = $pageInfo.PSObject.Properties["hasNextPage"]
+    if ($null -eq $hasNextProp -or -not ($hasNextProp.Value -is [bool])) {
+        return New-PageParseFailure "missing or invalid pageInfo.hasNextPage"
+    }
+    $hasNext = [bool]$hasNextProp.Value
+    $endCursor = ""
+    $cursorProp = $pageInfo.PSObject.Properties["endCursor"]
+    if ($null -ne $cursorProp -and $null -ne $cursorProp.Value) { $endCursor = [string]$cursorProp.Value }
+    if ($hasNext -and [string]::IsNullOrWhiteSpace($endCursor)) {
+        return New-PageParseFailure "pageInfo.hasNextPage is true without endCursor"
+    }
+
+    $records = New-Object System.Collections.Generic.List[object]
+    foreach ($node in @($nodesProp.Value)) {
+        $normalized = ConvertTo-NormalizedPrRecord -Record $node
+        if ($normalized.Status -eq "Invalid") { return New-PageParseFailure $normalized.Error }
+        if ($normalized.Status -eq "Merged") { $records.Add($normalized.Record) }
+    }
+    return [pscustomobject]@{
+        Ok = $true
+        Error = ""
+        Records = $records.ToArray()
+        HasNextPage = $hasNext
+        EndCursor = $endCursor
+    }
+}
+
+function ConvertFrom-RestJsonLinesResponse {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return [pscustomobject]@{ Ok = $true; Error = ""; Records = @() }
+    }
+    $records = New-Object System.Collections.Generic.List[object]
+    foreach ($line in ($Text -split "\r?\n")) {
+        $trimmed = $line.Trim()
+        if (-not $trimmed) { continue }
+        $record = $null
+        try { $record = ConvertFrom-Json -InputObject $trimmed -ErrorAction Stop } catch {
+            return [pscustomobject]@{ Ok = $false; Error = "unparsable JSONL record"; Records = @() }
+        }
+        $normalized = ConvertTo-NormalizedPrRecord -Record $record
+        if ($normalized.Status -eq "Invalid") {
+            return [pscustomobject]@{ Ok = $false; Error = $normalized.Error; Records = @() }
+        }
+        if ($normalized.Status -eq "Merged") { $records.Add($normalized.Record) }
+    }
+    return [pscustomobject]@{ Ok = $true; Error = ""; Records = $records.ToArray() }
+}
+
+function Invoke-GhWithRetry {
+    param(
+        [string[]]$Arguments,
+        [double]$TimeoutSeconds,
+        [int]$MaxAttempts,
+        [double]$RetryDelaySeconds,
+        [scriptblock]$Interpret
+    )
+    $lastError = "no attempt made"
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $invocation = Invoke-GhCommand -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds
+        if (-not $invocation.Started) {
+            $lastError = "gh could not start: $($invocation.Stderr)"
+        } elseif ($invocation.TimedOut) {
+            $lastError = "gh timed out after $TimeoutSeconds seconds"
+        } elseif ($invocation.ExitCode -ne 0) {
+            $lastError = "gh exited with code $($invocation.ExitCode)"
+        } else {
+            $interpreted = & $Interpret $invocation.Stdout
+            if ($interpreted.Ok) { return $interpreted }
+            $lastError = $interpreted.Error
+        }
+        if ($attempt -lt $MaxAttempts -and $RetryDelaySeconds -gt 0) {
+            Start-Sleep -Milliseconds ([int][Math]::Max(1, [Math]::Round($RetryDelaySeconds * 1000)))
+        }
+    }
+    return [pscustomobject]@{ Ok = $false; Error = $lastError; Records = @(); HasNextPage = $false; EndCursor = "" }
+}
+
+function Get-RepoOwnerAndName {
+    param([string]$RepoRoot, [string]$RemoteName)
     $previousError = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $output = @(& gh api --paginate "repos/{owner}/{repo}/pulls?state=closed&per_page=100" --jq $projection 2>$null)
+        $output = @(& git -C $RepoRoot remote get-url $RemoteName 2>$null)
         $exitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $previousError
     }
-    if ($exitCode -ne 0) {
-        Write-Warning "gh api --paginate failed ($exitCode); squash-merged branches cannot be proven and will be retained."
-        return @()
+    if ($exitCode -ne 0 -or $null -eq $output) { return $null }
+    $url = ([string]($output | Select-Object -First 1)).Trim()
+    if (-not $url) { return $null }
+    if ($url -match '^(?:https?|ssh)://(?:[^@/]+@)?github\.com(?::\d+)?/([^/]+)/([^/]+?)(?:\.git)?/?$' -or
+        $url -match '^[^@/\s]+@github\.com:([^/]+)/([^/]+?)(?:\.git)?/?$') {
+        return [pscustomobject]@{ Owner = $Matches[1]; Name = $Matches[2] }
     }
-    foreach ($line in $output) {
-        $text = ([string]$line).Trim()
-        if (-not $text) { continue }
-        $record = $null
-        try {
-            $record = ConvertFrom-Json -InputObject $text
-        } catch {
-            Write-Warning "gh api returned an unparsable record; retaining all unproven branches."
-            return @()
+    return $null
+}
+
+function New-GitHubProofUnavailable {
+    param([string]$Reason)
+    Write-Warning "$Reason; squash-merged branches cannot be proven and will be retained."
+    return [pscustomobject]@{ Available = $false; PullRequests = @(); Reason = $Reason; Source = "unavailable" }
+}
+
+function Get-MergedPullRequests {
+    if ($env:VIDEO_DIRECTOR_CLEANUP_NO_GH -eq "1") {
+        return New-GitHubProofUnavailable "GitHub query disabled (VIDEO_DIRECTOR_CLEANUP_NO_GH=1)"
+    }
+    $gh = Get-Command gh -ErrorAction SilentlyContinue
+    if ($null -eq $gh) {
+        return New-GitHubProofUnavailable "gh CLI unavailable"
+    }
+    $timeoutSeconds = Get-EnvDoubleSetting -Name "VIDEO_DIRECTOR_CLEANUP_GH_TIMEOUT_SECONDS" -Default 60 -Minimum 0.001
+    $maxAttempts = Get-EnvIntSetting -Name "VIDEO_DIRECTOR_CLEANUP_GH_MAX_ATTEMPTS" -Default 3 -Minimum 1
+    $retryDelaySeconds = Get-EnvDoubleSetting -Name "VIDEO_DIRECTOR_CLEANUP_GH_RETRY_DELAY_SECONDS" -Default 2 -Minimum 0
+
+    $ownerName = Get-RepoOwnerAndName -RepoRoot $repoRoot -RemoteName $Remote
+    if ($null -eq $ownerName) {
+        # Non-GitHub or unresolved remote: fall back to the REST projection.
+        # gh resolves {owner}/{repo} itself; REST list responses are slower, so
+        # GitHub remotes normally use the lightweight GraphQL path below.
+        $projection = ".[] | {number, headRefOid: .head.sha, mergeCommit: {oid: .merge_commit_sha}, merged_at} | @json"
+        $arguments = @("api", "--paginate", "repos/{owner}/{repo}/pulls?state=closed&per_page=100", "--jq", $projection)
+        $response = Invoke-GhWithRetry -Arguments $arguments -TimeoutSeconds $timeoutSeconds -MaxAttempts $maxAttempts -RetryDelaySeconds $retryDelaySeconds -Interpret {
+            param($text) ConvertFrom-RestJsonLinesResponse -Text $text
         }
-        if ($null -eq $record -or $null -eq $record.merged_at) { continue }
-        $headOid = [string]$record.headRefOid
-        $mergeOid = [string]$record.mergeCommit.oid
-        if (-not $headOid -or -not $mergeOid) { continue }
-        $all.Add($record)
+        if (-not $response.Ok) {
+            return New-GitHubProofUnavailable "GitHub REST query failed ($($response.Error))"
+        }
+        return [pscustomobject]@{
+            Available = $true
+            PullRequests = @($response.Records)
+            Reason = ""
+            Source = "rest-jsonl"
+        }
     }
 
-    # ToArray() rather than @(...): wrapping a generic List in @() makes
-    # PowerShell pick a conversion overload that fails on these elements.
-    return $all.ToArray()
+    $query = @'
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: [MERGED], first: 100, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes {
+        number
+        headRefOid
+        mergeCommit { oid }
+        mergedAt
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+'@
+    $all = New-Object System.Collections.Generic.List[object]
+    $cursor = ""
+    $seenCursors = @{}
+    $pageCount = 0
+    while ($true) {
+        $pageCount++
+        if ($pageCount -gt 10000) {
+            return New-GitHubProofUnavailable "GitHub GraphQL pagination exceeded the page safety limit"
+        }
+        $arguments = @("api", "graphql", "-f", "query=$query", "-f", "owner=$($ownerName.Owner)", "-f", "name=$($ownerName.Name)")
+        if ($cursor) { $arguments += @("-f", "cursor=$cursor") }
+        $page = Invoke-GhWithRetry -Arguments $arguments -TimeoutSeconds $timeoutSeconds -MaxAttempts $maxAttempts -RetryDelaySeconds $retryDelaySeconds -Interpret {
+            param($text) ConvertFrom-GraphQlPageResponse -Text $text
+        }
+        if (-not $page.Ok) {
+            return New-GitHubProofUnavailable "GitHub GraphQL query failed on page $pageCount ($($page.Error))"
+        }
+        foreach ($record in @($page.Records)) { $all.Add($record) }
+        if (-not $page.HasNextPage) { break }
+        $nextCursor = [string]$page.EndCursor
+        if (-not $nextCursor -or $seenCursors.ContainsKey($nextCursor)) {
+            return New-GitHubProofUnavailable "GitHub GraphQL pagination cursor did not advance"
+        }
+        $seenCursors[$nextCursor] = $true
+        $cursor = $nextCursor
+    }
+    # Every page succeeded: only now is the GitHub proof complete.
+    return [pscustomobject]@{
+        Available = $true
+        PullRequests = $all.ToArray()
+        Reason = ""
+        Source = "graphql"
+    }
 }
 
 function Get-MergedPrIndex {
@@ -277,7 +621,13 @@ function Get-AncestorOfMergedPrHeadProofs {
 
 $rootFull = [System.IO.Path]::GetFullPath($repoRoot).TrimEnd('\','/')
 $currentWorktreeClean = Test-WorktreeClean -Path $repoRoot
-$mergedPullRequests = Get-MergedPullRequests
+$githubProof = Get-MergedPullRequests
+$mergedPullRequests = @()
+$githubProofAvailable = $false
+if ($null -ne $githubProof) {
+    $githubProofAvailable = [bool]$githubProof.Available
+    if ($githubProofAvailable) { $mergedPullRequests = @($githubProof.PullRequests) }
+}
 $mergedPrIndex = Get-MergedPrIndex -MergedPullRequests $mergedPullRequests
 $baseContainsCache = @{}
 
@@ -405,7 +755,7 @@ if ($Apply) {
     CurrentBranch = $currentBranch
     CurrentWorktreeClean = [bool]$currentWorktreeClean
     CurrentWorktreeLocked = $currentWorktreeLocked
-    GitHubProofAvailable = [bool]$mergedPullRequests
+    GitHubProofAvailable = [bool]$githubProofAvailable
     MergedPrCount = @($mergedPullRequests).Count
     WorktreeLocks = @($worktreeLocks)
     CleanedBranches = @($cleaned)
