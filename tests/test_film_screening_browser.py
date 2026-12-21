@@ -899,7 +899,7 @@ def test_review_ui_annotations_comments_and_reload(tmp_path, monkeypatch):
         # a real PNG and the exact resource snapshot; comments/questions stay text-only.
         for annotation in items[:3]:
             screenshot = annotation.get("screenshot")
-            assert screenshot and re.fullmatch(r"screenshots/[0-9a-f]{64}\\.png", screenshot["path"])
+            assert screenshot and re.fullmatch(r"screenshots/[0-9a-f]{64}\.png", screenshot["path"])
             screenshot_path = project / ".video-director" / "reviews" / screenshot["path"]
             png = screenshot_path.read_bytes()
             assert png.startswith(bytes([137, 80, 78, 71, 13, 10, 26, 10]))
