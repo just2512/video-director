@@ -4713,7 +4713,33 @@ _FILM_GRADE_V2_BASIC_RANGES = {
 _FILM_GRADE_EXPOSURE_DOMAINS = {"display", "linear"}
 _FILM_GRADE_MAX_LENGTH_V1 = 4000
 _FILM_GRADE_MAX_LENGTH_V2 = 20000
+_FILM_GRADE_MAX_LENGTH_V3 = 64000
 _FILM_GRADE_ASSET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_FILM_GRADE_V3_TOP_LEVEL_KEYS = (
+    "version", "space", "exposure_domain", "basic", "wheels", "curves", "hsl", "lut",
+)
+_FILM_GRADE_V3_WHEEL_DEFAULTS = {
+    "lift": {"r": 0.0, "g": 0.0, "b": 0.0, "m": 0.0},
+    "gamma": {"r": 1.0, "g": 1.0, "b": 1.0, "m": 1.0},
+    "gain": {"r": 1.0, "g": 1.0, "b": 1.0, "m": 1.0},
+}
+_FILM_GRADE_V3_WHEEL_RANGES = {
+    "lift": (-1.0, 1.0),
+    "gamma": (0.01, 4.0),
+    "gain": (0.0, 4.0),
+}
+_FILM_GRADE_V3_WHEEL_CHANNELS = ("r", "g", "b", "m")
+_FILM_GRADE_V3_CURVE_NAMES = ("master", "red", "green", "blue")
+_FILM_GRADE_V3_CURVE_MIN_POINTS = 2
+_FILM_GRADE_V3_CURVE_MAX_POINTS = 32
+_FILM_GRADE_V3_HSL_BANDS = (
+    "red", "orange", "yellow", "green", "cyan", "blue", "purple", "magenta",
+)
+_FILM_GRADE_V3_HSL_RANGES = {
+    "hue": (-180.0, 180.0),
+    "saturation": (-100.0, 100.0),
+    "lightness": (-100.0, 100.0),
+}
 
 
 def _normalize_grade_basic(basic_value: Any, defaults: dict[str, float],
@@ -4849,6 +4875,211 @@ def _normalize_grade_v2(value: dict) -> str | None:
     return canonical
 
 
+def _grade_v3_object(value: Any, label: str, keys: Any) -> dict:
+    if not isinstance(value, dict):
+        raise FilmError("INVALID_FILM_GRADE", f"{label} 必须是对象", 422)
+    allowed = set(keys)
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise FilmError(
+            "INVALID_FILM_GRADE",
+            f"{label} 包含未知字段：" + ", ".join(str(item) for item in unknown[:12]),
+            422,
+        )
+    missing = sorted(allowed - set(value))
+    if missing:
+        raise FilmError(
+            "INVALID_FILM_GRADE",
+            f"{label} 缺少字段：" + ", ".join(str(item) for item in missing[:12]),
+            422,
+        )
+    return value
+
+
+def _grade_v3_number(value: Any, label: str, low: float, high: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise FilmError("INVALID_FILM_GRADE", f"{label} 必须是有限数字", 422)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        raise FilmError("INVALID_FILM_GRADE", f"{label} 必须是有限数字", 422) from None
+    if not math.isfinite(number):
+        raise FilmError("INVALID_FILM_GRADE", f"{label} 必须是有限数字", 422)
+    if number < low or number > high:
+        raise FilmError("INVALID_FILM_GRADE", f"{label} 必须在 [{low}, {high}] 范围内", 422)
+    return number
+
+
+def _normalize_grade_v3_basic(value: Any) -> dict[str, float]:
+    basic = _grade_v3_object(value, "data-film-grade.basic", _FILM_GRADE_V2_BASIC_DEFAULTS)
+    result: dict[str, float] = {}
+    for key in _FILM_GRADE_V2_BASIC_DEFAULTS:
+        low, high = _FILM_GRADE_V2_BASIC_RANGES[key]
+        number = _grade_v3_number(basic[key], "data-film-grade.basic." + key, low, high)
+        result[key] = round(number, 6)
+    return result
+
+
+def _normalize_grade_v3_wheels(value: Any) -> dict[str, dict[str, float]]:
+    wheels = _grade_v3_object(value, "data-film-grade.wheels", _FILM_GRADE_V3_WHEEL_DEFAULTS)
+    result: dict[str, dict[str, float]] = {}
+    for name in _FILM_GRADE_V3_WHEEL_DEFAULTS:
+        label = "data-film-grade.wheels." + name
+        wheel = _grade_v3_object(wheels[name], label, _FILM_GRADE_V3_WHEEL_CHANNELS)
+        low, high = _FILM_GRADE_V3_WHEEL_RANGES[name]
+        result[name] = {
+            channel: round(_grade_v3_number(
+                wheel[channel], f"{label}.{channel}", low, high), 6)
+            for channel in _FILM_GRADE_V3_WHEEL_CHANNELS
+        }
+    return result
+
+
+def _normalize_grade_v3_curve(value: Any, label: str) -> list[list[float]]:
+    if not isinstance(value, list):
+        raise FilmError("INVALID_FILM_GRADE", f"{label} 必须是数组", 422)
+    if not (_FILM_GRADE_V3_CURVE_MIN_POINTS <= len(value) <= _FILM_GRADE_V3_CURVE_MAX_POINTS):
+        raise FilmError("INVALID_FILM_GRADE", f"{label} 必须包含 2 到 32 个点", 422)
+    points: list[tuple[float, float]] = []
+    for index, point in enumerate(value):
+        point_label = f"{label}[{index}]"
+        if not isinstance(point, list) or len(point) != 2:
+            raise FilmError("INVALID_FILM_GRADE", f"{point_label} 必须是两个数字的数组", 422)
+        x = _grade_v3_number(point[0], point_label + ".x", 0.0, 1.0)
+        y = _grade_v3_number(point[1], point_label + ".y", 0.0, 1.0)
+        if index > 0:
+            prev_x, prev_y = points[-1]
+            if x <= prev_x:
+                raise FilmError("INVALID_FILM_GRADE", f"{point_label}.x 必须严格递增", 422)
+            if y < prev_y:
+                raise FilmError("INVALID_FILM_GRADE", f"{point_label}.y 不能递减", 422)
+        points.append((x, y))
+    if points[0][0] != 0.0 or points[-1][0] != 1.0:
+        raise FilmError("INVALID_FILM_GRADE", f"{label} 首尾 x 必须分别为 0 和 1", 422)
+    rounded = [[round(x, 6), round(y, 6)] for x, y in points]
+    for index in range(1, len(rounded)):
+        if rounded[index][0] <= rounded[index - 1][0]:
+            raise FilmError("INVALID_FILM_GRADE", f"{label} 四舍五入后 x 必须严格递增", 422)
+        if rounded[index][1] < rounded[index - 1][1]:
+            raise FilmError("INVALID_FILM_GRADE", f"{label} 四舍五入后 y 不能递减", 422)
+    if rounded[0][0] != 0.0 or rounded[-1][0] != 1.0:
+        raise FilmError("INVALID_FILM_GRADE", f"{label} 首尾 x 必须分别为 0 和 1", 422)
+    return rounded
+
+
+def _normalize_grade_v3_curves(value: Any) -> dict[str, list[list[float]]]:
+    curves = _grade_v3_object(value, "data-film-grade.curves", _FILM_GRADE_V3_CURVE_NAMES)
+    return {
+        name: _normalize_grade_v3_curve(curves[name], "data-film-grade.curves." + name)
+        for name in _FILM_GRADE_V3_CURVE_NAMES
+    }
+
+
+def _normalize_grade_v3_hsl(value: Any) -> dict[str, dict[str, float]]:
+    hsl = _grade_v3_object(value, "data-film-grade.hsl", _FILM_GRADE_V3_HSL_BANDS)
+    result: dict[str, dict[str, float]] = {}
+    for band in _FILM_GRADE_V3_HSL_BANDS:
+        label = "data-film-grade.hsl." + band
+        band_value = _grade_v3_object(hsl[band], label, _FILM_GRADE_V3_HSL_RANGES)
+        result[band] = {}
+        for field, (low, high) in _FILM_GRADE_V3_HSL_RANGES.items():
+            number = _grade_v3_number(band_value[field], f"{label}.{field}", low, high)
+            result[band][field] = round(number, 6)
+    return result
+
+
+def _normalize_grade_v3_lut(value: dict) -> dict | None:
+    lut_value = value.get("lut")
+    if lut_value is None:
+        return None
+    if not isinstance(lut_value, dict):
+        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.lut 必须是对象或 null", 422)
+    unknown_lut = sorted(set(lut_value) - {"asset_id", "strength"})
+    if unknown_lut:
+        raise FilmError(
+            "INVALID_FILM_GRADE",
+            "data-film-grade.lut 包含未知字段：" + ", ".join(str(item) for item in unknown_lut[:12]),
+            422,
+        )
+    asset_id = lut_value.get("asset_id")
+    if not isinstance(asset_id, str) or not _FILM_GRADE_ASSET_ID.fullmatch(asset_id):
+        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.lut.asset_id 无效", 422)
+    strength = _grade_v3_number(
+        lut_value.get("strength", 1.0), "data-film-grade.lut.strength", 0.0, 1.0)
+    return {"asset_id": asset_id, "strength": round(strength, 6)}
+
+
+def _grade_v3_sections_neutral(wheels: dict[str, dict[str, float]],
+                               curves: dict[str, list[list[float]]],
+                               hsl: dict[str, dict[str, float]]) -> bool:
+    for name, defaults in _FILM_GRADE_V3_WHEEL_DEFAULTS.items():
+        if any(abs(wheels[name][channel] - defaults[channel]) > 1e-9
+               for channel in _FILM_GRADE_V3_WHEEL_CHANNELS):
+            return False
+    if not all(abs(point[0] - point[1]) <= 1e-9
+               for name in _FILM_GRADE_V3_CURVE_NAMES
+               for point in curves[name]):
+        return False
+    return all(abs(hsl[band][field]) <= 1e-9
+               for band in _FILM_GRADE_V3_HSL_BANDS
+               for field in _FILM_GRADE_V3_HSL_RANGES)
+
+
+def _normalize_grade_v3(value: dict) -> str | None:
+    unknown = sorted(set(value) - set(_FILM_GRADE_V3_TOP_LEVEL_KEYS))
+    if unknown:
+        raise FilmError(
+            "INVALID_FILM_GRADE",
+            "data-film-grade 包含未知字段：" + ", ".join(str(item) for item in unknown[:12]),
+            422,
+        )
+    if "space" in value:
+        space = value["space"]
+        if type(space) is not str or space != "rec709":
+            raise FilmError("INVALID_FILM_GRADE", "data-film-grade.space 只支持 rec709", 422)
+    domain = value.get("exposure_domain", "display")
+    if type(domain) is not str or domain not in _FILM_GRADE_EXPOSURE_DOMAINS:
+        raise FilmError(
+            "INVALID_FILM_GRADE",
+            "data-film-grade.exposure_domain 只支持 display 或 linear",
+            422,
+        )
+    for section in ("basic", "wheels", "curves", "hsl"):
+        if section not in value:
+            raise FilmError("INVALID_FILM_GRADE", f"data-film-grade 缺少字段：{section}", 422)
+    basic = _normalize_grade_v3_basic(value["basic"])
+    wheels = _normalize_grade_v3_wheels(value["wheels"])
+    curves = _normalize_grade_v3_curves(value["curves"])
+    hsl = _normalize_grade_v3_hsl(value["hsl"])
+    lut = _normalize_grade_v3_lut(value)
+    if _grade_v3_sections_neutral(wheels, curves, hsl):
+        # Neutral v3 sections are pixel-identical to v2: reuse the existing v2
+        # normalizer so its exact v2->v1 lazy collapse and None removal apply.
+        return _normalize_grade_v2({
+            "version": 2,
+            "space": "rec709",
+            "exposure_domain": domain,
+            "basic": basic,
+            "lut": lut,
+        })
+    canonical = json.dumps(
+        {
+            "version": 3,
+            "space": "rec709",
+            "exposure_domain": domain,
+            "basic": basic,
+            "wheels": wheels,
+            "curves": curves,
+            "hsl": hsl,
+            "lut": lut,
+        },
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    if len(canonical) > _FILM_GRADE_MAX_LENGTH_V3:
+        raise FilmError("FIELD_TOO_LARGE", "data-film-grade 太长", 422)
+    return canonical
+
+
 def _normalize_grade(value: Any) -> str | None:
     """Validate and canonicalize one clip's structured Grade.
 
@@ -4866,28 +5097,43 @@ def _normalize_grade(value: Any) -> str | None:
     canonical v2 output always writes ``space``, ``exposure_domain`` and all ten
     keys.  When no v2-only control is engaged and no non-zero linear exposure is
     requested, the canonical output falls back to the byte-identical v1 form.
+
+    Grade v3 adds wheels, curves and HSL sections on top of v2.  Its sections
+    are strictly validated; when wheels/curves/HSL are all neutral the document
+    collapses through the v2 path, otherwise the complete canonical v3 object
+    is written.
     """
     raw_length = None
     if isinstance(value, str):
         raw_length = len(value)
-        if raw_length > _FILM_GRADE_MAX_LENGTH_V2:
+        if raw_length > _FILM_GRADE_MAX_LENGTH_V3:
             raise FilmError("FIELD_TOO_LARGE", "data-film-grade 太长", 422)
         try:
             value = json.loads(value)
         except json.JSONDecodeError as exc:
+            if raw_length > _FILM_GRADE_MAX_LENGTH_V2:
+                raise FilmError("FIELD_TOO_LARGE", "data-film-grade 太长", 422) from exc
             raise FilmError("INVALID_FILM_GRADE", f"data-film-grade 不是合法 JSON：{exc}", 422) from exc
     if not isinstance(value, dict):
+        if raw_length is not None and raw_length > _FILM_GRADE_MAX_LENGTH_V2:
+            raise FilmError("FIELD_TOO_LARGE", "data-film-grade 太长", 422)
         raise FilmError("INVALID_FILM_GRADE", "data-film-grade 必须是 JSON 对象", 422)
     version = value.get("version")
-    if type(version) is not int or version not in {1, 2}:
-        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.version 必须是 1 或 2", 422)
+    if type(version) is not int or version not in {1, 2, 3}:
+        if raw_length is not None and raw_length > _FILM_GRADE_MAX_LENGTH_V2:
+            raise FilmError("FIELD_TOO_LARGE", "data-film-grade 太长", 422)
+        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.version 必须是 1、2 或 3", 422)
     if version == 1:
         if raw_length is not None and raw_length > _FILM_GRADE_MAX_LENGTH_V1:
             raise FilmError("FIELD_TOO_LARGE", "data-film-grade 太长", 422)
         # A v1 document must not carry v2 fields; the v1 unknown-field check below
         # rejects them explicitly rather than letting a parser guess.
         return _normalize_grade_v1(value)
-    return _normalize_grade_v2(value)
+    if version == 2:
+        if raw_length is not None and raw_length > _FILM_GRADE_MAX_LENGTH_V2:
+            raise FilmError("FIELD_TOO_LARGE", "data-film-grade 太长", 422)
+        return _normalize_grade_v2(value)
+    return _normalize_grade_v3(value)
 
 
 def _film_transform_metadata(transform: dict | None, stage_width: int, stage_height: int,
