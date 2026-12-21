@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import json
 import math
@@ -189,7 +190,7 @@ async def _studio(tmp_path, monkeypatch, films: dict[str, str], responder):
         (project / "media").mkdir(parents=True, exist_ok=True)
         (project / "img").mkdir(parents=True, exist_ok=True)
         (project / "media" / "a.mp4").write_bytes(b"")
-        (project / "img" / "p.png").write_bytes(b"")
+        Image.new("RGB", (32, 32), (120, 160, 200)).save(project / "img" / "p.png", format="PNG")
         (project / "film.html").write_text(film, encoding="utf-8")
     server = _DrainingThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
     baseline = _server_threads()
@@ -671,7 +672,7 @@ def _run_async_studio(tmp_path, monkeypatch, films: dict[str, str], scenario) ->
         (project / "media").mkdir(parents=True, exist_ok=True)
         (project / "img").mkdir(parents=True, exist_ok=True)
         (project / "media" / "a.mp4").write_bytes(b"")
-        (project / "img" / "p.png").write_bytes(b"")
+        Image.new("RGB", (32, 32), (120, 160, 200)).save(project / "img" / "p.png", format="PNG")
         (project / "film.html").write_text(film, encoding="utf-8")
     server = _DrainingThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
     baseline = _server_threads()
@@ -893,6 +894,19 @@ def test_review_ui_annotations_comments_and_reload(tmp_path, monkeypatch):
             "annotation", "annotation", "annotation", "comment", "question"]
         assert all(item["film_revision"] == revision for item in items)
         assert all(item.get("clip_id") == "i1" for item in items)
+
+        # Geometry annotations use the capture-backed endpoint: each is tied to
+        # a real PNG and the exact resource snapshot; comments/questions stay text-only.
+        for annotation in items[:3]:
+            screenshot = annotation.get("screenshot")
+            assert screenshot and re.fullmatch(r"screenshots/[0-9a-f]{64}\.png", screenshot["path"])
+            screenshot_path = project / ".video-director" / "reviews" / screenshot["path"]
+            png = screenshot_path.read_bytes()
+            assert png.startswith(bytes([137, 80, 78, 71, 13, 10, 26, 10]))
+            assert hashlib.sha256(png).hexdigest() == screenshot["sha256"]
+            assert isinstance(annotation.get("resource_snapshot"), dict)
+        assert all("screenshot" not in item for item in items[3:])
+        assert all("resource_snapshot" not in item for item in items[3:])
 
         rect, point, freehand = (items[0]["geometry"], items[1]["geometry"],
                                  items[2]["geometry"])

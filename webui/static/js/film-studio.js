@@ -4210,7 +4210,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
   async function saveReviewItem(item){
     var projectId=S.projectId,revision=S.rev;
     if(!projectId||!revision){S.reviewError='请先载入影片文档';updateReviewStatus();return false;}
-    var response=await apiPost('/api/editor/film/review-state',
+    var response=await apiPost('/api/editor/film/review-item',
       {project_id:projectId,expected_revision:revision,item:item});
     if(projectId!==S.projectId||revision!==S.rev)return false;
     if(!response||!response.ok){
