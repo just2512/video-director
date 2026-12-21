@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
+from video_director import film_document as fd
 from video_director import film_dependency_closure as closure
 from video_director import project_history as history
 from video_director import project_review_state as review_state
@@ -531,3 +535,437 @@ def test_history_save_without_review_state_keeps_existing_behavior(tmp_path, mon
     assert review_state.REVIEW_STATE_REF not in {
         entry["ref"] for entry in saved["entries"]}
     assert not (project / ".video-director" / "reviews").exists()
+
+
+def _png_bytes(color=(30, 120, 200)) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (32, 18), color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _capture_factory(png_bytes: bytes, snapshot: dict):
+    digest = _sha(png_bytes)
+
+    def capture(project_id, expected_revision, time, *, clip_id=None):
+        return {
+            "revision": expected_revision,
+            "png_bytes": png_bytes,
+            "sha256": digest,
+            "resource_snapshot": snapshot,
+            "active_clip_id": clip_id or "i1",
+        }
+
+    return capture
+
+
+def _tree_fingerprint(root: Path) -> dict[str, tuple]:
+    entries: dict[str, tuple] = {}
+    paths = [root] + sorted(root.rglob("*"), key=lambda path: path.as_posix())
+    for path in paths:
+        info = path.lstat()
+        rel = path.relative_to(root).as_posix() or "."
+        if path.is_dir() and not path.is_symlink():
+            entries[rel] = ("dir", info.st_mtime_ns)
+        elif path.is_file() and not path.is_symlink():
+            entries[rel] = ("file", info.st_size, info.st_mtime_ns, _sha_file(path))
+        else:
+            entries[rel] = ("other", info.st_mode)
+    return entries
+
+
+def _evidence_project(storage: Path, monkeypatch, *, item_id: str = "review-1",
+                      time: float = 2.0, item: dict | None = None):
+    project = _project(storage)
+    revision = fd.read_project_film("p1")["rev"]
+    png = _png_bytes()
+    snapshot = {"resource_count": 2, "resources": [
+        {"asset_id": "img/p.png", "range": [0.0, 4.0]},
+        {"asset_id": "img/q.png"},
+    ]}
+    entry = dict(item) if item is not None else _annotation(item_id, revision)
+    entry.setdefault("id", item_id)
+    entry["film_revision"] = revision
+    entry["time"] = time
+    created = review_state.create_review_item_for_revision(
+        "p1", revision, entry, capture_frame=_capture_factory(png, snapshot))
+    return project, revision, png, snapshot, created
+
+
+def _write_raw_review_state(project: Path, items: list[dict]) -> None:
+    reviews = project / ".video-director" / "reviews"
+    reviews.mkdir(parents=True, exist_ok=True)
+    (reviews / review_state.REVIEW_STATE_NAME).write_text(
+        json.dumps({"schema": review_state.REVIEW_STATE_SCHEMA, "items": items}),
+        encoding="utf-8")
+
+
+def _write_evidence_png(project: Path, png_bytes: bytes) -> dict:
+    digest = _sha(png_bytes)
+    shot_dir = project / ".video-director" / "reviews" / "screenshots"
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    (shot_dir / f"{digest}.png").write_bytes(png_bytes)
+    return {"path": f"screenshots/{digest}.png", "sha256": digest}
+
+
+def _raw_item(revision: str, screenshot: dict, *, item_id: str = "review-1") -> dict:
+    return {
+        "id": item_id,
+        "type": "annotation",
+        "film_revision": revision,
+        "clip_id": "i1",
+        "time": 2.0,
+        "geometry": {"kind": "rect", "x": 0.125, "y": 0.25,
+                     "width": 0.25, "height": 0.125},
+        "screenshot": dict(screenshot),
+        "resource_snapshot": {"resource_count": 1,
+                              "resources": [{"asset_id": "img/p.png"}]},
+    }
+
+
+def _edit_review_state(project: Path, mutate) -> None:
+    path = project / review_state.REVIEW_STATE_REF
+    state = json.loads(path.read_text(encoding="utf-8"))
+    mutate(state)
+    path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+
+def test_read_review_evidence_packet_returns_verified_read_only_packet(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project, revision, png, snapshot, created = _evidence_project(storage, monkeypatch)
+    record = created["item"]["screenshot"]
+    shutil.rmtree(project / "plans", ignore_errors=True)
+    before = _tree_fingerprint(project)
+
+    packet = review_state.read_review_evidence_packet("p1", revision, "review-1")
+
+    assert packet["project_id"] == "p1"
+    assert packet["film_revision"] == revision
+    assert packet["review_item_id"] == "review-1"
+    assert packet["clip_id"] == "i1"
+    assert packet["frame_time"] == 2.0
+    assert packet["geometry"] == {"kind": "rect", "x": 0.125, "y": 0.25,
+                                  "width": 0.25, "height": 0.125}
+    assert packet["screenshot"] == {
+        "path": record["path"],
+        "sha256": record["sha256"],
+        "byte_length": len(png),
+        "mime_type": "image/png",
+    }
+    assert packet["resource_snapshot"] == snapshot
+    assert packet["png_bytes"] == png
+    text = repr(packet)
+    assert str(storage) not in text
+    assert str(project) not in text
+    packet["resource_snapshot"]["resources"].append({"asset_id": "mutated"})
+    again = review_state.read_review_evidence_packet("p1", revision, "review-1")
+    assert again["resource_snapshot"] == snapshot
+    assert _tree_fingerprint(project) == before
+    assert not (project / "plans").exists()
+    assert not (project / "plans" / "project.lock").exists()
+
+
+def test_read_review_evidence_packet_without_review_state_is_read_only_not_found(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage)
+    revision = fd.read_project_film("p1")["rev"]
+    before = _tree_fingerprint(project)
+
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("p1", revision, "review-1")
+
+    assert raised.value.code == "REVIEW_EVIDENCE_NOT_FOUND"
+    assert _tree_fingerprint(project) == before
+    assert not (project / ".video-director").exists()
+    assert not (project / "plans").exists()
+
+
+@pytest.mark.parametrize("kind", ["comment", "question"])
+def test_read_review_evidence_packet_rejects_non_annotation_items(
+        tmp_path, monkeypatch, kind):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage)
+    revision = fd.read_project_film("p1")["rev"]
+    item = _comment("review-2", revision)
+    item["type"] = kind
+    review_state.save_review_state("p1", {
+        "schema": review_state.REVIEW_STATE_SCHEMA, "items": [item]})
+    before = _tree_fingerprint(project)
+
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("p1", revision, "review-2")
+
+    assert raised.value.code == "REVIEW_EVIDENCE_NOT_ANNOTATION"
+    assert isinstance(raised.value, review_state.ReviewStateError)
+    assert _tree_fingerprint(project) == before
+
+
+def test_read_review_evidence_packet_unknown_item_is_not_found(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project, revision, *_ = _evidence_project(storage, monkeypatch)
+    shutil.rmtree(project / "plans", ignore_errors=True)
+    before = _tree_fingerprint(project)
+
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("p1", revision, "missing-id")
+
+    assert raised.value.code == "REVIEW_EVIDENCE_NOT_FOUND"
+    assert _tree_fingerprint(project) == before
+    assert not (project / "plans" / "project.lock").exists()
+
+
+def test_read_review_evidence_packet_stale_revision_conflicts_without_writes(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project, revision, *_ = _evidence_project(storage, monkeypatch)
+    shutil.rmtree(project / "plans", ignore_errors=True)
+    before = _tree_fingerprint(project)
+
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("p1", "stale-revision", "review-1")
+
+    assert raised.value.code == "REVISION_CONFLICT"
+    assert _tree_fingerprint(project) == before
+    assert not (project / "plans" / "project.lock").exists()
+
+
+def test_read_review_evidence_packet_item_revision_mismatch_conflicts(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project, revision, *_ = _evidence_project(storage, monkeypatch)
+    _edit_review_state(
+        project, lambda state: state["items"][0].update(film_revision="rev-old"))
+    before = _tree_fingerprint(project)
+
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("p1", revision, "review-1")
+
+    assert raised.value.code == "REVISION_CONFLICT"
+    assert _tree_fingerprint(project) == before
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda item: item.pop("geometry"),
+    lambda item: item.update(geometry={
+        "kind": "rect", "x": 1.5, "y": 0.0, "width": 0.1, "height": 0.1}),
+    lambda item: item.update(clip_id=""),
+    lambda item: item.update(time=True),
+    lambda item: item.update(time=float("nan")),
+    lambda item: item.pop("screenshot"),
+    lambda item: item.update(resource_snapshot={}),
+    lambda item: item.pop("resource_snapshot"),
+])
+def test_read_review_evidence_packet_rejects_missing_or_invalid_fields(
+        tmp_path, monkeypatch, mutate):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage)
+    revision = fd.read_project_film("p1")["rev"]
+    screenshot = _write_evidence_png(project, _png_bytes())
+    item = _raw_item(revision, screenshot)
+    mutate(item)
+    _write_raw_review_state(project, [item])
+    before = _tree_fingerprint(project)
+
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("p1", revision, "review-1")
+
+    assert raised.value.code == "REVIEW_EVIDENCE_INVALID"
+    assert _tree_fingerprint(project) == before
+
+
+def test_read_review_evidence_packet_clip_missing_is_not_found(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project, revision, *_ = _evidence_project(
+        storage, monkeypatch,
+        item={**_annotation("review-1", "placeholder"), "clip_id": "ghost"})
+    before = _tree_fingerprint(project)
+
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("p1", revision, "review-1")
+
+    assert raised.value.code == "REVIEW_EVIDENCE_CLIP_NOT_FOUND"
+    assert _tree_fingerprint(project) == before
+
+
+def test_read_review_evidence_packet_audio_clip_is_not_found(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage)
+    film = FILM.replace(
+        "</section></body></html>",
+        '</section><section id="audio-track" data-label="audio">'
+        '<audio id="a1" src="media/a.mp3#t=0,4" at="0"></audio>'
+        "</section></body></html>")
+    (project / "film.html").write_text(film, encoding="utf-8")
+    revision = fd.read_project_film("p1")["rev"]
+    png = _png_bytes()
+    screenshot = _write_evidence_png(project, png)
+    item = _raw_item(revision, screenshot)
+    item["clip_id"] = "a1"
+    _write_raw_review_state(project, [item])
+    before = _tree_fingerprint(project)
+
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("p1", revision, "review-1")
+
+    assert raised.value.code == "REVIEW_EVIDENCE_CLIP_NOT_FOUND"
+    assert _tree_fingerprint(project) == before
+
+
+@pytest.mark.parametrize("time", [4.0, 5.5, -0.5])
+def test_read_review_evidence_packet_time_out_of_clip_range(tmp_path, monkeypatch, time):
+    storage = _storage(tmp_path, monkeypatch)
+    project, revision, *_ = _evidence_project(storage, monkeypatch)
+    _edit_review_state(project, lambda state: state["items"][0].update(time=time))
+    before = _tree_fingerprint(project)
+
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("p1", revision, "review-1")
+
+    assert raised.value.code == "REVIEW_EVIDENCE_TIME_OUT_OF_RANGE"
+    assert _tree_fingerprint(project) == before
+
+
+def test_read_review_evidence_packet_tampered_screenshot_file_is_rejected(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project, revision, png, _snapshot, created = _evidence_project(storage, monkeypatch)
+    shot_path = project / review_state.REVIEWS_REL / created["item"]["screenshot"]["path"]
+    shot_path.write_bytes(_png_bytes((1, 2, 3)))
+    before = _tree_fingerprint(project)
+
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("p1", revision, "review-1")
+
+    assert raised.value.code == "REVIEW_EVIDENCE_SCREENSHOT_INVALID"
+    assert _tree_fingerprint(project) == before
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda shot, digest: shot.update(sha256="0" * 64),
+    lambda shot, digest: shot.update(path=f"screenshots/{'0' * 32}{digest[32:]}.png"),
+])
+def test_read_review_evidence_packet_screenshot_digest_mismatch_is_rejected(
+        tmp_path, monkeypatch, mutate):
+    storage = _storage(tmp_path, monkeypatch)
+    project, revision, png, _snapshot, created = _evidence_project(storage, monkeypatch)
+
+    def apply(state):
+        shot = state["items"][0]["screenshot"]
+        mutate(shot, shot["sha256"])
+
+    _edit_review_state(project, apply)
+    before = _tree_fingerprint(project)
+
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("p1", revision, "review-1")
+
+    assert raised.value.code == "REVIEW_EVIDENCE_SCREENSHOT_INVALID"
+    assert _tree_fingerprint(project) == before
+
+
+def test_read_review_evidence_packet_rejects_corrupt_png_with_matching_sha(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage)
+    revision = fd.read_project_film("p1")["rev"]
+    corrupt = review_state._PNG_SIGNATURE + b"not-a-real-png-body"
+    digest = _sha(corrupt)
+    shot_dir = project / ".video-director" / "reviews" / "screenshots"
+    shot_dir.mkdir(parents=True)
+    (shot_dir / f"{digest}.png").write_bytes(corrupt)
+    item = _raw_item(revision, {"path": f"screenshots/{digest}.png", "sha256": digest})
+    _write_raw_review_state(project, [item])
+    before = _tree_fingerprint(project)
+
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("p1", revision, "review-1")
+
+    assert raised.value.code == "REVIEW_EVIDENCE_SCREENSHOT_INVALID"
+    assert _tree_fingerprint(project) == before
+
+
+@pytest.mark.parametrize("bad_path_factory", [
+    lambda digest: "../escape.png",
+    lambda digest: "/absolute.png",
+    lambda digest: f"screenshots/../{digest}.png",
+    lambda digest: f"other/{digest}.png",
+    lambda digest: f"screenshots/sub/{digest}.png",
+    lambda digest: f"screenshots\\{digest}.png",
+    lambda digest: f"{digest}.png",
+])
+def test_read_review_evidence_packet_rejects_unsafe_screenshot_paths(
+        tmp_path, monkeypatch, bad_path_factory):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage)
+    revision = fd.read_project_film("p1")["rev"]
+    png = _png_bytes()
+    digest = _sha(png)
+    # Place a valid PNG at every plausible escape/redirect target so rejection
+    # is caused by path validation rather than a missing file.
+    _write_evidence_png(project, png)
+    (project / ".video-director" / "escape.png").write_bytes(png)
+    (project / ".video-director" / "reviews" / "other").mkdir(exist_ok=True)
+    (project / ".video-director" / "reviews" / "other" / f"{digest}.png").write_bytes(png)
+    (project / ".video-director" / "reviews" / "screenshots" / "sub").mkdir(exist_ok=True)
+    (project / ".video-director" / "reviews" / "screenshots" / "sub" /
+     f"{digest}.png").write_bytes(png)
+    (project / ".video-director" / "reviews" / f"{digest}.png").write_bytes(png)
+    item = _raw_item(revision, {"path": bad_path_factory(digest), "sha256": digest})
+    _write_raw_review_state(project, [item])
+    before = _tree_fingerprint(project)
+
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("p1", revision, "review-1")
+
+    assert raised.value.code == "REVIEW_EVIDENCE_SCREENSHOT_INVALID"
+    assert _tree_fingerprint(project) == before
+
+
+def test_read_review_evidence_packet_rejects_screenshot_directory_junction(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage)
+    revision = fd.read_project_film("p1")["rev"]
+    png = _png_bytes()
+    digest = _sha(png)
+    target = tmp_path / "external-shots"
+    target.mkdir()
+    (target / f"{digest}.png").write_bytes(png)
+    reviews = project / ".video-director" / "reviews"
+    reviews.mkdir(parents=True)
+    link = reviews / "screenshots"
+    if not _make_directory_link(link, target):
+        pytest.skip("directory links are unavailable on this runner")
+    item = _raw_item(revision, {"path": f"screenshots/{digest}.png", "sha256": digest})
+    _write_raw_review_state(project, [item])
+
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("p1", revision, "review-1")
+
+    assert raised.value.code == "REVIEW_EVIDENCE_SCREENSHOT_INVALID"
+    assert (target / f"{digest}.png").read_bytes() == png
+
+
+def test_read_review_evidence_packet_reparse_reviews_directory_is_unsafe(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project = _project(storage, "cache-owner")
+    other = _project(storage, "cache-target")
+    other_reviews = other / ".video-director" / "reviews"
+    other_reviews.mkdir(parents=True)
+    (other_reviews / "review-state.json").write_text(
+        json.dumps({"schema": review_state.REVIEW_STATE_SCHEMA, "items": []}),
+        encoding="utf-8")
+    (project / ".video-director").mkdir()
+    link = project / ".video-director" / "reviews"
+    if not _make_directory_link(link, other_reviews):
+        pytest.skip("directory links are unavailable on this runner")
+    revision = fd.read_project_film("cache-owner")["rev"]
+    before = _tree_fingerprint(project)
+
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("cache-owner", revision, "review-1")
+
+    assert raised.value.code == "REVIEW_EVIDENCE_UNSAFE"
+    assert _tree_fingerprint(project) == before
+    assert not (project / "plans").exists()
