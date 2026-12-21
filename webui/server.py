@@ -2218,6 +2218,45 @@ class Handler(BaseHTTPRequestHandler):
                             and abs(float(value)) <= 100000
                         } if isinstance(raw_element.get("localRect"), dict) else {},
                     }
+                review_evidence = None
+                raw_review_item_id = payload.get("review_item_id")
+                if raw_review_item_id is not None:
+                    if not isinstance(raw_review_item_id, str) or not raw_review_item_id.strip():
+                        self._send_json({"ok": False, "code": "INVALID_REVIEW_ITEM_ID",
+                                         "error": "review_item_id 必须是非空字符串"}, 400)
+                        return True
+                    review_item_id = raw_review_item_id.strip()
+                    from video_director import project_review_state as review_state_mod
+                    try:
+                        review_evidence = review_state_mod.read_review_evidence_packet(
+                            pid, state["rev"], review_item_id)
+                    except review_state_mod.ReviewStateError as exc:
+                        status = 409 if exc.code in {
+                            "REVISION_CONFLICT", "REVIEW_EVIDENCE_UNSAFE",
+                            "REVIEW_PATH_UNSAFE", "REVIEW_STATE_UNSAFE",
+                            "FILM_NOT_INITIALIZED",
+                        } else 422
+                        self._send_json({"ok": False, "code": exc.code, "error": str(exc)}, status)
+                        return True
+                    if selected_clip_id and selected_clip_id != review_evidence["clip_id"]:
+                        self._send_json({"ok": False, "code": "REVIEW_EVIDENCE_CLIP_MISMATCH",
+                                         "error": "选中的片段与审看证据绑定的片段不一致。"}, 422)
+                        return True
+                    if not selected_clip_id:
+                        selected_clip_id = review_evidence["clip_id"]
+                    if "frame_time" in payload and payload.get("frame_time") is not None:
+                        import math as _math
+                        raw_frame_time = payload.get("frame_time")
+                        valid_time = (
+                            not isinstance(raw_frame_time, bool)
+                            and isinstance(raw_frame_time, (int, float))
+                            and _math.isfinite(float(raw_frame_time))
+                        )
+                        if (not valid_time
+                                or abs(float(raw_frame_time) - float(review_evidence["frame_time"])) > 1e-6):
+                            self._send_json({"ok": False, "code": "REVIEW_EVIDENCE_TIME_MISMATCH",
+                                             "error": "AI 请求时间与审看证据绑定时间不一致。"}, 422)
+                            return True
                 if payload.get("stream") is True:
                     # Stream model deltas over the same request. Streaming is feedback only:
                     # the validated candidate still must be accepted through apply-proposal.
@@ -2347,7 +2386,8 @@ class Handler(BaseHTTPRequestHandler):
                             llm, state, str(payload.get("message") or ""),
                             selected_clip_id, summary_out=plan_summary,
                             selected_element=selected_element, on_token=on_delta,
-                            on_stream_open=on_stream_open, cancel_event=cancel_event)
+                            on_stream_open=on_stream_open, cancel_event=cancel_event,
+                            review_evidence=review_evidence)
                         if disconnected["value"] or cancel_event.is_set():
                             raise ConnectionAbortedError("AI 请求已取消或客户端已断开")
                         assistant_summary = str(plan_summary.get("summary") or "").strip()
@@ -2426,7 +2466,7 @@ class Handler(BaseHTTPRequestHandler):
                 operations = fd.plan_film_command(
                     llm, state, str(payload.get("message") or ""),
                     selected_clip_id, summary_out=plan_summary,
-                    selected_element=selected_element)
+                    selected_element=selected_element, review_evidence=review_evidence)
                 assistant_summary = str(plan_summary.get("summary") or "").strip()
                 if not operations:
                     self._send_json({"ok": True, "no_op": True,
