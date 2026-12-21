@@ -664,6 +664,26 @@ def test_read_review_evidence_packet_returns_verified_read_only_packet(tmp_path,
     assert not (project / "plans" / "project.lock").exists()
 
 
+def test_read_review_evidence_packet_rejects_review_state_replaced_before_open(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    project, revision, *_ = _evidence_project(storage, monkeypatch)
+    original_read = review_state._read_screenshot
+
+    def replace_state_before_open(candidate, expected_identity):
+        if candidate.name == review_state.REVIEW_STATE_NAME:
+            payload = candidate.read_bytes()
+            assert b"review-1" in payload
+            candidate.write_bytes(payload.replace(b"review-1", b"review-2"))
+        return original_read(candidate, expected_identity)
+
+    monkeypatch.setattr(review_state, "_read_screenshot", replace_state_before_open)
+    with pytest.raises(review_state.ReviewEvidenceError) as raised:
+        review_state.read_review_evidence_packet("p1", revision, "review-1")
+
+    assert raised.value.code == "REVIEW_EVIDENCE_SCREENSHOT_INVALID"
+
+
 def test_read_review_evidence_packet_without_review_state_is_read_only_not_found(
         tmp_path, monkeypatch):
     storage = _storage(tmp_path, monkeypatch)
