@@ -2803,7 +2803,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
     if(r&&r.ok&&r.exists){
       mountDirectorPlanning(false);
       if(S.rev&&r.rev!==S.rev){
-        S.selectedElement=null;
+        S.selectedElement=null;S.aiReviewItemId='';
         var elementBox=$('fs-element-selection');if(elementBox)elementBox.hidden=true;
       }
       S.data=r;S.rev=r.rev;S.broken=false;S.migration=null;S.bannerDismissed=false;
@@ -4007,6 +4007,10 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
     var save=$('fs-review-save');if(save)save.disabled=!S.reviewDraft;
     var label=$('fs-review-range-label');
     if(label)label.textContent=(S.reviewRangeStart==null?'--':fmtTime(S.reviewRangeStart))+' → '+(S.reviewRangeEnd==null?'--':fmtTime(S.reviewRangeEnd));
+    if(S.aiReviewItemId&&!reviewCurrentItems().find(function(item){
+      return item.id===S.aiReviewItemId&&item.type==='annotation'&&item.clip_id&&
+        item.geometry&&item.screenshot&&item.resource_snapshot;
+    }))S.aiReviewItemId='';
     var status=$('fs-review-status');
     if(status){
       var current=reviewCurrentItems().length,historical=(S.reviewItems||[]).length-current;

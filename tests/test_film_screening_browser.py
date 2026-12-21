@@ -1856,9 +1856,6 @@ def test_review_ui_ai_command_uses_selected_annotation_evidence(tmp_path, monkey
         overlay = runtime.locator("#fs-review-overlay")
         await overlay.wait_for(state="attached", timeout=15000)
         await _draw_annotation(page, overlay, "rect", (0.25, 0.25), (0.55, 0.6), 1)
-        await page.locator("#fs-review-save").click()
-        await page.wait_for_function(
-            "() => window.filmStudioReviewState().items.length === 1")
         state = await page.evaluate("window.filmStudioReviewState()")
         item = state["items"][0]
         assert item["type"] == "annotation"
@@ -1866,6 +1863,22 @@ def test_review_ui_ai_command_uses_selected_annotation_evidence(tmp_path, monkey
         assert item["screenshot"]["sha256"]
         assert item["resource_snapshot"]
 
+        await page.locator(f'[data-review-ai="{item["id"]}"]').click()
+        await page.wait_for_function(
+            "(id) => window.filmStudioReviewState().aiReviewItemId === id",
+            arg=item["id"])
+
+        # Project switch clears the selected AI evidence.
+        await _switch_project_async(page, "review-b")
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().projectId === 'review-b'")
+        assert await page.evaluate(
+            "window.filmStudioReviewState().aiReviewItemId") == ""
+        await _switch_project_async(page, "review-a")
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().projectId === 'review-a'")
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().items.length === 1")
         await page.locator(f'[data-review-ai="{item["id"]}"]').click()
         await page.wait_for_function(
             "(id) => window.filmStudioReviewState().aiReviewItemId === id",
@@ -1899,8 +1912,29 @@ def test_review_ui_ai_command_uses_selected_annotation_evidence(tmp_path, monkey
         captured.clear()
         await page.evaluate("window.filmStudioAsk('执行普通文本修改', false)")
         assert "review_item_id" not in captured["body"]
-        assert captured["body"]["selected_clip_id"] == ""
+        # Studio auto-selects the first visual clip; legacy requests preserve that selection.
+        assert captured["body"]["selected_clip_id"] == "i1"
         assert _film_bytes(project) == film_before
         await page.unroute("**/api/editor/film/command")
 
-    _run_async_studio(tmp_path, monkeypatch, {"review-a": FILM_IMAGE}, scenario)
+        # Revision change clears the selected AI evidence.
+        await page.locator(f'[data-review-ai="{item["id"]}"]').click()
+        await page.wait_for_function(
+            "(id) => window.filmStudioReviewState().aiReviewItemId === id",
+            arg=item["id"])
+        changed = fd.edit_project_film(
+            "review-a", revision,
+            [{"op": "set", "clip": "i1", "field": "at", "value": "0.5"}],
+            require_base=True, source="w2-review-evidence-browser-test",
+        )
+        assert changed.get("ok") is True
+        await page.evaluate("window.filmStudioLoad(true)")
+        await page.wait_for_function(
+            "(rev) => window.filmStudioReviewState().revision === rev",
+            arg=changed["rev"])
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().aiReviewItemId === ''")
+        assert _film_bytes(project) != film_before
+
+    _run_async_studio(tmp_path, monkeypatch,
+                       {"review-a": FILM_IMAGE, "review-b": FILM_IMAGE}, scenario)
