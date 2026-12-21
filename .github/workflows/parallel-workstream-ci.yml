@@ -245,7 +245,8 @@ jobs:
             tests/test_history_render_snapshot.py \
             tests/test_film_review_capture.py \
             tests/test_history_metadata_residual_security.py \
-            tests/test_audit_film_project_migrations.py
+            tests/test_audit_film_project_migrations.py \
+            tests/test_film_migration_batch.py
 
   shotcraft-ui:
     if: startsWith(github.ref, 'refs/heads/work/w8-')

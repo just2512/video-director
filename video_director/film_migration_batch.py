@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import stat
 from collections.abc import Iterable, Mapping
@@ -372,20 +373,46 @@ def run_film_migration_batch(
     include_ids: bool = False,
     label: str = BATCH_LABEL,
 ) -> dict[str, Any]:
-    from tools.audit_film_project_migrations import run_audit
-    storage_root = Path(storage_root).resolve(strict=True)
-    if not storage_root.is_dir():
-        raise BatchMigrationError("STORAGE_ROOT_UNSAFE", "storage root 不是目录")
+    from tools.audit_film_project_migrations import _storage_root_state, run_audit
+
     selected = None if project_ids is None else set(project_ids)
     scope = "FULL" if selected is None else "PARTIAL"
-    try:
-        census, census_exit = run_audit(storage_root)
-    except Exception:  # noqa: BLE001 - an audit failure must never start writes
+
+    # Every per-project read/write below resolves through config.project_dir().
+    # Validate the caller's census root and the configured project root before
+    # resolving either path; otherwise a different root could be inventoried
+    # while the same project IDs are migrated under the configured root.
+    # _storage_root_state also rejects a symlink/reparse-point root before
+    # resolve() can erase that property.
+    requested_root, requested_state = _storage_root_state(Path(storage_root).expanduser())
+    configured_root, configured_state = _storage_root_state(
+        config.composer_storage_root(create=False)
+    )
+    root_errors: list[str] = []
+    if requested_state != "READY":
+        root_errors.append("STORAGE_ROOT_ARGUMENT_" + requested_state)
+    if configured_state != "READY":
+        root_errors.append("STORAGE_ROOT_CONFIG_" + configured_state)
+    if not root_errors:
+        assert requested_root is not None and configured_root is not None
+        if os.path.normcase(str(requested_root)) != os.path.normcase(str(configured_root)):
+            root_errors.append("STORAGE_ROOT_CONFIG_MISMATCH")
+
+    if root_errors:
         census, census_exit = {}, 2
+        storage_root = None
+    else:
+        storage_root = requested_root
+        try:
+            census, census_exit = run_audit(storage_root)
+        except Exception:  # noqa: BLE001 - an audit failure must never start writes
+            census, census_exit = {}, 2
+
     if census_exit != 0 or not census.get("inventory_complete"):
-        # A partial census cannot prove which projects exist; applying to the
-        # discovered subset would silently skip the rest. Fail closed instead.
-        errors = list(census.get("error_codes") or [])
+        # A partial or mismatched census cannot prove which projects exist;
+        # applying to a discovered subset or a different configured root would
+        # risk writing to projects that were not actually inventoried.
+        errors = root_errors or list(census.get("error_codes") or [])
         if census_exit != 0 and not errors:
             errors = ["CENSUS_INCOMPLETE"]
         return {

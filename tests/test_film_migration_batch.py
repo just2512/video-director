@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import os
 import sqlite3
+import subprocess
 import threading
 from pathlib import Path
 
@@ -599,3 +601,79 @@ def test_initialize_source_reread_rejects_unsafe_and_unstable(tmp_path, monkeypa
         with pytest.raises(fd.FilmError) as excinfo:
             fd._read_composition_source_snapshot("legacy-reread")
         assert excinfo.value.code == expected
+
+def test_batch_rejects_a_census_root_different_from_the_configured_write_root(
+    tmp_path, monkeypatch,
+):
+    configured_storage = _storage(tmp_path, monkeypatch)
+    project_id = "same-project-id"
+    configured_project = _write_composition_project(configured_storage, project_id)
+    configured_source = configured_project / "plans" / "composition.json"
+    configured_bytes = configured_source.read_bytes()
+
+    census_storage = tmp_path / "other-composer-root"
+    census_storage.mkdir()
+    census_project = _write_composition_project(census_storage, project_id)
+    census_source = census_project / "plans" / "composition.json"
+    census_bytes = census_source.read_bytes()
+    _create_db(census_storage, (project_id,))
+
+    result = batch.run_film_migration_batch(
+        census_storage, apply=True, accept_warnings=True, include_ids=True)
+
+    assert result["status"] == "CENSUS_INCOMPLETE"
+    assert result["inventory_complete"] is False
+    assert result["terminal_classification_complete"] is False
+    assert result["project_count"] == 0
+    assert result["error_codes"] == ["STORAGE_ROOT_CONFIG_MISMATCH"]
+    assert configured_source.read_bytes() == configured_bytes
+    assert census_source.read_bytes() == census_bytes
+    assert not (configured_project / fd.FILM_NAME).exists()
+    assert not (census_project / fd.FILM_NAME).exists()
+    assert not (configured_project / "migration").exists()
+    assert not (census_project / "migration").exists()
+
+
+def test_batch_rejects_a_symlink_census_root_before_resolving_it(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    _create_db(storage, ())
+    alias = tmp_path / "composer-alias"
+    try:
+        alias.symlink_to(storage, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symlink unavailable in this environment: {exc}")
+
+    result = batch.run_film_migration_batch(alias, apply=True)
+
+    assert result["status"] == "CENSUS_INCOMPLETE"
+    assert result["inventory_complete"] is False
+    assert result["terminal_classification_complete"] is False
+    assert result["error_codes"] == ["STORAGE_ROOT_ARGUMENT_UNSAFE"]
+    assert not (storage / "migration").exists()
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS junction acceptance")
+def test_batch_rejects_a_junction_census_root_before_resolving_it(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    _create_db(storage, ())
+    junction = tmp_path / "composer-junction"
+    created = subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(storage)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert created.returncode == 0, (
+        f"junction creation failed: {created.stdout} {created.stderr}"
+    )
+
+    try:
+        result = batch.run_film_migration_batch(junction, apply=True)
+        assert result["status"] == "CENSUS_INCOMPLETE"
+        assert result["inventory_complete"] is False
+        assert result["terminal_classification_complete"] is False
+        assert result["error_codes"] == ["STORAGE_ROOT_ARGUMENT_UNSAFE"]
+        assert not (storage / "migration").exists()
+    finally:
+        if junction.exists():
+            junction.rmdir()
+
