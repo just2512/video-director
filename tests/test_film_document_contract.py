@@ -4231,3 +4231,339 @@ def test_keyframe_slicing_rejects_invalid_input_without_partial_mutation():
             "split_ids": {"clip-a": "clip-a-right", "clip-b": "invalid"},
         }])
     assert fd.serialize_film(original) == before
+
+
+_REVIEW_PNG = b"\x89PNG\r\n\x1a\n" + b"review-screenshot-bytes"
+_REVIEW_SHA = "ab" * 32
+
+
+def _review_state(rev="rev-1", project_id="film-1"):
+    state = {"exists": True, "doc": fd.parse_film(SAMPLE), "rev": rev}
+    if project_id is not None:
+        state["project_id"] = project_id
+    return state
+
+
+def _review_evidence(**overrides):
+    geometry = {"x": 0.1, "y": 0.2, "width": 0.3, "height": 0.4}
+    snapshot = {"clips": 3, "tracks": 2}
+    evidence = {
+        "project_id": "film-1",
+        "film_revision": "rev-1",
+        "review_item_id": "review-1",
+        "clip_id": "clip-a",
+        "frame_time": 2.5,
+        "geometry": geometry,
+        "screenshot": {
+            "path": "screenshots/shot.png",
+            "sha256": _REVIEW_SHA,
+            "byte_length": len(_REVIEW_PNG),
+            "mime_type": "image/png",
+        },
+        "resource_snapshot": snapshot,
+        "png_bytes": _REVIEW_PNG,
+    }
+    evidence.update(overrides)
+    return evidence
+
+
+def test_review_evidence_absent_keeps_legacy_text_planning():
+    calls = []
+
+    class TextOnlyLLM:
+        def generate(self, prompt):
+            calls.append(("generate", prompt))
+            return '{"summary":"旧路径","operations":[]}'
+
+    state = _review_state()
+    summary = {}
+    operations = fd.plan_film_command(TextOnlyLLM(), state, "调整片段", summary_out=summary)
+    assert operations == []
+    assert summary["summary"] == "旧路径"
+    assert len(calls) == 1 and calls[0][0] == "generate"
+    assert "审看证据" not in calls[0][1]
+
+    stream_calls = []
+
+    class StreamOnlyLLM:
+        def generate_stream(self, prompt, on_delta=None):
+            stream_calls.append(prompt)
+            return '{"summary":"流式旧路径","operations":[]}'
+
+        def generate(self, prompt):
+            raise AssertionError("stream provider must use generate_stream")
+
+    operations = fd.plan_film_command(
+        StreamOnlyLLM(), state, "调整片段", on_token=lambda _fragment: None,
+    )
+    assert operations == []
+    assert len(stream_calls) == 1
+    assert "审看证据" not in stream_calls[0]
+
+
+def test_review_evidence_vision_plan_passes_prompt_and_png_bytes_without_mutating_state():
+    plan = json.dumps({
+        "summary": "根据截图调整标题",
+        "operations": [{"op": "set", "clip": "clip-a", "field": "title", "value": "开场"}],
+    }, ensure_ascii=False)
+
+    class VisionLLM:
+        def __init__(self):
+            self.calls = []
+
+        def generate_with_images(self, prompt, images):
+            self.calls.append((prompt, images))
+            return plan
+
+        def generate(self, prompt):
+            raise AssertionError("vision-required plan must not fall back to generate()")
+
+        def generate_stream(self, prompt, **kwargs):
+            raise AssertionError("vision-required plan must not fall back to generate_stream()")
+
+    state = _review_state()
+    document = state["doc"]
+    before = fd.serialize_film(document)
+    evidence = _review_evidence()
+    summary = {}
+    llm = VisionLLM()
+    operations = fd.plan_film_command(
+        llm, state, "根据截图把标题改一下", summary_out=summary, review_evidence=evidence,
+    )
+    assert operations == [{"op": "set", "clip": "clip-a", "field": "title", "value": "开场"}]
+    assert summary["summary"] == "根据截图调整标题"
+    assert len(llm.calls) == 1
+    prompt, images = llm.calls[0]
+    assert "review-1" in prompt and "clip-a" in prompt and "2.5" in prompt and "rev-1" in prompt
+    assert json.dumps(evidence["geometry"], ensure_ascii=False, separators=(",", ":")) in prompt
+    assert json.dumps(evidence["resource_snapshot"], ensure_ascii=False, separators=(",", ":")) in prompt
+    assert _REVIEW_SHA in prompt
+    assert "多模态图片输入" in prompt and "不能替代图片本身" in prompt
+    assert "screenshots/shot.png" not in prompt
+    assert images == [_REVIEW_PNG]
+    assert isinstance(images[0], bytes)
+    assert fd.serialize_film(document) == before
+    assert state["doc"] is document
+    assert state["rev"] == "rev-1"
+
+
+def test_review_evidence_forwards_streaming_hooks_to_vision_provider():
+    output = '{"summary":"流式视觉","operations":[]}'
+    received = []
+    cancellation = threading.Event()
+    upstream = object()
+
+    class VisionStreamingLLM:
+        def __init__(self):
+            self.kwargs = None
+
+        def generate_with_images(self, prompt, images, on_delta=None, on_stream_open=None,
+                                 cancel_event=None):
+            self.kwargs = {
+                "on_delta": on_delta, "on_stream_open": on_stream_open,
+                "cancel_event": cancel_event,
+            }
+            on_stream_open(upstream)
+            on_delta(output[:10])
+            on_delta(output[10:])
+            return output
+
+        def generate(self, prompt):
+            raise AssertionError("vision-required plan must not fall back to generate()")
+
+        def generate_stream(self, prompt, **kwargs):
+            raise AssertionError("vision-required plan must not fall back to generate_stream()")
+
+    llm = VisionStreamingLLM()
+    token_cb = received.append
+    open_cb = lambda stream: received.append(("opened", stream))
+    summary = {}
+    operations = fd.plan_film_command(
+        llm, _review_state(), "根据截图调整", summary_out=summary,
+        on_token=token_cb,
+        on_stream_open=open_cb,
+        cancel_event=cancellation,
+        review_evidence=_review_evidence(),
+    )
+    assert operations == []
+    assert received[0] == ("opened", upstream)
+    assert "".join(item for item in received[1:] if isinstance(item, str)) == output
+    assert summary["summary"] == "流式视觉"
+    assert llm.kwargs["on_delta"] == token_cb
+    assert llm.kwargs["on_stream_open"] is open_cb
+    assert llm.kwargs["cancel_event"] is cancellation
+
+
+def test_review_evidence_wraps_vision_provider_failure_as_llm_plan_failed():
+    class BrokenVisionLLM:
+        def generate_with_images(self, prompt, images):
+            raise RuntimeError("视觉调用失败")
+
+        def generate(self, prompt):
+            raise AssertionError("must not retry via generate()")
+
+        def generate_stream(self, prompt, **kwargs):
+            raise AssertionError("must not retry via generate_stream()")
+
+    with pytest.raises(fd.FilmError) as info:
+        fd.plan_film_command(
+            BrokenVisionLLM(), _review_state(), "根据截图调整",
+            review_evidence=_review_evidence(),
+        )
+    assert info.value.code == "LLM_PLAN_FAILED"
+    assert info.value.status == 502
+    assert "视觉调用失败" in str(info.value)
+
+
+def test_review_evidence_requires_vision_provider_without_text_fallback():
+    calls = []
+
+    class TextOnlyLLM:
+        def generate(self, prompt):
+            calls.append("generate")
+            return '{"summary":"文本回退","operations":[]}'
+
+        def generate_stream(self, prompt, **kwargs):
+            calls.append("stream")
+            return '{"summary":"文本回退","operations":[]}'
+
+    with pytest.raises(fd.FilmError) as info:
+        fd.plan_film_command(
+            TextOnlyLLM(), _review_state(), "根据截图调整",
+            on_token=lambda _fragment: None, review_evidence=_review_evidence(),
+        )
+    assert info.value.code == "VISION_INPUT_UNSUPPORTED"
+    assert info.value.status == 422
+    assert calls == []
+
+
+def test_review_evidence_vision_unsupported_error_is_not_retried():
+    class CodeOnlyError(Exception):
+        code = "VISION_INPUT_UNSUPPORTED"
+
+    class VisionInputUnsupportedError(Exception):
+        pass
+
+    for raised in (CodeOnlyError("no vision"), VisionInputUnsupportedError("no vision")):
+        calls = []
+
+        class RejectingVisionLLM:
+            def __init__(self, error):
+                self.error = error
+
+            def generate_with_images(self, prompt, images):
+                raise self.error
+
+            def generate(self, prompt):
+                calls.append("generate")
+                return '{"summary":"文本回退","operations":[]}'
+
+            def generate_stream(self, prompt, **kwargs):
+                calls.append("stream")
+                return '{"summary":"文本回退","operations":[]}'
+
+        with pytest.raises(fd.FilmError) as info:
+            fd.plan_film_command(
+                RejectingVisionLLM(raised), _review_state(), "根据截图调整",
+                review_evidence=_review_evidence(),
+            )
+        assert info.value.code == "VISION_INPUT_UNSUPPORTED"
+        assert info.value.status == 422
+        assert calls == []
+        assert info.value.__cause__ is raised
+
+
+def _drop_png(evidence):
+    del evidence["png_bytes"]
+
+
+_REVIEW_EVIDENCE_MUTATORS = [
+    ("stale-revision", lambda e: e.update(film_revision="rev-stale")),
+    ("missing-clip-id", lambda e: e.pop("clip_id")),
+    ("unknown-clip-id", lambda e: e.update(clip_id="clip-missing")),
+    ("frame-at-clip-end", lambda e: e.update(frame_time=5.0)),
+    ("frame-before-clip", lambda e: e.update(frame_time=-0.1)),
+    ("bool-frame-time", lambda e: e.update(frame_time=True)),
+    ("audio-clip", lambda e: e.update(clip_id="audio-1", frame_time=1.0)),
+    ("non-dict-geometry", lambda e: e.update(geometry="not-a-dict")),
+    ("non-png-bytes", lambda e: e.update(png_bytes=b"not-a-png")),
+    ("missing-png-bytes", _drop_png),
+    ("empty-png-bytes", lambda e: e.update(png_bytes=b"")),
+    ("bad-screenshot-sha", lambda e: e.update(screenshot={"path": "screenshots/shot.png", "sha256": "xyz"})),
+    ("non-dict-resource-snapshot", lambda e: e.update(resource_snapshot=[])),
+    ("wrong-project-id", lambda e: e.update(project_id="other-project")),
+    ("blank-review-item-id", lambda e: e.update(review_item_id="   ")),
+]
+
+
+@pytest.mark.parametrize(
+    ("mutator"),
+    [pytest.param(mutator, id=name) for name, mutator in _REVIEW_EVIDENCE_MUTATORS],
+)
+def test_review_evidence_invalid_rejected_without_provider_call(mutator):
+    calls = []
+
+    class CountingVisionLLM:
+        def generate_with_images(self, prompt, images, **kwargs):
+            calls.append(("vision", prompt, images))
+            return '{"summary":"不应调用","operations":[]}'
+
+        def generate(self, prompt):
+            calls.append(("generate", prompt))
+            return '{"summary":"不应调用","operations":[]}'
+
+        def generate_stream(self, prompt, **kwargs):
+            calls.append(("stream", prompt))
+            return '{"summary":"不应调用","operations":[]}'
+
+    evidence = _review_evidence()
+    mutator(evidence)
+    with pytest.raises(fd.FilmError) as info:
+        fd.plan_film_command(
+            CountingVisionLLM(), _review_state(), "根据截图调整", review_evidence=evidence,
+        )
+    assert info.value.code == "REVIEW_EVIDENCE_INVALID"
+    assert info.value.status == 422
+    assert "C:\\" not in str(info.value) and ":/" not in str(info.value)
+    assert calls == []
+
+
+def test_review_evidence_non_dict_packet_is_rejected():
+    calls = []
+
+    class CountingVisionLLM:
+        def generate_with_images(self, prompt, images, **kwargs):
+            calls.append(prompt)
+            return '{"summary":"不应调用","operations":[]}'
+
+    with pytest.raises(fd.FilmError) as info:
+        fd.plan_film_command(
+            CountingVisionLLM(), _review_state(), "根据截图调整",
+            review_evidence=["not", "a", "dict"],
+        )
+    assert info.value.code == "REVIEW_EVIDENCE_INVALID"
+    assert info.value.status == 422
+    assert calls == []
+
+
+def test_review_evidence_vision_plan_still_rejected_by_existing_validation():
+    class InvalidPlanVisionLLM:
+        def generate_with_images(self, prompt, images):
+            return json.dumps({
+                "summary": "插入素材",
+                "operations": [{"op": "insert", "clip": "unauthorized"}],
+            }, ensure_ascii=False)
+
+        def generate(self, prompt):
+            raise AssertionError("must not fall back to generate()")
+
+        def generate_stream(self, prompt, **kwargs):
+            raise AssertionError("must not fall back to generate_stream()")
+
+    with pytest.raises(fd.FilmError) as info:
+        fd.plan_film_command(
+            InvalidPlanVisionLLM(), _review_state(), "根据截图插入素材",
+            review_evidence=_review_evidence(),
+        )
+    assert info.value.code == "LLM_INVALID_PLAN"
+    assert info.value.status == 422
