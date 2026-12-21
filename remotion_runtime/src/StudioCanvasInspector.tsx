@@ -31,6 +31,7 @@ import {
 import {createPortal, flushSync} from "react-dom";
 import {createRoot, type Root} from "react-dom/client";
 import {FilmScopesPanel} from "./FilmScopesPanel";
+import {HistoryStudioPanel} from "./HistoryStudioPanel";
 
 type Rect = {x?: number; y?: number; width?: number; height?: number};
 type FilmStudioGesturePointerInput = Pick<PointerEvent,"pointerId"|"clientX"|"clientY"|"preventDefault"> & {
@@ -3701,6 +3702,10 @@ const StudioReactOwner: React.FC = () => {
         element ? <CanvasInspector key={element.clipId + "::" + element.selector} element={element} /> : null
       ) : null}
       {studioPortal("fs-side-inspector", <FilmScopesPanel />)}
+      {timelineProjectId ? studioPortal(
+        "fs-react-history-panel",
+        <HistoryStudioPanel key={timelineProjectId} projectId={timelineProjectId} revision={timelineRevision} />
+      ) : null}
       {timelineContextMenu ? <StudioTimelineContextMenu model={timelineContextMenu} /> : null}
     </>
   );
