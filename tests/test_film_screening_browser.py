@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import json
 import math
@@ -893,6 +894,19 @@ def test_review_ui_annotations_comments_and_reload(tmp_path, monkeypatch):
             "annotation", "annotation", "annotation", "comment", "question"]
         assert all(item["film_revision"] == revision for item in items)
         assert all(item.get("clip_id") == "i1" for item in items)
+
+        # Geometry annotations use the capture-backed endpoint: each is tied to
+        # a real PNG and the exact resource snapshot; comments/questions stay text-only.
+        for annotation in items[:3]:
+            screenshot = annotation.get("screenshot")
+            assert screenshot and re.fullmatch(r"screenshots/[0-9a-f]{64}\\.png", screenshot["path"])
+            screenshot_path = project / ".video-director" / "reviews" / screenshot["path"]
+            png = screenshot_path.read_bytes()
+            assert png.startswith(bytes([137, 80, 78, 71, 13, 10, 26, 10]))
+            assert hashlib.sha256(png).hexdigest() == screenshot["sha256"]
+            assert isinstance(annotation.get("resource_snapshot"), dict)
+        assert all("screenshot" not in item for item in items[3:])
+        assert all("resource_snapshot" not in item for item in items[3:])
 
         rect, point, freehand = (items[0]["geometry"], items[1]["geometry"],
                                  items[2]["geometry"])
