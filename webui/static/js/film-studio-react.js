@@ -27770,7 +27770,86 @@
     tint_shift: 0,
     saturation: 1
   };
-  var GRADE_DRAFT_DEFAULTS = {
+  var FILM_GRADE_V3_WHEELS = ["lift", "gamma", "gain"];
+  var FILM_GRADE_V3_WHEEL_CHANNELS = ["r", "g", "b", "m"];
+  var FILM_GRADE_V3_WHEEL_RANGES = {
+    lift: { min: -1, max: 1, step: 0.01, default: 0 },
+    gamma: { min: 0.01, max: 4, step: 0.01, default: 1 },
+    gain: { min: 0, max: 4, step: 0.01, default: 1 }
+  };
+  var FILM_GRADE_V3_WHEEL_LABELS = {
+    lift: "Lift",
+    gamma: "Gamma",
+    gain: "Gain"
+  };
+  var FILM_GRADE_V3_CURVES = ["master", "red", "green", "blue"];
+  var FILM_GRADE_V3_CURVE_LABELS = {
+    master: "Master",
+    red: "Red",
+    green: "Green",
+    blue: "Blue"
+  };
+  var FILM_GRADE_V3_CURVE_MIN_POINTS = 2;
+  var FILM_GRADE_V3_CURVE_MAX_POINTS = 32;
+  var FILM_GRADE_V3_CURVE_X_GAP = 1e-3;
+  var FILM_GRADE_V3_CURVE_PAD = 7;
+  var FILM_GRADE_V3_CURVE_PLOT = 86;
+  var FILM_GRADE_V3_HSL_BANDS = [
+    "red",
+    "orange",
+    "yellow",
+    "green",
+    "cyan",
+    "blue",
+    "purple",
+    "magenta"
+  ];
+  var FILM_GRADE_V3_HSL_FIELDS = ["hue", "saturation", "lightness"];
+  var FILM_GRADE_V3_HSL_RANGES = {
+    hue: { min: -180, max: 180, step: 1 },
+    saturation: { min: -100, max: 100, step: 1 },
+    lightness: { min: -100, max: 100, step: 1 }
+  };
+  var FILM_GRADE_V3_HSL_LABELS = {
+    hue: "\u8272\u76F8",
+    saturation: "\u9971\u548C\u5EA6",
+    lightness: "\u660E\u5EA6"
+  };
+  var FILM_GRADE_BASIC_RANGES = {
+    exposure_ev: [-5, 5],
+    contrast: [0, 4],
+    temperature_shift: [-100, 100],
+    tint_shift: [-100, 100],
+    saturation: [0, 4],
+    vibrance: [-100, 100],
+    highlights: [-100, 100],
+    shadows: [-100, 100],
+    whites: [-100, 100],
+    blacks: [-100, 100]
+  };
+  var FILM_GRADE_LUT_ASSET_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+  var gradeV3WheelsDefaults = () => ({
+    lift: { r: "0", g: "0", b: "0", m: "0" },
+    gamma: { r: "1", g: "1", b: "1", m: "1" },
+    gain: { r: "1", g: "1", b: "1", m: "1" }
+  });
+  var gradeV3CurvesDefaults = () => ({
+    master: [[0, 0], [1, 1]],
+    red: [[0, 0], [1, 1]],
+    green: [[0, 0], [1, 1]],
+    blue: [[0, 0], [1, 1]]
+  });
+  var gradeV3HslDefaults = () => ({
+    red: { hue: "0", saturation: "0", lightness: "0" },
+    orange: { hue: "0", saturation: "0", lightness: "0" },
+    yellow: { hue: "0", saturation: "0", lightness: "0" },
+    green: { hue: "0", saturation: "0", lightness: "0" },
+    cyan: { hue: "0", saturation: "0", lightness: "0" },
+    blue: { hue: "0", saturation: "0", lightness: "0" },
+    purple: { hue: "0", saturation: "0", lightness: "0" },
+    magenta: { hue: "0", saturation: "0", lightness: "0" }
+  });
+  var gradeDraftDefaults = () => ({
     exposure_ev: "0",
     contrast: "1",
     temperature_shift: "0",
@@ -27784,13 +27863,180 @@
     exposureDomain: "display",
     lutAssetId: "",
     lutStrength: "1",
+    wheels: gradeV3WheelsDefaults(),
+    curves: gradeV3CurvesDefaults(),
+    hsl: gradeV3HslDefaults(),
     sourceVersion: 1,
     error: ""
-  };
-  var gradeParseError = (message) => ({ ...GRADE_DRAFT_DEFAULTS, error: message });
+  });
+  var GRADE_DRAFT_DEFAULTS = gradeDraftDefaults();
+  var gradeParseError = (message) => ({ ...gradeDraftDefaults(), error: message });
+  var gradeV3Error = (message) => gradeParseError("\u4E0D\u652F\u6301\u7684 Grade v3 \u5F62\u72B6\uFF1A" + message);
   var gradeRawNumber = (value) => typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
+  var roundGradeNumber = (value) => {
+    if (!Number.isFinite(value)) return Number.NaN;
+    const rounded = Number(value.toFixed(6));
+    return rounded === 0 ? 0 : rounded;
+  };
+  var gradeV3ExactObject = (value, keys, label) => {
+    if (value === void 0) return label + " \u7F3A\u5C11\u5B57\u6BB5\u3002";
+    if (!value || typeof value !== "object" || Array.isArray(value)) return label + " \u5FC5\u987B\u662F\u5BF9\u8C61\u3002";
+    const record = value;
+    const unknown = Object.keys(record).filter((key) => !keys.includes(key));
+    if (unknown.length) return label + " \u5305\u542B\u672A\u77E5\u5B57\u6BB5\uFF1A" + unknown.join(", ") + "\u3002";
+    const missing = keys.filter((key) => !Object.prototype.hasOwnProperty.call(record, key));
+    if (missing.length) return label + " \u7F3A\u5C11\u5B57\u6BB5\uFF1A" + missing.join(", ") + "\u3002";
+    return record;
+  };
+  var gradeV3NumberInRange = (value, low, high) => typeof value === "number" && Number.isFinite(value) && value >= low && value <= high ? value : null;
+  var parseGradeV3Curve = (value, label) => {
+    if (!Array.isArray(value)) return label + " \u5FC5\u987B\u662F\u6570\u7EC4\u3002";
+    if (value.length < FILM_GRADE_V3_CURVE_MIN_POINTS || value.length > FILM_GRADE_V3_CURVE_MAX_POINTS) {
+      return label + " \u5FC5\u987B\u5305\u542B 2 \u5230 32 \u4E2A\u70B9\u3002";
+    }
+    const points = [];
+    for (let index = 0; index < value.length; index++) {
+      const point = value[index];
+      if (!Array.isArray(point) || point.length !== 2) return label + "[" + index + "] \u5FC5\u987B\u662F [x, y] \u4E24\u4E2A\u6570\u5B57\u3002";
+      const x = gradeV3NumberInRange(point[0], 0, 1);
+      const y = gradeV3NumberInRange(point[1], 0, 1);
+      if (x === null || y === null) return label + "[" + index + "] \u5FC5\u987B\u662F [0, 1] \u8303\u56F4\u5185\u7684\u6709\u9650\u6570\u5B57\u3002";
+      if (index > 0) {
+        const [prevX, prevY] = points[index - 1];
+        if (x <= prevX) return label + "[" + index + "].x \u5FC5\u987B\u4E25\u683C\u9012\u589E\u3002";
+        if (y < prevY) return label + "[" + index + "].y \u4E0D\u80FD\u9012\u51CF\u3002";
+      }
+      points.push([x, y]);
+    }
+    if (points[0][0] !== 0 || points[points.length - 1][0] !== 1) {
+      return label + " \u9996\u5C3E x \u5FC5\u987B\u5206\u522B\u4E3A 0 \u548C 1\u3002";
+    }
+    return points;
+  };
+  var gradeV3CurveValid = (points) => {
+    if (!Array.isArray(points) || points.length < FILM_GRADE_V3_CURVE_MIN_POINTS || points.length > FILM_GRADE_V3_CURVE_MAX_POINTS) return false;
+    for (let index = 0; index < points.length; index++) {
+      const point = points[index];
+      if (!Array.isArray(point) || point.length !== 2) return false;
+      const [x, y] = point;
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1) return false;
+      if (index === 0) {
+        if (x !== 0) return false;
+      } else {
+        const [prevX, prevY] = points[index - 1];
+        if (x <= prevX || y < prevY) return false;
+      }
+    }
+    return points[points.length - 1][0] === 1;
+  };
+  var parseFilmGradeV3Draft = (record) => {
+    const allowedTop = ["version", "space", "exposure_domain", "basic", "wheels", "curves", "hsl", "lut"];
+    const unknownTop = Object.keys(record).filter((key) => !allowedTop.includes(key));
+    if (unknownTop.length) return gradeV3Error("\u5305\u542B\u672A\u77E5\u5B57\u6BB5\uFF1A" + unknownTop.join(", ") + "\u3002");
+    if (record.space !== void 0 && record.space !== "rec709") {
+      return gradeV3Error("space \u53EA\u652F\u6301 rec709\u3002");
+    }
+    let exposureDomain = "display";
+    if (record.exposure_domain !== void 0) {
+      if (record.exposure_domain !== "display" && record.exposure_domain !== "linear") {
+        return gradeV3Error("exposure_domain \u53EA\u652F\u6301 display \u6216 linear\u3002");
+      }
+      exposureDomain = record.exposure_domain;
+    }
+    const allBasicKeys = [...FILM_GRADE_V1_KEYS, ...FILM_GRADE_V2_ONLY_KEYS];
+    const basicCheck = gradeV3ExactObject(record.basic, allBasicKeys, "basic");
+    if (typeof basicCheck === "string") return gradeV3Error(basicCheck);
+    const numbers = {};
+    for (const key of allBasicKeys) {
+      const range = FILM_GRADE_BASIC_RANGES[key];
+      const number = gradeV3NumberInRange(basicCheck[key], range[0], range[1]);
+      if (number === null) return gradeV3Error("basic." + key + " \u65E0\u6548\u6216\u8D85\u51FA\u8303\u56F4\u3002");
+      numbers[key] = number;
+    }
+    const wheelsCheck = gradeV3ExactObject(record.wheels, FILM_GRADE_V3_WHEELS, "wheels");
+    if (typeof wheelsCheck === "string") return gradeV3Error(wheelsCheck);
+    const wheelsDraft = gradeV3WheelsDefaults();
+    for (const name of FILM_GRADE_V3_WHEELS) {
+      const wheelCheck = gradeV3ExactObject(wheelsCheck[name], FILM_GRADE_V3_WHEEL_CHANNELS, "wheels." + name);
+      if (typeof wheelCheck === "string") return gradeV3Error(wheelCheck);
+      const range = FILM_GRADE_V3_WHEEL_RANGES[name];
+      for (const channel of FILM_GRADE_V3_WHEEL_CHANNELS) {
+        const number = gradeV3NumberInRange(wheelCheck[channel], range.min, range.max);
+        if (number === null) return gradeV3Error("wheels." + name + "." + channel + " \u65E0\u6548\u6216\u8D85\u51FA\u8303\u56F4\u3002");
+        wheelsDraft[name][channel] = String(number);
+      }
+    }
+    const curvesCheck = gradeV3ExactObject(record.curves, FILM_GRADE_V3_CURVES, "curves");
+    if (typeof curvesCheck === "string") return gradeV3Error(curvesCheck);
+    const curvesDraft = gradeV3CurvesDefaults();
+    for (const name of FILM_GRADE_V3_CURVES) {
+      const parsedCurve = parseGradeV3Curve(curvesCheck[name], "curves." + name);
+      if (typeof parsedCurve === "string") return gradeV3Error(parsedCurve);
+      const roundedCurve = parsedCurve.map(
+        ([x, y]) => [roundGradeNumber(x), roundGradeNumber(y)]
+      );
+      if (!gradeV3CurveValid(roundedCurve)) {
+        return gradeV3Error("curves." + name + " \u56DB\u820D\u4E94\u5165\u540E\u4E0D\u6EE1\u8DB3\u4E25\u683C\u9012\u589E\u6216\u5355\u8C03\u4E0D\u51CF\u3002");
+      }
+      curvesDraft[name] = parsedCurve;
+    }
+    const hslCheck = gradeV3ExactObject(record.hsl, FILM_GRADE_V3_HSL_BANDS, "hsl");
+    if (typeof hslCheck === "string") return gradeV3Error(hslCheck);
+    const hslDraft = gradeV3HslDefaults();
+    for (const band of FILM_GRADE_V3_HSL_BANDS) {
+      const bandCheck = gradeV3ExactObject(hslCheck[band], FILM_GRADE_V3_HSL_FIELDS, "hsl." + band);
+      if (typeof bandCheck === "string") return gradeV3Error(bandCheck);
+      for (const field of FILM_GRADE_V3_HSL_FIELDS) {
+        const range = FILM_GRADE_V3_HSL_RANGES[field];
+        const number = gradeV3NumberInRange(bandCheck[field], range.min, range.max);
+        if (number === null) return gradeV3Error("hsl." + band + "." + field + " \u65E0\u6548\u6216\u8D85\u51FA\u8303\u56F4\u3002");
+        hslDraft[band][field] = String(number);
+      }
+    }
+    let lutAssetId = "";
+    let lutStrength = "1";
+    if (record.lut !== void 0 && record.lut !== null) {
+      if (!record.lut || typeof record.lut !== "object" || Array.isArray(record.lut)) {
+        return gradeV3Error("lut \u5FC5\u987B\u662F\u5BF9\u8C61\u6216 null\u3002");
+      }
+      const lutCheck = record.lut;
+      const unknownLut = Object.keys(lutCheck).filter((key) => key !== "asset_id" && key !== "strength");
+      if (unknownLut.length) return gradeV3Error("lut \u5305\u542B\u672A\u77E5\u5B57\u6BB5\uFF1A" + unknownLut.join(", ") + "\u3002");
+      if (typeof lutCheck.asset_id !== "string" || !FILM_GRADE_LUT_ASSET_ID.test(lutCheck.asset_id)) {
+        return gradeV3Error("lut.asset_id \u65E0\u6548\u3002");
+      }
+      const strength = gradeV3NumberInRange(
+        lutCheck.strength === void 0 ? 1 : lutCheck.strength,
+        0,
+        1
+      );
+      if (strength === null) return gradeV3Error("lut.strength \u5FC5\u987B\u5728 [0, 1] \u8303\u56F4\u5185\u3002");
+      lutAssetId = lutCheck.asset_id;
+      lutStrength = String(strength);
+    }
+    return {
+      ...gradeDraftDefaults(),
+      exposure_ev: String(numbers.exposure_ev ?? 0),
+      contrast: String(numbers.contrast ?? 1),
+      temperature_shift: String(numbers.temperature_shift ?? 0),
+      tint_shift: String(numbers.tint_shift ?? 0),
+      saturation: String(numbers.saturation ?? 1),
+      vibrance: String(numbers.vibrance ?? 0),
+      highlights: String(numbers.highlights ?? 0),
+      shadows: String(numbers.shadows ?? 0),
+      whites: String(numbers.whites ?? 0),
+      blacks: String(numbers.blacks ?? 0),
+      exposureDomain,
+      lutAssetId,
+      lutStrength,
+      wheels: wheelsDraft,
+      curves: curvesDraft,
+      hsl: hslDraft,
+      sourceVersion: 3
+    };
+  };
   var parseFilmGradeDraft = (raw) => {
-    if (!raw) return { ...GRADE_DRAFT_DEFAULTS };
+    if (!raw) return gradeDraftDefaults();
     let value;
     try {
       value = JSON.parse(raw);
@@ -27802,8 +28048,9 @@
     }
     const record = value;
     const version = record.version;
+    if (version === 3) return parseFilmGradeV3Draft(record);
     if (version !== 1 && version !== 2) {
-      return gradeParseError("\u4E0D\u652F\u6301\u7684 Grade \u7248\u672C\uFF1A" + String(version ?? "\u7F3A\u5931") + "\uFF08\u4EC5\u652F\u6301 v1/v2\uFF09\u3002");
+      return gradeParseError("\u4E0D\u652F\u6301\u7684 Grade \u7248\u672C\uFF1A" + String(version ?? "\u7F3A\u5931") + "\uFF08\u4EC5\u652F\u6301 v1/v2/v3\uFF09\u3002");
     }
     const allowedTop = version === 2 ? ["version", "space", "exposure_domain", "basic", "lut"] : ["version", "space", "basic", "lut"];
     const unknownTop = Object.keys(record).filter((key) => !allowedTop.includes(key));
@@ -27864,7 +28111,7 @@
       lutStrength = String(strength);
     }
     return {
-      ...GRADE_DRAFT_DEFAULTS,
+      ...gradeDraftDefaults(),
       exposure_ev: String(numbers.exposure_ev ?? FILM_GRADE_V1_DEFAULTS.exposure_ev),
       contrast: String(numbers.contrast ?? FILM_GRADE_V1_DEFAULTS.contrast),
       temperature_shift: String(numbers.temperature_shift ?? FILM_GRADE_V1_DEFAULTS.temperature_shift),
@@ -27894,12 +28141,157 @@
     blacks: Number(draft.blacks),
     lutStrength: Number(draft.lutStrength)
   });
-  var gradeDraftIsValid = (draft) => draft.error === "" && Object.values(gradeDraftNumbers(draft)).every(Number.isFinite);
+  var gradeDraftStrictNumber = (raw) => raw.trim() === "" ? Number.NaN : Number(raw);
+  var gradeV3DraftValues = (draft) => {
+    const wheels = {};
+    for (const name of FILM_GRADE_V3_WHEELS) {
+      const wheel = {};
+      for (const channel of FILM_GRADE_V3_WHEEL_CHANNELS) {
+        wheel[channel] = gradeDraftStrictNumber(draft.wheels[name][channel]);
+      }
+      wheels[name] = wheel;
+    }
+    const curves = {};
+    for (const name of FILM_GRADE_V3_CURVES) {
+      curves[name] = draft.curves[name].map(([x, y]) => [x, y]);
+    }
+    const hsl = {};
+    for (const band of FILM_GRADE_V3_HSL_BANDS) {
+      hsl[band] = {
+        hue: gradeDraftStrictNumber(draft.hsl[band].hue),
+        saturation: gradeDraftStrictNumber(draft.hsl[band].saturation),
+        lightness: gradeDraftStrictNumber(draft.hsl[band].lightness)
+      };
+    }
+    return { wheels, curves, hsl };
+  };
+  var mapGradeWheel = (input, fn) => ({
+    r: fn(input.r),
+    g: fn(input.g),
+    b: fn(input.b),
+    m: fn(input.m)
+  });
+  var mapGradeHsl = (input, fn) => ({
+    hue: fn(input.hue),
+    saturation: fn(input.saturation),
+    lightness: fn(input.lightness)
+  });
+  var roundGradeV3Values = (values) => ({
+    wheels: {
+      lift: mapGradeWheel(values.wheels.lift, roundGradeNumber),
+      gamma: mapGradeWheel(values.wheels.gamma, roundGradeNumber),
+      gain: mapGradeWheel(values.wheels.gain, roundGradeNumber)
+    },
+    curves: {
+      master: values.curves.master.map(([x, y]) => [roundGradeNumber(x), roundGradeNumber(y)]),
+      red: values.curves.red.map(([x, y]) => [roundGradeNumber(x), roundGradeNumber(y)]),
+      green: values.curves.green.map(([x, y]) => [roundGradeNumber(x), roundGradeNumber(y)]),
+      blue: values.curves.blue.map(([x, y]) => [roundGradeNumber(x), roundGradeNumber(y)])
+    },
+    hsl: {
+      red: mapGradeHsl(values.hsl.red, roundGradeNumber),
+      orange: mapGradeHsl(values.hsl.orange, roundGradeNumber),
+      yellow: mapGradeHsl(values.hsl.yellow, roundGradeNumber),
+      green: mapGradeHsl(values.hsl.green, roundGradeNumber),
+      cyan: mapGradeHsl(values.hsl.cyan, roundGradeNumber),
+      blue: mapGradeHsl(values.hsl.blue, roundGradeNumber),
+      purple: mapGradeHsl(values.hsl.purple, roundGradeNumber),
+      magenta: mapGradeHsl(values.hsl.magenta, roundGradeNumber)
+    }
+  });
+  var gradeV3ValuesValid = (values) => {
+    for (const name of FILM_GRADE_V3_WHEELS) {
+      const range = FILM_GRADE_V3_WHEEL_RANGES[name];
+      for (const channel of FILM_GRADE_V3_WHEEL_CHANNELS) {
+        const value = values.wheels[name][channel];
+        if (!Number.isFinite(value) || value < range.min || value > range.max) return false;
+      }
+    }
+    for (const name of FILM_GRADE_V3_CURVES) {
+      if (!gradeV3CurveValid(values.curves[name])) return false;
+    }
+    for (const band of FILM_GRADE_V3_HSL_BANDS) {
+      for (const field of FILM_GRADE_V3_HSL_FIELDS) {
+        const range = FILM_GRADE_V3_HSL_RANGES[field];
+        const value = values.hsl[band][field];
+        if (!Number.isFinite(value) || value < range.min || value > range.max) return false;
+      }
+    }
+    return true;
+  };
+  var gradeV3SectionsNeutral = (values) => {
+    for (const name of FILM_GRADE_V3_WHEELS) {
+      const defaultValue = FILM_GRADE_V3_WHEEL_RANGES[name].default;
+      for (const channel of FILM_GRADE_V3_WHEEL_CHANNELS) {
+        if (Math.abs(values.wheels[name][channel] - defaultValue) > 1e-9) return false;
+      }
+    }
+    for (const name of FILM_GRADE_V3_CURVES) {
+      for (const [x, y] of values.curves[name]) {
+        if (Math.abs(x - y) > 1e-9) return false;
+      }
+    }
+    for (const band of FILM_GRADE_V3_HSL_BANDS) {
+      for (const field of FILM_GRADE_V3_HSL_FIELDS) {
+        if (Math.abs(values.hsl[band][field]) > 1e-9) return false;
+      }
+    }
+    return true;
+  };
+  var gradeDraftBasicInV3Range = (numbers) => {
+    for (const key of [...FILM_GRADE_V1_KEYS, ...FILM_GRADE_V2_ONLY_KEYS]) {
+      const [low, high] = FILM_GRADE_BASIC_RANGES[key];
+      const value = numbers[key];
+      if (!Number.isFinite(value) || value < low || value > high) return false;
+    }
+    return true;
+  };
+  var gradeDraftIsValid = (draft) => {
+    if (draft.error !== "") return false;
+    const numbers = gradeDraftNumbers(draft);
+    if (!Object.values(numbers).every(Number.isFinite)) return false;
+    const roundedV3 = roundGradeV3Values(gradeV3DraftValues(draft));
+    if (!gradeV3ValuesValid(roundedV3)) return false;
+    if (gradeV3SectionsNeutral(roundedV3)) return true;
+    if (!gradeDraftBasicInV3Range(numbers)) return false;
+    if (draft.lutAssetId) {
+      if (!FILM_GRADE_LUT_ASSET_ID.test(draft.lutAssetId)) return false;
+      if (!(numbers.lutStrength >= 0 && numbers.lutStrength <= 1)) return false;
+    }
+    return true;
+  };
   var filmGradeValueFromDraft = (draft) => {
     if (draft.error) return null;
     const numbers = gradeDraftNumbers(draft);
     if (!Object.values(numbers).every(Number.isFinite)) return null;
     const lut = draft.lutAssetId ? { asset_id: draft.lutAssetId, strength: numbers.lutStrength } : null;
+    const v3Values = roundGradeV3Values(gradeV3DraftValues(draft));
+    if (!gradeV3ValuesValid(v3Values)) return null;
+    if (!gradeV3SectionsNeutral(v3Values)) {
+      if (!gradeDraftBasicInV3Range(numbers)) return null;
+      if (draft.lutAssetId && (!FILM_GRADE_LUT_ASSET_ID.test(draft.lutAssetId) || !(numbers.lutStrength >= 0 && numbers.lutStrength <= 1))) return null;
+      return {
+        version: 3,
+        space: "rec709",
+        exposure_domain: draft.exposureDomain,
+        basic: {
+          exposure_ev: roundGradeNumber(numbers.exposure_ev),
+          contrast: roundGradeNumber(numbers.contrast),
+          temperature_shift: roundGradeNumber(numbers.temperature_shift),
+          tint_shift: roundGradeNumber(numbers.tint_shift),
+          saturation: roundGradeNumber(numbers.saturation),
+          vibrance: roundGradeNumber(numbers.vibrance),
+          highlights: roundGradeNumber(numbers.highlights),
+          shadows: roundGradeNumber(numbers.shadows),
+          whites: roundGradeNumber(numbers.whites),
+          blacks: roundGradeNumber(numbers.blacks)
+        },
+        wheels: v3Values.wheels,
+        curves: v3Values.curves,
+        hsl: v3Values.hsl,
+        lut: lut ? { asset_id: lut.asset_id, strength: roundGradeNumber(lut.strength) } : null
+      };
+    }
     const v2OnlyNeutral = FILM_GRADE_V2_ONLY_KEYS.every((key) => numbers[key] === 0);
     const linearExposure = draft.exposureDomain === "linear" && numbers.exposure_ev !== 0;
     if (!v2OnlyNeutral || linearExposure) {
@@ -27939,6 +28331,346 @@
       lut
     };
   };
+  var GradeWheelPad = ({ name, values, disabled, onSelect, onChangeRgb, onReset }) => {
+    const draggingRef = (0, import_react5.useRef)(false);
+    const movedRef = (0, import_react5.useRef)(false);
+    const lastDownRef = (0, import_react5.useRef)(0);
+    const range = FILM_GRADE_V3_WHEEL_RANGES[name];
+    const center = range.default;
+    const amplitude = Math.max(1e-6, Math.min(center - range.min, range.max - center));
+    const numeric = (raw, fallback) => {
+      const value = raw.trim() === "" ? Number.NaN : Number(raw);
+      return Number.isFinite(value) ? value : fallback;
+    };
+    const r = numeric(values.r, center);
+    const g = numeric(values.g, center);
+    const b = numeric(values.b, center);
+    const rawDx = clampKeyframe((r - center) / amplitude, -1, 1);
+    const rawDy = clampKeyframe((g - b) / (2 * 0.8660254037844386 * amplitude), -1, 1);
+    const radius = Math.hypot(rawDx, rawDy);
+    const dx = radius > 1 ? rawDx / radius : rawDx;
+    const dy = radius > 1 ? rawDy / radius : rawDy;
+    const applyPointer = (event) => {
+      if (disabled) return;
+      const rect = event.currentTarget.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      let nextDx = clampKeyframe((event.clientX - rect.left) / rect.width * 2 - 1, -1, 1);
+      let nextDy = clampKeyframe(1 - (event.clientY - rect.top) / rect.height * 2, -1, 1);
+      const length = Math.hypot(nextDx, nextDy);
+      if (length > 1) {
+        nextDx /= length;
+        nextDy /= length;
+      }
+      const nextR = clampKeyframe(center + amplitude * nextDx, range.min, range.max);
+      const nextG = clampKeyframe(
+        center + amplitude * (-0.5 * nextDx + 0.8660254037844386 * nextDy),
+        range.min,
+        range.max
+      );
+      const nextB = clampKeyframe(
+        center + amplitude * (-0.5 * nextDx - 0.8660254037844386 * nextDy),
+        range.min,
+        range.max
+      );
+      onChangeRgb(nextR, nextG, nextB);
+    };
+    return /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+      "div",
+      {
+        "data-grade-wheel": name,
+        "aria-label": FILM_GRADE_V3_WHEEL_LABELS[name] + " \u8272\u8F6E\uFF1B\u62D6\u52A8\u8C03\u6574 R/G/B\uFF0C\u53CC\u51FB\u91CD\u7F6E",
+        tabIndex: disabled ? -1 : 0,
+        style: {
+          position: "relative",
+          width: "96px",
+          height: "96px",
+          flex: "0 0 96px",
+          borderRadius: "50%",
+          background: "conic-gradient(from 0deg, #e05a5a, #e0d85a, #5ad86a, #5ad8d8, #5a6ee0, #d85ad8, #e05a5a)",
+          opacity: disabled ? 0.45 : 1,
+          cursor: disabled ? "not-allowed" : "crosshair",
+          touchAction: "none",
+          userSelect: "none"
+        },
+        onPointerDown: (event) => {
+          if (disabled) return;
+          event.preventDefault();
+          onSelect();
+          const now = Date.now();
+          if (now - lastDownRef.current <= 400) {
+            lastDownRef.current = 0;
+            movedRef.current = false;
+            draggingRef.current = false;
+            onReset();
+            return;
+          }
+          lastDownRef.current = now;
+          movedRef.current = false;
+          draggingRef.current = true;
+          event.currentTarget.setPointerCapture(event.pointerId);
+          applyPointer(event);
+        },
+        onPointerMove: (event) => {
+          if (!draggingRef.current) return;
+          movedRef.current = true;
+          applyPointer(event);
+        },
+        onPointerUp: () => {
+          if (movedRef.current) lastDownRef.current = 0;
+          movedRef.current = false;
+          draggingRef.current = false;
+        },
+        onPointerCancel: () => {
+          if (movedRef.current) lastDownRef.current = 0;
+          movedRef.current = false;
+          draggingRef.current = false;
+        },
+        onDoubleClick: (event) => {
+          if (disabled) return;
+          event.preventDefault();
+          onReset();
+        },
+        children: /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
+          "svg",
+          {
+            viewBox: "0 0 100 100",
+            "aria-hidden": "true",
+            style: { position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" },
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("circle", { cx: "50", cy: "50", r: "49", fill: "rgba(8,8,8,0.35)", stroke: "#333", strokeWidth: "1" }),
+              /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("line", { x1: "50", y1: "2", x2: "50", y2: "98", stroke: "rgba(255,255,255,0.35)", strokeWidth: "0.8" }),
+              /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("line", { x1: "2", y1: "50", x2: "98", y2: "50", stroke: "rgba(255,255,255,0.35)", strokeWidth: "0.8" }),
+              /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+                "circle",
+                {
+                  cx: 50 + dx * 48,
+                  cy: 50 - dy * 48,
+                  r: "5",
+                  fill: "#fff",
+                  stroke: "#111",
+                  strokeWidth: "1.5",
+                  "data-grade-wheel-handle": name
+                }
+              )
+            ]
+          }
+        )
+      }
+    );
+  };
+  var GradeCurveEditor = ({ name, points, disabled, onChange }) => {
+    const svgRef = (0, import_react5.useRef)(null);
+    const draggingRef = (0, import_react5.useRef)(null);
+    const curveMovedRef = (0, import_react5.useRef)(false);
+    const lastDownRef = (0, import_react5.useRef)(null);
+    const curveX = (x) => FILM_GRADE_V3_CURVE_PAD + clampKeyframe(x, 0, 1) * FILM_GRADE_V3_CURVE_PLOT;
+    const curveY = (y) => FILM_GRADE_V3_CURVE_PAD + (1 - clampKeyframe(y, 0, 1)) * FILM_GRADE_V3_CURVE_PLOT;
+    const toPoint = (event) => {
+      const svg = svgRef.current;
+      if (!svg) return null;
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return null;
+      const padX = rect.width * (FILM_GRADE_V3_CURVE_PAD / 100);
+      const padY = rect.height * (FILM_GRADE_V3_CURVE_PAD / 100);
+      const plotWidth = rect.width * (FILM_GRADE_V3_CURVE_PLOT / 100);
+      const plotHeight = rect.height * (FILM_GRADE_V3_CURVE_PLOT / 100);
+      const x = clampKeyframe((event.clientX - rect.left - padX) / plotWidth, 0, 1);
+      const y = clampKeyframe(1 - (event.clientY - rect.top - padY) / plotHeight, 0, 1);
+      return [x, y];
+    };
+    const copyPoints = () => points.map((point) => [point[0], point[1]]);
+    const movePoint = (index, xRaw, yRaw) => {
+      const current = copyPoints();
+      const point = current[index];
+      if (!point) return;
+      if (index === 0) {
+        point[1] = clampKeyframe(yRaw, 0, current.length > 1 ? current[1][1] : 1);
+      } else if (index === current.length - 1) {
+        point[1] = clampKeyframe(yRaw, current.length > 1 ? current[index - 1][1] : 0, 1);
+      } else {
+        const prev = current[index - 1];
+        const next = current[index + 1];
+        const gap = Math.min(FILM_GRADE_V3_CURVE_X_GAP, Math.max(0, (next[0] - prev[0]) / 4));
+        point[0] = clampKeyframe(xRaw, prev[0] + gap, next[0] - gap);
+        point[1] = clampKeyframe(yRaw, prev[1], next[1]);
+      }
+      onChange(current);
+    };
+    const addPoint = (xRaw, yRaw) => {
+      if (disabled || points.length >= FILM_GRADE_V3_CURVE_MAX_POINTS) return;
+      let insertAt = -1;
+      for (let index = 0; index < points.length - 1; index++) {
+        if (xRaw > points[index][0] && xRaw < points[index + 1][0]) {
+          insertAt = index + 1;
+          break;
+        }
+      }
+      if (insertAt < 1) return;
+      const prev = points[insertAt - 1];
+      const next = points[insertAt];
+      const gap = Math.min(FILM_GRADE_V3_CURVE_X_GAP, Math.max(0, (next[0] - prev[0]) / 4));
+      if (xRaw <= prev[0] + gap * 0.25 || xRaw >= next[0] - gap * 0.25) return;
+      const x = clampKeyframe(xRaw, prev[0] + gap, next[0] - gap);
+      const y = clampKeyframe(yRaw, prev[1], next[1]);
+      const current = copyPoints();
+      onChange([...current.slice(0, insertAt), [x, y], ...current.slice(insertAt)]);
+    };
+    const removePoint = (index) => {
+      if (index <= 0 || index >= points.length - 1) return;
+      onChange(copyPoints().filter((_point, pointIndex) => pointIndex !== index));
+    };
+    const path = points.map(
+      (point, index) => (index === 0 ? "M " : "L ") + curveX(point[0]).toFixed(3) + " " + curveY(point[1]).toFixed(3)
+    ).join(" ");
+    return /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { "data-grade-curve-group": name, style: { display: "grid", gap: "4px", justifyItems: "start", minWidth: 0 }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "fs-keyframe-labels", style: { width: "160px", maxWidth: "100%" }, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("strong", { children: FILM_GRADE_V3_CURVE_LABELS[name] }),
+        /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("span", { children: [
+          points.length,
+          " \u70B9"
+        ] })
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
+        "svg",
+        {
+          ref: svgRef,
+          className: "fs-keyframe-graph",
+          "data-grade-curve": name,
+          "data-grade-curve-points": JSON.stringify(points),
+          viewBox: "0 0 100 100",
+          preserveAspectRatio: "none",
+          role: "img",
+          "aria-label": FILM_GRADE_V3_CURVE_LABELS[name] + " \u66F2\u7EBF\uFF1B\u70B9\u51FB\u6DFB\u52A0\u8282\u70B9\uFF0C\u62D6\u52A8\u8C03\u6574\uFF0C\u53CC\u51FB\u5220\u9664\u5185\u90E8\u8282\u70B9",
+          style: {
+            width: "160px",
+            height: "160px",
+            maxWidth: "100%",
+            border: "1px solid #343434",
+            borderRadius: "4px",
+            cursor: disabled ? "not-allowed" : "crosshair",
+            userSelect: "none"
+          },
+          onPointerDown: (event) => {
+            if (disabled) return;
+            if (event.target?.closest?.("[data-grade-curve-point]")) return;
+            const mapped = toPoint(event);
+            if (!mapped) return;
+            event.preventDefault();
+            addPoint(mapped[0], mapped[1]);
+          },
+          onPointerMove: (event) => {
+            const index = draggingRef.current;
+            if (index === null) return;
+            const mapped = toPoint(event);
+            if (!mapped) return;
+            event.preventDefault();
+            curveMovedRef.current = true;
+            movePoint(index, mapped[0], mapped[1]);
+          },
+          onPointerUp: () => {
+            if (curveMovedRef.current) lastDownRef.current = null;
+            curveMovedRef.current = false;
+            draggingRef.current = null;
+          },
+          onPointerCancel: () => {
+            if (curveMovedRef.current) lastDownRef.current = null;
+            curveMovedRef.current = false;
+            draggingRef.current = null;
+          },
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("rect", { x: "0", y: "0", width: "100", height: "100", fill: "#141414" }),
+            [0, 25, 50, 75, 100].map((value) => /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+              "line",
+              {
+                x1: curveX(0),
+                x2: curveX(1),
+                y1: curveY(value / 100),
+                y2: curveY(value / 100),
+                className: "fs-keyframe-grid"
+              },
+              "h" + value
+            )),
+            [0, 25, 50, 75, 100].map((value) => /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+              "line",
+              {
+                x1: curveX(value / 100),
+                x2: curveX(value / 100),
+                y1: curveY(1),
+                y2: curveY(0),
+                className: "fs-keyframe-grid"
+              },
+              "v" + value
+            )),
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+              "rect",
+              {
+                x: curveX(0),
+                y: curveY(1),
+                width: FILM_GRADE_V3_CURVE_PLOT,
+                height: FILM_GRADE_V3_CURVE_PLOT,
+                fill: "none",
+                stroke: "#343434",
+                strokeWidth: "0.7"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+              "line",
+              {
+                x1: curveX(0),
+                y1: curveY(0),
+                x2: curveX(1),
+                y2: curveY(1),
+                stroke: "#555",
+                strokeWidth: "0.6",
+                strokeDasharray: "2 2"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("path", { "data-grade-curve-path": name, d: path, className: "fs-keyframe-curve", fill: "none" }),
+            points.map((point, index) => /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+              "circle",
+              {
+                "data-grade-curve-point": index,
+                "data-curve-x": point[0],
+                "data-curve-y": point[1],
+                cx: curveX(point[0]),
+                cy: curveY(point[1]),
+                r: "4.5",
+                className: "fs-keyframe-point",
+                tabIndex: disabled ? -1 : 0,
+                role: "slider",
+                "aria-label": FILM_GRADE_V3_CURVE_LABELS[name] + " \u8282\u70B9 " + (index + 1),
+                onPointerDown: (event) => {
+                  if (disabled) return;
+                  event.stopPropagation();
+                  const now = Date.now();
+                  const previous = lastDownRef.current;
+                  if (previous && previous.index === index && now - previous.time <= 400) {
+                    lastDownRef.current = null;
+                    draggingRef.current = null;
+                    curveMovedRef.current = false;
+                    removePoint(index);
+                    return;
+                  }
+                  lastDownRef.current = { index, time: now };
+                  curveMovedRef.current = false;
+                  draggingRef.current = index;
+                  svgRef.current?.setPointerCapture(event.pointerId);
+                },
+                onKeyDown: (event) => {
+                  if (disabled) return;
+                  if (event.key === "Delete" || event.key === "Backspace") {
+                    event.preventDefault();
+                    removePoint(index);
+                  }
+                }
+              },
+              name + "-" + index
+            ))
+          ]
+        }
+      )
+    ] });
+  };
   var ClipInspector = ({ clip, projectId, emptyMessage }) => {
     const [feedback, setFeedback] = (0, import_react5.useState)("");
     const [copyFields, setCopyFields] = (0, import_react5.useState)(() => [...FILM_CLIP_COPY_FIELDS]);
@@ -27946,6 +28678,7 @@
     const [gradeDraft, setGradeDraft] = (0, import_react5.useState)(() => parseFilmGradeDraft(String(clip?.attrs?.["data-film-grade"] || "")));
     const [gradeDirty, setGradeDirty] = (0, import_react5.useState)(false);
     const [gradeFeedback, setGradeFeedback] = (0, import_react5.useState)("");
+    const [selectedWheel, setSelectedWheel] = (0, import_react5.useState)("lift");
     const [lutOptions, setLutOptions] = (0, import_react5.useState)([]);
     const [lutPending, setLutPending] = (0, import_react5.useState)(false);
     const keyframesAttribute = clip?.attrs?.["data-film-keyframes"] || "";
@@ -28040,6 +28773,56 @@
     const trackLocked = Boolean(clip.trackLocked);
     const readOnly = clipLocked || trackLocked;
     const gradeControlsDisabled = readOnly || gradeDraft.error !== "";
+    const markGradeChanged = () => {
+      setGradeDirty(true);
+      setGradeFeedback("");
+    };
+    const updateGradeWheel = (wheel, channel, value) => {
+      setGradeDraft((current) => ({
+        ...current,
+        wheels: { ...current.wheels, [wheel]: { ...current.wheels[wheel], [channel]: value } }
+      }));
+      markGradeChanged();
+    };
+    const updateGradeWheelRgb = (wheel, r, g, b) => {
+      const format = (value) => {
+        const rounded = Math.round(value * 1e4) / 1e4;
+        return String(rounded === 0 ? 0 : rounded);
+      };
+      setGradeDraft((current) => ({
+        ...current,
+        wheels: { ...current.wheels, [wheel]: {
+          ...current.wheels[wheel],
+          r: format(r),
+          g: format(g),
+          b: format(b)
+        } }
+      }));
+      markGradeChanged();
+    };
+    const resetGradeWheel = (wheel) => {
+      const defaults = gradeV3WheelsDefaults()[wheel];
+      setGradeDraft((current) => ({
+        ...current,
+        wheels: { ...current.wheels, [wheel]: defaults }
+      }));
+      markGradeChanged();
+    };
+    const updateGradeCurve = (name, points) => {
+      setGradeDraft((current) => ({ ...current, curves: { ...current.curves, [name]: points } }));
+      markGradeChanged();
+    };
+    const resetGradeCurve = (name) => {
+      setGradeDraft((current) => ({ ...current, curves: { ...current.curves, [name]: [[0, 0], [1, 1]] } }));
+      markGradeChanged();
+    };
+    const updateGradeHsl = (band, field, value) => {
+      setGradeDraft((current) => ({
+        ...current,
+        hsl: { ...current.hsl, [band]: { ...current.hsl[band], [field]: value } }
+      }));
+      markGradeChanged();
+    };
     const speed = Number(form.speed || 1);
     const hasMediaControls = clip.tag === "video" || clip.tag === "audio";
     const animationInfo = keyframeInfo(animationProperty);
@@ -28321,7 +29104,7 @@
           "data-grade-supported": gradeDraft.error ? "false" : "true",
           children: [
             /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("h4", { children: "\u8C03\u8272 Grade" }),
-            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { className: "fs-inspector-description", children: "Basic + LUT\u3002v1 \u4E94\u4E2A\u57FA\u7840\u63A7\u4EF6\u4F5C\u7528\u4E8E\u663E\u793A\u57DF\uFF1Bv2 \u589E\u52A0\u4E94\u4E2A\u8272\u8C03\u63A7\u4EF6\u4E0E\u66DD\u5149\u57DF\u3002\u9884\u89C8\u3001Screening \u4E0E\u5BFC\u51FA\u5171\u7528\u540C\u4E00 Runtime \u5E27\u53D8\u6362\uFF1B\u4E2D\u6027\u503C\u4E0D\u5199\u5165\u6587\u6863\u3002" }),
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { className: "fs-inspector-description", children: "Color Workbench\uFF1ABasic + Color Wheels + Curves + HSL + LUT\u3002v1/v2 \u4FDD\u6301\u539F\u6709\u61D2\u6298\u53E0\u884C\u4E3A\uFF1Bv3 \u533A\u6BB5\u5168\u90E8\u4E2D\u6027\u65F6\u56DE\u9000 v1/v2\uFF0C\u4EFB\u4E00\u533A\u6BB5\u975E\u4E2D\u6027\u65F6\u5199\u5165\u5B8C\u6574 v3 \u6587\u6863\u3002\u9884\u89C8\u3001Screening \u4E0E\u5BFC\u51FA\u5171\u7528\u540C\u4E00 Runtime \u5E27\u53D8\u6362\uFF1B\u4E2D\u6027\u503C\u4E0D\u5199\u5165\u6587\u6863\u3002" }),
             gradeDraft.error ? /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "fs-alert fs-visible fs-error", role: "alert", "data-grade-error": "true", children: [
               gradeDraft.error,
               " \u5DF2\u505C\u6B62\u7F16\u8F91\u8BE5 Grade\uFF1B\u8BF7\u624B\u52A8\u4FEE\u590D\u7247\u6BB5\u5C5E\u6027\u6216\u660E\u786E\u79FB\u9664\uFF0C\u4E0D\u4F1A\u81EA\u52A8\u6309 v1 \u8986\u76D6\u3002"
@@ -28547,6 +29330,159 @@
               )
             ] }),
             /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { className: "fs-inspector-description", "data-grade-domain-note": "true", children: "linear \u4EC5\u6539\u53D8\u66DD\u5149\u7684\u8BA1\u7B97\u57DF\uFF1A\u5148\u6309 sRGB \u89E3\u7801\u3001\u66DD\u5149\u540E\u518D\u7F16\u7801\uFF1B\u5BF9\u6BD4\u5EA6\u3001\u9971\u548C\u5EA6\u3001\u8272\u6E29\u3001Tint \u4E0E\u4E94\u4E2A\u8272\u8C03\u63A7\u4EF6\u4ECD\u6309\u663E\u793A\u57DF\u5904\u7406\u3002\u66DD\u5149\u4E3A 0 \u65F6\u4E0E display \u7B49\u4EF7\u3002" }),
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "fs-grade-workbench", "data-grade-workbench": "true", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "fs-grade-workbench-section", "data-grade-section": "wheels", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("h5", { children: "Color Wheels" }),
+                /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { className: "fs-inspector-description", children: "Lift / Gamma / Gain \u8272\u8F6E\uFF1A\u62D6\u52A8\u5706\u76D8\u8C03\u6574 R/G/B\uFF0C\u53CC\u51FB\u5706\u76D8\u91CD\u7F6E\u8BE5\u8272\u8F6E\uFF1BM \u4E3A\u8272\u8F6E\u4E3B\u5F3A\u5EA6\u3002\u4FEE\u6539\u8272\u8F6E\u540E\u5199\u5165\u5B8C\u6574 v3 \u6587\u6863\u3002" }),
+                /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "fs-inspector-description", "data-grade-wheel-context": selectedWheel, children: [
+                  "\u5F53\u524D\u8272\u8F6E\uFF1A",
+                  FILM_GRADE_V3_WHEEL_LABELS[selectedWheel],
+                  " \xB7 R ",
+                  gradeDraft.wheels[selectedWheel].r,
+                  " / G ",
+                  gradeDraft.wheels[selectedWheel].g,
+                  " / B ",
+                  gradeDraft.wheels[selectedWheel].b,
+                  " / M ",
+                  gradeDraft.wheels[selectedWheel].m
+                ] }),
+                FILM_GRADE_V3_WHEELS.map((name) => {
+                  const range = FILM_GRADE_V3_WHEEL_RANGES[name];
+                  return /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
+                    "div",
+                    {
+                      "data-grade-wheel-group": name,
+                      style: { display: "grid", gap: "6px", margin: "8px 0", padding: "8px", border: "1px solid #343434", borderRadius: "6px", minWidth: 0 },
+                      children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "fs-keyframe-labels", children: [
+                          /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("strong", { children: FILM_GRADE_V3_WHEEL_LABELS[name] }),
+                          /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("span", { children: [
+                            range.min,
+                            " \u81F3 ",
+                            range.max
+                          ] })
+                        ] }),
+                        /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { style: { display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap" }, children: [
+                          /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+                            GradeWheelPad,
+                            {
+                              name,
+                              values: gradeDraft.wheels[name],
+                              disabled: gradeControlsDisabled,
+                              onSelect: () => setSelectedWheel(name),
+                              onChangeRgb: (r, g, b) => updateGradeWheelRgb(name, r, g, b),
+                              onReset: () => resetGradeWheel(name)
+                            }
+                          ),
+                          /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { style: { flex: "1 1 160px", minWidth: 0 }, children: [
+                            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { className: "fs-keyframe-bezier-values", children: FILM_GRADE_V3_WHEEL_CHANNELS.map((channel) => /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("label", { children: [
+                              channel.toUpperCase(),
+                              /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+                                "input",
+                                {
+                                  id: "fs-grade-" + name + "-" + channel,
+                                  "data-grade-wheel-input": name + "-" + channel,
+                                  type: "number",
+                                  min: range.min,
+                                  max: range.max,
+                                  step: range.step,
+                                  value: gradeDraft.wheels[name][channel],
+                                  disabled: gradeControlsDisabled,
+                                  onFocus: () => setSelectedWheel(name),
+                                  onChange: (event) => updateGradeWheel(name, channel, event.currentTarget.value)
+                                }
+                              )
+                            ] }, channel)) }),
+                            /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
+                              "button",
+                              {
+                                type: "button",
+                                className: "fs-btn",
+                                id: "fs-grade-" + name + "-reset",
+                                "data-grade-wheel-reset": name,
+                                disabled: gradeControlsDisabled,
+                                onClick: () => resetGradeWheel(name),
+                                style: { marginTop: "6px" },
+                                children: [
+                                  "\u91CD\u7F6E ",
+                                  FILM_GRADE_V3_WHEEL_LABELS[name]
+                                ]
+                              }
+                            )
+                          ] })
+                        ] })
+                      ]
+                    },
+                    name
+                  );
+                })
+              ] }),
+              /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "fs-grade-workbench-section", "data-grade-section": "curves", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("h5", { children: "Curves" }),
+                /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { className: "fs-inspector-description", children: "Master / Red / Green / Blue \u66F2\u7EBF\uFF1A\u70B9\u51FB\u66F2\u7EBF\u6846\u6DFB\u52A0\u5185\u90E8\u8282\u70B9\uFF0C\u62D6\u52A8\u8282\u70B9\u8C03\u6574\uFF0C\u53CC\u51FB\u5185\u90E8\u8282\u70B9\u5220\u9664\uFF1B\u9996\u5C3E x \u56FA\u5B9A\u4E3A 0 \u548C 1\uFF0Cx \u4E25\u683C\u9012\u589E\u4E14 y \u5355\u8C03\u4E0D\u51CF\uFF0C\u8282\u70B9\u6570 2 \u81F3 32\u3002" }),
+                /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: "10px" }, children: FILM_GRADE_V3_CURVES.map((name) => /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { "data-grade-curve-card": name, style: { display: "grid", gap: "4px", justifyItems: "start", minWidth: 0 }, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+                    GradeCurveEditor,
+                    {
+                      name,
+                      points: gradeDraft.curves[name],
+                      disabled: gradeControlsDisabled,
+                      onChange: (points) => updateGradeCurve(name, points)
+                    }
+                  ),
+                  /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
+                    "button",
+                    {
+                      type: "button",
+                      className: "fs-btn",
+                      id: "fs-grade-curve-reset-" + name,
+                      "data-grade-curve-reset": name,
+                      disabled: gradeControlsDisabled,
+                      onClick: () => resetGradeCurve(name),
+                      children: [
+                        "\u91CD\u7F6E ",
+                        FILM_GRADE_V3_CURVE_LABELS[name]
+                      ]
+                    }
+                  )
+                ] }, name)) })
+              ] }),
+              /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "fs-grade-workbench-section", "data-grade-section": "hsl", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("h5", { children: "HSL" }),
+                /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { className: "fs-inspector-description", children: "\u516B\u4E2A\u8272\u76F8\u5E26\uFF1A\u8272\u76F8 -180 \u81F3 180 \u5EA6\uFF0C\u9971\u548C\u5EA6\u4E0E\u660E\u5EA6 -100 \u81F3 100\u3002" }),
+                /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { style: { display: "grid", gap: "6px" }, children: FILM_GRADE_V3_HSL_BANDS.map((band) => /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
+                  "div",
+                  {
+                    "data-grade-hsl-band": band,
+                    style: { display: "grid", gap: "5px", padding: "7px", border: "1px solid #343434", borderRadius: "5px", minWidth: 0 },
+                    children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("strong", { style: { fontSize: "11px" }, children: band }),
+                      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { className: "fs-keyframe-bezier-values", style: { gridTemplateColumns: "repeat(3, minmax(46px, 1fr))" }, children: FILM_GRADE_V3_HSL_FIELDS.map((field) => {
+                        const range = FILM_GRADE_V3_HSL_RANGES[field];
+                        return /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("label", { children: [
+                          FILM_GRADE_V3_HSL_LABELS[field],
+                          /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+                            "input",
+                            {
+                              id: "fs-grade-hsl-" + band + "-" + field,
+                              "data-grade-hsl-input": band + "-" + field,
+                              type: "number",
+                              min: range.min,
+                              max: range.max,
+                              step: range.step,
+                              value: gradeDraft.hsl[band][field],
+                              disabled: gradeControlsDisabled,
+                              onChange: (event) => updateGradeHsl(band, field, event.currentTarget.value)
+                            }
+                          )
+                        ] }, field);
+                      }) })
+                    ]
+                  },
+                  band
+                )) })
+              ] })
+            ] }),
             /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("label", { className: "fs-inspector-field", children: [
               "LUT",
               /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
@@ -28612,7 +29548,8 @@
                 className: "fs-btn",
                 disabled: readOnly,
                 onClick: () => {
-                  setGradeDraft({ ...GRADE_DRAFT_DEFAULTS });
+                  setGradeDraft(gradeDraftDefaults());
+                  setSelectedWheel("lift");
                   setGradeDirty(true);
                   setGradeFeedback("");
                 },
