@@ -921,9 +921,22 @@ def read_review_evidence_packet(
         raise ReviewEvidenceError("REVIEW_EVIDENCE_UNSAFE", "审看状态不可验证。") from None
     if _is_reparse_stat(path_info) or not stat.S_ISREG(path_info.st_mode):
         raise ReviewEvidenceError("REVIEW_EVIDENCE_UNSAFE", "审看状态不是普通文件。")
+    # lstat followed by Path.read_text() leaves a replacement window: an attacker
+    # could swap the state file after validation and make read_text follow it.
+    # Reuse the same no-follow handle + fstat identity check used for screenshots,
+    # and verify the containing directory chain again after the read.
     try:
-        state_payload = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        state_candidate, state_chain_before = _screenshot_path(reviews, REVIEW_STATE_NAME)
+        state_bytes = _read_screenshot(state_candidate, state_chain_before[-1][1])
+        _, state_chain_after = _screenshot_path(reviews, REVIEW_STATE_NAME)
+    except ReviewStateError as exc:
+        raise _evidence_unsafe_or_invalid(exc) from None
+    if state_chain_after != state_chain_before:
+        raise ReviewEvidenceError(
+            "REVIEW_EVIDENCE_UNSAFE", "审看状态路径链在读取期间发生变化。")
+    try:
+        state_payload = json.loads(state_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
         raise ReviewEvidenceError(
             "REVIEW_EVIDENCE_SCREENSHOT_INVALID", "审看状态无法读取。") from None
     if (not isinstance(state_payload, dict)
