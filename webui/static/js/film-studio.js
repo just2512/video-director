@@ -3992,7 +3992,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
         var action=document.createElement('button');action.type='button';action.className='fs-btn';
         action.setAttribute('data-review-ai',item.id);
         action.textContent=S.aiReviewItemId===item.id?'取消 AI 依据':'AI 按此标注修改';
-        action.disabled=!current||!item.geometry||!item.screenshot||!item.resource_snapshot;
+        action.disabled=!current||!item.clip_id||!item.geometry||!item.screenshot||!item.resource_snapshot;
         row.appendChild(action);
       }
       list.appendChild(row);
@@ -4047,7 +4047,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
       var aiReviewId=target&&target.getAttribute&&target.getAttribute('data-review-ai');
       if(aiReviewId){
         var evidence=reviewCurrentItems().find(function(item){return item.id===aiReviewId;});
-        if(!evidence||evidence.type!=='annotation'||!evidence.geometry||!evidence.screenshot||!evidence.resource_snapshot){
+        if(!evidence||evidence.type!=='annotation'||!evidence.clip_id||!evidence.geometry||!evidence.screenshot||!evidence.resource_snapshot){
           S.aiReviewItemId='';S.reviewError='所选 AI 审看证据已失效，请重新选择当前版本标注';
         }else{
           S.aiReviewItemId=S.aiReviewItemId===aiReviewId?'':aiReviewId;S.reviewError='';
@@ -5903,7 +5903,7 @@ window.filmStudioCopyClips=function(){
     var reviewEvidenceItem=null;
     if(S.aiReviewItemId){
       reviewEvidenceItem=reviewCurrentItems().find(function(item){return item.id===S.aiReviewItemId;});
-      if(!reviewEvidenceItem||reviewEvidenceItem.type!=='annotation'||!reviewEvidenceItem.geometry||
+      if(!reviewEvidenceItem||reviewEvidenceItem.type!=='annotation'||!reviewEvidenceItem.clip_id||!reviewEvidenceItem.geometry||
           !reviewEvidenceItem.screenshot||!reviewEvidenceItem.resource_snapshot){
         S.aiReviewItemId='';updateReviewStatus();
         showStatus('AI 审看依据已失效；请重新选择当前版本的画面标注。','error');return;
