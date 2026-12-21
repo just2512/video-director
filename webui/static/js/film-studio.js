@@ -5900,6 +5900,15 @@ window.filmStudioCopyClips=function(){
     if(hasUncommittedInspectorEdits()){showStatus('请先应用 Inspector 属性草稿，或重新载入并确认丢弃，再请求 AI 修改。','error');return;}
     if(!S.data||!S.data.exists){showStatus('请先初始化影片文档。','error');return;}
     if(S.broken){showStatus('影片文件无效，已暂停 AI 编辑；修复后重新载入。','error');return;}
+    var reviewEvidenceItem=null;
+    if(S.aiReviewItemId){
+      reviewEvidenceItem=reviewCurrentItems().find(function(item){return item.id===S.aiReviewItemId;});
+      if(!reviewEvidenceItem||reviewEvidenceItem.type!=='annotation'||!reviewEvidenceItem.geometry||
+          !reviewEvidenceItem.screenshot||!reviewEvidenceItem.resource_snapshot){
+        S.aiReviewItemId='';updateReviewStatus();
+        showStatus('AI 审看依据已失效；请重新选择当前版本的画面标注。','error');return;
+      }
+    }
     if(S.proposal){window.filmStudioRejectProposal();}
     if(!alreadyShown)appendMessage(message,'user');
     input.value='';S.busy=true;S.aiActiveMessage=message;S.aiStreamText='';
@@ -5914,8 +5923,12 @@ window.filmStudioCopyClips=function(){
     appendMessage('AI 正在读取影片上下文并生成修改计划…','assistant');
     var controller=new AbortController();S.aiController=controller;
     try{
-      var request={project_id:S.projectId,base:S.rev,message:message,selected_clip_id:S.selectedId,stream:true,request_id:requestId};
-      if(S.selectedElement&&S.selectedElement.clipId===S.selectedId){
+      var request={project_id:S.projectId,base:S.rev,message:message,
+        selected_clip_id:reviewEvidenceItem?reviewEvidenceItem.clip_id:S.selectedId,
+        stream:true,request_id:requestId};
+      if(reviewEvidenceItem)request.review_item_id=reviewEvidenceItem.id;
+      if(S.selectedElement&&S.selectedElement.clipId===S.selectedId&&
+          (!reviewEvidenceItem||S.selectedElement.clipId===reviewEvidenceItem.clip_id)){
         if(S.selectedElement.baseRevision!==S.rev){
           appendMessage('画布元素上下文已过期，请在当前预览中重新选中该元素后再指挥修改。','assistant');
           showStatus('画布元素上下文已过期，请重新选择元素。','error');
