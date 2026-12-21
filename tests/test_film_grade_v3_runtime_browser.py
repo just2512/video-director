@@ -362,6 +362,77 @@ def _capture_alpha(payload: dict, args: list[str]) -> tuple[bytes, dict]:
         thread.join(timeout=5)
 
 
+def _direct_render(cases: dict[str, tuple[dict, list[tuple[int, int, int]]]],
+                   args: list[str]) -> dict[str, list[tuple[int, int, int]]]:
+    """Apply a grade to exact source pixels through the runtime engine."""
+    from playwright.async_api import async_playwright
+
+    import webui.server as web_server
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    request = {
+        name: {"grade": grade, "colors": [list(color) for color in colors]}
+        for name, (grade, colors) in cases.items()
+    }
+
+    async def scenario():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, args=args)
+            page = await browser.new_page()
+            errors: list[str] = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            try:
+                response = await page.goto(
+                    f"http://127.0.0.1:{server.server_port}/static/film-runtime.html",
+                    wait_until="load",
+                )
+                assert response and response.status == 200
+                result = await page.evaluate("""(cases) => {
+                  const out = {};
+                  const engine = window.FilmGrade.createEngine();
+                  for (const [name, item] of Object.entries(cases)) {
+                    const grade = window.FilmGrade.parseGrade(JSON.stringify(item.grade));
+                    const width = item.colors.length;
+                    const source = document.createElement('canvas');
+                    source.width = width; source.height = 1;
+                    const sourceContext = source.getContext('2d');
+                    const image = sourceContext.createImageData(width, 1);
+                    for (let index = 0; index < width; index += 1) {
+                      image.data[index * 4] = item.colors[index][0];
+                      image.data[index * 4 + 1] = item.colors[index][1];
+                      image.data[index * 4 + 2] = item.colors[index][2];
+                      image.data[index * 4 + 3] = 255;
+                    }
+                    sourceContext.putImageData(image, 0, 0);
+                    const target = document.createElement('canvas');
+                    target.width = width; target.height = 1;
+                    engine.apply(source, grade, null, target, width, 1, '');
+                    const data = target.getContext('2d').getImageData(0, 0, width, 1).data;
+                    const pixels = [];
+                    for (let index = 0; index < width; index += 1) {
+                      pixels.push([
+                        data[index * 4], data[index * 4 + 1], data[index * 4 + 2],
+                      ]);
+                    }
+                    out[name] = pixels;
+                  }
+                  return out;
+                }""", request)
+            finally:
+                await browser.close()
+            assert not errors, errors
+            return result
+
+    try:
+        return asyncio.run(scenario())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 # --- Independent Python reference implementation of the frozen contract ---
 
 def _clamp01(value: float) -> float:
@@ -519,23 +590,225 @@ def _hsl_to_rgb(h: float, s: float, l: float) -> list[float]:
     return [_clamp01(r + m), _clamp01(g + m), _clamp01(b + m)]
 
 
-def _apply_hsl(r: float, g: float, b: float, hsl: dict) -> list[float]:
+def _hsl_prep_curve_data(points: list[list[float]]) -> list[list[float]]:
+    """Wrap periodic control points into one period and add the wrap copies."""
+    out = []
+    for x, y in points:
+        if x < 0:
+            out.append([x + 1.0, y])
+        elif x >= 1:
+            out.append([x - 1.0, y])
+        else:
+            out.append([x, y])
+    out.sort(key=lambda point: point[0])
+    tol = 2e-3
+    x_span = out[-1][0] - out[0][0]
+    for index in range(1, len(out)):
+        if out[index][0] - out[index - 1][0] < x_span * tol:
+            out[index][0] = out[index - 1][0] + x_span * tol
+    last = out[-1]
+    out.insert(0, [last[0] - 1.0, last[1]])
+    first = out[1]
+    out.append([first[0] + 1.0, first[1]])
+    return out
+
+
+def _hsl_estimate_slopes(points: list[list[float]]) -> list[float]:
+    """Horizontal periodic hue-curve slopes (OpenColorIO EstimateHueSlopes)."""
+    count = len(points)
+    secants = []
+    for index in range(count - 1):
+        dx = points[index + 1][0] - points[index][0]
+        dy = points[index + 1][1] - points[index][1]
+        secants.append(dy / dx)
+    if count == 2:
+        return [secants[0], secants[0]]
+    slopes = [0.0]
+    for index in range(1, count - 1):
+        denom = secants[index] + secants[index - 1]
+        if abs(denom) < 1e-3:
+            divisor = -1e-3 if denom < 0 else 1e-3
+        else:
+            divisor = denom
+        slope = (2.0 * secants[index] * secants[index - 1]) / divisor
+        if secants[index] * secants[index - 1] <= 0:
+            slope = 0.0
+        slopes.append(slope)
+    slopes.append(0.5 * (3.0 * secants[count - 2] - slopes[count - 2]))
+    slopes[0] = 0.5 * (3.0 * secants[0] - slopes[1])
+    for index in range(count - 1):
+        k = 0.2
+        if abs(slopes[index]) > abs(slopes[index + 1]):
+            k = 1.0 - k
+        near_min = slopes[index] + k * (slopes[index + 1] - slopes[index])
+        scale = 1.0
+        if near_min != 0:
+            scale = (0.75 * 2.0 * secants[index]) / near_min
+        if scale < 1.0:
+            slopes[index] *= scale
+            slopes[index + 1] *= scale
+    slopes[0] = slopes[count - 2]
+    slopes[count - 1] = slopes[1]
+    return slopes
+
+
+def _hsl_calc_ksi(index: int, points: list[list[float]], slopes: list[float]) -> float:
+    x0, y0 = points[index]
+    x1, y1 = points[index + 1]
+    k = 0.2
+    dx = x1 - x0
+    secant = (y1 - y0) / dx
+    m0, m1 = slopes[index], slopes[index + 1]
+    if secant < 0:
+        m0, m1 = -slopes[index], -slopes[index + 1]
+        secant = -secant
+    x_mid = x0 + 0.5 * dx
+    left_bnd = x0 + dx * k
+    right_bnd = x1 - dx * k
+    top_bnd, bottom_bnd = left_bnd, right_bnd
+    m_min, m_max = m0, m1
+    if m0 > m1:
+        m_max, m_min = m0, m1
+        top_bnd, bottom_bnd = right_bnd, left_bnd
+    dm = m_max - m_min
+    b = 1.0 - 0.5 * k
+    b_high = m_min + b * dm
+    b_low = m_min + (1.0 - b) * dm
+    bbb = m_max * 4.0
+    bb = m_max * 1.1
+    rel_diff = dm / max(0.01, m_max)
+    alpha = max(0.0, min((rel_diff - 0.05) / (0.75 - 0.05), 1.0))
+    top_bnd = x_mid + alpha * (top_bnd - x_mid)
+    bottom_bnd = x_mid + alpha * (bottom_bnd - x_mid)
+    if secant >= bbb:
+        return x_mid
+    if secant > bb:
+        return top_bnd + ((secant - bb) / (bbb - bb)) * (x_mid - top_bnd)
+    if secant >= b_high:
+        return top_bnd
+    if secant > b_low and b_high != b_low:
+        return bottom_bnd + ((secant - b_low) / (b_high - b_low)) * (top_bnd - bottom_bnd)
+    return bottom_bnd
+
+
+def _hsl_fit_periodic(points: list[list[float]], identity: float) -> dict | None:
+    """Fit the periodic piecewise-quadratic curve through the band anchors."""
+    if len(points) < 2 or all(y == identity for _, y in points):
+        return None
+    wrapped = _hsl_prep_curve_data(points)
+    slopes = _hsl_estimate_slopes(wrapped)
+    fit = {"knots": [wrapped[0][0]], "A": [], "B": [], "C": []}
+    for index in range(len(wrapped) - 1):
+        x0, y0 = wrapped[index]
+        x1, y1 = wrapped[index + 1]
+        dx = x1 - x0
+        secant = (y1 - y0) / dx
+        if abs((slopes[index] + slopes[index + 1]) - 2.0 * secant) <= 1e-5:
+            fit["C"].append(y0)
+            fit["B"].append(slopes[index])
+            fit["A"].append(0.5 * (slopes[index + 1] - slopes[index]) / dx)
+        else:
+            ksi = _hsl_calc_ksi(index, wrapped, slopes)
+            m_bar = (2.0 * secant - slopes[index + 1]
+                     + ((slopes[index + 1] - slopes[index]) * (ksi - x0)) / (x1 - x0))
+            eta = (m_bar - slopes[index]) / (ksi - x0)
+            fit["C"].append(y0)
+            fit["B"].append(slopes[index])
+            fit["A"].append(0.5 * eta)
+            fit["C"].append(y0 + slopes[index] * (ksi - x0)
+                            + 0.5 * eta * (ksi - x0) * (ksi - x0))
+            fit["B"].append(m_bar)
+            fit["A"].append(0.5 * (slopes[index + 1] - m_bar) / (x1 - ksi))
+            fit["knots"].append(ksi)
+        fit["knots"].append(x1)
+    return fit
+
+
+def _hsl_eval_curve(fit: dict | None, x: float, identity: float) -> float:
+    if fit is None:
+        return identity
+    knots, coefficients_a = fit["knots"], fit["A"]
+    coefficients_b, coefficients_c = fit["B"], fit["C"]
+    last = len(knots) - 1
+    if x <= knots[0]:
+        return (x - knots[0]) * coefficients_b[0] + coefficients_c[0]
+    if x >= knots[last]:
+        t = knots[last] - knots[last - 1]
+        slope = 2.0 * coefficients_a[-1] * t + coefficients_b[-1]
+        offs = (coefficients_a[-1] * t + coefficients_b[-1]) * t + coefficients_c[-1]
+        return (x - knots[last]) * slope + offs
+    index = 0
+    while index < last - 1 and not x < knots[index + 1]:
+        index += 1
+    t = x - knots[index]
+    return (coefficients_a[index] * t + coefficients_b[index]) * t + coefficients_c[index]
+
+
+def _hsl_apply(r: float, g: float, b: float, hsl: dict) -> list[float]:
     if max(r, g, b) - min(r, g, b) <= 1e-10:
         return [r, g, b]
     h, s, l = _rgb_to_hsl(r, g, b)
-    best_band = HSL_BANDS[0]
-    best_distance = float("inf")
-    for band in HSL_BANDS:
-        raw = abs(h - HSL_CENTERS[band])
-        distance = min(raw, 360.0 - raw)
-        if distance < best_distance:
-            best_distance = distance
-            best_band = band
-    adjustment = hsl[best_band]
+    x = h / 360.0
+    anchors = [HSL_CENTERS[band] / 360.0 for band in HSL_BANDS]
+    hue_fit = _hsl_fit_periodic(
+        [[anchor, hsl[band]["hue"] / 360.0] for band, anchor in zip(HSL_BANDS, anchors)], 0.0)
+    sat_fit = _hsl_fit_periodic(
+        [[anchor, 1.0 + hsl[band]["saturation"] / 100.0]
+         for band, anchor in zip(HSL_BANDS, anchors)], 1.0)
+    light_fit = _hsl_fit_periodic(
+        [[anchor, hsl[band]["lightness"] / 100.0]
+         for band, anchor in zip(HSL_BANDS, anchors)], 0.0)
+    hue_delta = _hsl_eval_curve(hue_fit, x, 0.0)
+    sat_gain = max(0.0, _hsl_eval_curve(sat_fit, x, 1.0))
+    light_delta = _hsl_eval_curve(light_fit, x, 0.0)
+    h = (h + hue_delta * 360.0) % 360.0
+    s = _clamp01(s * sat_gain)
+    l = _clamp01(l + light_delta)
+    return _hsl_to_rgb(h, s, l)
+
+
+def _apply_hsl(r: float, g: float, b: float, hsl: dict) -> list[float]:
+    return _hsl_apply(r, g, b, hsl)
+
+
+def _hsl_band_endpoint_pixel(color: tuple[int, int, int], grade: dict,
+                             band: str) -> tuple[int, int, int]:
+    """Apply only one band's anchor adjustment (the old hard-switch endpoint)."""
+    r, g, b = (channel / 255.0 for channel in color)
+    r, g, b = _apply_basic(r, g, b, grade)
+    r, g, b = _apply_wheels(r, g, b, grade["wheels"])
+    r, g, b = _apply_curves(r, g, b, grade["curves"])
+    if max(r, g, b) - min(r, g, b) <= 1e-10:
+        return tuple(_to_byte(channel) for channel in (r, g, b))
+    h, s, l = _rgb_to_hsl(r, g, b)
+    adjustment = grade["hsl"][band]
     h = (h + adjustment["hue"]) % 360.0
     s = _clamp01(s * (1.0 + adjustment["saturation"] / 100.0))
     l = _clamp01(l + adjustment["lightness"] / 100.0)
-    return _hsl_to_rgb(h, s, l)
+    return tuple(_to_byte(channel) for channel in _hsl_to_rgb(h, s, l))
+
+
+def _hsl_hard_switch_pixel(color: tuple[int, int, int], grade: dict) -> tuple[int, int, int]:
+    """The old nearest-band hard switch, kept only to measure the discontinuity."""
+    r, g, b = (channel / 255.0 for channel in color)
+    r, g, b = _apply_basic(r, g, b, grade)
+    r, g, b = _apply_wheels(r, g, b, grade["wheels"])
+    r, g, b = _apply_curves(r, g, b, grade["curves"])
+    if max(r, g, b) - min(r, g, b) <= 1e-10:
+        return tuple(_to_byte(channel) for channel in (r, g, b))
+    h, s, l = _rgb_to_hsl(r, g, b)
+    nearest = min(
+        HSL_BANDS,
+        key=lambda band: min(
+            abs(h - HSL_CENTERS[band]), 360.0 - abs(h - HSL_CENTERS[band])),
+    )
+    return _hsl_band_endpoint_pixel(color, grade, nearest)
+
+
+def _hue_color(hue: float, saturation: float = 0.85,
+               lightness: float = 0.5) -> tuple[int, int, int]:
+    return tuple(_to_byte(channel) for channel in
+                 _hsl_to_rgb(hue % 360.0, saturation, lightness))
 
 
 def _apply_lut_1d(r: float, g: float, b: float, rows: list[tuple[float, float, float]],
@@ -1197,15 +1470,164 @@ def test_v3_wheels_curves_hsl_combined_reference_and_parity():
     assert analytic_gl == pytest.approx((179, 90, 45), abs=2), analytic_gl
     assert analytic_cpu == pytest.approx((179, 90, 45), abs=2), analytic_cpu
 
-    # Nearest-band selection: orange/magenta adjustments must not leak into
-    # colors whose nearest band is red or purple.
+    # Continuous periodic curves: orange/magenta adjustments reach neighboring
+    # hues smoothly, while an exact anchor (cell8 is hue 270, purple) keeps the
+    # contract anchor value and is untouched by magenta.
     nearest_gl = _pixels(webgl["v3r-hsl_nearest"])
     nearest_cpu = _pixels(cpu["v3r-hsl_nearest"])
     for pixels in (nearest_gl, nearest_cpu):
         assert pixels["cell2"] != pytest.approx(CELL_COLORS[2], abs=2)  # orange changes
-        assert pixels["cell1"] == pytest.approx(CELL_COLORS[1], abs=2)  # red unchanged
+        assert pixels["cell1"] != pytest.approx(CELL_COLORS[1], abs=2)  # cross-band from orange
         assert pixels["cell9"] != pytest.approx(CELL_COLORS[9], abs=2)  # magenta changes
-        assert pixels["cell8"] == pytest.approx(CELL_COLORS[8], abs=2)  # purple unchanged
+        assert pixels["cell8"] == pytest.approx(CELL_COLORS[8], abs=2)  # purple anchor unchanged
+
+
+def _hsl_grade(values: dict[str, tuple[float, float, float]]) -> dict:
+    grade = _v3_grade()
+    for band in HSL_BANDS:
+        hue, saturation, lightness = values.get(band, (0.0, 0.0, 0.0))
+        grade["hsl"][band] = {
+            "hue": float(hue), "saturation": float(saturation), "lightness": float(lightness),
+        }
+    return grade
+
+
+def test_v3_hsl_periodic_curves_continuous_wrap_and_anchors():
+    pytest.importorskip("playwright.async_api")
+
+    magnitudes = (25.0, 35.0, 12.0)
+    alternating_bands = {}
+    for index, band in enumerate(HSL_BANDS):
+        sign = 1.0 if index % 2 == 0 else -1.0
+        alternating_bands[band] = tuple(sign * value for value in magnitudes)
+    alternating_grade = _hsl_grade(alternating_bands)
+
+    # Old nearest-band switches sit halfway between anchors; anchors themselves
+    # must also be smooth because the new influence curves are C1 there.
+    switch_midpoints = [15.0, 45.0, 90.0, 150.0, 210.0, 255.0, 285.0, 330.0]
+    boundary_pairs = [
+        (_hue_color(midpoint - 1.0), _hue_color(midpoint + 1.0))
+        for midpoint in switch_midpoints
+    ]
+    anchor_centers = [HSL_CENTERS[band] for band in HSL_BANDS]
+    anchor_neighbor_pairs = [
+        (_hue_color((center - 1.0) % 360.0), _hue_color((center + 1.0) % 360.0))
+        for center in anchor_centers
+    ]
+
+    mid_grade = _hsl_grade({
+        "red": (50.0, 60.0, 15.0), "orange": (-50.0, -60.0, -15.0),
+        "yellow": (40.0, 50.0, 10.0), "green": (-40.0, -50.0, -10.0),
+        "cyan": (30.0, 40.0, 8.0), "blue": (-30.0, -40.0, -8.0),
+        "purple": (20.0, 30.0, 6.0), "magenta": (-20.0, -30.0, -6.0),
+    })
+    gap_pairs = [
+        ("red", "orange", 15.0), ("orange", "yellow", 45.0),
+        ("yellow", "green", 90.0), ("green", "cyan", 150.0),
+        ("cyan", "blue", 210.0), ("blue", "purple", 255.0),
+        ("purple", "magenta", 285.0), ("magenta", "red", 330.0),
+    ]
+    midgap_colors = [_hue_color(midpoint) for _, _, midpoint in gap_pairs]
+
+    wrap_grade = _hsl_grade({
+        "red": (40.0, 60.0, 20.0), "orange": (10.0, 10.0, 5.0),
+        "magenta": (-40.0, -60.0, -20.0),
+    })
+    wrap_colors = [_hue_color(359.0), _hue_color(1.0)]
+
+    anchor_bands = {
+        "red": (17.0, 30.0, 8.0), "orange": (-13.0, 45.0, -7.0),
+        "yellow": (23.0, -25.0, 12.0), "green": (-31.0, 15.0, -9.0),
+        "cyan": (29.0, -35.0, 11.0), "blue": (-19.0, 55.0, -5.0),
+        "purple": (11.0, -15.0, 7.0), "magenta": (-27.0, 35.0, -13.0),
+    }
+    anchor_grade = _hsl_grade(anchor_bands)
+    anchor_colors = {
+        "red": (254, 0, 0), "orange": (254, 127, 0), "yellow": (254, 254, 0),
+        "green": (0, 254, 0), "cyan": (0, 254, 254), "blue": (0, 0, 254),
+        "purple": (127, 0, 254), "magenta": (254, 0, 254),
+    }
+
+    cases = {
+        "boundary": (alternating_grade,
+                     [color for pair in boundary_pairs for color in pair]),
+        "anchor_neighbor": (alternating_grade,
+                            [color for pair in anchor_neighbor_pairs for color in pair]),
+        "midgap": (mid_grade, midgap_colors),
+        "wrap": (wrap_grade, wrap_colors),
+        "anchor": (anchor_grade, [anchor_colors[band] for band in HSL_BANDS]),
+    }
+    webgl = _direct_render(cases, ["--no-sandbox"])
+    cpu = _direct_render(cases, ["--no-sandbox", "--disable-webgl", "--disable-gpu"])
+
+    for layer_name, rendered in (("webgl", webgl), ("cpu", cpu)):
+        boundary_pixels = rendered["boundary"]
+        for index, (midpoint, pair) in enumerate(zip(switch_midpoints, boundary_pairs)):
+            left, right = boundary_pixels[index * 2], boundary_pixels[index * 2 + 1]
+            assert left == pytest.approx(_reference_pixel(pair[0], alternating_grade), abs=3), (
+                layer_name, "boundary", midpoint, pair[0], left)
+            assert right == pytest.approx(_reference_pixel(pair[1], alternating_grade), abs=3), (
+                layer_name, "boundary", midpoint, pair[1], right)
+            smooth_diff = max(abs(a - b) for a, b in zip(left, right))
+            hard_diff = max(abs(a - b) for a, b in zip(
+                _hsl_hard_switch_pixel(pair[0], alternating_grade),
+                _hsl_hard_switch_pixel(pair[1], alternating_grade)))
+            assert hard_diff >= 60, (layer_name, "boundary", midpoint, hard_diff)
+            assert smooth_diff <= hard_diff // 2, (
+                layer_name, "boundary", midpoint, smooth_diff, hard_diff, left, right)
+
+        anchor_neighbor_pixels = rendered["anchor_neighbor"]
+        for index, (center, pair) in enumerate(zip(anchor_centers, anchor_neighbor_pairs)):
+            left = anchor_neighbor_pixels[index * 2]
+            right = anchor_neighbor_pixels[index * 2 + 1]
+            assert left == pytest.approx(_reference_pixel(pair[0], alternating_grade), abs=3), (
+                layer_name, "anchor_neighbor", center, pair[0], left)
+            assert right == pytest.approx(_reference_pixel(pair[1], alternating_grade), abs=3), (
+                layer_name, "anchor_neighbor", center, pair[1], right)
+            assert max(abs(a - b) for a, b in zip(left, right)) <= 12, (
+                layer_name, "anchor_neighbor", center, left, right)
+
+        midgap_pixels = rendered["midgap"]
+        for index, (band_a, band_b, midpoint) in enumerate(gap_pairs):
+            color = midgap_colors[index]
+            actual = midgap_pixels[index]
+            assert actual == pytest.approx(_reference_pixel(color, mid_grade), abs=3), (
+                layer_name, "midgap", midpoint, actual)
+            endpoint_a = _hsl_band_endpoint_pixel(color, mid_grade, band_a)
+            endpoint_b = _hsl_band_endpoint_pixel(color, mid_grade, band_b)
+            assert max(abs(a - b) for a, b in zip(actual, endpoint_a)) >= 20, (
+                layer_name, "midgap", midpoint, band_a, actual, endpoint_a)
+            assert max(abs(a - b) for a, b in zip(actual, endpoint_b)) >= 20, (
+                layer_name, "midgap", midpoint, band_b, actual, endpoint_b)
+
+        wrap_pixels = rendered["wrap"]
+        for index, color in enumerate(wrap_colors):
+            assert wrap_pixels[index] == pytest.approx(_reference_pixel(color, wrap_grade), abs=3), (
+                layer_name, "wrap", color, wrap_pixels[index])
+        assert max(abs(a - b) for a, b in zip(wrap_pixels[0], wrap_pixels[1])) <= 10, (
+            layer_name, "wrap", wrap_pixels[0], wrap_pixels[1])
+
+        anchor_pixels = rendered["anchor"]
+        for index, band in enumerate(HSL_BANDS):
+            color = anchor_colors[band]
+            h, s, l = _rgb_to_hsl(*(channel / 255.0 for channel in color))
+            assert abs(h - HSL_CENTERS[band]) <= 1e-9, (band, h)
+            adjustment = anchor_bands[band]
+            contract = tuple(_to_byte(channel) for channel in _hsl_to_rgb(
+                (h + adjustment[0]) % 360.0,
+                _clamp01(s * (1.0 + adjustment[1] / 100.0)),
+                _clamp01(l + adjustment[2] / 100.0),
+            ))
+            assert _reference_pixel(color, anchor_grade) == contract, (band, color, contract)
+            assert anchor_pixels[index] == pytest.approx(contract, abs=3), (
+                layer_name, "anchor", band, color, anchor_pixels[index], contract)
+
+    max_diff = 0
+    for name in cases:
+        for gl_pixel, cpu_pixel in zip(webgl[name], cpu[name]):
+            for channel in range(3):
+                max_diff = max(max_diff, abs(gl_pixel[channel] - cpu_pixel[channel]))
+    assert max_diff <= 1, max_diff
 
 
 def test_v3_alpha_preserved_on_webgl_and_cpu():

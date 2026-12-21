@@ -139,6 +139,208 @@ def _linear_to_srgb(value: float) -> float:
     return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1 / 2.4)) - 0.055
 
 
+def _hsl_prep_curve_data(points):
+    out = []
+    for x, y in points:
+        if x < 0:
+            out.append([x + 1.0, y])
+        elif x >= 1:
+            out.append([x - 1.0, y])
+        else:
+            out.append([x, y])
+    out.sort(key=lambda point: point[0])
+    tol = 2e-3
+    x_span = out[-1][0] - out[0][0]
+    for index in range(1, len(out)):
+        if out[index][0] - out[index - 1][0] < x_span * tol:
+            out[index][0] = out[index - 1][0] + x_span * tol
+    last = out[-1]
+    out.insert(0, [last[0] - 1.0, last[1]])
+    first = out[1]
+    out.append([first[0] + 1.0, first[1]])
+    return out
+
+
+def _hsl_estimate_slopes(points):
+    count = len(points)
+    secants = []
+    for index in range(count - 1):
+        dx = points[index + 1][0] - points[index][0]
+        dy = points[index + 1][1] - points[index][1]
+        secants.append(dy / dx)
+    if count == 2:
+        return [secants[0], secants[0]]
+    slopes = [0.0]
+    for index in range(1, count - 1):
+        denom = secants[index] + secants[index - 1]
+        if abs(denom) < 1e-3:
+            divisor = -1e-3 if denom < 0 else 1e-3
+        else:
+            divisor = denom
+        slope = (2.0 * secants[index] * secants[index - 1]) / divisor
+        if secants[index] * secants[index - 1] <= 0:
+            slope = 0.0
+        slopes.append(slope)
+    slopes.append(0.5 * (3.0 * secants[count - 2] - slopes[count - 2]))
+    slopes[0] = 0.5 * (3.0 * secants[0] - slopes[1])
+    for index in range(count - 1):
+        k = 0.2
+        if abs(slopes[index]) > abs(slopes[index + 1]):
+            k = 1.0 - k
+        near_min = slopes[index] + k * (slopes[index + 1] - slopes[index])
+        scale = 1.0
+        if near_min != 0:
+            scale = (0.75 * 2.0 * secants[index]) / near_min
+        if scale < 1.0:
+            slopes[index] *= scale
+            slopes[index + 1] *= scale
+    slopes[0] = slopes[count - 2]
+    slopes[count - 1] = slopes[1]
+    return slopes
+
+
+def _hsl_calc_ksi(index, points, slopes):
+    x0, y0 = points[index]
+    x1, y1 = points[index + 1]
+    k = 0.2
+    dx = x1 - x0
+    secant = (y1 - y0) / dx
+    m0, m1 = slopes[index], slopes[index + 1]
+    if secant < 0:
+        m0, m1 = -slopes[index], -slopes[index + 1]
+        secant = -secant
+    x_mid = x0 + 0.5 * dx
+    left_bnd = x0 + dx * k
+    right_bnd = x1 - dx * k
+    top_bnd, bottom_bnd = left_bnd, right_bnd
+    m_min, m_max = m0, m1
+    if m0 > m1:
+        m_max, m_min = m0, m1
+        top_bnd, bottom_bnd = right_bnd, left_bnd
+    dm = m_max - m_min
+    b = 1.0 - 0.5 * k
+    b_high = m_min + b * dm
+    b_low = m_min + (1.0 - b) * dm
+    bbb = m_max * 4.0
+    bb = m_max * 1.1
+    rel_diff = dm / max(0.01, m_max)
+    alpha = max(0.0, min((rel_diff - 0.05) / (0.75 - 0.05), 1.0))
+    top_bnd = x_mid + alpha * (top_bnd - x_mid)
+    bottom_bnd = x_mid + alpha * (bottom_bnd - x_mid)
+    if secant >= bbb:
+        return x_mid
+    if secant > bb:
+        return top_bnd + ((secant - bb) / (bbb - bb)) * (x_mid - top_bnd)
+    if secant >= b_high:
+        return top_bnd
+    if secant > b_low and b_high != b_low:
+        return bottom_bnd + ((secant - b_low) / (b_high - b_low)) * (top_bnd - bottom_bnd)
+    return bottom_bnd
+
+
+def _hsl_fit_periodic(points, identity):
+    if len(points) < 2 or all(y == identity for _, y in points):
+        return None
+    wrapped = _hsl_prep_curve_data(points)
+    slopes = _hsl_estimate_slopes(wrapped)
+    fit = {"knots": [wrapped[0][0]], "A": [], "B": [], "C": []}
+    for index in range(len(wrapped) - 1):
+        x0, y0 = wrapped[index]
+        x1, y1 = wrapped[index + 1]
+        dx = x1 - x0
+        secant = (y1 - y0) / dx
+        if abs((slopes[index] + slopes[index + 1]) - 2.0 * secant) <= 1e-5:
+            fit["C"].append(y0)
+            fit["B"].append(slopes[index])
+            fit["A"].append(0.5 * (slopes[index + 1] - slopes[index]) / dx)
+        else:
+            ksi = _hsl_calc_ksi(index, wrapped, slopes)
+            m_bar = (2.0 * secant - slopes[index + 1]
+                     + ((slopes[index + 1] - slopes[index]) * (ksi - x0)) / (x1 - x0))
+            eta = (m_bar - slopes[index]) / (ksi - x0)
+            fit["C"].append(y0)
+            fit["B"].append(slopes[index])
+            fit["A"].append(0.5 * eta)
+            fit["C"].append(y0 + slopes[index] * (ksi - x0)
+                            + 0.5 * eta * (ksi - x0) * (ksi - x0))
+            fit["B"].append(m_bar)
+            fit["A"].append(0.5 * (slopes[index + 1] - m_bar) / (x1 - ksi))
+            fit["knots"].append(ksi)
+        fit["knots"].append(x1)
+    return fit
+
+
+def _hsl_eval_curve(fit, x, identity):
+    if fit is None:
+        return identity
+    knots, coefficients_a = fit["knots"], fit["A"]
+    coefficients_b, coefficients_c = fit["B"], fit["C"]
+    last = len(knots) - 1
+    if x <= knots[0]:
+        return (x - knots[0]) * coefficients_b[0] + coefficients_c[0]
+    if x >= knots[last]:
+        t = knots[last] - knots[last - 1]
+        slope = 2.0 * coefficients_a[-1] * t + coefficients_b[-1]
+        offs = (coefficients_a[-1] * t + coefficients_b[-1]) * t + coefficients_c[-1]
+        return (x - knots[last]) * slope + offs
+    index = 0
+    while index < last - 1 and not x < knots[index + 1]:
+        index += 1
+    t = x - knots[index]
+    return (coefficients_a[index] * t + coefficients_b[index]) * t + coefficients_c[index]
+
+
+def _hsl_adjust(r: float, g: float, b: float, hsl_adjust: dict) -> list[float]:
+    if max(r, g, b) - min(r, g, b) <= 1e-10:
+        return [r, g, b]
+    mx, mn = max(r, g, b), min(r, g, b)
+    delta = mx - mn
+    l = (mx + mn) / 2.0
+    s = delta / max(mx + mn, 1e-10) if l <= 0.5 else delta / max(2.0 - mx - mn, 1e-10)
+    if mx == r:
+        h = (((g - b) / delta) % 6.0) * 60.0
+    elif mx == g:
+        h = ((b - r) / delta + 2.0) * 60.0
+    else:
+        h = ((r - g) / delta + 4.0) * 60.0
+    if h < 0:
+        h += 360.0
+    anchors = [HSL_CENTERS[band] / 360.0 for band in HSL_BANDS]
+    x = h / 360.0
+    hue_fit = _hsl_fit_periodic(
+        [[anchor, hsl_adjust[band]["hue"] / 360.0]
+         for band, anchor in zip(HSL_BANDS, anchors)], 0.0)
+    sat_fit = _hsl_fit_periodic(
+        [[anchor, 1.0 + hsl_adjust[band]["saturation"] / 100.0]
+         for band, anchor in zip(HSL_BANDS, anchors)], 1.0)
+    light_fit = _hsl_fit_periodic(
+        [[anchor, hsl_adjust[band]["lightness"] / 100.0]
+         for band, anchor in zip(HSL_BANDS, anchors)], 0.0)
+    hue_delta = _hsl_eval_curve(hue_fit, x, 0.0)
+    sat_gain = max(0.0, _hsl_eval_curve(sat_fit, x, 1.0))
+    light_delta = _hsl_eval_curve(light_fit, x, 0.0)
+    h = (h + hue_delta * 360.0) % 360.0
+    s = _clamp01(s * sat_gain)
+    l = _clamp01(l + light_delta)
+    c = (1.0 - abs(2.0 * l - 1.0)) * s
+    hp = h / 60.0
+    x = c * (1.0 - abs((hp % 2.0) - 1.0))
+    if hp < 1:
+        rr, gg, bb = c, x, 0.0
+    elif hp < 2:
+        rr, gg, bb = x, c, 0.0
+    elif hp < 3:
+        rr, gg, bb = 0.0, c, x
+    elif hp < 4:
+        rr, gg, bb = 0.0, x, c
+    elif hp < 5:
+        rr, gg, bb = x, 0.0, c
+    else:
+        rr, gg, bb = c, 0.0, x
+    m = l - c / 2.0
+    return [_clamp01(rr + m), _clamp01(gg + m), _clamp01(bb + m)]
+
+
 def _reference_pixel(rgb: tuple[int, int, int], grade: dict) -> tuple[int, int, int]:
     basic = grade["basic"]
     r, g, b = (channel / 255.0 for channel in rgb)
@@ -212,45 +414,7 @@ def _reference_pixel(rgb: tuple[int, int, int], grade: dict) -> tuple[int, int, 
         curved.append(_clamp01(eval_curve(curves["master"], y)))
     r, g, b = curved
 
-    hsl_adjust = grade["hsl"]
-    if max(r, g, b) - min(r, g, b) > 1e-10:
-        mx, mn = max(r, g, b), min(r, g, b)
-        delta = mx - mn
-        l = (mx + mn) / 2.0
-        s = delta / max(mx + mn, 1e-10) if l <= 0.5 else delta / max(2.0 - mx - mn, 1e-10)
-        if mx == r:
-            h = (((g - b) / delta) % 6.0) * 60.0
-        elif mx == g:
-            h = ((b - r) / delta + 2.0) * 60.0
-        else:
-            h = ((r - g) / delta + 4.0) * 60.0
-        if h < 0:
-            h += 360.0
-        best_band = min(
-            HSL_BANDS,
-            key=lambda band: min(abs(h - HSL_CENTERS[band]), 360 - abs(h - HSL_CENTERS[band])),
-        )
-        adjustment = hsl_adjust[best_band]
-        h = (h + adjustment["hue"]) % 360.0
-        s = _clamp01(s * (1.0 + adjustment["saturation"] / 100.0))
-        l = _clamp01(l + adjustment["lightness"] / 100.0)
-        c = (1.0 - abs(2.0 * l - 1.0)) * s
-        hp = h / 60.0
-        x = c * (1.0 - abs((hp % 2.0) - 1.0))
-        if hp < 1:
-            rr, gg, bb = c, x, 0.0
-        elif hp < 2:
-            rr, gg, bb = x, c, 0.0
-        elif hp < 3:
-            rr, gg, bb = 0.0, c, x
-        elif hp < 4:
-            rr, gg, bb = 0.0, x, c
-        elif hp < 5:
-            rr, gg, bb = x, 0.0, c
-        else:
-            rr, gg, bb = c, 0.0, x
-        m = l - c / 2.0
-        r, g, b = _clamp01(rr + m), _clamp01(gg + m), _clamp01(bb + m)
+    r, g, b = _hsl_adjust(r, g, b, grade["hsl"])
 
     strength = grade["lut"]["strength"]
     mapped = []

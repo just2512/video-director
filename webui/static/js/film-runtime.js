@@ -41,6 +41,10 @@
   });
   const HSL_FIELD_NAMES = ['hue', 'saturation', 'lightness'];
   const HSL_FIELD_RANGES = { hue: [-180, 180], saturation: [-100, 100], lightness: [-100, 100] };
+  const HSL_CURVE_KEYS = ['hue', 'saturation', 'lightness'];
+  const HSL_CURVE_STRIDE = 20;
+  const HSL_CURVE_COUNT = HSL_CURVE_KEYS.length;
+  const HSL_CURVE_TOTAL = HSL_CURVE_STRIDE * HSL_CURVE_COUNT;
 
   function fail(code, message) {
     const error = new Error(message);
@@ -488,28 +492,216 @@
     const m = l - c / 2;
     return [clamp01(r + m), clamp01(g + m), clamp01(b + m)];
   }
-  function applyHsl(r, g, b, hsl) {
-    if (Math.max(r, g, b) - Math.min(r, g, b) <= 1e-10) return [r, g, b];
-    let [h, s, l] = rgbToHsl(r, g, b);
-    let bestBand = HSL_BAND_NAMES[0], bestDistance = Infinity;
-    for (const name of HSL_BAND_NAMES) {
-      const raw = Math.abs(h - HSL_CENTERS[name]);
-      const distance = Math.min(raw, 360 - raw);
-      if (distance < bestDistance) {
-        bestDistance = distance;
-        bestBand = name;
+  // Periodic quadratic B-spline influence curves through the eight HSL band
+  // anchors (OpenColorIO GradingHueCurve / OpenFilm bspline.mjs). Fitted once on
+  // the CPU; the CPU path and the WebGL2 shader evaluate the same fitted knots
+  // and coefficients.
+  const hslFround = Math.fround;
+
+  function prepHslCurveData(points) {
+    const n = points.length;
+    const out = points.map(([x, y]) => {
+      if (x < 0) return [hslFround(x + 1), y];
+      if (x >= 1) return [hslFround(x - 1), y];
+      return [x, y];
+    });
+    for (let i = 0; i < n; i += 1) {
+      let min = i;
+      for (let j = i + 1; j < n; j += 1) {
+        if (out[j][0] < out[min][0]) min = j;
+      }
+      const swap = out[i];
+      out[i] = out[min];
+      out[min] = swap;
+    }
+    const tol = hslFround(2e-3);
+    const xSpan = hslFround(out[n - 1][0] - out[0][0]);
+    for (let i = 1; i < n; i += 1) {
+      const minGap = hslFround(xSpan * tol);
+      if (hslFround(out[i][0] - out[i - 1][0]) < minGap) {
+        out[i][0] = hslFround(out[i - 1][0] + minGap);
       }
     }
-    const band = hsl[bestBand];
-    h = modValue(h + band.hue, 360);
-    s = clamp01(s * (1 + band.saturation / 100));
-    l = clamp01(l + band.lightness / 100);
+    const last = out[n - 1];
+    out.unshift([hslFround(last[0] - 1), last[1]]);
+    const first = out[1];
+    out.push([hslFround(first[0] + 1), first[1]]);
+    return out;
+  }
+
+  function estimateHslSlopes(pts) {
+    const n = pts.length;
+    const secantSlope = [];
+    for (let i = 0; i < n - 1; i += 1) {
+      const dx = hslFround(pts[i + 1][0] - pts[i][0]);
+      const dy = hslFround(pts[i + 1][1] - pts[i][1]);
+      secantSlope.push(hslFround(dy / dx));
+    }
+    if (n === 2) return [secantSlope[0], secantSlope[0]];
+    const slopes = [0];
+    for (let i = 1; i < n - 1; i += 1) {
+      const denom = hslFround(secantSlope[i] + secantSlope[i - 1]);
+      const d = Math.abs(denom) < hslFround(1e-3)
+        ? (denom < 0 ? hslFround(-1e-3) : hslFround(1e-3)) : denom;
+      let s = hslFround(hslFround(hslFround(2 * secantSlope[i]) * secantSlope[i - 1]) / d);
+      if (hslFround(secantSlope[i] * secantSlope[i - 1]) <= 0) s = 0;
+      slopes.push(s);
+    }
+    slopes.push(hslFround(0.5 * hslFround(hslFround(3 * secantSlope[n - 2]) - slopes[n - 2])));
+    slopes[0] = hslFround(0.5 * hslFround(hslFround(3 * secantSlope[0]) - slopes[1]));
+    for (let i = 0; i < n - 1; i += 1) {
+      let k = hslFround(0.2);
+      if (Math.abs(slopes[i]) > Math.abs(slopes[i + 1])) k = hslFround(1 - k);
+      const mNearMin = hslFround(slopes[i] + hslFround(k * hslFround(slopes[i + 1] - slopes[i])));
+      let scale = 1;
+      if (mNearMin !== 0) {
+        scale = hslFround(hslFround(hslFround(0.75 * 2) * secantSlope[i]) / mNearMin);
+      }
+      if (scale < 1) {
+        slopes[i] = hslFround(scale * slopes[i]);
+        slopes[i + 1] = hslFround(scale * slopes[i + 1]);
+      }
+    }
+    slopes[0] = slopes[n - 2];
+    slopes[n - 1] = slopes[1];
+    return slopes;
+  }
+
+  function calcHslKsi(i, pts, slopes) {
+    const [x0, y0] = pts[i];
+    const [x1, y1] = pts[i + 1];
+    const k = hslFround(0.2);
+    const dx = hslFround(x1 - x0);
+    let secant = hslFround(hslFround(y1 - y0) / dx);
+    let m0 = slopes[i];
+    let m1 = slopes[i + 1];
+    if (secant < 0) {
+      m0 = -slopes[i];
+      m1 = -slopes[i + 1];
+      secant = -secant;
+    }
+    const xMid = hslFround(x0 + hslFround(0.5 * dx));
+    const leftBnd = hslFround(x0 + hslFround(dx * k));
+    const rightBnd = hslFround(x1 - hslFround(dx * k));
+    let topBnd = leftBnd;
+    let bottomBnd = rightBnd;
+    let mMin = m0;
+    let mMax = m1;
+    if (m0 > m1) {
+      mMax = m0;
+      mMin = m1;
+      topBnd = rightBnd;
+      bottomBnd = leftBnd;
+    }
+    const dm = hslFround(mMax - mMin);
+    const b = hslFround(1 - hslFround(0.5 * k));
+    const bHigh = hslFround(mMin + hslFround(b * dm));
+    const bLow = hslFround(mMin + hslFround(hslFround(1 - b) * dm));
+    const bbb = hslFround(mMax * 4);
+    const bb = hslFround(mMax * hslFround(1.1));
+    const mRelDiff = hslFround(dm / Math.max(hslFround(0.01), mMax));
+    const alpha = Math.max(0, Math.min(hslFround(hslFround(mRelDiff - hslFround(0.05))
+      / hslFround(hslFround(0.75) - hslFround(0.05))), 1));
+    topBnd = hslFround(xMid + hslFround(alpha * hslFround(topBnd - xMid)));
+    bottomBnd = hslFround(xMid + hslFround(alpha * hslFround(bottomBnd - xMid)));
+    if (secant >= bbb) return xMid;
+    if (secant > bb) {
+      return hslFround(topBnd + hslFround(hslFround(hslFround(secant - bb) / hslFround(bbb - bb))
+        * hslFround(xMid - topBnd)));
+    }
+    if (secant >= bHigh) return topBnd;
+    if (secant > bLow && bHigh !== bLow) {
+      return hslFround(bottomBnd + hslFround(hslFround(hslFround(secant - bLow)
+        / hslFround(bHigh - bLow)) * hslFround(topBnd - bottomBnd)));
+    }
+    return bottomBnd;
+  }
+
+  function fitHslPeriodicCurve(points, identity) {
+    if (points.length < 2 || points.every((point) => point[1] === identity)) return null;
+    const pts = prepHslCurveData(points);
+    const slopes = estimateHslSlopes(pts);
+    const fit = { knots: [pts[0][0]], A: [], B: [], C: [] };
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      const [x0, y0] = pts[i];
+      const [x1, y1] = pts[i + 1];
+      const dx = hslFround(x1 - x0);
+      const secant = hslFround(hslFround(y1 - y0) / dx);
+      if (Math.abs(hslFround(hslFround(slopes[i] + slopes[i + 1])
+        - hslFround(2 * secant))) <= hslFround(1e-5)) {
+        fit.C.push(y0);
+        fit.B.push(slopes[i]);
+        fit.A.push(hslFround(hslFround(0.5 * hslFround(slopes[i + 1] - slopes[i])) / dx));
+      } else {
+        const ksi = calcHslKsi(i, pts, slopes);
+        const mBar = hslFround(hslFround(hslFround(2 * secant) - slopes[i + 1])
+          + hslFround(hslFround(hslFround(slopes[i + 1] - slopes[i]) * hslFround(ksi - x0))
+            / hslFround(x1 - x0)));
+        const eta = hslFround(hslFround(mBar - slopes[i]) / hslFround(ksi - x0));
+        const start = hslFround(y0 + hslFround(slopes[i] * hslFround(ksi - x0)));
+        fit.C.push(y0);
+        fit.B.push(slopes[i]);
+        fit.A.push(hslFround(0.5 * eta));
+        fit.C.push(hslFround(start + hslFround(hslFround(hslFround(0.5 * eta) * hslFround(ksi - x0))
+          * hslFround(ksi - x0))));
+        fit.B.push(mBar);
+        fit.A.push(hslFround(hslFround(0.5 * hslFround(slopes[i + 1] - mBar))
+          / hslFround(x1 - ksi)));
+        fit.knots.push(ksi);
+      }
+      fit.knots.push(x1);
+    }
+    return fit;
+  }
+
+  function hslIdentityFit(identity) {
+    return { knots: [0, 1], A: [0], B: [0], C: [identity] };
+  }
+
+  function prepareHslCurves(hsl) {
+    const points = (valueOf) => HSL_BAND_NAMES.map((name) => [
+      HSL_CENTERS[name] / 360,
+      valueOf(hsl[name]),
+    ]);
+    return {
+      hue: fitHslPeriodicCurve(points((band) => band.hue / 360), 0) || hslIdentityFit(0),
+      saturation: fitHslPeriodicCurve(points((band) => 1 + band.saturation / 100), 1)
+        || hslIdentityFit(1),
+      lightness: fitHslPeriodicCurve(points((band) => band.lightness / 100), 0)
+        || hslIdentityFit(0),
+    };
+  }
+
+  function evalHslSpline(fit, x) {
+    const { knots, A, B, C } = fit;
+    const n = A.length;
+    const last = knots.length - 1;
+    if (x <= knots[0]) return (x - knots[0]) * B[0] + C[0];
+    if (x >= knots[last]) {
+      const t = knots[last] - knots[last - 1];
+      const slope = 2 * A[n - 1] * t + B[n - 1];
+      const offs = (A[n - 1] * t + B[n - 1]) * t + C[n - 1];
+      return (x - knots[last]) * slope + offs;
+    }
+    let i = 0;
+    while (i < last - 1 && !(x < knots[i + 1])) i += 1;
+    const t = x - knots[i];
+    return (A[i] * t + B[i]) * t + C[i];
+  }
+
+  function applyHsl(r, g, b, fits) {
+    if (Math.max(r, g, b) - Math.min(r, g, b) <= 1e-10) return [r, g, b];
+    let [h, s, l] = rgbToHsl(r, g, b);
+    const x = h / 360;
+    h = modValue(h + evalHslSpline(fits.hue, x) * 360, 360);
+    s = clamp01(s * Math.max(0, evalHslSpline(fits.saturation, x)));
+    l = clamp01(l + evalHslSpline(fits.lightness, x));
     return hslToRgb(h, s, l);
   }
-  function applyGradeV3(r, g, b, grade) {
+  function applyGradeV3(r, g, b, grade, hslFits) {
     const wheeled = applyWheels(r, g, b, grade.wheels);
     const curved = applyCurves(wheeled[0], wheeled[1], wheeled[2], grade.curves);
-    return applyHsl(curved[0], curved[1], curved[2], grade.hsl);
+    return applyHsl(curved[0], curved[1], curved[2], hslFits);
   }
   function lerp(a, b, t) { return a + (b - a) * t; }
   function sample1d(lut, value, channel) {
@@ -578,7 +770,11 @@
       uniform vec4 uLift, uGamma, uGain;
       uniform vec4 uCurvePts[64];
       uniform int uCurveCount[4];
-      uniform vec4 uHslBands[8];
+      uniform float uHslKnots[60];
+      uniform float uHslA[60];
+      uniform float uHslB[60];
+      uniform float uHslC[60];
+      uniform int uHslCount[3];
       float srgbToLinear(float c){
         c = clamp(c, 0.0, 1.0);
         return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
@@ -698,26 +894,42 @@
         float m = l - c * 0.5;
         return clamp(rgb + vec3(m), 0.0, 1.0);
       }
+      float evalHslCurve(int curve, float x){
+        int base = curve * 20;
+        int count = uHslCount[curve];
+        if (x <= uHslKnots[base]) {
+          return (x - uHslKnots[base]) * uHslB[base] + uHslC[base];
+        }
+        int last = count;
+        float kLast = uHslKnots[base + last];
+        if (x >= kLast) {
+          int seg = last - 1;
+          float t = kLast - uHslKnots[base + seg];
+          float slope = 2.0 * uHslA[base + seg] * t + uHslB[base + seg];
+          float offs = (uHslA[base + seg] * t + uHslB[base + seg]) * t + uHslC[base + seg];
+          return (x - kLast) * slope + offs;
+        }
+        int seg = 0;
+        for (int j = 0; j < 20; j++) {
+          if (j >= count - 1) break;
+          if (!(x < uHslKnots[base + j + 1])) seg = j + 1;
+          else break;
+        }
+        float t = x - uHslKnots[base + seg];
+        return (uHslA[base + seg] * t + uHslB[base + seg]) * t + uHslC[base + seg];
+      }
       vec3 applyHsl(vec3 c){
         float mx = max(max(c.r, c.g), c.b);
         float mn = min(min(c.r, c.g), c.b);
         if (mx - mn <= 1e-10) return c;
         vec3 hsl = rgb2hsl(c);
-        float centers[8] = float[8](0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 270.0, 300.0);
-        int best = 0;
-        float bestDistance = 1e9;
-        for (int i = 0; i < 8; i++) {
-          float raw = abs(hsl.x - centers[i]);
-          float distance = min(raw, 360.0 - raw);
-          if (distance < bestDistance) {
-            bestDistance = distance;
-            best = i;
-          }
-        }
-        vec4 band = uHslBands[best];
-        float h = mod(hsl.x + band.x, 360.0);
-        float s = clamp(hsl.y * (1.0 + band.y / 100.0), 0.0, 1.0);
-        float l = clamp(hsl.z + band.z / 100.0, 0.0, 1.0);
+        float x = hsl.x / 360.0;
+        float hueDelta = evalHslCurve(0, x);
+        float satGain = max(0.0, evalHslCurve(1, x));
+        float lightDelta = evalHslCurve(2, x);
+        float h = mod(hsl.x + hueDelta * 360.0, 360.0);
+        float s = clamp(hsl.y * satGain, 0.0, 1.0);
+        float l = clamp(hsl.z + lightDelta, 0.0, 1.0);
         return hsl2rgb(vec3(h, s, l));
       }
       void main(){
@@ -756,7 +968,8 @@
         gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
         for (const name of ['uSource', 'uExposure', 'uContrast', 'uSaturation', 'uTemp', 'uTint',
           'uVibrance', 'uHighlights', 'uShadows', 'uWhites', 'uBlacks', 'uGradeV2', 'uLinearExposure',
-          'uGradeV3', 'uLift', 'uGamma', 'uGain', 'uCurvePts', 'uCurveCount', 'uHslBands',
+          'uGradeV3', 'uLift', 'uGamma', 'uGain', 'uCurvePts', 'uCurveCount',
+          'uHslKnots', 'uHslA', 'uHslB', 'uHslC', 'uHslCount',
           'uLutKind', 'uLutStrength', 'uLutSize', 'uLut3D', 'uLut2D', 'uDomainMin', 'uDomainMax']) {
           let location = gl.getUniformLocation(program, name);
           if (location === null) location = gl.getUniformLocation(program, name + '[0]');
@@ -857,14 +1070,26 @@
         });
         gl.uniform4fv(uniforms.uCurvePts, points);
         gl.uniform1iv(uniforms.uCurveCount, counts);
-        const bands = new Float32Array(HSL_BAND_NAMES.length * 4);
-        HSL_BAND_NAMES.forEach((name, bandIndex) => {
-          const band = grade.hsl[name];
-          bands[bandIndex * 4] = band.hue;
-          bands[bandIndex * 4 + 1] = band.saturation;
-          bands[bandIndex * 4 + 2] = band.lightness;
+        const fits = prepareHslCurves(grade.hsl);
+        const knots = new Float32Array(HSL_CURVE_TOTAL);
+        const coefA = new Float32Array(HSL_CURVE_TOTAL);
+        const coefB = new Float32Array(HSL_CURVE_TOTAL);
+        const coefC = new Float32Array(HSL_CURVE_TOTAL);
+        const hslCounts = new Int32Array(HSL_CURVE_COUNT);
+        HSL_CURVE_KEYS.forEach((key, curveIndex) => {
+          const fit = fits[key];
+          const base = curveIndex * HSL_CURVE_STRIDE;
+          hslCounts[curveIndex] = fit.A.length;
+          fit.knots.forEach((value, index) => { knots[base + index] = value; });
+          fit.A.forEach((value, index) => { coefA[base + index] = value; });
+          fit.B.forEach((value, index) => { coefB[base + index] = value; });
+          fit.C.forEach((value, index) => { coefC[base + index] = value; });
         });
-        gl.uniform4fv(uniforms.uHslBands, bands);
+        gl.uniform1fv(uniforms.uHslKnots, knots);
+        gl.uniform1fv(uniforms.uHslA, coefA);
+        gl.uniform1fv(uniforms.uHslB, coefB);
+        gl.uniform1fv(uniforms.uHslC, coefC);
+        gl.uniform1iv(uniforms.uHslCount, hslCounts);
       }
       gl.uniform1f(uniforms.uVibrance, v2 ? grade.basic.vibrance : 0);
       gl.uniform1f(uniforms.uHighlights, v2 ? grade.basic.highlights : 0);
@@ -906,11 +1131,12 @@
       const pixels = image.data;
       const strength = grade.lut && lut ? grade.lut.strength : 1;
       const neutral = isNeutral(grade);
+      const hslFits = grade.version === 3 && !neutral ? prepareHslCurves(grade.hsl) : null;
       for (let index = 0; index < pixels.length; index += 4) {
         if (neutral) continue;
         let [r, g, b] = applyBasic(pixels[index] / 255, pixels[index + 1] / 255, pixels[index + 2] / 255, grade.basic, grade);
         if (grade.version === 3) {
-          [r, g, b] = applyGradeV3(r, g, b, grade);
+          [r, g, b] = applyGradeV3(r, g, b, grade, hslFits);
         }
         if (lut) {
           const mapped = lut.kind === '3d'
