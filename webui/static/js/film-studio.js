@@ -141,6 +141,44 @@
   function timelineZoomScrollLeft(anchorTime,localX,scale,headerWidth){var m=timelineMath();return m?m.zoomScrollLeft(anchorTime,localX,scale,headerWidth):Math.max(0,headerWidth+anchorTime*scale-localX);}
   function timelineSnapToFrame(seconds,fps){var m=timelineMath();var safeFps=Math.max(1,Math.min(120,num(fps,30)));return m?m.snapToFrame(seconds,safeFps):Math.round(seconds*safeFps)/safeFps;}
   function fmtTime(v) { var n = Math.max(0, Number(v) || 0), m = Math.floor(n / 60), s = n - m * 60; return String(m).padStart(2,'0') + ':' + s.toFixed(3).padStart(6,'0'); }
+  function staleDocumentRevision(){
+    if(S.broken)return 'BROKEN';
+    var pending=String(S.pendingExternalRevision||'');
+    if(pending)return pending;
+    if(S.data&&S.data.project_id&&S.projectId&&String(S.data.project_id)!==String(S.projectId))return 'PROJECT_MISMATCH';
+    var dataRev=String(S.data&&S.data.rev||'');
+    if(S.rev&&dataRev&&dataRev!==S.rev)return dataRev;
+    return '';
+  }
+  function parseScreeningTimecode(raw){
+    var text=String(raw==null?'':raw).trim();
+    if(!text)return {ok:false,error:'请输入时间码，例如 00:02.500（分:秒.毫秒）或 00:02:12（分:秒:帧）。'};
+    var fps=timelineFrameRate();
+    var msMatch=/^(\d+):([0-5]?\d)(?:\.(\d{1,3}))?$/.exec(text);
+    if(msMatch){
+      var minute=parseInt(msMatch[1],10),second=parseInt(msMatch[2],10);
+      var fraction=msMatch[3]||'';
+      var millis=fraction?parseInt((fraction+'000').slice(0,3),10):0;
+      return {ok:true,time:minute*60+second+millis/1000};
+    }
+    var frameMatch=/^(\d+):([0-5]?\d):(\d{1,2})$/.exec(text);
+    if(frameMatch){
+      var fminute=parseInt(frameMatch[1],10),fsecond=parseInt(frameMatch[2],10),frame=parseInt(frameMatch[3],10);
+      if(frame>=fps)return {ok:false,error:'时间码帧号超出当前影片帧率：'+fps+' FPS 的合法帧号为 00–'+String(fps-1).padStart(2,'0')+'。'};
+      return {ok:true,time:fminute*60+fsecond+frame/fps};
+    }
+    return {ok:false,error:'时间码格式无效：请使用 分:秒.毫秒（例如 00:02.500）或 分:秒:帧（例如 00:02:12）。'};
+  }
+  function setTimecodeFeedback(message){
+    var input=$('fs-timecode-input'),feedback=$('fs-timecode-error');
+    if(input){
+      input.setAttribute('aria-invalid',message?'true':'false');
+      input.style.borderColor=message?'#cf6a5b':'';
+      input.title=message||'输入时间码定位：分:秒.毫秒（如 00:02.500）或 分:秒:帧（如 00:02:12，按当前影片 FPS）';
+    }
+    if(feedback){feedback.textContent=message||'';feedback.title=message||'';}
+    if(message)showStatus(message,'error');
+  }
   function clips() { return (S.data && S.data.tracks || []).reduce(function (a,t) { return a.concat((t.clips || []).map(function (c) { c.track_id = t.id; c.trackLocked = Object.prototype.hasOwnProperty.call(t.attrs || {}, 'locked'); return c; })); }, []); }
   function findClip(id) { return clips().find(function (c) { return c.id === id; }) || null; }
   function syncDirectorSelection(){
@@ -823,6 +861,7 @@
   window.filmStudioSelectionState=function(){return {selectedId:S.selectedId,selectedIds:(S.selectedIds||[]).slice()};};
   function setPlayheadVisual() {
     var range=$('fs-playhead'),reactScrub=$('fs-react-scrub-row');
+    if(range)range.step=String(1/timelineFrameRate());
     var reactOwnsScrub=!!(range&&reactScrub&&reactScrub.contains(range)&&reactScrub.style.display!=='none');
     if(!reactOwnsScrub){
       if(range){range.max=String(S.duration);range.value=String(Math.min(S.duration,Math.max(0,S.playhead)));}
@@ -4245,7 +4284,48 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
     syncClipSelectionVisual();renderInspector();renderAssets();syncDirectorSelection();
     window.filmStudioSeek(seekTo);
   };
-  window.filmStudioNudge=function(direction){var fps=Math.max(1,Math.min(120,num(S.data&&S.data.fps,30)));window.filmStudioSeek(timelineSnapToFrame(S.playhead+direction/fps,fps));};
+  window.filmStudioNudge=function(direction){
+    if(!S.data||!S.data.exists){showStatus('当前没有可定位的影片文档。','error');return false;}
+    var stale=staleDocumentRevision();
+    if(stale){showStatus('影片 revision 已过期，已拒绝逐帧定位；请先重新载入当前影片。','error');return false;}
+    var delta=Number(direction);
+    if(!Number.isFinite(delta)||delta===0)return false;
+    var fps=timelineFrameRate();
+    var targetFrame=Math.round(S.playhead*fps)+Math.round(delta);
+    var target=targetFrame/fps;
+    if(target<0)target=0;
+    if(target>S.duration)target=S.duration;
+    window.filmStudioSeek(target);
+    return true;
+  };
+  window.filmStudioSeekFromTimecode=function(value){
+    var input=$('fs-timecode-input');
+    var raw=value==null?(input?input.value:''):String(value);
+    if(!S.data||!S.data.exists){setTimecodeFeedback('当前没有可定位的影片文档。');return false;}
+    var stale=staleDocumentRevision();
+    if(stale){
+      var detail=stale==='BROKEN'?'当前影片文件校验失败':stale==='PROJECT_MISMATCH'?'当前影片文档不属于所选项目':'待载入 '+String(stale).slice(0,12)+'…';
+      setTimecodeFeedback('影片 revision 已过期（'+detail+'），已拒绝时间码定位；请先重新载入当前影片。');
+      return false;
+    }
+    var parsed=parseScreeningTimecode(raw);
+    if(!parsed.ok){setTimecodeFeedback(parsed.error);return false;}
+    var duration=Math.max(0,num(S.duration,0));
+    if(!Number.isFinite(parsed.time)||parsed.time<0||parsed.time>=duration){
+      setTimecodeFeedback('时间码超出有效范围 [0, '+fmtTime(duration)+')；当前影片时长 '+duration.toFixed(3)+' 秒，片尾不可用于定位。');
+      return false;
+    }
+    setTimecodeFeedback('');
+    if(input)input.value=fmtTime(parsed.time);
+    window.filmStudioSeek(parsed.time);
+    return true;
+  };
+  var timecodeInput=$('fs-timecode-input');
+  if(timecodeInput)timecodeInput.addEventListener('keydown',function(e){
+    if(e.key!=='Enter')return;
+    e.preventDefault();
+    window.filmStudioSeekFromTimecode();
+  });
   window.filmStudioTogglePlayback=function(){
     if(!S.data||!S.data.exists){showStatus('请先初始化影片文档。','error');return;}
     setPlaybackState(!window.filmStudioPlaying);
@@ -4265,8 +4345,11 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
       var request=pane.requestFullscreen||pane.webkitRequestFullscreen;
       if(!request){showStatus('当前浏览器不支持全屏 API。','error');return;}
       var result=request.call(pane);
-      if(result&&result.catch)result.catch(function(){showStatus('进入全屏失败：浏览器拒绝了请求。','error');});
       if(button)button.textContent='退出全屏';
+      if(result&&result.catch)result.catch(function(){
+        if(button&&!document.fullscreenElement)button.textContent='全屏';
+        showStatus('进入全屏失败：浏览器拒绝了请求。','error');
+      });
       document.addEventListener('fullscreenchange',function onFs(){
         if(!document.fullscreenElement){
           if(button)button.textContent='全屏';
@@ -6247,6 +6330,7 @@ window.filmStudioCopyClips=function(){
     'library-mode': () => window.filmStudioLoadLibrary(),
     'director-mode': () => window.filmStudioShowAssetMode('director'),
     'frame-prev': () => window.filmStudioNudge(-1),
+    'timecode-seek': () => window.filmStudioSeekFromTimecode(),
     'play-toggle': () => window.filmStudioTogglePlayback(),
     'frame-next': () => window.filmStudioNudge(1),
     'canvas-inspect': () => window.filmStudioToggleElementInspect(),
