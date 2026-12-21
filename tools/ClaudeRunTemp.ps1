@@ -720,17 +720,24 @@ function Test-RunTempSafeToRemove {
         elseif ($state -eq "unknown") { $reasons.Add("wrapper_unknown:" + $parsed.Wrapper.pid) }
         elseif ($state -eq "invalid") { $reasons.Add("wrapper_invalid:" + $parsed.Wrapper.pid) }
     }
-    if ($null -ne $parsed.Claude) {
-        $state = Get-ProcessIdentityState -ProcessId $parsed.Claude.pid -StartedAt $parsed.Claude.started_at
-        if ($state -eq "alive") { $reasons.Add("claude_alive:" + $parsed.Claude.pid) }
-        elseif ($state -eq "unknown") { $reasons.Add("claude_unknown:" + $parsed.Claude.pid) }
-        elseif ($state -eq "invalid") { $reasons.Add("claude_invalid:" + $parsed.Claude.pid) }
-    }
-    foreach ($identity in $parsed.Descendants) {
-        $state = Get-ProcessIdentityState -ProcessId $identity.pid -StartedAt $identity.started_at
-        if ($state -eq "alive") { $reasons.Add("descendant_alive:" + $identity.pid) }
-        elseif ($state -eq "unknown") { $reasons.Add("descendant_unknown:" + $identity.pid) }
-        elseif ($state -eq "invalid") { $reasons.Add("descendant_invalid:" + $identity.pid) }
+    # A successfully created Job Object is the process-lifetime authority.
+    # Its active-member query / bound empty marker supersedes the sampled PID
+    # list; those legacy identities remain diagnostic only. Metadata without a
+    # created job still requires the conservative PID + start-time checks.
+    $jobAuthority = ($null -ne $parsed.JobName) -and $parsed.JobCreated
+    if (-not $jobAuthority) {
+        if ($null -ne $parsed.Claude) {
+            $state = Get-ProcessIdentityState -ProcessId $parsed.Claude.pid -StartedAt $parsed.Claude.started_at
+            if ($state -eq "alive") { $reasons.Add("claude_alive:" + $parsed.Claude.pid) }
+            elseif ($state -eq "unknown") { $reasons.Add("claude_unknown:" + $parsed.Claude.pid) }
+            elseif ($state -eq "invalid") { $reasons.Add("claude_invalid:" + $parsed.Claude.pid) }
+        }
+        foreach ($identity in $parsed.Descendants) {
+            $state = Get-ProcessIdentityState -ProcessId $identity.pid -StartedAt $identity.started_at
+            if ($state -eq "alive") { $reasons.Add("descendant_alive:" + $identity.pid) }
+            elseif ($state -eq "unknown") { $reasons.Add("descendant_unknown:" + $identity.pid) }
+            elseif ($state -eq "invalid") { $reasons.Add("descendant_invalid:" + $identity.pid) }
+        }
     }
 
     if ($null -ne $parsed.JobName) {
