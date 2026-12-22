@@ -1303,6 +1303,33 @@ type FilmGradeExposureDomain = "display" | "linear";
 type FilmGradeV1Key = "exposure_ev" | "contrast" | "temperature_shift" | "tint_shift" | "saturation";
 type FilmGradeV2OnlyKey = "vibrance" | "highlights" | "shadows" | "whites" | "blacks";
 type FilmGradeBasicKey = FilmGradeV1Key | FilmGradeV2OnlyKey;
+type FilmGradeWheelName = "lift" | "gamma" | "gain";
+type FilmGradeWheelChannel = "r" | "g" | "b" | "m";
+type FilmGradeCurveName = "master" | "red" | "green" | "blue";
+type FilmGradeHslBand = "red" | "orange" | "yellow" | "green" | "cyan" | "blue" | "purple" | "magenta";
+type FilmGradeHslField = "hue" | "saturation" | "lightness";
+type FilmGradeCurvePoint = [number, number];
+type FilmGradeWheelValues = Record<FilmGradeWheelChannel, number>;
+type FilmGradeWheelsValues = Record<FilmGradeWheelName, FilmGradeWheelValues>;
+type FilmGradeCurveValues = Record<FilmGradeCurveName, FilmGradeCurvePoint[]>;
+type FilmGradeHslBandValues = Record<FilmGradeHslField, number>;
+type FilmGradeHslValues = Record<FilmGradeHslBand, FilmGradeHslBandValues>;
+interface FilmGradeV3Values {
+  wheels: FilmGradeWheelsValues;
+  curves: FilmGradeCurveValues;
+  hsl: FilmGradeHslValues;
+}
+interface FilmGradeWheelDraft {
+  r: string;
+  g: string;
+  b: string;
+  m: string;
+}
+interface FilmGradeHslBandDraft {
+  hue: string;
+  saturation: string;
+  lightness: string;
+}
 const FILM_GRADE_V1_KEYS: FilmGradeV1Key[] = [
   "exposure_ev", "contrast", "temperature_shift", "tint_shift", "saturation",
 ];
@@ -1312,6 +1339,64 @@ const FILM_GRADE_V2_ONLY_KEYS: FilmGradeV2OnlyKey[] = [
 const FILM_GRADE_V1_DEFAULTS: Record<FilmGradeV1Key, number> = {
   exposure_ev: 0, contrast: 1, temperature_shift: 0, tint_shift: 0, saturation: 1,
 };
+const FILM_GRADE_V3_WHEELS: FilmGradeWheelName[] = ["lift", "gamma", "gain"];
+const FILM_GRADE_V3_WHEEL_CHANNELS: FilmGradeWheelChannel[] = ["r", "g", "b", "m"];
+const FILM_GRADE_V3_WHEEL_RANGES: Record<FilmGradeWheelName, {min: number; max: number; step: number; default: number}> = {
+  lift: {min: -1, max: 1, step: 0.01, default: 0},
+  gamma: {min: 0.01, max: 4, step: 0.01, default: 1},
+  gain: {min: 0, max: 4, step: 0.01, default: 1},
+};
+const FILM_GRADE_V3_WHEEL_LABELS: Record<FilmGradeWheelName, string> = {
+  lift: "Lift", gamma: "Gamma", gain: "Gain",
+};
+const FILM_GRADE_V3_CURVES: FilmGradeCurveName[] = ["master", "red", "green", "blue"];
+const FILM_GRADE_V3_CURVE_LABELS: Record<FilmGradeCurveName, string> = {
+  master: "Master", red: "Red", green: "Green", blue: "Blue",
+};
+const FILM_GRADE_V3_CURVE_MIN_POINTS = 2;
+const FILM_GRADE_V3_CURVE_MAX_POINTS = 32;
+const FILM_GRADE_V3_CURVE_X_GAP = 0.001;
+const FILM_GRADE_V3_CURVE_PAD = 7;
+const FILM_GRADE_V3_CURVE_PLOT = 86;
+const FILM_GRADE_V3_HSL_BANDS: FilmGradeHslBand[] = [
+  "red", "orange", "yellow", "green", "cyan", "blue", "purple", "magenta",
+];
+const FILM_GRADE_V3_HSL_FIELDS: FilmGradeHslField[] = ["hue", "saturation", "lightness"];
+const FILM_GRADE_V3_HSL_RANGES: Record<FilmGradeHslField, {min: number; max: number; step: number}> = {
+  hue: {min: -180, max: 180, step: 1},
+  saturation: {min: -100, max: 100, step: 1},
+  lightness: {min: -100, max: 100, step: 1},
+};
+const FILM_GRADE_V3_HSL_LABELS: Record<FilmGradeHslField, string> = {
+  hue: "色相", saturation: "饱和度", lightness: "明度",
+};
+const FILM_GRADE_BASIC_RANGES: Record<FilmGradeBasicKey, [number, number]> = {
+  exposure_ev: [-5, 5], contrast: [0, 4], temperature_shift: [-100, 100],
+  tint_shift: [-100, 100], saturation: [0, 4], vibrance: [-100, 100],
+  highlights: [-100, 100], shadows: [-100, 100], whites: [-100, 100], blacks: [-100, 100],
+};
+const FILM_GRADE_LUT_ASSET_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const gradeV3WheelsDefaults = (): Record<FilmGradeWheelName, FilmGradeWheelDraft> => ({
+  lift: {r: "0", g: "0", b: "0", m: "0"},
+  gamma: {r: "1", g: "1", b: "1", m: "1"},
+  gain: {r: "1", g: "1", b: "1", m: "1"},
+});
+const gradeV3CurvesDefaults = (): FilmGradeCurveValues => ({
+  master: [[0, 0], [1, 1]],
+  red: [[0, 0], [1, 1]],
+  green: [[0, 0], [1, 1]],
+  blue: [[0, 0], [1, 1]],
+});
+const gradeV3HslDefaults = (): Record<FilmGradeHslBand, FilmGradeHslBandDraft> => ({
+  red: {hue: "0", saturation: "0", lightness: "0"},
+  orange: {hue: "0", saturation: "0", lightness: "0"},
+  yellow: {hue: "0", saturation: "0", lightness: "0"},
+  green: {hue: "0", saturation: "0", lightness: "0"},
+  cyan: {hue: "0", saturation: "0", lightness: "0"},
+  blue: {hue: "0", saturation: "0", lightness: "0"},
+  purple: {hue: "0", saturation: "0", lightness: "0"},
+  magenta: {hue: "0", saturation: "0", lightness: "0"},
+});
 interface FilmGradeDraft {
   exposure_ev: string;
   contrast: string;
@@ -1326,7 +1411,10 @@ interface FilmGradeDraft {
   exposureDomain: FilmGradeExposureDomain;
   lutAssetId: string;
   lutStrength: string;
-  sourceVersion: 1 | 2;
+  wheels: Record<FilmGradeWheelName, FilmGradeWheelDraft>;
+  curves: FilmGradeCurveValues;
+  hsl: Record<FilmGradeHslBand, FilmGradeHslBandDraft>;
+  sourceVersion: 1 | 2 | 3;
   error: string;
 }
 interface FilmGradeLutOption {
@@ -1334,19 +1422,188 @@ interface FilmGradeLutOption {
   file: string;
   name?: string;
 }
-const GRADE_DRAFT_DEFAULTS: FilmGradeDraft = {
+const gradeDraftDefaults = (): FilmGradeDraft => ({
   exposure_ev: "0", contrast: "1", temperature_shift: "0",
   tint_shift: "0", saturation: "1",
   vibrance: "0", highlights: "0", shadows: "0", whites: "0", blacks: "0",
   exposureDomain: "display",
-  lutAssetId: "", lutStrength: "1", sourceVersion: 1, error: "",
-};
-const gradeParseError = (message: string): FilmGradeDraft => ({...GRADE_DRAFT_DEFAULTS, error: message});
+  lutAssetId: "", lutStrength: "1",
+  wheels: gradeV3WheelsDefaults(),
+  curves: gradeV3CurvesDefaults(),
+  hsl: gradeV3HslDefaults(),
+  sourceVersion: 1, error: "",
+});
+const GRADE_DRAFT_DEFAULTS: FilmGradeDraft = gradeDraftDefaults();
+const gradeParseError = (message: string): FilmGradeDraft => ({...gradeDraftDefaults(), error: message});
+const gradeV3Error = (message: string): FilmGradeDraft =>
+  gradeParseError("不支持的 Grade v3 形状：" + message);
 const gradeRawNumber = (value: unknown): number =>
   typeof value === "number" ? value
     : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
+const roundGradeNumber = (value: number): number => {
+  if (!Number.isFinite(value)) return Number.NaN;
+  const rounded = Number(value.toFixed(6));
+  return rounded === 0 ? 0 : rounded;
+};
+const gradeV3ExactObject = (
+  value: unknown, keys: readonly string[], label: string,
+): Record<string, unknown> | string => {
+  if (value === undefined) return label + " 缺少字段。";
+  if (!value || typeof value !== "object" || Array.isArray(value)) return label + " 必须是对象。";
+  const record = value as Record<string, unknown>;
+  const unknown = Object.keys(record).filter(key => !keys.includes(key));
+  if (unknown.length) return label + " 包含未知字段：" + unknown.join(", ") + "。";
+  const missing = keys.filter(key => !Object.prototype.hasOwnProperty.call(record, key));
+  if (missing.length) return label + " 缺少字段：" + missing.join(", ") + "。";
+  return record;
+};
+const gradeV3NumberInRange = (value: unknown, low: number, high: number): number | null =>
+  typeof value === "number" && Number.isFinite(value) && value >= low && value <= high ? value : null;
+const parseGradeV3Curve = (value: unknown, label: string): FilmGradeCurvePoint[] | string => {
+  if (!Array.isArray(value)) return label + " 必须是数组。";
+  if (value.length < FILM_GRADE_V3_CURVE_MIN_POINTS || value.length > FILM_GRADE_V3_CURVE_MAX_POINTS) {
+    return label + " 必须包含 2 到 32 个点。";
+  }
+  const points: FilmGradeCurvePoint[] = [];
+  for (let index = 0; index < value.length; index++) {
+    const point = value[index];
+    if (!Array.isArray(point) || point.length !== 2) return label + "[" + index + "] 必须是 [x, y] 两个数字。";
+    const x = gradeV3NumberInRange(point[0], 0, 1);
+    const y = gradeV3NumberInRange(point[1], 0, 1);
+    if (x === null || y === null) return label + "[" + index + "] 必须是 [0, 1] 范围内的有限数字。";
+    if (index > 0) {
+      const [prevX, prevY] = points[index - 1];
+      if (x <= prevX) return label + "[" + index + "].x 必须严格递增。";
+      if (y < prevY) return label + "[" + index + "].y 不能递减。";
+    }
+    points.push([x, y]);
+  }
+  if (points[0][0] !== 0 || points[points.length - 1][0] !== 1) {
+    return label + " 首尾 x 必须分别为 0 和 1。";
+  }
+  return points;
+};
+const gradeV3CurveValid = (points: readonly FilmGradeCurvePoint[]): boolean => {
+  if (!Array.isArray(points) || points.length < FILM_GRADE_V3_CURVE_MIN_POINTS
+      || points.length > FILM_GRADE_V3_CURVE_MAX_POINTS) return false;
+  for (let index = 0; index < points.length; index++) {
+    const point = points[index];
+    if (!Array.isArray(point) || point.length !== 2) return false;
+    const [x, y] = point;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1) return false;
+    if (index === 0) {
+      if (x !== 0) return false;
+    } else {
+      const [prevX, prevY] = points[index - 1];
+      if (x <= prevX || y < prevY) return false;
+    }
+  }
+  return points[points.length - 1][0] === 1;
+};
+const parseFilmGradeV3Draft = (record: Record<string, unknown>): FilmGradeDraft => {
+  const allowedTop = ["version", "space", "exposure_domain", "basic", "wheels", "curves", "hsl", "lut"];
+  const unknownTop = Object.keys(record).filter(key => !allowedTop.includes(key));
+  if (unknownTop.length) return gradeV3Error("包含未知字段：" + unknownTop.join(", ") + "。");
+  if (record.space !== undefined && record.space !== "rec709") {
+    return gradeV3Error("space 只支持 rec709。");
+  }
+  let exposureDomain: FilmGradeExposureDomain = "display";
+  if (record.exposure_domain !== undefined) {
+    if (record.exposure_domain !== "display" && record.exposure_domain !== "linear") {
+      return gradeV3Error("exposure_domain 只支持 display 或 linear。");
+    }
+    exposureDomain = record.exposure_domain;
+  }
+  const allBasicKeys: FilmGradeBasicKey[] = [...FILM_GRADE_V1_KEYS, ...FILM_GRADE_V2_ONLY_KEYS];
+  const basicCheck = gradeV3ExactObject(record.basic, allBasicKeys, "basic");
+  if (typeof basicCheck === "string") return gradeV3Error(basicCheck);
+  const numbers: Partial<Record<FilmGradeBasicKey, number>> = {};
+  for (const key of allBasicKeys) {
+    const range = FILM_GRADE_BASIC_RANGES[key];
+    const number = gradeV3NumberInRange(basicCheck[key], range[0], range[1]);
+    if (number === null) return gradeV3Error("basic." + key + " 无效或超出范围。");
+    numbers[key] = number;
+  }
+  const wheelsCheck = gradeV3ExactObject(record.wheels, FILM_GRADE_V3_WHEELS, "wheels");
+  if (typeof wheelsCheck === "string") return gradeV3Error(wheelsCheck);
+  const wheelsDraft = gradeV3WheelsDefaults();
+  for (const name of FILM_GRADE_V3_WHEELS) {
+    const wheelCheck = gradeV3ExactObject(wheelsCheck[name], FILM_GRADE_V3_WHEEL_CHANNELS, "wheels." + name);
+    if (typeof wheelCheck === "string") return gradeV3Error(wheelCheck);
+    const range = FILM_GRADE_V3_WHEEL_RANGES[name];
+    for (const channel of FILM_GRADE_V3_WHEEL_CHANNELS) {
+      const number = gradeV3NumberInRange(wheelCheck[channel], range.min, range.max);
+      if (number === null) return gradeV3Error("wheels." + name + "." + channel + " 无效或超出范围。");
+      wheelsDraft[name][channel] = String(number);
+    }
+  }
+  const curvesCheck = gradeV3ExactObject(record.curves, FILM_GRADE_V3_CURVES, "curves");
+  if (typeof curvesCheck === "string") return gradeV3Error(curvesCheck);
+  const curvesDraft = gradeV3CurvesDefaults();
+  for (const name of FILM_GRADE_V3_CURVES) {
+    const parsedCurve = parseGradeV3Curve(curvesCheck[name], "curves." + name);
+    if (typeof parsedCurve === "string") return gradeV3Error(parsedCurve);
+    const roundedCurve = parsedCurve.map(
+      ([x, y]) => [roundGradeNumber(x), roundGradeNumber(y)] as FilmGradeCurvePoint);
+    if (!gradeV3CurveValid(roundedCurve)) {
+      return gradeV3Error("curves." + name + " 四舍五入后不满足严格递增或单调不减。");
+    }
+    curvesDraft[name] = parsedCurve;
+  }
+  const hslCheck = gradeV3ExactObject(record.hsl, FILM_GRADE_V3_HSL_BANDS, "hsl");
+  if (typeof hslCheck === "string") return gradeV3Error(hslCheck);
+  const hslDraft = gradeV3HslDefaults();
+  for (const band of FILM_GRADE_V3_HSL_BANDS) {
+    const bandCheck = gradeV3ExactObject(hslCheck[band], FILM_GRADE_V3_HSL_FIELDS, "hsl." + band);
+    if (typeof bandCheck === "string") return gradeV3Error(bandCheck);
+    for (const field of FILM_GRADE_V3_HSL_FIELDS) {
+      const range = FILM_GRADE_V3_HSL_RANGES[field];
+      const number = gradeV3NumberInRange(bandCheck[field], range.min, range.max);
+      if (number === null) return gradeV3Error("hsl." + band + "." + field + " 无效或超出范围。");
+      hslDraft[band][field] = String(number);
+    }
+  }
+  let lutAssetId = "";
+  let lutStrength = "1";
+  if (record.lut !== undefined && record.lut !== null) {
+    if (!record.lut || typeof record.lut !== "object" || Array.isArray(record.lut)) {
+      return gradeV3Error("lut 必须是对象或 null。");
+    }
+    const lutCheck = record.lut as Record<string, unknown>;
+    const unknownLut = Object.keys(lutCheck).filter(key => key !== "asset_id" && key !== "strength");
+    if (unknownLut.length) return gradeV3Error("lut 包含未知字段：" + unknownLut.join(", ") + "。");
+    if (typeof lutCheck.asset_id !== "string" || !FILM_GRADE_LUT_ASSET_ID.test(lutCheck.asset_id)) {
+      return gradeV3Error("lut.asset_id 无效。");
+    }
+    const strength = gradeV3NumberInRange(
+      lutCheck.strength === undefined ? 1 : lutCheck.strength, 0, 1);
+    if (strength === null) return gradeV3Error("lut.strength 必须在 [0, 1] 范围内。");
+    lutAssetId = lutCheck.asset_id;
+    lutStrength = String(strength);
+  }
+  return {
+    ...gradeDraftDefaults(),
+    exposure_ev: String(numbers.exposure_ev ?? 0),
+    contrast: String(numbers.contrast ?? 1),
+    temperature_shift: String(numbers.temperature_shift ?? 0),
+    tint_shift: String(numbers.tint_shift ?? 0),
+    saturation: String(numbers.saturation ?? 1),
+    vibrance: String(numbers.vibrance ?? 0),
+    highlights: String(numbers.highlights ?? 0),
+    shadows: String(numbers.shadows ?? 0),
+    whites: String(numbers.whites ?? 0),
+    blacks: String(numbers.blacks ?? 0),
+    exposureDomain,
+    lutAssetId,
+    lutStrength,
+    wheels: wheelsDraft,
+    curves: curvesDraft,
+    hsl: hslDraft,
+    sourceVersion: 3,
+  };
+};
 const parseFilmGradeDraft = (raw: string): FilmGradeDraft => {
-  if (!raw) return { ...GRADE_DRAFT_DEFAULTS };
+  if (!raw) return gradeDraftDefaults();
   let value: unknown;
   try {
     value = JSON.parse(raw);
@@ -1358,8 +1615,9 @@ const parseFilmGradeDraft = (raw: string): FilmGradeDraft => {
   }
   const record = value as Record<string, unknown>;
   const version = record.version;
+  if (version === 3) return parseFilmGradeV3Draft(record);
   if (version !== 1 && version !== 2) {
-    return gradeParseError("不支持的 Grade 版本：" + String(version ?? "缺失") + "（仅支持 v1/v2）。");
+    return gradeParseError("不支持的 Grade 版本：" + String(version ?? "缺失") + "（仅支持 v1/v2/v3）。");
   }
   const allowedTop = version === 2
     ? ["version", "space", "exposure_domain", "basic", "lut"]
@@ -1422,7 +1680,7 @@ const parseFilmGradeDraft = (raw: string): FilmGradeDraft => {
     lutStrength = String(strength);
   }
   return {
-    ...GRADE_DRAFT_DEFAULTS,
+    ...gradeDraftDefaults(),
     exposure_ev: String(numbers.exposure_ev ?? FILM_GRADE_V1_DEFAULTS.exposure_ev),
     contrast: String(numbers.contrast ?? FILM_GRADE_V1_DEFAULTS.contrast),
     temperature_shift: String(numbers.temperature_shift ?? FILM_GRADE_V1_DEFAULTS.temperature_shift),
@@ -1452,14 +1710,154 @@ const gradeDraftNumbers = (draft: FilmGradeDraft) => ({
   blacks: Number(draft.blacks),
   lutStrength: Number(draft.lutStrength),
 });
-const gradeDraftIsValid = (draft: FilmGradeDraft): boolean =>
-  draft.error === "" && Object.values(gradeDraftNumbers(draft)).every(Number.isFinite);
+const gradeDraftStrictNumber = (raw: string): number => raw.trim() === "" ? Number.NaN : Number(raw);
+const gradeV3DraftValues = (draft: FilmGradeDraft): FilmGradeV3Values => {
+  const wheels = {} as FilmGradeWheelsValues;
+  for (const name of FILM_GRADE_V3_WHEELS) {
+    const wheel = {} as FilmGradeWheelValues;
+    for (const channel of FILM_GRADE_V3_WHEEL_CHANNELS) {
+      wheel[channel] = gradeDraftStrictNumber(draft.wheels[name][channel]);
+    }
+    wheels[name] = wheel;
+  }
+  const curves = {} as FilmGradeCurveValues;
+  for (const name of FILM_GRADE_V3_CURVES) {
+    curves[name] = draft.curves[name].map(([x, y]) => [x, y] as FilmGradeCurvePoint);
+  }
+  const hsl = {} as FilmGradeHslValues;
+  for (const band of FILM_GRADE_V3_HSL_BANDS) {
+    hsl[band] = {
+      hue: gradeDraftStrictNumber(draft.hsl[band].hue),
+      saturation: gradeDraftStrictNumber(draft.hsl[band].saturation),
+      lightness: gradeDraftStrictNumber(draft.hsl[band].lightness),
+    };
+  }
+  return {wheels, curves, hsl};
+};
+const mapGradeWheel = (input: FilmGradeWheelValues, fn: (value: number) => number): FilmGradeWheelValues => ({
+  r: fn(input.r), g: fn(input.g), b: fn(input.b), m: fn(input.m),
+});
+const mapGradeHsl = (input: FilmGradeHslBandValues, fn: (value: number) => number): FilmGradeHslBandValues => ({
+  hue: fn(input.hue), saturation: fn(input.saturation), lightness: fn(input.lightness),
+});
+const roundGradeV3Values = (values: FilmGradeV3Values): FilmGradeV3Values => ({
+  wheels: {
+    lift: mapGradeWheel(values.wheels.lift, roundGradeNumber),
+    gamma: mapGradeWheel(values.wheels.gamma, roundGradeNumber),
+    gain: mapGradeWheel(values.wheels.gain, roundGradeNumber),
+  },
+  curves: {
+    master: values.curves.master.map(([x, y]) => [roundGradeNumber(x), roundGradeNumber(y)] as FilmGradeCurvePoint),
+    red: values.curves.red.map(([x, y]) => [roundGradeNumber(x), roundGradeNumber(y)] as FilmGradeCurvePoint),
+    green: values.curves.green.map(([x, y]) => [roundGradeNumber(x), roundGradeNumber(y)] as FilmGradeCurvePoint),
+    blue: values.curves.blue.map(([x, y]) => [roundGradeNumber(x), roundGradeNumber(y)] as FilmGradeCurvePoint),
+  },
+  hsl: {
+    red: mapGradeHsl(values.hsl.red, roundGradeNumber),
+    orange: mapGradeHsl(values.hsl.orange, roundGradeNumber),
+    yellow: mapGradeHsl(values.hsl.yellow, roundGradeNumber),
+    green: mapGradeHsl(values.hsl.green, roundGradeNumber),
+    cyan: mapGradeHsl(values.hsl.cyan, roundGradeNumber),
+    blue: mapGradeHsl(values.hsl.blue, roundGradeNumber),
+    purple: mapGradeHsl(values.hsl.purple, roundGradeNumber),
+    magenta: mapGradeHsl(values.hsl.magenta, roundGradeNumber),
+  },
+});
+const gradeV3ValuesValid = (values: FilmGradeV3Values): boolean => {
+  for (const name of FILM_GRADE_V3_WHEELS) {
+    const range = FILM_GRADE_V3_WHEEL_RANGES[name];
+    for (const channel of FILM_GRADE_V3_WHEEL_CHANNELS) {
+      const value = values.wheels[name][channel];
+      if (!Number.isFinite(value) || value < range.min || value > range.max) return false;
+    }
+  }
+  for (const name of FILM_GRADE_V3_CURVES) {
+    if (!gradeV3CurveValid(values.curves[name])) return false;
+  }
+  for (const band of FILM_GRADE_V3_HSL_BANDS) {
+    for (const field of FILM_GRADE_V3_HSL_FIELDS) {
+      const range = FILM_GRADE_V3_HSL_RANGES[field];
+      const value = values.hsl[band][field];
+      if (!Number.isFinite(value) || value < range.min || value > range.max) return false;
+    }
+  }
+  return true;
+};
+const gradeV3SectionsNeutral = (values: FilmGradeV3Values): boolean => {
+  for (const name of FILM_GRADE_V3_WHEELS) {
+    const defaultValue = FILM_GRADE_V3_WHEEL_RANGES[name].default;
+    for (const channel of FILM_GRADE_V3_WHEEL_CHANNELS) {
+      if (Math.abs(values.wheels[name][channel] - defaultValue) > 1e-9) return false;
+    }
+  }
+  for (const name of FILM_GRADE_V3_CURVES) {
+    for (const [x, y] of values.curves[name]) {
+      if (Math.abs(x - y) > 1e-9) return false;
+    }
+  }
+  for (const band of FILM_GRADE_V3_HSL_BANDS) {
+    for (const field of FILM_GRADE_V3_HSL_FIELDS) {
+      if (Math.abs(values.hsl[band][field]) > 1e-9) return false;
+    }
+  }
+  return true;
+};
+const gradeDraftBasicInV3Range = (numbers: ReturnType<typeof gradeDraftNumbers>): boolean => {
+  for (const key of [...FILM_GRADE_V1_KEYS, ...FILM_GRADE_V2_ONLY_KEYS]) {
+    const [low, high] = FILM_GRADE_BASIC_RANGES[key];
+    const value = numbers[key];
+    if (!Number.isFinite(value) || value < low || value > high) return false;
+  }
+  return true;
+};
+const gradeDraftIsValid = (draft: FilmGradeDraft): boolean => {
+  if (draft.error !== "") return false;
+  const numbers = gradeDraftNumbers(draft);
+  if (!Object.values(numbers).every(Number.isFinite)) return false;
+  const roundedV3 = roundGradeV3Values(gradeV3DraftValues(draft));
+  if (!gradeV3ValuesValid(roundedV3)) return false;
+  if (gradeV3SectionsNeutral(roundedV3)) return true;
+  if (!gradeDraftBasicInV3Range(numbers)) return false;
+  if (draft.lutAssetId) {
+    if (!FILM_GRADE_LUT_ASSET_ID.test(draft.lutAssetId)) return false;
+    if (!(numbers.lutStrength >= 0 && numbers.lutStrength <= 1)) return false;
+  }
+  return true;
+};
 const filmGradeValueFromDraft = (draft: FilmGradeDraft): Record<string, unknown> | null => {
   if (draft.error) return null;
   const numbers = gradeDraftNumbers(draft);
   if (!Object.values(numbers).every(Number.isFinite)) return null;
   const lut = draft.lutAssetId
     ? { asset_id: draft.lutAssetId, strength: numbers.lutStrength } : null;
+  const v3Values = roundGradeV3Values(gradeV3DraftValues(draft));
+  if (!gradeV3ValuesValid(v3Values)) return null;
+  if (!gradeV3SectionsNeutral(v3Values)) {
+    if (!gradeDraftBasicInV3Range(numbers)) return null;
+    if (draft.lutAssetId && (!FILM_GRADE_LUT_ASSET_ID.test(draft.lutAssetId)
+        || !(numbers.lutStrength >= 0 && numbers.lutStrength <= 1))) return null;
+    return {
+      version: 3,
+      space: "rec709",
+      exposure_domain: draft.exposureDomain,
+      basic: {
+        exposure_ev: roundGradeNumber(numbers.exposure_ev),
+        contrast: roundGradeNumber(numbers.contrast),
+        temperature_shift: roundGradeNumber(numbers.temperature_shift),
+        tint_shift: roundGradeNumber(numbers.tint_shift),
+        saturation: roundGradeNumber(numbers.saturation),
+        vibrance: roundGradeNumber(numbers.vibrance),
+        highlights: roundGradeNumber(numbers.highlights),
+        shadows: roundGradeNumber(numbers.shadows),
+        whites: roundGradeNumber(numbers.whites),
+        blacks: roundGradeNumber(numbers.blacks),
+      },
+      wheels: v3Values.wheels,
+      curves: v3Values.curves,
+      hsl: v3Values.hsl,
+      lut: lut ? { asset_id: lut.asset_id, strength: roundGradeNumber(lut.strength) } : null,
+    };
+  }
   const v2OnlyNeutral = FILM_GRADE_V2_ONLY_KEYS.every(key => numbers[key] === 0);
   const linearExposure = draft.exposureDomain === "linear" && numbers.exposure_ev !== 0;
   if (!v2OnlyNeutral || linearExposure) {
@@ -1499,6 +1897,292 @@ const filmGradeValueFromDraft = (draft: FilmGradeDraft): Record<string, unknown>
   };
 };
 
+const GradeWheelPad: React.FC<{
+  name: FilmGradeWheelName;
+  values: FilmGradeWheelDraft;
+  disabled: boolean;
+  onSelect: () => void;
+  onChangeRgb: (r: number, g: number, b: number) => void;
+  onReset: () => void;
+}> = ({name, values, disabled, onSelect, onChangeRgb, onReset}) => {
+  const draggingRef = useRef(false);
+  const movedRef = useRef(false);
+  const lastDownRef = useRef(0);
+  const range = FILM_GRADE_V3_WHEEL_RANGES[name];
+  const center = range.default;
+  const amplitude = Math.max(1e-6, Math.min(center - range.min, range.max - center));
+  const numeric = (raw: string, fallback: number): number => {
+    const value = raw.trim() === "" ? Number.NaN : Number(raw);
+    return Number.isFinite(value) ? value : fallback;
+  };
+  const r = numeric(values.r, center);
+  const g = numeric(values.g, center);
+  const b = numeric(values.b, center);
+  const rawDx = clampKeyframe((r - center) / amplitude, -1, 1);
+  const rawDy = clampKeyframe((g - b) / (2 * 0.8660254037844386 * amplitude), -1, 1);
+  const radius = Math.hypot(rawDx, rawDy);
+  const dx = radius > 1 ? rawDx / radius : rawDx;
+  const dy = radius > 1 ? rawDy / radius : rawDy;
+  const applyPointer = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (disabled) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    let nextDx = clampKeyframe((event.clientX - rect.left) / rect.width * 2 - 1, -1, 1);
+    let nextDy = clampKeyframe(1 - (event.clientY - rect.top) / rect.height * 2, -1, 1);
+    const length = Math.hypot(nextDx, nextDy);
+    if (length > 1) {
+      nextDx /= length;
+      nextDy /= length;
+    }
+    const nextR = clampKeyframe(center + amplitude * nextDx, range.min, range.max);
+    const nextG = clampKeyframe(
+      center + amplitude * (-0.5 * nextDx + 0.8660254037844386 * nextDy), range.min, range.max);
+    const nextB = clampKeyframe(
+      center + amplitude * (-0.5 * nextDx - 0.8660254037844386 * nextDy), range.min, range.max);
+    onChangeRgb(nextR, nextG, nextB);
+  };
+  return (
+    <div
+      data-grade-wheel={name}
+      aria-label={FILM_GRADE_V3_WHEEL_LABELS[name] + " 色轮；拖动调整 R/G/B，双击重置"}
+      tabIndex={disabled ? -1 : 0}
+      style={{
+        position: "relative", width: "96px", height: "96px", flex: "0 0 96px",
+        borderRadius: "50%",
+        background: "conic-gradient(from 0deg, #e05a5a, #e0d85a, #5ad86a, #5ad8d8, #5a6ee0, #d85ad8, #e05a5a)",
+        opacity: disabled ? 0.45 : 1,
+        cursor: disabled ? "not-allowed" : "crosshair",
+        touchAction: "none", userSelect: "none",
+      }}
+      onPointerDown={event => {
+        if (disabled) return;
+        event.preventDefault();
+        onSelect();
+        const now = Date.now();
+        if (now - lastDownRef.current <= 400) {
+          lastDownRef.current = 0;
+          movedRef.current = false;
+          draggingRef.current = false;
+          onReset();
+          return;
+        }
+        lastDownRef.current = now;
+        movedRef.current = false;
+        draggingRef.current = true;
+        event.currentTarget.setPointerCapture(event.pointerId);
+        applyPointer(event);
+      }}
+      onPointerMove={event => {
+        if (!draggingRef.current) return;
+        movedRef.current = true;
+        applyPointer(event);
+      }}
+      onPointerUp={() => {
+        if (movedRef.current) lastDownRef.current = 0;
+        movedRef.current = false;
+        draggingRef.current = false;
+      }}
+      onPointerCancel={() => {
+        if (movedRef.current) lastDownRef.current = 0;
+        movedRef.current = false;
+        draggingRef.current = false;
+      }}
+      onDoubleClick={event => {
+        if (disabled) return;
+        event.preventDefault();
+        onReset();
+      }}
+    >
+      <svg viewBox="0 0 100 100" aria-hidden="true"
+        style={{position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none"}}>
+        <circle cx="50" cy="50" r="49" fill="rgba(8,8,8,0.35)" stroke="#333" strokeWidth="1"/>
+        <line x1="50" y1="2" x2="50" y2="98" stroke="rgba(255,255,255,0.35)" strokeWidth="0.8"/>
+        <line x1="2" y1="50" x2="98" y2="50" stroke="rgba(255,255,255,0.35)" strokeWidth="0.8"/>
+        <circle cx={50 + dx * 48} cy={50 - dy * 48} r="5" fill="#fff" stroke="#111" strokeWidth="1.5"
+          data-grade-wheel-handle={name}/>
+      </svg>
+    </div>
+  );
+};
+
+const GradeCurveEditor: React.FC<{
+  name: FilmGradeCurveName;
+  points: FilmGradeCurvePoint[];
+  disabled: boolean;
+  onChange: (points: FilmGradeCurvePoint[]) => void;
+}> = ({name, points, disabled, onChange}) => {
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const draggingRef = useRef<number | null>(null);
+  const curveMovedRef = useRef(false);
+  const lastDownRef = useRef<{index: number; time: number} | null>(null);
+  const curveX = (x: number) => FILM_GRADE_V3_CURVE_PAD + clampKeyframe(x, 0, 1) * FILM_GRADE_V3_CURVE_PLOT;
+  const curveY = (y: number) => FILM_GRADE_V3_CURVE_PAD
+    + (1 - clampKeyframe(y, 0, 1)) * FILM_GRADE_V3_CURVE_PLOT;
+  const toPoint = (event: React.PointerEvent): [number, number] | null => {
+    const svg = svgRef.current;
+    if (!svg) return null;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const padX = rect.width * (FILM_GRADE_V3_CURVE_PAD / 100);
+    const padY = rect.height * (FILM_GRADE_V3_CURVE_PAD / 100);
+    const plotWidth = rect.width * (FILM_GRADE_V3_CURVE_PLOT / 100);
+    const plotHeight = rect.height * (FILM_GRADE_V3_CURVE_PLOT / 100);
+    const x = clampKeyframe((event.clientX - rect.left - padX) / plotWidth, 0, 1);
+    const y = clampKeyframe(1 - (event.clientY - rect.top - padY) / plotHeight, 0, 1);
+    return [x, y];
+  };
+  const copyPoints = (): FilmGradeCurvePoint[] =>
+    points.map(point => [point[0], point[1]] as FilmGradeCurvePoint);
+  const movePoint = (index: number, xRaw: number, yRaw: number) => {
+    const current = copyPoints();
+    const point = current[index];
+    if (!point) return;
+    if (index === 0) {
+      point[1] = clampKeyframe(yRaw, 0, current.length > 1 ? current[1][1] : 1);
+    } else if (index === current.length - 1) {
+      point[1] = clampKeyframe(yRaw, current.length > 1 ? current[index - 1][1] : 0, 1);
+    } else {
+      const prev = current[index - 1];
+      const next = current[index + 1];
+      const gap = Math.min(FILM_GRADE_V3_CURVE_X_GAP, Math.max(0, (next[0] - prev[0]) / 4));
+      point[0] = clampKeyframe(xRaw, prev[0] + gap, next[0] - gap);
+      point[1] = clampKeyframe(yRaw, prev[1], next[1]);
+    }
+    onChange(current);
+  };
+  const addPoint = (xRaw: number, yRaw: number) => {
+    if (disabled || points.length >= FILM_GRADE_V3_CURVE_MAX_POINTS) return;
+    let insertAt = -1;
+    for (let index = 0; index < points.length - 1; index++) {
+      if (xRaw > points[index][0] && xRaw < points[index + 1][0]) {
+        insertAt = index + 1;
+        break;
+      }
+    }
+    if (insertAt < 1) return;
+    const prev = points[insertAt - 1];
+    const next = points[insertAt];
+    const gap = Math.min(FILM_GRADE_V3_CURVE_X_GAP, Math.max(0, (next[0] - prev[0]) / 4));
+    if (xRaw <= prev[0] + gap * 0.25 || xRaw >= next[0] - gap * 0.25) return;
+    const x = clampKeyframe(xRaw, prev[0] + gap, next[0] - gap);
+    const y = clampKeyframe(yRaw, prev[1], next[1]);
+    const current = copyPoints();
+    onChange([...current.slice(0, insertAt), [x, y], ...current.slice(insertAt)]);
+  };
+  const removePoint = (index: number) => {
+    if (index <= 0 || index >= points.length - 1) return;
+    onChange(copyPoints().filter((_point, pointIndex) => pointIndex !== index));
+  };
+  const path = points.map((point, index) =>
+    (index === 0 ? "M " : "L ") + curveX(point[0]).toFixed(3) + " " + curveY(point[1]).toFixed(3)
+  ).join(" ");
+  return (
+    <div data-grade-curve-group={name} style={{display: "grid", gap: "4px", justifyItems: "start", minWidth: 0}}>
+      <div className="fs-keyframe-labels" style={{width: "160px", maxWidth: "100%"}}>
+        <strong>{FILM_GRADE_V3_CURVE_LABELS[name]}</strong>
+        <span>{points.length} 点</span>
+      </div>
+      <svg
+        ref={svgRef}
+        className="fs-keyframe-graph"
+        data-grade-curve={name}
+        data-grade-curve-points={JSON.stringify(points)}
+        viewBox="0 0 100 100"
+        preserveAspectRatio="none"
+        role="img"
+        aria-label={FILM_GRADE_V3_CURVE_LABELS[name] + " 曲线；点击添加节点，拖动调整，双击删除内部节点"}
+        style={{
+          width: "160px", height: "160px", maxWidth: "100%",
+          border: "1px solid #343434", borderRadius: "4px",
+          cursor: disabled ? "not-allowed" : "crosshair",
+          userSelect: "none",
+        }}
+        onPointerDown={event => {
+          if (disabled) return;
+          if ((event.target as Element | null)?.closest?.("[data-grade-curve-point]")) return;
+          const mapped = toPoint(event);
+          if (!mapped) return;
+          event.preventDefault();
+          addPoint(mapped[0], mapped[1]);
+        }}
+        onPointerMove={event => {
+          const index = draggingRef.current;
+          if (index === null) return;
+          const mapped = toPoint(event);
+          if (!mapped) return;
+          event.preventDefault();
+          curveMovedRef.current = true;
+          movePoint(index, mapped[0], mapped[1]);
+        }}
+        onPointerUp={() => {
+          if (curveMovedRef.current) lastDownRef.current = null;
+          curveMovedRef.current = false;
+          draggingRef.current = null;
+        }}
+        onPointerCancel={() => {
+          if (curveMovedRef.current) lastDownRef.current = null;
+          curveMovedRef.current = false;
+          draggingRef.current = null;
+        }}
+      >
+        <rect x="0" y="0" width="100" height="100" fill="#141414"/>
+        {[0, 25, 50, 75, 100].map(value => (
+          <line key={"h" + value} x1={curveX(0)} x2={curveX(1)} y1={curveY(value / 100)}
+            y2={curveY(value / 100)} className="fs-keyframe-grid"/>
+        ))}
+        {[0, 25, 50, 75, 100].map(value => (
+          <line key={"v" + value} x1={curveX(value / 100)} x2={curveX(value / 100)}
+            y1={curveY(1)} y2={curveY(0)} className="fs-keyframe-grid"/>
+        ))}
+        <rect x={curveX(0)} y={curveY(1)} width={FILM_GRADE_V3_CURVE_PLOT}
+          height={FILM_GRADE_V3_CURVE_PLOT} fill="none" stroke="#343434" strokeWidth="0.7"/>
+        <line x1={curveX(0)} y1={curveY(0)} x2={curveX(1)} y2={curveY(1)}
+          stroke="#555" strokeWidth="0.6" strokeDasharray="2 2"/>
+        <path data-grade-curve-path={name} d={path} className="fs-keyframe-curve" fill="none"/>
+        {points.map((point, index) => (
+          <circle
+            key={name + "-" + index}
+            data-grade-curve-point={index}
+            data-curve-x={point[0]}
+            data-curve-y={point[1]}
+            cx={curveX(point[0])}
+            cy={curveY(point[1])}
+            r="4.5"
+            className="fs-keyframe-point"
+            tabIndex={disabled ? -1 : 0}
+            role="slider"
+            aria-label={FILM_GRADE_V3_CURVE_LABELS[name] + " 节点 " + (index + 1)}
+            onPointerDown={event => {
+              if (disabled) return;
+              event.stopPropagation();
+              const now = Date.now();
+              const previous = lastDownRef.current;
+              if (previous && previous.index === index && now - previous.time <= 400) {
+                lastDownRef.current = null;
+                draggingRef.current = null;
+                curveMovedRef.current = false;
+                removePoint(index);
+                return;
+              }
+              lastDownRef.current = {index, time: now};
+              curveMovedRef.current = false;
+              draggingRef.current = index;
+              svgRef.current?.setPointerCapture(event.pointerId);
+            }}
+            onKeyDown={event => {
+              if (disabled) return;
+              if (event.key === "Delete" || event.key === "Backspace") {
+                event.preventDefault();
+                removePoint(index);
+              }
+            }}
+          />
+        ))}
+      </svg>
+    </div>
+  );
+};
+
 const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: string; emptyMessage?: string}> = ({clip, projectId, emptyMessage}) => {
   const [feedback, setFeedback] = useState("");
   const [copyFields,setCopyFields] = useState<FilmClipCopyField[]>(()=>[...FILM_CLIP_COPY_FIELDS]);
@@ -1506,6 +2190,7 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
   const [gradeDraft,setGradeDraft] = useState<FilmGradeDraft>(()=>parseFilmGradeDraft(String(clip?.attrs?.["data-film-grade"]||"")));
   const [gradeDirty,setGradeDirty] = useState(false);
   const [gradeFeedback,setGradeFeedback] = useState("");
+  const [selectedWheel,setSelectedWheel] = useState<FilmGradeWheelName>("lift");
   const [lutOptions,setLutOptions] = useState<FilmGradeLutOption[]>([]);
   const [lutPending,setLutPending] = useState(false);
   const keyframesAttribute = clip?.attrs?.["data-film-keyframes"] || "";
@@ -1603,6 +2288,52 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
   const trackLocked = Boolean(clip.trackLocked);
   const readOnly = clipLocked || trackLocked;
   const gradeControlsDisabled = readOnly || gradeDraft.error !== "";
+  const markGradeChanged = () => {
+    setGradeDirty(true);
+    setGradeFeedback("");
+  };
+  const updateGradeWheel = (wheel: FilmGradeWheelName, channel: FilmGradeWheelChannel, value: string) => {
+    setGradeDraft(current => ({
+      ...current,
+      wheels: {...current.wheels, [wheel]: {...current.wheels[wheel], [channel]: value}},
+    }));
+    markGradeChanged();
+  };
+  const updateGradeWheelRgb = (wheel: FilmGradeWheelName, r: number, g: number, b: number) => {
+    const format = (value: number) => {
+      const rounded = Math.round(value * 10000) / 10000;
+      return String(rounded === 0 ? 0 : rounded);
+    };
+    setGradeDraft(current => ({
+      ...current,
+      wheels: {...current.wheels, [wheel]: {
+        ...current.wheels[wheel], r: format(r), g: format(g), b: format(b)}},
+    }));
+    markGradeChanged();
+  };
+  const resetGradeWheel = (wheel: FilmGradeWheelName) => {
+    const defaults = gradeV3WheelsDefaults()[wheel];
+    setGradeDraft(current => ({
+      ...current,
+      wheels: {...current.wheels, [wheel]: defaults},
+    }));
+    markGradeChanged();
+  };
+  const updateGradeCurve = (name: FilmGradeCurveName, points: FilmGradeCurvePoint[]) => {
+    setGradeDraft(current => ({...current, curves: {...current.curves, [name]: points}}));
+    markGradeChanged();
+  };
+  const resetGradeCurve = (name: FilmGradeCurveName) => {
+    setGradeDraft(current => ({...current, curves: {...current.curves, [name]: [[0, 0], [1, 1]]}}));
+    markGradeChanged();
+  };
+  const updateGradeHsl = (band: FilmGradeHslBand, field: FilmGradeHslField, value: string) => {
+    setGradeDraft(current => ({
+      ...current,
+      hsl: {...current.hsl, [band]: {...current.hsl[band], [field]: value}},
+    }));
+    markGradeChanged();
+  };
   const speed = Number(form.speed || 1);
   const hasMediaControls = clip.tag === "video" || clip.tag === "audio";
   const animationInfo=keyframeInfo(animationProperty);
@@ -1784,7 +2515,7 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
       {clip.tag === "video" || clip.tag === "img" ? <section className="fs-inspector-section fs-grade-editor" data-film-grade-editor="true"
         data-grade-version={gradeDraft.error ? "unsupported" : gradeDraft.sourceVersion} data-grade-supported={gradeDraft.error ? "false" : "true"}>
         <h4>调色 Grade</h4>
-        <p className="fs-inspector-description">Basic + LUT。v1 五个基础控件作用于显示域；v2 增加五个色调控件与曝光域。预览、Screening 与导出共用同一 Runtime 帧变换；中性值不写入文档。</p>
+        <p className="fs-inspector-description">Color Workbench：Basic + Color Wheels + Curves + HSL + LUT。v1/v2 保持原有懒折叠行为；v3 区段全部中性时回退 v1/v2，任一区段非中性时写入完整 v3 文档。预览、Screening 与导出共用同一 Runtime 帧变换；中性值不写入文档。</p>
         {gradeDraft.error ? <div className="fs-alert fs-visible fs-error" role="alert" data-grade-error="true">
           {gradeDraft.error} 已停止编辑该 Grade；请手动修复片段属性或明确移除，不会自动按 v1 覆盖。
         </div> : null}
@@ -1814,6 +2545,74 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
           <option value="linear">linear（线性光）</option>
         </select></label>
         <p className="fs-inspector-description" data-grade-domain-note="true">linear 仅改变曝光的计算域：先按 sRGB 解码、曝光后再编码；对比度、饱和度、色温、Tint 与五个色调控件仍按显示域处理。曝光为 0 时与 display 等价。</p>
+        <div className="fs-grade-workbench" data-grade-workbench="true">
+          <div className="fs-grade-workbench-section" data-grade-section="wheels">
+            <h5>Color Wheels</h5>
+            <p className="fs-inspector-description">Lift / Gamma / Gain 色轮：拖动圆盘调整 R/G/B，双击圆盘重置该色轮；M 为色轮主强度。修改色轮后写入完整 v3 文档。</p>
+            <div className="fs-inspector-description" data-grade-wheel-context={selectedWheel}>
+              当前色轮：{FILM_GRADE_V3_WHEEL_LABELS[selectedWheel]} · R {gradeDraft.wheels[selectedWheel].r} / G {gradeDraft.wheels[selectedWheel].g} / B {gradeDraft.wheels[selectedWheel].b} / M {gradeDraft.wheels[selectedWheel].m}
+            </div>
+            {FILM_GRADE_V3_WHEELS.map(name => {
+              const range = FILM_GRADE_V3_WHEEL_RANGES[name];
+              return <div key={name} data-grade-wheel-group={name}
+                style={{display:"grid", gap:"6px", margin:"8px 0", padding:"8px", border:"1px solid #343434", borderRadius:"6px", minWidth:0}}>
+                <div className="fs-keyframe-labels"><strong>{FILM_GRADE_V3_WHEEL_LABELS[name]}</strong><span>{range.min} 至 {range.max}</span></div>
+                <div style={{display:"flex", gap:"10px", alignItems:"center", flexWrap:"wrap"}}>
+                  <GradeWheelPad name={name} values={gradeDraft.wheels[name]} disabled={gradeControlsDisabled}
+                    onSelect={()=>setSelectedWheel(name)}
+                    onChangeRgb={(r,g,b)=>updateGradeWheelRgb(name,r,g,b)}
+                    onReset={()=>resetGradeWheel(name)}/>
+                  <div style={{flex:"1 1 160px", minWidth:0}}>
+                    <div className="fs-keyframe-bezier-values">
+                      {FILM_GRADE_V3_WHEEL_CHANNELS.map(channel=><label key={channel}>{channel.toUpperCase()}
+                        <input id={"fs-grade-"+name+"-"+channel} data-grade-wheel-input={name+"-"+channel}
+                          type="number" min={range.min} max={range.max} step={range.step}
+                          value={gradeDraft.wheels[name][channel]} disabled={gradeControlsDisabled}
+                          onFocus={()=>setSelectedWheel(name)}
+                          onChange={event=>updateGradeWheel(name,channel,event.currentTarget.value)}/>
+                      </label>)}
+                    </div>
+                    <button type="button" className="fs-btn" id={"fs-grade-"+name+"-reset"} data-grade-wheel-reset={name}
+                      disabled={gradeControlsDisabled} onClick={()=>resetGradeWheel(name)} style={{marginTop:"6px"}}>重置 {FILM_GRADE_V3_WHEEL_LABELS[name]}</button>
+                  </div>
+                </div>
+              </div>;
+            })}
+          </div>
+          <div className="fs-grade-workbench-section" data-grade-section="curves">
+            <h5>Curves</h5>
+            <p className="fs-inspector-description">Master / Red / Green / Blue 曲线：点击曲线框添加内部节点，拖动节点调整，双击内部节点删除；首尾 x 固定为 0 和 1，x 严格递增且 y 单调不减，节点数 2 至 32。</p>
+            <div style={{display:"grid", gridTemplateColumns:"repeat(auto-fit, minmax(170px, 1fr))", gap:"10px"}}>
+              {FILM_GRADE_V3_CURVES.map(name=><div key={name} data-grade-curve-card={name} style={{display:"grid", gap:"4px", justifyItems:"start", minWidth:0}}>
+                <GradeCurveEditor name={name} points={gradeDraft.curves[name]} disabled={gradeControlsDisabled}
+                  onChange={points=>updateGradeCurve(name,points)}/>
+                <button type="button" className="fs-btn" id={"fs-grade-curve-reset-"+name} data-grade-curve-reset={name}
+                  disabled={gradeControlsDisabled} onClick={()=>resetGradeCurve(name)}>重置 {FILM_GRADE_V3_CURVE_LABELS[name]}</button>
+              </div>)}
+            </div>
+          </div>
+          <div className="fs-grade-workbench-section" data-grade-section="hsl">
+            <h5>HSL</h5>
+            <p className="fs-inspector-description">八个色相带：色相 -180 至 180 度，饱和度与明度 -100 至 100。</p>
+            <div style={{display:"grid", gap:"6px"}}>
+              {FILM_GRADE_V3_HSL_BANDS.map(band=><div key={band} data-grade-hsl-band={band}
+                style={{display:"grid", gap:"5px", padding:"7px", border:"1px solid #343434", borderRadius:"5px", minWidth:0}}>
+                <strong style={{fontSize:"11px"}}>{band}</strong>
+                <div className="fs-keyframe-bezier-values" style={{gridTemplateColumns:"repeat(3, minmax(46px, 1fr))"}}>
+                  {FILM_GRADE_V3_HSL_FIELDS.map(field=>{
+                    const range = FILM_GRADE_V3_HSL_RANGES[field];
+                    return <label key={field}>{FILM_GRADE_V3_HSL_LABELS[field]}
+                      <input id={"fs-grade-hsl-"+band+"-"+field} data-grade-hsl-input={band+"-"+field}
+                        type="number" min={range.min} max={range.max} step={range.step}
+                        value={gradeDraft.hsl[band][field]} disabled={gradeControlsDisabled}
+                        onChange={event=>updateGradeHsl(band,field,event.currentTarget.value)}/>
+                    </label>;
+                  })}
+                </div>
+              </div>)}
+            </div>
+          </div>
+        </div>
         <label className="fs-inspector-field">LUT<select id="fs-grade-lut" value={gradeDraft.lutAssetId} disabled={gradeControlsDisabled}
           onChange={event=>{const value=event.currentTarget.value;setGradeDraft(current=>({...current,lutAssetId:value}));setGradeDirty(true);}}>
           <option value="">无</option>
@@ -1824,7 +2623,7 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
         <label className="fs-inspector-field">导入 .cube<input id="fs-grade-lut-file" type="file" accept=".cube" disabled={gradeControlsDisabled||!projectId||lutPending}
           onChange={event=>{const file=event.currentTarget.files?.[0];if(file) importGradeLut(file);event.currentTarget.value="";}}/></label>
         <button type="button" id="fs-grade-remove" className="fs-btn" disabled={readOnly}
-          onClick={()=>{setGradeDraft({...GRADE_DRAFT_DEFAULTS});setGradeDirty(true);setGradeFeedback("");}}>移除 Grade</button>
+          onClick={()=>{setGradeDraft(gradeDraftDefaults());setSelectedWheel("lift");setGradeDirty(true);setGradeFeedback("");}}>移除 Grade</button>
         <div className="fs-grade-batch-actions">
           <button type="button" id="fs-grade-copy" className="fs-btn"
             onClick={()=>{
