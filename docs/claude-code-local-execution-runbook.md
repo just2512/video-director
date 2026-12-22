@@ -103,7 +103,25 @@ python -m video_director film render --project-id PROJECT_ID --expected-revision
 
 当 `tools/audit_film_project_migrations.py` 合入后，按该工具的 `--help` 和任务卡执行只读扫描；扫描结果与 JSON 报告写入 `$env:VIDEO_DIRECTOR_RUN_TEMP`。严禁将真实项目目录、媒体、旁白、人工标签或原始 Composition JSON 上传 GitHub。
 
-当批量迁移命令合入后，先执行 dry-run；先核验 source SHA、film.html authority、资产闭包和单项目锁；只有任务卡授权且预览通过才执行写入。一次只验证一份真实样本，除非任务卡明确要求全量迁移。
+当 B3 批量迁移协调器合入后，使用仓库唯一执行入口 `tools/run_film_migration_batch.py`；它只调用现有 `run_film_migration_batch()`，不实现第二套迁移逻辑。必须在 wrapper 会话中执行，报告可选写入本次 `VIDEO_DIRECTOR_RUN_TEMP`。不要由 CLI 覆盖用户配置的 `VIDEO_DIRECTOR_STORAGE_ROOT`；显式 `--storage-root` 必须与当前配置一致，否则协调器拒绝执行。
+
+先读取配置中的存储根并执行全量只读 dry-run（默认不写入）：
+
+```powershell
+$storageRoot = python -c "from video_director import config; print(config.composer_storage_root(create=False))"
+python .\tools\audit_film_project_migrations.py --storage-root "$storageRoot" --output "$env:VIDEO_DIRECTOR_RUN_TEMP\migration-census.json"
+python .\tools\run_film_migration_batch.py --storage-root "$storageRoot" --output "$env:VIDEO_DIRECTOR_RUN_TEMP\migration-dry-run.json"
+```
+
+核对 `inventory_complete=true`、`unknown_count=0`、每项目唯一终态、source SHA、film.html authority、依赖闭包、显式 Variant 和 warning。默认报告不暴露真实 project ID；需要确认某项目的 Variant 时，可在本机输出使用 `--include-ids`，不得上传报告。
+
+只有任务卡明确授权写入、dry-run 已逐项审查且所需 Variant 已确认后，才执行全量 apply（不默认接受 warning）：
+
+```powershell
+python .\tools\run_film_migration_batch.py --storage-root "$storageRoot" --apply --output "$env:VIDEO_DIRECTOR_RUN_TEMP\migration-apply.json"
+```
+
+只有已逐项审查且明确接受单个项目的 warning 时，才允许对一个项目运行 `--accept-warnings --project-id PROJECT_ID`；该选项拒绝全量或多项目批量接受。多 Variant 项目必须传入真实选择，例如 `--variant "PROJECT_ID=VARIANT_ID"`。可用 `--project-id PROJECT_ID` 限定单项目验证，但部分批次的 `terminal_classification_complete` 必须保持 false，不得宣称全量迁移完成。禁止对全量项目无差别自动接受 warning。
 
 ### D. Project History / Asset Graph
 
