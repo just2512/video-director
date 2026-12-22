@@ -7739,12 +7739,96 @@ def film_payload(project_id: str, state: dict) -> dict:
 
 def plan_film_command(llm, state: dict, message: str, selected_clip_id: str = "",
                       summary_out: dict | None = None, selected_element: dict | None = None,
-                      on_token=None, on_stream_open=None, cancel_event=None) -> list[dict]:
+                      on_token=None, on_stream_open=None, cancel_event=None,
+                      review_evidence: dict | None = None) -> list[dict]:
     if not isinstance(message, str) or not message.strip() or len(message) > 4000:
         raise FilmError("INVALID_MESSAGE", "指令不能为空且不能超过 4000 个字符")
     if not state.get("exists") or not state.get("doc"):
         raise FilmError("FILM_NOT_INITIALIZED", "影片文档尚未初始化", 409)
     doc = state["doc"]
+    review_metadata = None
+    if review_evidence is not None:
+        def _invalid_review_evidence(detail: str):
+            raise FilmError("REVIEW_EVIDENCE_INVALID", f"审看证据无效：{detail}", 422)
+
+        if not isinstance(review_evidence, dict):
+            _invalid_review_evidence("证据包必须是对象")
+        evidence_project_id = review_evidence.get("project_id")
+        if not isinstance(evidence_project_id, str) or not evidence_project_id.strip():
+            _invalid_review_evidence("project_id 缺失或不合法")
+        state_project_id = state.get("project_id")
+        if state_project_id is not None and evidence_project_id != state_project_id:
+            _invalid_review_evidence("project_id 与当前项目不一致")
+        evidence_revision = review_evidence.get("film_revision")
+        if (not isinstance(evidence_revision, str) or not evidence_revision
+                or evidence_revision != state.get("rev")):
+            _invalid_review_evidence("film_revision 与当前影片修订不一致")
+        review_item_id = review_evidence.get("review_item_id")
+        if not isinstance(review_item_id, str) or not review_item_id.strip():
+            _invalid_review_evidence("review_item_id 缺失或不合法")
+        review_item_id = review_item_id.strip()
+        clip_id = review_evidence.get("clip_id")
+        if not isinstance(clip_id, str) or not clip_id.strip():
+            _invalid_review_evidence("clip_id 缺失或不合法")
+        clip_id = clip_id.strip()
+        target_clip = None
+        for track in doc["tracks"]:
+            for clip in track["clips"]:
+                if clip["id"] == clip_id:
+                    target_clip = clip
+                    break
+            if target_clip is not None:
+                break
+        if target_clip is None:
+            _invalid_review_evidence("clip_id 不存在于当前影片")
+        if target_clip.get("tag") not in {"video", "img", "iframe"}:
+            _invalid_review_evidence("clip_id 必须是当前影片中的视觉片段")
+        frame_time = review_evidence.get("frame_time")
+        if isinstance(frame_time, bool) or not isinstance(frame_time, (int, float)):
+            _invalid_review_evidence("frame_time 必须是有限数字")
+        try:
+            frame_time_value = float(frame_time)
+        except (OverflowError, ValueError):
+            _invalid_review_evidence("frame_time 必须是有限数字")
+        if not math.isfinite(frame_time_value):
+            _invalid_review_evidence("frame_time 必须是有限数字")
+        try:
+            clip_at = _number(target_clip["attrs"].get("at", 0), "at", 0)
+            clip_stop = clip_end(target_clip)
+        except (FilmError, KeyError, TypeError, ValueError):
+            _invalid_review_evidence("片段的时间范围不合法")
+        if clip_stop is None or not (clip_at <= frame_time_value < clip_stop):
+            _invalid_review_evidence("frame_time 不在该片段时间范围内")
+        geometry = review_evidence.get("geometry")
+        if not isinstance(geometry, dict):
+            _invalid_review_evidence("geometry 必须是对象")
+        png_bytes = review_evidence.get("png_bytes")
+        if not isinstance(png_bytes, bytes) or not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            _invalid_review_evidence("png_bytes 必须是有效 PNG 字节")
+        screenshot = review_evidence.get("screenshot")
+        screenshot_sha256 = None
+        if screenshot is not None:
+            if not isinstance(screenshot, dict):
+                _invalid_review_evidence("screenshot 必须是对象")
+            if "sha256" in screenshot:
+                raw_sha = screenshot.get("sha256")
+                if not isinstance(raw_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", raw_sha):
+                    _invalid_review_evidence("screenshot.sha256 必须是 64 位十六进制字符串")
+                screenshot_sha256 = raw_sha
+        resource_snapshot = review_evidence.get("resource_snapshot")
+        if not isinstance(resource_snapshot, dict):
+            _invalid_review_evidence("resource_snapshot 必须是对象")
+        try:
+            geometry_json = json.dumps(geometry, ensure_ascii=False, separators=(",", ":"))
+            resource_snapshot_json = json.dumps(resource_snapshot, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            _invalid_review_evidence("geometry 或 resource_snapshot 不是有效 JSON 数据")
+        review_metadata = {
+            "review_item_id": review_item_id, "clip_id": clip_id, "frame_time": frame_time,
+            "film_revision": evidence_revision, "geometry_json": geometry_json,
+            "screenshot_sha256": screenshot_sha256,
+            "resource_snapshot_json": resource_snapshot_json, "png_bytes": png_bytes,
+        }
     track_order = {track["id"]: index for index, track in enumerate(doc["tracks"])}
     timeline_clips = [(track, clip) for track in doc["tracks"] for clip in track["clips"]]
     visual_clips = sorted(
@@ -7794,22 +7878,59 @@ def plan_film_command(llm, state: dict, message: str, selected_clip_id: str = ""
         f"\n当前片段：{json.dumps(clips, ensure_ascii=False, separators=(',', ':'))}"
         f"\n用户指令：{message}"
     )
-    try:
-        stream_method = getattr(llm, "generate_stream", None) if callable(on_token) else None
-        if callable(stream_method):
-            if getattr(llm, "supports_stream_cancellation", False):
-                output = str(stream_method(
-                    prompt, on_delta=on_token, on_stream_open=on_stream_open,
-                    cancel_event=cancel_event,
-                ) or "").strip()
+    if review_metadata is not None:
+        prompt += (
+            "\n审看证据（服务端已校验，只读）："
+            f"\nreview_item_id：{review_metadata['review_item_id']}"
+            f"\nclip_id：{review_metadata['clip_id']}"
+            f"\nframe_time：{review_metadata['frame_time']}"
+            f"\nfilm_revision：{review_metadata['film_revision']}"
+            f"\ngeometry：{review_metadata['geometry_json']}"
+            f"\nscreenshot_sha256：{review_metadata['screenshot_sha256'] or '未提供'}"
+            f"\nresource_snapshot：{review_metadata['resource_snapshot_json']}"
+            "\n审看截图已作为多模态图片输入（images=[PNG bytes]）直接提供；截图路径或 SHA 摘要只是元数据，"
+            "不能替代图片本身，请基于实际图片内容规划操作。"
+        )
+    if review_metadata is not None:
+        vision_method = getattr(llm, "generate_with_images", None)
+        if not callable(vision_method):
+            raise FilmError("VISION_INPUT_UNSUPPORTED",
+                            "当前模型/Provider 不支持图片输入；未执行纯文本降级。", 422)
+        image_kwargs = {}
+        if callable(on_token) or on_stream_open is not None or cancel_event is not None:
+            image_kwargs = {
+                "on_delta": on_token, "on_stream_open": on_stream_open,
+                "cancel_event": cancel_event,
+            }
+        try:
+            output = str(vision_method(
+                prompt, images=[review_metadata["png_bytes"]], **image_kwargs,
+            ) or "").strip()
+        except Exception as exc:
+            if (getattr(exc, "code", None) == "VISION_INPUT_UNSUPPORTED"
+                    or type(exc).__name__ == "VisionInputUnsupportedError"):
+                raise FilmError(
+                    "VISION_INPUT_UNSUPPORTED",
+                    f"当前模型或供应商不支持视觉输入：{exc}", 422,
+                ) from exc
+            raise FilmError("LLM_PLAN_FAILED", f"AI 规划失败：{exc}", 502) from exc
+    else:
+        try:
+            stream_method = getattr(llm, "generate_stream", None) if callable(on_token) else None
+            if callable(stream_method):
+                if getattr(llm, "supports_stream_cancellation", False):
+                    output = str(stream_method(
+                        prompt, on_delta=on_token, on_stream_open=on_stream_open,
+                        cancel_event=cancel_event,
+                    ) or "").strip()
+                else:
+                    output = str(stream_method(prompt, on_delta=on_token) or "").strip()
             else:
-                output = str(stream_method(prompt, on_delta=on_token) or "").strip()
-        else:
-            output = str(llm.generate(prompt) or "").strip()
-            if callable(on_token) and output:
-                on_token(output)
-    except Exception as exc:
-        raise FilmError("LLM_PLAN_FAILED", f"AI 规划失败：{exc}", 502) from exc
+                output = str(llm.generate(prompt) or "").strip()
+                if callable(on_token) and output:
+                    on_token(output)
+        except Exception as exc:
+            raise FilmError("LLM_PLAN_FAILED", f"AI 规划失败：{exc}", 502) from exc
     fence = chr(96) * 3
     if output.startswith(fence):
         output = re.sub(r"^" + re.escape(fence) + r"(?:json)?\s*", "", output, flags=re.I)
