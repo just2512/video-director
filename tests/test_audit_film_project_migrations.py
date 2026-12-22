@@ -395,7 +395,9 @@ def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
     assert (object_dir / digest).read_bytes() == migration_film
 
 
-def test_migration_document_revision_uses_real_pinned_project_history(tmp_path, monkeypatch):
+@pytest.mark.parametrize("history_case", ["valid", "corrupt_later_snapshot", "revision_not_retained"])
+def test_migration_document_revision_requires_complete_real_pinned_history(
+        tmp_path, monkeypatch, history_case):
     from tools import audit_film_project_migrations as auditor
     from video_director import film_document as fd
     from video_director.project_version_store import ProjectVersionStore
@@ -405,10 +407,11 @@ def test_migration_document_revision_uses_real_pinned_project_history(tmp_path, 
     project_id = "web-migrated-real-history"
     project = _make_native_film_project(storage, project_id)
 
+    store = ProjectVersionStore(project_id)
     migration_film = _film_bytes()
     (project / "film.html").write_bytes(migration_film)
     migration_revision = fd.revision_of(migration_film.decode("utf-8"))
-    saved = ProjectVersionStore(project_id).save(label="migration-time")
+    saved = store.save(label="migration-time")
     assert saved["film_revision"] == migration_revision
     assert saved["entries"]
 
@@ -419,6 +422,26 @@ def test_migration_document_revision_uses_real_pinned_project_history(tmp_path, 
     (project / "film.html").write_bytes(current_film)
     current_revision = fd.revision_of(current_film.decode("utf-8"))
     assert current_revision != migration_revision
+
+    marker_revision = migration_revision
+    if history_case == "revision_not_retained":
+        # The marker revision is syntactically valid but no version has ever
+        # recorded these bytes. Absence of a retained snapshot is not proof of
+        # a false marker, so the audit must report UNKNOWN.
+        unrecorded_film = current_film.replace(
+            b"edited after migration", b"not recorded in history"
+        )
+        marker_revision = fd.revision_of(unrecorded_film.decode("utf-8"))
+    elif history_case == "corrupt_later_snapshot":
+        later = store.save(label="edited-after-migration")
+        film_entry = next(
+            entry for entry in later["entries"] if entry.get("ref") == "film.html"
+        )
+        history_root = project / ".video-director" / "history"
+        object_dir = history_root / "objects"
+        if film_entry["kind"] == "media":
+            object_dir = object_dir / "media"
+        (object_dir / film_entry["cas"]).write_bytes(b"corrupt-cas")
 
     source = _composition_bytes()
     source_sha = hashlib.sha256(source).hexdigest()
@@ -431,7 +454,7 @@ def test_migration_document_revision_uses_real_pinned_project_history(tmp_path, 
         "source_composition_version": 1,
         "selected_variant_id": None,
         "warnings": [],
-        "document_revision": migration_revision,
+        "document_revision": marker_revision,
         "source_snapshot_path": "migration/source-composition.json",
         "source_snapshot_sha256": source_sha,
         "source_archive": {
@@ -459,13 +482,18 @@ def test_migration_document_revision_uses_real_pinned_project_history(tmp_path, 
         for path in history_root.rglob("*") if path.is_file()
     }
 
-    assert result["state"] == "VALID"
-    assert result["document_revision_matches_current"] is False
-    assert result["document_revision_history_verified"] is True
+    if history_case == "valid":
+        assert result["state"] == "VALID"
+        assert result["document_revision_matches_current"] is False
+        assert result["document_revision_history_verified"] is True
+    else:
+        assert result["state"] == "UNKNOWN"
+        assert result["code"] == "MIGRATION_DOCUMENT_REVISION_HISTORY_UNVERIFIED"
+        assert result["document_revision_matches_current"] is False
+        assert result["document_revision_history_verified"] is False
     assert after_history == before_history
     assert (project / "film.html").read_bytes() == before_film
     assert (project / "film-migration.json").read_bytes() == before_marker
-
 
 def test_migration_document_revision_without_history_proof_is_unknown(tmp_path):
     from video_director.film_document import revision_of
