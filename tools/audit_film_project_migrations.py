@@ -699,7 +699,7 @@ def _verify_migration_document_revision_history(
             git_dir = store.existing_git_dir()
             refs = history_git_store.list_refs(git_dir, project_root)
             if not refs:
-                return "NOT_FOUND"
+                return "UNKNOWN"
 
             commit_ids: set[str] = set()
             scan_incomplete = False
