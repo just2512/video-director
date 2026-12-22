@@ -702,85 +702,85 @@ def _verify_migration_document_revision_history(
         if not refs:
             return "UNKNOWN"
 
-            commit_ids: set[str] = set()
-            scan_incomplete = False
-            for ref_commit in sorted(set(refs.values())):
-                history = history_git_store.run_git(
-                    git_dir, project_root, "log", "--format=%H", ref_commit,
-                    check=False,
-                )
-                if history.returncode != 0:
-                    scan_incomplete = True
-                    continue
-                for commit_id in history.stdout.decode("ascii", "replace").split():
-                    if re.fullmatch(r"[0-9a-f]{40}", commit_id):
-                        commit_ids.add(commit_id)
-                    else:
-                        scan_incomplete = True
-
-            revision_seen = False
-            for commit_id in sorted(commit_ids):
-                try:
-                    manifest = store.load_existing(commit_id)
-                except Exception:  # noqa: BLE001 - incomplete history cannot prove absence
-                    scan_incomplete = True
-                    continue
-                if manifest.get("film_revision") != expected_revision:
-                    continue
-
-                revision_seen = True
-                entries = manifest.get("entries")
-                if not isinstance(entries, list):
-                    scan_incomplete = True
-                    continue
-                film_entries = [
-                    item for item in entries
-                    if isinstance(item, dict) and item.get("ref") == "film.html"
-                ]
-                if len(film_entries) != 1:
-                    scan_incomplete = True
-                    continue
-                entry = film_entries[0]
-                kind = entry.get("kind")
-                digest = entry.get("sha256")
-                cas = entry.get("cas")
-                size = entry.get("size_bytes")
-                manifest_digest = manifest.get("film_sha256")
-                if (kind not in {"object", "media"}
-                        or not isinstance(digest, str)
-                        or not re.fullmatch(r"[0-9a-f]{64}", digest)
-                        or cas != digest
-                        or (manifest_digest is not None and manifest_digest != digest)
-                        or not isinstance(size, int)
-                        or isinstance(size, bool)
-                        or size < 0):
-                    scan_incomplete = True
-                    continue
-
-                object_rel = ".video-director/history/objects"
-                if kind == "media":
-                    object_rel += "/media"
-                snapshot = _read_snapshot(project_root, f"{object_rel}/{digest}")
-                if (snapshot.get("state") != "REGULAR"
-                        or snapshot.get("sha256") != digest
-                        or snapshot.get("size_bytes") != size):
-                    scan_incomplete = True
-                    continue
-                try:
-                    from video_director.film_document import parse_film, revision_of
-
-                    historical_text = snapshot["data"].decode("utf-8")
-                    parse_film(historical_text)
-                except Exception:  # noqa: BLE001 - an unreadable historical object is not proof
-                    scan_incomplete = True
-                    continue
-                if revision_of(historical_text) == expected_revision:
-                    return "VERIFIED"
+        commit_ids: set[str] = set()
+        scan_incomplete = False
+        for ref_commit in sorted(set(refs.values())):
+            history = history_git_store.run_git(
+                git_dir, project_root, "log", "--format=%H", ref_commit,
+                check=False,
+            )
+            if history.returncode != 0:
                 scan_incomplete = True
+                continue
+            for commit_id in history.stdout.decode("ascii", "replace").split():
+                if re.fullmatch(r"[0-9a-f]{40}", commit_id):
+                    commit_ids.add(commit_id)
+                else:
+                    scan_incomplete = True
 
-            if scan_incomplete or revision_seen:
-                return "UNKNOWN"
-            return "NOT_FOUND"
+        revision_seen = False
+        for commit_id in sorted(commit_ids):
+            try:
+                manifest = store.load_existing(commit_id)
+            except Exception:  # noqa: BLE001 - incomplete history cannot prove absence
+                scan_incomplete = True
+                continue
+            if manifest.get("film_revision") != expected_revision:
+                continue
+
+            revision_seen = True
+            entries = manifest.get("entries")
+            if not isinstance(entries, list):
+                scan_incomplete = True
+                continue
+            film_entries = [
+                item for item in entries
+                if isinstance(item, dict) and item.get("ref") == "film.html"
+            ]
+            if len(film_entries) != 1:
+                scan_incomplete = True
+                continue
+            entry = film_entries[0]
+            kind = entry.get("kind")
+            digest = entry.get("sha256")
+            cas = entry.get("cas")
+            size = entry.get("size_bytes")
+            manifest_digest = manifest.get("film_sha256")
+            if (kind not in {"object", "media"}
+                    or not isinstance(digest, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or cas != digest
+                    or (manifest_digest is not None and manifest_digest != digest)
+                    or not isinstance(size, int)
+                    or isinstance(size, bool)
+                    or size < 0):
+                scan_incomplete = True
+                continue
+
+            object_rel = ".video-director/history/objects"
+            if kind == "media":
+                object_rel += "/media"
+            snapshot = _read_snapshot(project_root, f"{object_rel}/{digest}")
+            if (snapshot.get("state") != "REGULAR"
+                    or snapshot.get("sha256") != digest
+                    or snapshot.get("size_bytes") != size):
+                scan_incomplete = True
+                continue
+            try:
+                from video_director.film_document import parse_film, revision_of
+
+                historical_text = snapshot["data"].decode("utf-8")
+                parse_film(historical_text)
+            except Exception:  # noqa: BLE001 - an unreadable historical object is not proof
+                scan_incomplete = True
+                continue
+            if revision_of(historical_text) == expected_revision:
+                return "VERIFIED"
+            scan_incomplete = True
+
+        if scan_incomplete or revision_seen:
+            return "UNKNOWN"
+        return "NOT_FOUND"
     except Exception:  # noqa: BLE001 - absent or unreadable History remains unverified
         return "UNKNOWN"
 
