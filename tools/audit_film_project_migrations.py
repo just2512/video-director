@@ -681,12 +681,12 @@ def _inspect_composition_revision(
 def _verify_migration_document_revision_history(
     storage_root: Path, project_root: Path, project_id: str, expected_revision: str
 ) -> str:
-    """Prove an older migration-time film revision from immutable Project History.
+    """Prove a migration-time film revision from a complete, readable History graph.
 
-    This is deliberately read-only: it uses only existing_git_dir/load_existing,
-    scans commits reachable from existing refs, and hashes the historical CAS
-    object through the census safe-read primitive. It never initializes Git,
-    creates history directories, or rewrites project files.
+    This is deliberately read-only. Every reachable version manifest and every
+    historical film.html CAS object is validated, not only the candidate whose
+    claimed revision matches the migration marker. A damaged unrelated version
+    makes the graph incomplete and therefore cannot be ignored.
     """
     try:
         from video_director import config, history_git_store, history_manifest
@@ -700,11 +700,9 @@ def _verify_migration_document_revision_history(
         git_dir = store.existing_git_dir()
         refs = history_git_store.list_refs(git_dir, project_root)
 
-        # ProjectVersionStore does not use Git's native bare-repository HEAD.
-        # Its authoritative head is HEAD_REF (refs/heads/main), and every
-        # version is separately pinned under refs/heads/version/<commit>.
-        # Validate both the complete ref set and the custom head descriptor;
-        # do not mistake an unused, unborn native refs/heads/master for damage.
+        # ProjectVersionStore uses the custom HEAD_REF (refs/heads/main), plus
+        # refs/heads/version/<commit> pins; native bare-repository HEAD is not
+        # authoritative here. Every ref and the custom head must be readable.
         root_commits: set[str] = set()
         scan_incomplete = False
         for ref_commit in refs.values():
@@ -745,18 +743,20 @@ def _verify_migration_document_revision_history(
                 else:
                     scan_incomplete = True
 
-        revision_seen = False
         verified_revision_found = False
         for commit_id in sorted(commit_ids):
             try:
                 manifest = store.load_existing(commit_id)
-            except Exception:  # noqa: BLE001 - incomplete history cannot prove absence
+            except Exception:  # noqa: BLE001 - incomplete history cannot prove a result
                 scan_incomplete = True
                 continue
-            if manifest.get("film_revision") != expected_revision:
+
+            manifest_revision = manifest.get("film_revision")
+            if (not isinstance(manifest_revision, str)
+                    or not re.fullmatch(r"[0-9a-f]{16}", manifest_revision)):
+                scan_incomplete = True
                 continue
 
-            revision_seen = True
             entries = manifest.get("entries")
             if not isinstance(entries, list):
                 scan_incomplete = True
@@ -768,6 +768,7 @@ def _verify_migration_document_revision_history(
             if len(film_entries) != 1:
                 scan_incomplete = True
                 continue
+
             entry = film_entries[0]
             kind = entry.get("kind")
             digest = entry.get("sha256")
@@ -799,25 +800,29 @@ def _verify_migration_document_revision_history(
 
                 historical_text = snapshot["data"].decode("utf-8")
                 parse_film(historical_text)
-            except Exception:  # noqa: BLE001 - an unreadable historical object is not proof
+                actual_revision = revision_of(historical_text)
+            except Exception:  # noqa: BLE001 - unreadable history is not proof
                 scan_incomplete = True
                 continue
-            if revision_of(historical_text) == expected_revision:
-                verified_revision_found = True
-            else:
+
+            # A manifest whose claimed revision disagrees with its actual
+            # film.html bytes makes the full history scan incomplete.
+            if actual_revision != manifest_revision:
                 scan_incomplete = True
+                continue
+            if actual_revision == expected_revision:
+                verified_revision_found = True
 
         if scan_incomplete:
             return "UNKNOWN"
         if verified_revision_found:
             return "VERIFIED"
-        if revision_seen:
-            return "UNKNOWN"
+        # No matching retained snapshot is absence of proof, not proof that
+        # the migration marker is false. The caller keeps this UNKNOWN.
         return "NOT_FOUND"
 
     except Exception:  # noqa: BLE001 - absent or unreadable History remains unverified
         return "UNKNOWN"
-
 
 def _inspect_migration_record(
     project_root: Path,
@@ -860,8 +865,8 @@ def _inspect_migration_record(
         )
         if history_proof == "NOT_FOUND":
             return {
-                "state": "INVALID",
-                "code": "MIGRATION_DOCUMENT_REVISION_NOT_IN_HISTORY",
+                "state": "UNKNOWN",
+                "code": "MIGRATION_DOCUMENT_REVISION_HISTORY_UNVERIFIED",
                 "warnings_count": len(warnings),
                 "source_snapshot_verified": False,
                 "document_revision_matches_current": False,
