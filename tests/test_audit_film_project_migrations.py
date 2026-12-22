@@ -275,7 +275,9 @@ def test_migration_status_requires_matching_document_revision_and_source_archive
     assert item["warning_count"] == len(warnings)
 
 
-def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(tmp_path, monkeypatch):
+@pytest.mark.parametrize("manifest_digest", [None, "matching", "mismatched"])
+def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
+        tmp_path, monkeypatch, manifest_digest):
     from types import SimpleNamespace
 
     from tools import audit_film_project_migrations as auditor
@@ -284,6 +286,7 @@ def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
     from video_director.film_document import revision_of
 
     storage = tmp_path / "composer"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
     project = storage / "web-migrated-edited-film"
     project.mkdir(parents=True)
     source = _composition_bytes()
@@ -329,12 +332,15 @@ def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
     commit_id = "a" * 40
     manifest = {
         "film_revision": old_revision,
-        "film_sha256": digest,
         "entries": [{
             "ref": "film.html", "kind": "object", "sha256": digest,
             "cas": digest, "size_bytes": len(migration_film),
         }],
     }
+    if manifest_digest == "matching":
+        manifest["film_sha256"] = digest
+    elif manifest_digest == "mismatched":
+        manifest["film_sha256"] = "0" * 64
     fake_git_dir = tmp_path / "existing-history-git"
     monkeypatch.setattr(
         ProjectVersionStore, "existing_git_dir",
@@ -360,9 +366,14 @@ def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
         1, source_sha, storage_root=storage, project_id="web-migrated-edited-film",
     )
 
-    assert result["state"] == "VALID"
-    assert result["document_revision_matches_current"] is False
-    assert result["document_revision_history_verified"] is True
+    if manifest_digest == "mismatched":
+        assert result["state"] == "UNKNOWN"
+        assert result["code"] == "MIGRATION_DOCUMENT_REVISION_HISTORY_UNVERIFIED"
+        assert result["document_revision_history_verified"] is False
+    else:
+        assert result["state"] == "VALID"
+        assert result["document_revision_matches_current"] is False
+        assert result["document_revision_history_verified"] is True
     # The audit may read historical bytes, but cannot rewrite project state.
     assert (project / "film.html").read_bytes() == current_film
     assert (project / "film-migration.json").read_text(encoding="utf-8") == marker_text
