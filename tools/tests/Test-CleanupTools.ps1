@@ -601,6 +601,31 @@ try {
     Check "job_marker_valid_for_matching_run" $markerCheck.Valid "reason=$($markerCheck.Reason)"
     $gate = Test-RunTempSafeToRemove -MetadataPath $noMarkerPath
     Check "job_name_missing_with_valid_marker_allows" ($gate.Safe) "reasons=$($gate.Reasons -join ',')"
+
+    # A live sampled PID must not override proof from the created Job Object.
+    $stalePidSweepRoot = Join-Path $gateRoot "job-stale-pid-sweep"
+    $stalePidRunDir = Join-Path $stalePidSweepRoot "job-stale-pid"
+    New-Item -ItemType Directory -Path $stalePidRunDir -Force | Out-Null
+    $stalePidRecord = [ordered]@{
+        run_id = "job-stale-pid"
+        wrapper_pid = $deadPid
+        wrapper_started_at = $deadStart
+        claude_pid = 0
+        claude_started_at = $null
+        extra_pids = @(@{ pid = $descLive.Id; started_at = $descStart })
+        descendants_complete = $true
+        repository = $repo
+        job_name = $missingJobName
+        job_created = $true
+    }
+    $stalePidRecord | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $stalePidRunDir "run.json")
+    [void](Write-JobEmptyMarker -MarkerPath (Join-Path $stalePidRunDir "job-empty.marker") `
+        -RunId "job-stale-pid" -JobName $missingJobName -KeeperPid $PID `
+        -KeeperStartedAt (Get-RealStartTime -ProcessId $PID))
+    $gate = Test-RunTempSafeToRemove -MetadataPath (Join-Path $stalePidRunDir "run.json") -IncludeWrapper
+    Check "job_authority_ignores_legacy_stale_pid" ($gate.Safe) "reasons=$($gate.Reasons -join ',')"
+    Remove-OrphanRunTemps -TempBase $stalePidSweepRoot -CurrentRunTemp ""
+    Check "job_authority_orphan_sweep_removes_stale_pid_dir" (-not (Test-Path -LiteralPath $stalePidRunDir))
     Check "job_marker_write_leaves_no_temp_files" (
         @(Get-ChildItem -LiteralPath $noMarkerDir -Filter "*.tmp" -ErrorAction SilentlyContinue).Count -eq 0)
 
