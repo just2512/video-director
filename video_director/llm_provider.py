@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -85,6 +86,19 @@ class _EmptyGeneration(Exception):
     """LLM 返回空内容（可重试的瞬时故障信号）。"""
 
 
+class VisionInputUnsupportedError(RuntimeError):
+    """模型/供应商明确不支持图片（视觉）输入。
+
+    消息只包含安全说明，绝不携带图片字节、base64、API key 或请求头。
+    """
+
+    code = "VISION_INPUT_UNSUPPORTED"
+
+    def __init__(self, message: str = "当前模型或供应商不支持图片输入 (VISION_INPUT_UNSUPPORTED)"):
+        super().__init__(message)
+        self.code = "VISION_INPUT_UNSUPPORTED"
+
+
 def retry_state() -> dict:
     """最近一次 generate 的重试进度快照（只读诊断）。"""
     return dict(_last_retry_state)
@@ -146,6 +160,92 @@ def _request_timeout_kwargs(connect: float, read: float) -> dict:
     if t is not None:
         return {"timeout": t}
     return {"timeout": read}
+
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_VISION_UNSUPPORTED_STATUS_CODES = frozenset({400, 404, 415, 422})
+_VISION_UNSUPPORTED_MESSAGE_TOKENS = (
+    "image",
+    "vision",
+    "multimodal",
+    "multi-modal",
+    "multi_modal",
+    "image_url",
+    "unsupported content",
+    "unsupported_content",
+)
+
+
+def _validate_png_images(images) -> List[bytes]:
+    """校验 images 为非空的原始 PNG bytes/bytearray 序列，返回 bytes 列表。
+
+    报错消息只带下标与原因，绝不拼接图片内容（字节/路径/base64 均不进入异常消息）。
+    """
+    if images is None:
+        raise ValueError("images 不能为空，必须提供至少一张 PNG 图片")
+    if isinstance(images, (bytes, bytearray, str)):
+        raise ValueError("images 必须是 PNG 字节序列的序列")
+    try:
+        items = list(images)
+    except TypeError as exc:
+        raise ValueError("images 必须是 PNG 字节序列的序列") from exc
+    if not items:
+        raise ValueError("images 不能为空，必须提供至少一张 PNG 图片")
+    validated: List[bytes] = []
+    for index, raw in enumerate(items):
+        if not isinstance(raw, (bytes, bytearray)):
+            raise ValueError(f"images[{index}] 必须是 PNG 字节（bytes/bytearray）")
+        data = bytes(raw)
+        if not data.startswith(_PNG_SIGNATURE):
+            raise ValueError(f"images[{index}] 缺少有效 PNG 文件签名")
+        validated.append(data)
+    return validated
+
+
+def _exception_type_chain(exc: BaseException) -> str:
+    """只返回异常类型链（安全诊断，不包含异常消息/请求体/凭证）。"""
+    chain = []
+    current: Optional[BaseException] = exc
+    seen = set()
+    while current is not None and id(current) not in seen and len(chain) < 5:
+        seen.add(id(current))
+        chain.append(type(current).__name__)
+        current = current.__cause__ or current.__context__
+    return "->".join(chain) or type(exc).__name__
+
+
+def _is_vision_unsupported_error(exc: BaseException) -> bool:
+    """判断异常是否表示模型/供应商明确拒绝图片（视觉）输入。
+
+    判定：异常链上任一层带 HTTP status_code/status ∈ {400,404,415,422}，
+    或消息含 image/vision/multimodal/multi-modal/image_url/unsupported content。
+    """
+    current: Optional[BaseException] = exc
+    seen = set()
+    while current is not None and id(current) not in seen and len(seen) < 5:
+        seen.add(id(current))
+        for attr in ("status_code", "status"):
+            value = getattr(current, attr, None)
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, int):
+                status = value
+            elif isinstance(value, str):
+                match = re.match(r"^\s*(\d{3})(?:\D|$)", value)
+                if not match:
+                    continue
+                status = int(match.group(1))
+            else:
+                continue
+            if status in _VISION_UNSUPPORTED_STATUS_CODES:
+                return True
+        text = str(current).lower()
+        if any(token in text for token in _VISION_UNSUPPORTED_MESSAGE_TOKENS):
+            return True
+        if "unsupported" in text and "content" in text:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 class OpenAICompatibleProvider:
@@ -539,6 +639,132 @@ class OpenAICompatibleProvider:
                 except Exception:
                     pass
         return "".join(parts)
+
+    def generate_with_images(
+        self,
+        prompt: str,
+        images,
+        *,
+        system: Optional[str] = None,
+        on_delta=None,
+        on_stream_open=None,
+        cancel_event=None,
+    ) -> str:
+        """带 PNG 图片输入的多模态生成（OpenAI 兼容 image_url data URL）。
+
+        - images 为非空的原始 PNG bytes/bytearray 序列，直接以 base64 data URL
+          发送，不传路径/SHA 替代图片数据。
+        - 流式消费：可见 fragment 经 on_delta 转发，reasoning_content 不进输出、
+          不进 on_delta、不进日志。
+        - 取消（cancel_event 或模块 _cancel_check）立即关闭上游 stream 并抛安全
+          RuntimeError，不重试。
+        - 模型/供应商明确拒绝图片输入时抛 VisionInputUnsupportedError
+          （code=VISION_INPUT_UNSUPPORTED）；绝不无图重试、绝不回退 generate/
+          generate_stream。
+        - 其它失败抛带计数/异常类型链的安全 RuntimeError，日志不含图片字节/
+          base64/API key/请求头/配置值。
+        """
+        image_list = _validate_png_images(images)
+        self._ensure_client()
+
+        messages: list = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        user_content: list = [{"type": "text", "text": prompt}]
+        for raw_image in image_list:
+            encoded = base64.b64encode(raw_image).decode("ascii")
+            user_content.append({
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64," + encoded},
+            })
+        messages.append({"role": "user", "content": user_content})
+
+        parts: List[str] = []
+        reasoning_chunks = 0
+        reasoning_chars = 0
+        visible_chunks = 0
+        stream = None
+        cancelled = False
+
+        def _cancel_requested() -> bool:
+            if cancel_event is not None and cancel_event.is_set():
+                return True
+            checker = _cancel_check
+            return bool(checker is not None and checker())
+
+        def _metrics(exc: Optional[BaseException] = None) -> str:
+            chain = _exception_type_chain(exc) if exc is not None else "None"
+            return (
+                f"exception_chain={chain}, reasoning_chunks={reasoning_chunks}, "
+                f"reasoning_chars={reasoning_chars}, visible_chunks={visible_chunks}, "
+                f"image_count={len(image_list)}"
+            )
+
+        try:
+            if _cancel_requested():
+                cancelled = True
+                raise RuntimeError("LLM stream 已取消")
+            stream = self._client.chat.completions.create(
+                model=self._model,
+                messages=messages,
+                stream=True,
+                **_request_timeout_kwargs(
+                    LLM_CONNECT_TIMEOUT_S,
+                    getattr(self, "_read_timeout_s", LLM_ATTEMPT_TIMEOUT_S)),
+                **self._model_request_options(),
+            )
+            if callable(on_stream_open):
+                on_stream_open(stream)
+            for event in stream:
+                if _cancel_requested():
+                    cancelled = True
+                    raise RuntimeError("LLM stream 已取消")
+                choices = getattr(event, "choices", None) or []
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                reasoning = getattr(delta, "reasoning_content", None)
+                if isinstance(reasoning, str) and reasoning:
+                    reasoning_chunks += 1
+                    reasoning_chars += len(reasoning)
+                content = getattr(delta, "content", None)
+                if isinstance(content, str) and content:
+                    parts.append(content)
+                    visible_chunks += 1
+                    if on_delta is not None:
+                        on_delta(content)
+                elif isinstance(content, list):
+                    for item in content:
+                        fragment = getattr(item, "text", None)
+                        if isinstance(fragment, str) and fragment:
+                            parts.append(fragment)
+                            visible_chunks += 1
+                            if on_delta is not None:
+                                on_delta(fragment)
+            if _cancel_requested():
+                cancelled = True
+                raise RuntimeError("LLM stream 已取消")
+            return "".join(parts)
+        except VisionInputUnsupportedError:
+            raise
+        except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+            if not cancelled and _is_vision_unsupported_error(exc):
+                metrics = _metrics(exc)
+                logger.warning(f"LLM vision 不支持图片输入 ({metrics})")
+                raise VisionInputUnsupportedError() from exc
+            reason = "已取消" if cancelled else "失败"
+            metrics = _metrics(exc)
+            logger.warning(f"LLM vision {reason} ({metrics})")
+            raise RuntimeError(f"LLM vision {reason} ({metrics})") from exc
+        finally:
+            closer = getattr(stream, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
 
 
 # ---------------------------------------------------------------------------

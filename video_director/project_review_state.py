@@ -1,6 +1,7 @@
 """Versioned project review state stored outside film.html and assets/manifest.json."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -36,6 +37,13 @@ class ReviewStateError(RuntimeError):
     def __init__(self, code: str, message: str):
         self.code = code
         super().__init__(message)
+
+
+class ReviewEvidenceError(ReviewStateError):
+    """Read-only review evidence packet validation failure."""
+
+
+_EVIDENCE_SCREENSHOT_RE = re.compile(r"^screenshots/[0-9a-f]{64}\.png$")
 
 
 def _is_reparse_stat(info: os.stat_result) -> bool:
@@ -854,3 +862,204 @@ def review_state_dependencies(project_id: str) -> tuple[bool, list[str], str | N
         if screenshot:
             refs.append(f"{REVIEWS_REL}/{screenshot['path']}")
     return True, list(dict.fromkeys(refs)), None
+
+
+def _evidence_unsafe_or_invalid(exc: ReviewStateError) -> ReviewEvidenceError:
+    """Map low-level review-state failures without exposing filesystem paths."""
+    if exc.code in {"REVIEW_PATH_UNSAFE", "REVIEW_STATE_UNSAFE"}:
+        return ReviewEvidenceError("REVIEW_EVIDENCE_UNSAFE", "审看证据路径不安全。")
+    return ReviewEvidenceError(
+        "REVIEW_EVIDENCE_SCREENSHOT_INVALID", "审看证据截图或状态不合法。")
+
+
+def read_review_evidence_packet(
+        project_id: str, expected_revision: str, review_item_id: str) -> dict:
+    """Return one verified annotation evidence packet without writing anything."""
+    try:
+        pid = fd.validate_project_id(project_id)
+    except (TypeError, ValueError):
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_INVALID", "项目编号格式无效。") from None
+    if not isinstance(expected_revision, str) or not expected_revision.strip():
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_INVALID", "需要明确的影片版本。")
+    revision = expected_revision.strip()
+    if not isinstance(review_item_id, str) or not _ID_RE.fullmatch(review_item_id):
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_INVALID", "审看记录编号不合法。")
+    try:
+        _validated_project_root(pid)
+    except ReviewStateError as exc:
+        raise _evidence_unsafe_or_invalid(exc) from None
+    try:
+        film_state = fd.read_project_film(pid)
+    except fd.FilmError as exc:
+        code = ("REVIEW_EVIDENCE_UNSAFE"
+                if exc.code in {"FILM_PATH_UNSAFE", "PROJECT_PATH_OUTSIDE_STORAGE",
+                                "PROJECT_AUTHORITY_UNKNOWN"}
+                else "REVIEW_EVIDENCE_INVALID")
+        raise ReviewEvidenceError(code, "影片文档不可读取。") from None
+    if not film_state.get("exists"):
+        raise ReviewEvidenceError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html")
+    if str(film_state.get("rev") or "") != revision:
+        raise ReviewEvidenceError(
+            "REVISION_CONFLICT", "影片文档已变化；请重新载入后再读取证据。")
+    try:
+        reviews = _reviews_dir(pid, create=False)
+    except ReviewStateError as exc:
+        raise _evidence_unsafe_or_invalid(exc) from None
+    if reviews is None:
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_NOT_FOUND", "审看证据不存在。")
+    try:
+        state_path = review_state_path(pid, create=False)
+    except ReviewStateError as exc:
+        raise _evidence_unsafe_or_invalid(exc) from None
+    if state_path is None:
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_NOT_FOUND", "审看证据不存在。")
+    try:
+        path_info = state_path.lstat()
+    except FileNotFoundError:
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_NOT_FOUND", "审看证据不存在。") from None
+    except OSError:
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_UNSAFE", "审看状态不可验证。") from None
+    if _is_reparse_stat(path_info) or not stat.S_ISREG(path_info.st_mode):
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_UNSAFE", "审看状态不是普通文件。")
+    # lstat followed by Path.read_text() leaves a replacement window: an attacker
+    # could swap the state file after validation and make read_text follow it.
+    # Reuse the same no-follow handle + fstat identity check used for screenshots,
+    # and verify the containing directory chain again after the read.
+    try:
+        state_candidate, state_chain_before = _screenshot_path(reviews, REVIEW_STATE_NAME)
+        state_bytes = _read_screenshot(state_candidate, state_chain_before[-1][1])
+        _, state_chain_after = _screenshot_path(reviews, REVIEW_STATE_NAME)
+    except ReviewStateError as exc:
+        raise _evidence_unsafe_or_invalid(exc) from None
+    if state_chain_after != state_chain_before:
+        raise ReviewEvidenceError(
+            "REVIEW_EVIDENCE_UNSAFE", "审看状态路径链在读取期间发生变化。")
+    try:
+        state_payload = json.loads(state_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ReviewEvidenceError(
+            "REVIEW_EVIDENCE_SCREENSHOT_INVALID", "审看状态无法读取。") from None
+    if (not isinstance(state_payload, dict)
+            or state_payload.get("schema") != REVIEW_STATE_SCHEMA):
+        raise ReviewEvidenceError(
+            "REVIEW_EVIDENCE_SCREENSHOT_INVALID", "审看状态结构不合法。")
+    items = state_payload.get("items")
+    if not isinstance(items, list) or len(items) > MAX_ITEMS:
+        raise ReviewEvidenceError(
+            "REVIEW_EVIDENCE_SCREENSHOT_INVALID", "审看状态条目不合法。")
+    matches = [
+        entry for entry in items
+        if isinstance(entry, dict) and entry.get("id") == review_item_id]
+    if len(matches) != 1:
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_NOT_FOUND", "审看记录不存在或不唯一。")
+    item = matches[0]
+    if item.get("type") != "annotation":
+        raise ReviewEvidenceError(
+            "REVIEW_EVIDENCE_NOT_ANNOTATION", "只有标注记录可以生成证据包。")
+    item_revision = item.get("film_revision")
+    if not isinstance(item_revision, str) or item_revision.strip() != revision:
+        raise ReviewEvidenceError(
+            "REVISION_CONFLICT", "审看记录声明的影片版本与当前版本不一致。")
+    raw_geometry = item.get("geometry")
+    if not isinstance(raw_geometry, dict):
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_INVALID", "标注缺少 geometry。")
+    try:
+        geometry = _validate_geometry(raw_geometry)
+    except ReviewStateError:
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_INVALID", "标注 geometry 不合法。") from None
+    clip_id = item.get("clip_id")
+    if not isinstance(clip_id, str) or not clip_id.strip():
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_INVALID", "标注缺少 clip_id。")
+    clip_id = clip_id.strip()
+    raw_time = item.get("time")
+    if (isinstance(raw_time, bool)
+            or not isinstance(raw_time, (int, float))
+            or not math.isfinite(float(raw_time))):
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_INVALID", "标注 time 必须是有限数字。")
+    frame_time = float(raw_time)
+    screenshot = item.get("screenshot")
+    if not isinstance(screenshot, dict):
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_INVALID", "标注缺少 screenshot。")
+    snapshot = item.get("resource_snapshot")
+    if not isinstance(snapshot, dict) or not snapshot:
+        raise ReviewEvidenceError(
+            "REVIEW_EVIDENCE_INVALID", "标注缺少 resource_snapshot。")
+    doc = film_state.get("doc") or {}
+    clips = [
+        clip
+        for track in (doc.get("tracks") or [])
+        if isinstance(track, dict)
+        for clip in (track.get("clips") or [])
+        if isinstance(clip, dict)
+    ]
+    clip_matches = [clip for clip in clips if clip.get("id") == clip_id]
+    if (len(clip_matches) != 1
+            or clip_matches[0].get("tag") not in {"video", "img", "iframe"}):
+        raise ReviewEvidenceError(
+            "REVIEW_EVIDENCE_CLIP_NOT_FOUND", "标注片段不在当前影片的可视轨道中。")
+    clip = clip_matches[0]
+    try:
+        attrs = clip.get("attrs") or {}
+        at = float(attrs.get("at", 0))
+        end = fd.clip_end(clip)
+    except (TypeError, ValueError, fd.FilmError):
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_INVALID", "标注片段区间不合法。") from None
+    if end is None or not math.isfinite(at) or not math.isfinite(float(end)):
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_INVALID", "标注片段缺少明确源区间。")
+    if not (at <= frame_time < float(end)):
+        raise ReviewEvidenceError(
+            "REVIEW_EVIDENCE_TIME_OUT_OF_RANGE", "标注时间不在片段区间内。")
+    rel_path = screenshot.get("path")
+    digest = screenshot.get("sha256")
+    if not isinstance(rel_path, str) or not isinstance(digest, str):
+        raise ReviewEvidenceError("REVIEW_EVIDENCE_INVALID", "截图字段不合法。")
+    if not _EVIDENCE_SCREENSHOT_RE.fullmatch(rel_path):
+        raise ReviewEvidenceError(
+            "REVIEW_EVIDENCE_SCREENSHOT_INVALID", "截图路径不符合内容寻址格式。")
+    if not _SHA_RE.fullmatch(digest) or rel_path != f"screenshots/{digest}.png":
+        raise ReviewEvidenceError(
+            "REVIEW_EVIDENCE_SCREENSHOT_INVALID", "截图摘要或路径摘要不匹配。")
+    try:
+        _validate_screenshot(reviews, {"path": rel_path, "sha256": digest})
+        candidate, before_chain = _screenshot_path(reviews, rel_path)
+        png_bytes = _read_screenshot(candidate, before_chain[-1][1])
+        _, after_chain = _screenshot_path(reviews, rel_path)
+    except ReviewStateError as exc:
+        raise _evidence_unsafe_or_invalid(exc) from None
+    if after_chain != before_chain:
+        raise ReviewEvidenceError(
+            "REVIEW_EVIDENCE_SCREENSHOT_INVALID", "截图路径链在读取期间发生变化。")
+    if not isinstance(png_bytes, bytes) or hashlib.sha256(png_bytes).hexdigest() != digest:
+        raise ReviewEvidenceError(
+            "REVIEW_EVIDENCE_SCREENSHOT_INVALID", "截图 SHA-256 不匹配。")
+    if not png_bytes.startswith(_PNG_SIGNATURE):
+        raise ReviewEvidenceError(
+            "REVIEW_EVIDENCE_SCREENSHOT_INVALID", "截图不是 PNG 字节。")
+    try:
+        import io
+
+        from PIL import Image
+
+        with Image.open(io.BytesIO(png_bytes)) as image:
+            if image.format != "PNG":
+                raise ValueError("unexpected image format")
+            image.verify()
+    except Exception:
+        raise ReviewEvidenceError(
+            "REVIEW_EVIDENCE_SCREENSHOT_INVALID", "截图不是可解码的 PNG。") from None
+    return {
+        "project_id": pid,
+        "film_revision": revision,
+        "review_item_id": review_item_id,
+        "clip_id": clip_id,
+        "frame_time": frame_time,
+        "geometry": geometry,
+        "screenshot": {
+            "path": rel_path,
+            "sha256": digest,
+            "byte_length": len(png_bytes),
+            "mime_type": "image/png",
+        },
+        "resource_snapshot": copy.deepcopy(snapshot),
+        "png_bytes": png_bytes,
+    }
