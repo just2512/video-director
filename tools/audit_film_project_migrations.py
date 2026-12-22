@@ -678,12 +678,156 @@ def _inspect_composition_revision(
         return "INVALID", None
 
 
+def _verify_migration_document_revision_history(
+    storage_root: Path, project_root: Path, project_id: str, expected_revision: str
+) -> str:
+    """Prove an older migration-time film revision from immutable Project History.
+
+    This is deliberately read-only: it uses only existing_git_dir/load_existing,
+    scans commits reachable from existing refs, and hashes the historical CAS
+    object through the census safe-read primitive. It never initializes Git,
+    creates history directories, or rewrites project files.
+    """
+    try:
+        from video_director import config, history_git_store, history_manifest
+        from video_director.project_version_store import ProjectVersionStore
+
+        configured_root = Path(config.composer_storage_root(create=False)).resolve()
+        if configured_root != Path(storage_root).resolve():
+            return "UNKNOWN"
+
+        store = ProjectVersionStore(project_id)
+        git_dir = store.existing_git_dir()
+        refs = history_git_store.list_refs(git_dir, project_root)
+
+        # ProjectVersionStore does not use Git's native bare-repository HEAD.
+        # Its authoritative head is HEAD_REF (refs/heads/main), and every
+        # version is separately pinned under refs/heads/version/<commit>.
+        # Validate both the complete ref set and the custom head descriptor;
+        # do not mistake an unused, unborn native refs/heads/master for damage.
+        root_commits: set[str] = set()
+        scan_incomplete = False
+        for ref_commit in refs.values():
+            if isinstance(ref_commit, str) and re.fullmatch(r"[0-9a-f]{40}", ref_commit):
+                root_commits.add(ref_commit)
+            else:
+                scan_incomplete = True
+
+        head_commit, head_health = history_manifest.read_head_ref(project_id)
+        if head_health == "corrupt":
+            scan_incomplete = True
+        elif head_health == "ok":
+            if isinstance(head_commit, str) and re.fullmatch(r"[0-9a-f]{40}", head_commit):
+                root_commits.add(head_commit)
+            else:
+                scan_incomplete = True
+        elif head_health == "missing":
+            if root_commits:
+                scan_incomplete = True
+        else:
+            scan_incomplete = True
+
+        if not root_commits:
+            return "UNKNOWN"
+
+        commit_ids: set[str] = set()
+        for ref_commit in sorted(root_commits):
+            history = history_git_store.run_git(
+                git_dir, project_root, "log", "--format=%H", ref_commit,
+                check=False,
+            )
+            if history.returncode != 0:
+                scan_incomplete = True
+                continue
+            for commit_id in history.stdout.decode("ascii", "replace").split():
+                if re.fullmatch(r"[0-9a-f]{40}", commit_id):
+                    commit_ids.add(commit_id)
+                else:
+                    scan_incomplete = True
+
+        revision_seen = False
+        verified_revision_found = False
+        for commit_id in sorted(commit_ids):
+            try:
+                manifest = store.load_existing(commit_id)
+            except Exception:  # noqa: BLE001 - incomplete history cannot prove absence
+                scan_incomplete = True
+                continue
+            if manifest.get("film_revision") != expected_revision:
+                continue
+
+            revision_seen = True
+            entries = manifest.get("entries")
+            if not isinstance(entries, list):
+                scan_incomplete = True
+                continue
+            film_entries = [
+                item for item in entries
+                if isinstance(item, dict) and item.get("ref") == "film.html"
+            ]
+            if len(film_entries) != 1:
+                scan_incomplete = True
+                continue
+            entry = film_entries[0]
+            kind = entry.get("kind")
+            digest = entry.get("sha256")
+            cas = entry.get("cas")
+            size = entry.get("size_bytes")
+            manifest_digest = manifest.get("film_sha256")
+            if (kind not in {"object", "media"}
+                    or not isinstance(digest, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or cas != digest
+                    or (manifest_digest is not None and manifest_digest != digest)
+                    or not isinstance(size, int)
+                    or isinstance(size, bool)
+                    or size < 0):
+                scan_incomplete = True
+                continue
+
+            object_rel = ".video-director/history/objects"
+            if kind == "media":
+                object_rel += "/media"
+            snapshot = _read_snapshot(project_root, f"{object_rel}/{digest}")
+            if (snapshot.get("state") != "REGULAR"
+                    or snapshot.get("sha256") != digest
+                    or snapshot.get("size_bytes") != size):
+                scan_incomplete = True
+                continue
+            try:
+                from video_director.film_document import parse_film, revision_of
+
+                historical_text = snapshot["data"].decode("utf-8")
+                parse_film(historical_text)
+            except Exception:  # noqa: BLE001 - an unreadable historical object is not proof
+                scan_incomplete = True
+                continue
+            if revision_of(historical_text) == expected_revision:
+                verified_revision_found = True
+            else:
+                scan_incomplete = True
+
+        if scan_incomplete:
+            return "UNKNOWN"
+        if verified_revision_found:
+            return "VERIFIED"
+        if revision_seen:
+            return "UNKNOWN"
+        return "NOT_FOUND"
+
+    except Exception:  # noqa: BLE001 - absent or unreadable History remains unverified
+        return "UNKNOWN"
+
+
 def _inspect_migration_record(
     project_root: Path,
     film_revision: str,
     composition_data: dict[str, Any] | None,
     composition_revision: int | None,
     composition_sha256: str | None,
+    *,
+    storage_root: Path,
+    project_id: str,
 ) -> dict[str, Any]:
     record = _read_snapshot(project_root, "film-migration.json")
     if record["state"] == "ABSENT":
@@ -703,9 +847,36 @@ def _inspect_migration_record(
     if not isinstance(warnings, list) or not all(isinstance(item, str) for item in warnings):
         return {"state": "INVALID", "code": "MIGRATION_WARNINGS_INVALID",
                 "warnings_count": 0, "source_snapshot_verified": False}
-    if payload.get("document_revision") != film_revision:
-        return {"state": "INVALID", "code": "MIGRATION_DOCUMENT_REVISION_MISMATCH",
+    migration_document_revision = payload.get("document_revision")
+    if (not isinstance(migration_document_revision, str)
+            or not re.fullmatch(r"[0-9a-f]{16}", migration_document_revision)):
+        return {"state": "INVALID", "code": "MIGRATION_DOCUMENT_REVISION_INVALID",
                 "warnings_count": len(warnings), "source_snapshot_verified": False}
+    document_revision_matches_current = migration_document_revision == film_revision
+    document_revision_history_verified = False
+    if not document_revision_matches_current:
+        history_proof = _verify_migration_document_revision_history(
+            storage_root, project_root, project_id, migration_document_revision
+        )
+        if history_proof == "NOT_FOUND":
+            return {
+                "state": "INVALID",
+                "code": "MIGRATION_DOCUMENT_REVISION_NOT_IN_HISTORY",
+                "warnings_count": len(warnings),
+                "source_snapshot_verified": False,
+                "document_revision_matches_current": False,
+                "document_revision_history_verified": False,
+            }
+        if history_proof != "VERIFIED":
+            return {
+                "state": "UNKNOWN",
+                "code": "MIGRATION_DOCUMENT_REVISION_HISTORY_UNVERIFIED",
+                "warnings_count": len(warnings),
+                "source_snapshot_verified": False,
+                "document_revision_matches_current": False,
+                "document_revision_history_verified": False,
+            }
+        document_revision_history_verified = True
     snapshot_path = payload.get("source_snapshot_path")
     snapshot_sha = payload.get("source_snapshot_sha256")
     if snapshot_path != "migration/source-composition.json" or not isinstance(snapshot_sha, str):
@@ -775,6 +946,8 @@ def _inspect_migration_record(
         "source_composition_content_matches": True,
         "source_composition_bytes_match": snapshot["sha256"] == composition_sha256,
         "selected_variant_present": payload.get("selected_variant_id") is not None,
+        "document_revision_matches_current": document_revision_matches_current,
+        "document_revision_history_verified": document_revision_history_verified,
     }
 
 
@@ -797,6 +970,8 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
         "migration_record_state": "NOT_CHECKED",
         "source_archive_verified": False,
         "source_composition_bytes_match": False,
+        "migration_document_revision_matches_current": None,
+        "migration_document_revision_history_verified": False,
         "asset_reference_count": 0,
         "missing_asset_count": 0,
         "unresolved_asset_count": 0,
@@ -941,12 +1116,19 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
         else:
             migration_result = _inspect_migration_record(
                 project_root, str(record["film_revision"]), composition_data,
-                composition_revision, record.get("composition_sha256")
+                composition_revision, record.get("composition_sha256"),
+                storage_root=storage_root, project_id=project_id,
             )
         record["migration_record_state"] = migration_result["state"]
         record["source_archive_verified"] = bool(migration_result.get("source_snapshot_verified"))
         record["source_composition_bytes_match"] = bool(
             migration_result.get("source_composition_bytes_match")
+        )
+        record["migration_document_revision_matches_current"] = (
+            migration_result.get("document_revision_matches_current")
+        )
+        record["migration_document_revision_history_verified"] = bool(
+            migration_result.get("document_revision_history_verified")
         )
         record["warning_count"] = int(migration_result.get("warnings_count") or 0)
     elif migration["state"] == "ABSENT":
@@ -955,6 +1137,12 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
         record["migration_record_state"] = migration["state"]
 
     # Structural conflicts and invalid migration evidence are BLOCKED, not UNKNOWN.
+    if (record["film_state"] == "VALID" and migration["state"] == "REGULAR"
+            and migration_result and migration_result["state"] == "UNKNOWN"):
+        record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "MIGRATION_RECORD_UNKNOWN",
+                       "terminal_status": "UNKNOWN",
+                       "reason_code": migration_result.get("code", "MIGRATION_RECORD_UNVERIFIED")})
+        return record
     if (record["film_state"] == "VALID" and migration["state"] == "REGULAR"
             and migration_result and migration_result["state"] == "INVALID"):
         record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "MIGRATION_RECORD_INVALID",
@@ -1067,9 +1255,14 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
                                    "inventory_state": "MIGRATED",
                                    "terminal_status": "MIGRATED"})
                 return record
-            record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "MIGRATION_RECORD_INVALID",
-                           "terminal_status": "BLOCKED",
-                           "reason_code": (migration_result or {}).get("code", "MIGRATION_RECORD_INVALID")})
+            if migration_result and migration_result.get("state") == "UNKNOWN":
+                record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "MIGRATION_RECORD_UNKNOWN",
+                               "terminal_status": "UNKNOWN",
+                               "reason_code": migration_result.get("code", "MIGRATION_RECORD_UNVERIFIED")})
+            else:
+                record.update({"source_format": "FILM_DOCUMENT", "inventory_state": "MIGRATION_RECORD_INVALID",
+                               "terminal_status": "BLOCKED",
+                               "reason_code": (migration_result or {}).get("code", "MIGRATION_RECORD_INVALID")})
             return record
         if record["composition_state"] == "VALID":
             record.update({"source_format": "BOTH", "inventory_state": "FILM_COMPOSITION_CONFLICT",

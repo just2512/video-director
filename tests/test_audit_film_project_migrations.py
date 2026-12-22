@@ -275,6 +275,250 @@ def test_migration_status_requires_matching_document_revision_and_source_archive
     assert item["warning_count"] == len(warnings)
 
 
+@pytest.mark.parametrize("manifest_digest", [None, "matching", "mismatched"])
+@pytest.mark.parametrize("history_shape", ["pinned_ref", "head_ref_only", "broken_ref"])
+def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
+        tmp_path, monkeypatch, manifest_digest, history_shape):
+    from types import SimpleNamespace
+
+    from tools import audit_film_project_migrations as auditor
+    from video_director import history_git_store, history_manifest
+    from video_director.project_version_store import ProjectVersionStore
+    from video_director.film_document import revision_of
+
+    storage = tmp_path / "composer"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    project = storage / "web-migrated-edited-film"
+    project.mkdir(parents=True)
+    source = _composition_bytes()
+    source_sha = hashlib.sha256(source).hexdigest()
+    (project / "plans").mkdir()
+    (project / "plans" / "composition.json").write_bytes(source)
+    (project / "migration").mkdir()
+    (project / "migration" / "source-composition.json").write_bytes(source)
+    (project / "assets").mkdir()
+    (project / "assets" / "present.png").write_bytes(b"fixture-image")
+
+    migration_film = _film_bytes()
+    current_film = migration_film.replace(
+        'data-label="主画面"'.encode("utf-8"),
+        'data-label="主画面 edited"'.encode("utf-8"),
+    )
+    (project / "film.html").write_bytes(current_film)
+    old_revision = revision_of(migration_film.decode("utf-8"))
+    current_revision = revision_of(current_film.decode("utf-8"))
+    assert old_revision != current_revision
+
+    digest = hashlib.sha256(migration_film).hexdigest()
+    object_dir = project / ".video-director" / "history" / "objects"
+    object_dir.mkdir(parents=True)
+    (object_dir / digest).write_bytes(migration_film)
+    marker = {
+        "format": "video-director-film-migration/1",
+        "source_composition_version": 1,
+        "selected_variant_id": None,
+        "warnings": [],
+        "document_revision": old_revision,
+        "source_snapshot_path": "migration/source-composition.json",
+        "source_snapshot_sha256": source_sha,
+        "source_archive": {
+            "path": "migration/source-composition.json",
+            "sha256": source_sha,
+            "status": "written",
+        },
+    }
+    marker_text = json.dumps(marker)
+    (project / "film-migration.json").write_text(marker_text, encoding="utf-8")
+
+    commit_id = "a" * 40
+    manifest = {
+        "film_revision": old_revision,
+        "entries": [{
+            "ref": "film.html", "kind": "object", "sha256": digest,
+            "cas": digest, "size_bytes": len(migration_film),
+        }],
+    }
+    if manifest_digest == "matching":
+        manifest["film_sha256"] = digest
+    elif manifest_digest == "mismatched":
+        manifest["film_sha256"] = "0" * 64
+    fake_git_dir = tmp_path / "existing-history-git"
+    monkeypatch.setattr(
+        ProjectVersionStore, "existing_git_dir",
+        lambda self: fake_git_dir,
+    )
+    monkeypatch.setattr(
+        ProjectVersionStore, "load_existing",
+        lambda self, version_id: manifest if version_id == commit_id else {},
+    )
+    monkeypatch.setattr(
+        history_git_store, "list_refs",
+        lambda git_dir, work_tree: (
+            {} if history_shape == "head_ref_only"
+            else {
+                "refs/heads/version/initial": commit_id,
+                **({"refs/heads/version/corrupt": "b" * 40}
+                   if history_shape == "broken_ref" else {}),
+            }
+        ),
+    )
+
+    def fake_run_git(git_dir, work_tree, *args, check=True):
+        if args[:3] == ("log", "--format=%H", "b" * 40):
+            return SimpleNamespace(returncode=1, stdout=b"")
+        return SimpleNamespace(
+            returncode=0, stdout=(commit_id + "\n").encode("ascii")
+        )
+
+    monkeypatch.setattr(history_git_store, "run_git", fake_run_git)
+    monkeypatch.setattr(
+        history_manifest, "read_head_ref",
+        lambda project_id: (commit_id, "ok"),
+    )
+
+    result = auditor._inspect_migration_record(
+        project, current_revision, json.loads(source.decode("utf-8")),
+        1, source_sha, storage_root=storage, project_id="web-migrated-edited-film",
+    )
+
+    if manifest_digest == "mismatched" or history_shape == "broken_ref":
+        assert result["state"] == "UNKNOWN"
+        assert result["code"] == "MIGRATION_DOCUMENT_REVISION_HISTORY_UNVERIFIED"
+        assert result["document_revision_history_verified"] is False
+    else:
+        assert result["state"] == "VALID"
+        assert result["document_revision_matches_current"] is False
+        assert result["document_revision_history_verified"] is True
+    # The audit may read historical bytes, but cannot rewrite project state.
+    assert (project / "film.html").read_bytes() == current_film
+    assert (project / "film-migration.json").read_text(encoding="utf-8") == marker_text
+    assert (object_dir / digest).read_bytes() == migration_film
+
+
+def test_migration_document_revision_uses_real_pinned_project_history(tmp_path, monkeypatch):
+    from tools import audit_film_project_migrations as auditor
+    from video_director import film_document as fd
+    from video_director.project_version_store import ProjectVersionStore
+
+    storage = tmp_path / "composer"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    project_id = "web-migrated-real-history"
+    project = _make_native_film_project(storage, project_id)
+
+    migration_film = _film_bytes()
+    (project / "film.html").write_bytes(migration_film)
+    migration_revision = fd.revision_of(migration_film.decode("utf-8"))
+    saved = ProjectVersionStore(project_id).save(label="migration-time")
+    assert saved["film_revision"] == migration_revision
+    assert saved["entries"]
+
+    current_film = migration_film.replace(
+        'data-label="主画面"'.encode("utf-8"),
+        'data-label="edited after migration"'.encode("utf-8"),
+    )
+    (project / "film.html").write_bytes(current_film)
+    current_revision = fd.revision_of(current_film.decode("utf-8"))
+    assert current_revision != migration_revision
+
+    source = _composition_bytes()
+    source_sha = hashlib.sha256(source).hexdigest()
+    (project / "plans").mkdir()
+    (project / "plans" / "composition.json").write_bytes(source)
+    (project / "migration").mkdir()
+    (project / "migration" / "source-composition.json").write_bytes(source)
+    marker = {
+        "format": "video-director-film-migration/1",
+        "source_composition_version": 1,
+        "selected_variant_id": None,
+        "warnings": [],
+        "document_revision": migration_revision,
+        "source_snapshot_path": "migration/source-composition.json",
+        "source_snapshot_sha256": source_sha,
+        "source_archive": {
+            "path": "migration/source-composition.json",
+            "sha256": source_sha,
+            "status": "written",
+        },
+    }
+    marker_text = json.dumps(marker)
+    (project / "film-migration.json").write_text(marker_text, encoding="utf-8")
+
+    history_root = project / ".video-director" / "history"
+    before_history = {
+        path.relative_to(history_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in history_root.rglob("*") if path.is_file()
+    }
+    before_film = (project / "film.html").read_bytes()
+    before_marker = (project / "film-migration.json").read_bytes()
+    result = auditor._inspect_migration_record(
+        project, current_revision, json.loads(source.decode("utf-8")),
+        1, source_sha, storage_root=storage, project_id=project_id,
+    )
+    after_history = {
+        path.relative_to(history_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in history_root.rglob("*") if path.is_file()
+    }
+
+    assert result["state"] == "VALID"
+    assert result["document_revision_matches_current"] is False
+    assert result["document_revision_history_verified"] is True
+    assert after_history == before_history
+    assert (project / "film.html").read_bytes() == before_film
+    assert (project / "film-migration.json").read_bytes() == before_marker
+
+
+def test_migration_document_revision_without_history_proof_is_unknown(tmp_path):
+    from video_director.film_document import revision_of
+
+    root = tmp_path / "composer"
+    project_id = "web-migrated-no-history-proof"
+    _create_db(root, (project_id,))
+    project = root / project_id
+    plans = project / "plans"
+    plans.mkdir(parents=True)
+    source = _composition_bytes()
+    source_sha = hashlib.sha256(source).hexdigest()
+    (plans / "composition.json").write_bytes(source)
+    (plans / "composition_version.json").write_text(
+        json.dumps({"version": 1}), encoding="utf-8"
+    )
+    (project / "assets").mkdir()
+    (project / "assets" / "present.png").write_bytes(b"fixture-image")
+    migration_film = _film_bytes()
+    current_film = migration_film.replace(
+        'data-label="主画面"'.encode("utf-8"),
+        'data-label="主画面 edited"'.encode("utf-8"),
+    )
+    (project / "film.html").write_bytes(current_film)
+    (project / "migration").mkdir()
+    (project / "migration" / "source-composition.json").write_bytes(source)
+    (project / "film-migration.json").write_text(json.dumps({
+        "format": "video-director-film-migration/1",
+        "source_composition_version": 1,
+        "selected_variant_id": None,
+        "warnings": [],
+        "document_revision": revision_of(migration_film.decode("utf-8")),
+        "source_snapshot_path": "migration/source-composition.json",
+        "source_snapshot_sha256": source_sha,
+        "source_archive": {
+            "path": "migration/source-composition.json",
+            "sha256": source_sha,
+            "status": "written",
+        },
+    }), encoding="utf-8")
+
+    result, payload = _run(
+        root, env={"VIDEO_DIRECTOR_STORAGE_ROOT": str(root)}
+    )
+
+    item = _project(payload, project_id)
+    assert item["terminal_status"] == "UNKNOWN"
+    assert item["reason_code"] == "MIGRATION_DOCUMENT_REVISION_HISTORY_UNVERIFIED"
+    assert payload["unknown_count"] == 1
+    # A failed proof is read-only: it must not initialize a new History store.
+    assert not (project / ".video-director").exists()
+
+
 def test_migration_marker_with_stale_composition_revision_is_blocked(tmp_path):
     root = tmp_path / "composer"
     _create_db(root, ("web-migrated-stale-version",))
