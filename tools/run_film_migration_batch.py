@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -50,6 +49,8 @@ def main(argv: list[str] | None = None, *,
     args = parser.parse_args(argv)
     if args.accept_warnings and not args.apply:
         parser.error("--accept-warnings requires --apply")
+    if args.accept_warnings and len(set(args.project_id)) != 1:
+        parser.error("--accept-warnings requires exactly one --project-id; review each project separately")
 
     variant_choices: dict[str, str] = {}
     for project_id, variant_id in args.variant:
@@ -58,9 +59,9 @@ def main(argv: list[str] | None = None, *,
         variant_choices[project_id] = variant_id
 
     storage_root = args.storage_root.expanduser()
-    # Set this before importing config or project-storage modules. The batch
-    # coordinator independently rejects symlink roots and mismatched roots.
-    os.environ["VIDEO_DIRECTOR_STORAGE_ROOT"] = str(storage_root)
+    # Do not rewrite VIDEO_DIRECTOR_STORAGE_ROOT here. The coordinator must
+    # compare the explicit argument with the user's configured root and reject
+    # a mismatch; overriding the environment would defeat that safety check.
 
     if runner is None:
         repository_root = Path(__file__).resolve().parents[1]
