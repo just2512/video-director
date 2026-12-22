@@ -367,7 +367,7 @@ def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
         if args[:3] == ("log", "--format=%H", "b" * 40):
             return SimpleNamespace(returncode=1, stdout=b"")
         return SimpleNamespace(
-            returncode=0, stdout=(commit_id + "\\n").encode("ascii")
+            returncode=0, stdout=(commit_id + "\n").encode("ascii")
         )
 
     monkeypatch.setattr(history_git_store, "run_git", fake_run_git)
