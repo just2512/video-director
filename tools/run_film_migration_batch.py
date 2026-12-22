@@ -51,6 +51,8 @@ def main(argv: list[str] | None = None, *,
         parser.error("--accept-warnings requires --apply")
     if args.accept_warnings and len(set(args.project_id)) != 1:
         parser.error("--accept-warnings requires exactly one --project-id; review each project separately")
+    if args.accept_warnings and len(set(args.project_id)) != 1:
+        parser.error("--accept-warnings requires exactly one --project-id; review each project separately")
 
     variant_choices: dict[str, str] = {}
     for project_id, variant_id in args.variant:
