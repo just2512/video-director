@@ -276,13 +276,13 @@ def test_migration_status_requires_matching_document_revision_and_source_archive
 
 
 @pytest.mark.parametrize("manifest_digest", [None, "matching", "mismatched"])
-@pytest.mark.parametrize("history_shape", ["pinned_ref", "detached_head", "broken_ref"])
+@pytest.mark.parametrize("history_shape", ["pinned_ref", "head_ref_only", "broken_ref"])
 def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
         tmp_path, monkeypatch, manifest_digest, history_shape):
     from types import SimpleNamespace
 
     from tools import audit_film_project_migrations as auditor
-    from video_director import history_git_store
+    from video_director import history_git_store, history_manifest
     from video_director.project_version_store import ProjectVersionStore
     from video_director.film_document import revision_of
 
@@ -354,7 +354,7 @@ def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
     monkeypatch.setattr(
         history_git_store, "list_refs",
         lambda git_dir, work_tree: (
-            {} if history_shape == "detached_head"
+            {} if history_shape == "head_ref_only"
             else {
                 "refs/heads/version/initial": commit_id,
                 **({"refs/heads/version/corrupt": "b" * 40}
@@ -371,6 +371,10 @@ def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
         )
 
     monkeypatch.setattr(history_git_store, "run_git", fake_run_git)
+    monkeypatch.setattr(
+        history_manifest, "read_head_ref",
+        lambda project_id: (commit_id, "ok"),
+    )
 
     result = auditor._inspect_migration_record(
         project, current_revision, json.loads(source.decode("utf-8")),
