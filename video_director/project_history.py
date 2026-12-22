@@ -472,17 +472,21 @@ def __getattr__(name: str):
 
 
 def save_project_version(project_id: str, *, label: str | None = None) -> dict:
-    """Public entry: save a version under the project lock."""
-    with project_lock(fd.validate_project_id(project_id)):
-        return _store(project_id).save(label=label)
+    """Public entry: save under catalog -> project lock order."""
+    pid = fd.validate_project_id(project_id)
+    from video_director.asset_catalog import _catalog_lock
+    with _catalog_lock(), project_lock(pid):
+        return _store(pid).save(label=label, _catalog_lock_held=True)
 
 
 def restore_project_version(project_id: str, version_id: str) -> dict:
-    """Public entry: restore a version under the project lock."""
-    with project_lock(fd.validate_project_id(project_id)):
-        store = _store(project_id)
+    """Public entry: restore under catalog -> project lock order."""
+    pid = fd.validate_project_id(project_id)
+    from video_director.asset_catalog import _catalog_lock
+    with _catalog_lock(), project_lock(pid):
+        store = _store(pid)
         store.recover_interrupted()
-        return store.restore(version_id)
+        return store.restore(version_id, _catalog_lock_held=True)
 
 
 def project_versions(project_id: str) -> list[dict]:
@@ -492,5 +496,7 @@ def project_versions(project_id: str) -> list[dict]:
 
 def recover_interrupted_restore(project_id: str) -> dict:
     """Public entry: resume/roll back an interrupted restore transaction."""
-    with project_lock(fd.validate_project_id(project_id)):
-        return _store(project_id).recover_interrupted()
+    pid = fd.validate_project_id(project_id)
+    from video_director.asset_catalog import _catalog_lock
+    with _catalog_lock(), project_lock(pid):
+        return _store(pid).recover_interrupted()

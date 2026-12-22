@@ -32,6 +32,7 @@ mutating ``os.environ`` process-wide.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import stat
@@ -303,11 +304,20 @@ def _list_versions(project_id: str) -> dict:
     _validate_format(project_id)
     work_tree = _project_root(project_id, create=False)
     refs = git_store.list_refs(git_dir, work_tree)
-    pinned = sorted(
-        commit_id for ref, commit_id in refs.items()
-        if ref == f"{VERSION_REF_PREFIX}/{commit_id}"
-    )
+    version_refs = {
+        ref: commit_id for ref, commit_id in refs.items()
+        if ref.startswith(f"{VERSION_REF_PREFIX}/")
+    }
+    for ref, commit_id in version_refs.items():
+        if (not isinstance(commit_id, str)
+                or not _COMMIT_ID.fullmatch(commit_id)
+                or ref != f"{VERSION_REF_PREFIX}/{commit_id}"):
+            raise HistoryReadError(
+                "history contains an invalid or unpinned version reference")
+    pinned = sorted(version_refs.values())
     head = _read_head(git_dir, work_tree)
+    if head is not None and head not in pinned:
+        raise HistoryReadError("history head is not pinned as a version")
     versions = _read_version_rows(git_dir, work_tree, pinned, head) if pinned else []
     versions.sort(key=lambda row: row["version_id"], reverse=True)
     return {"status": "READY", "versions": versions}
@@ -429,3 +439,74 @@ def read_version_file(project_id: str, version_id: str, ref: str) -> dict:
         return _read_version_file(project_id, manifest, ref)
     except _READ_FAILURES as exc:
         raise _read_error(project_id, exc) from exc
+
+
+def verify_manifest_objects(
+    project_id: str, manifest: dict, *, verified: set | None = None,
+) -> None:
+    """Verify every CAS object named by one validated manifest, read-only.
+
+    A manifest/tree/pointer can be internally consistent while the CAS leaf is
+    missing, a link, truncated or corrupted.  Delete-protection and other
+    safety scans must treat such a partial history as UNKNOWN instead of
+    trusting the manifest alone.  ``verified`` caches ``(kind, cas, sha, size)``
+    tuples already checked in the current scan.
+    """
+    pid = fd.validate_project_id(project_id)
+    entries = manifest.get("entries") if isinstance(manifest, dict) else None
+    if not isinstance(entries, list):
+        raise HistoryReadError("history manifest has no entry list")
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise HistoryReadError("history manifest entry is not an object")
+        ref = entry.get("ref")
+        kind = entry.get("kind")
+        cas = entry.get("cas")
+        sha = entry.get("sha256")
+        size = entry.get("size_bytes")
+        if entry.get("cas") != sha:
+            raise HistoryReadError(f"history manifest aliases its CAS digest: {ref}")
+        if kind not in ("object", "media"):
+            raise HistoryReadError(f"history manifest entry has an invalid kind: {ref}")
+        if (not isinstance(cas, str) or not re.fullmatch(r"[0-9a-f]{64}", cas)
+                or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha)
+                or not isinstance(size, int) or isinstance(size, bool) or size < 0):
+            raise HistoryReadError(f"history manifest entry has an invalid digest: {ref}")
+        key = (kind, cas, sha, size)
+        if verified is not None and key in verified:
+            continue
+        directory = _cas_directory(pid, kind)
+        if directory is None:
+            raise HistoryReadError(
+                f"history object is missing: {ref}", code=HISTORY_READ_UNAVAILABLE)
+        path = directory / cas
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError as exc:
+            raise HistoryReadError(
+                f"history object is missing: {ref}", code=HISTORY_READ_UNAVAILABLE
+            ) from exc
+        except OSError as exc:
+            raise HistoryReadError(
+                f"history object is unreadable: {ref}: {exc}",
+                code=HISTORY_READ_UNAVAILABLE) from exc
+        if _is_linked_entry(metadata) or not stat.S_ISREG(metadata.st_mode):
+            raise HistoryReadError(
+                f"history object is a link or not a regular file: {ref}")
+        if metadata.st_size != size:
+            raise HistoryReadError(f"history object size mismatch: {ref}")
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    total += len(chunk)
+        except OSError as exc:
+            raise HistoryReadError(
+                f"history object is unreadable: {ref}: {exc}",
+                code=HISTORY_READ_UNAVAILABLE) from exc
+        if total != size or digest.hexdigest() != sha:
+            raise HistoryReadError(f"history object digest mismatch: {ref}")
+        if verified is not None:
+            verified.add(key)

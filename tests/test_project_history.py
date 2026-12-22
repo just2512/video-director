@@ -3056,6 +3056,7 @@ def _shared_library_asset(
     }
     (storage / "assets" / "catalog.json").write_text(
         json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+    (storage / "assets" / ".catalog.lock").write_bytes(b"0")
     return payload, digest
 
 
@@ -3178,14 +3179,12 @@ def test_shared_library_asset_save_keeps_old_bytes_after_catalog_replacement(
     loaded = store.load(saved["version_id"])
     assert _asset_entry(loaded)["sha256"] == digest
     assert store.verify()["problems"] == []
-    result = store.restore(saved["version_id"])
-    assert result["asset_entries"] == 1
-    assert result["restored_entries"] == len([
-        item for item in saved["entries"] if item.get("entry_type") == "project_file"
-    ])
-    assert (root / "media" / "clip.mp4").read_bytes() == b"clip-v1"
+    before_project = _project_file_hashes(root)
+    with pytest.raises(history.HistoryError, match="SHA 不一致"):
+        store.restore(saved["version_id"])
+    assert _project_file_hashes(root) == before_project
 
-    # Historical reads and restore never touch or overwrite the global Library.
+    # A conflicting Asset ID content is refused without touching Library.
     assert payload.read_bytes() == b"library-v2"
     assert _asset_library_state(storage) == before_library
 
@@ -3232,6 +3231,7 @@ def test_shared_asset_cas_missing_object_fails_closed(tmp_path, monkeypatch):
     entry = _asset_entry(saved)
     history._object_path("p1", entry["kind"], entry["cas"]).unlink()
     before_files = _project_file_hashes(root)
+    before_library = _asset_library_state(storage)
 
     with pytest.raises(history.HistoryError):
         store.read_asset_bytes(saved["version_id"], "lib-clip")
@@ -3241,6 +3241,7 @@ def test_shared_asset_cas_missing_object_fails_closed(tmp_path, monkeypatch):
     with pytest.raises(history.HistoryError):
         store.restore(saved["version_id"])
     assert _project_file_hashes(root) == before_files
+    assert _asset_library_state(storage) == before_library
 
 
 def test_shared_asset_cas_corrupt_object_fails_closed(tmp_path, monkeypatch):
@@ -3253,6 +3254,7 @@ def test_shared_asset_cas_corrupt_object_fails_closed(tmp_path, monkeypatch):
     saved = store.save()
     entry = _asset_entry(saved)
     history._object_path("p1", entry["kind"], entry["cas"]).write_bytes(b"corrupted")
+    before_library = _asset_library_state(storage)
 
     with pytest.raises(history.HistoryError):
         store.read_asset_bytes(saved["version_id"], "lib-clip")
@@ -3261,6 +3263,7 @@ def test_shared_asset_cas_corrupt_object_fails_closed(tmp_path, monkeypatch):
                and problem["problem"] == "DIGEST_MISMATCH" for problem in problems)
     with pytest.raises(history.HistoryError):
         store.restore(saved["version_id"])
+    assert _asset_library_state(storage) == before_library
 
 
 def test_shared_asset_manifest_and_pointer_mismatch_fails_closed(tmp_path, monkeypatch):
@@ -3317,6 +3320,9 @@ def test_shared_asset_manifest_metadata_is_validated(tmp_path, monkeypatch):
         {"storage_scope": "bad scope!"},
         {"asset_type": ""},
         {"entry_type": "unknown_type"},
+        {"asset_metadata": {"zone": "outside", "suffix": ".mp4", "catalog": {}}},
+        {"asset_metadata": {"zone": "local", "suffix": "..", "catalog": {}}},
+        {"asset_metadata": {"zone": "local", "suffix": ".mp4", "catalog": {"file": "/tmp/x"}}},
     ):
         entry = dict(good, **overrides)
         manifest = {
@@ -3525,10 +3531,10 @@ def test_real_b1_graph_to_b2_cas_reads_old_bytes_after_library_replacement(
     loaded = store.load(saved["version_id"])
     assert _asset_entry(loaded)["sha256"] == entry["sha256"]
     assert store.verify()["problems"] == []
-    result = store.restore(saved["version_id"])
-    assert result["asset_entries"] == 1
-    assert result["restore_status"] == "COMPLETE"
-    assert (root / "media" / "clip.mp4").read_bytes() == b"clip-bytes"
+    before_project = _project_file_hashes(root)
+    with pytest.raises(history.HistoryError, match="SHA 不一致"):
+        store.restore(saved["version_id"])
+    assert _project_file_hashes(root) == before_project
     assert payload.read_bytes() == before_library["payload"] == new_library
     assert catalog_path.read_bytes() == before_library["catalog"]
 
@@ -3578,3 +3584,472 @@ def test_real_b1_content_mismatch_degrades_invalid_without_asset_entry(
     result = store.restore(saved["version_id"])
     assert result["restore_status"] == "PARTIAL_INVALID_ASSETS"
     assert result["complete"] is False
+
+
+# ------------------------- B1/B2 historical Asset reference integrity
+
+
+def _saved_shared_asset(tmp_path, monkeypatch):
+    storage, root, payload, library_data = _real_b1_library_project(
+        tmp_path, monkeypatch)
+    store = history.ProjectVersionStore("p1")
+    saved = store.save(label="v1")
+    return storage, root, payload, library_data, store, saved
+
+
+def _catalog_file(storage: Path) -> Path:
+    return storage / "assets" / "catalog.json"
+
+
+def _child_process(script_text: str, tmp_path: Path, name: str, *args: str):
+    repo_root = Path(__file__).resolve().parents[1]
+    script_path = tmp_path / f"{name}.py"
+    script_path.write_text(script_text, encoding="utf-8")
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = (
+        str(repo_root) + os.pathsep + environment.get("PYTHONPATH", ""))
+    return subprocess.Popen(
+        [sys.executable, str(script_path), *args],
+        cwd=str(repo_root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=environment,
+    )
+
+
+def _finish_child(process, timeout: float = 30.0) -> tuple[int, str, str]:
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        stdout, stderr = process.communicate()
+        pytest.fail(f"concurrent history/delete operation deadlocked: {stdout} {stderr}")
+    return process.returncode, stdout, stderr
+
+
+def test_historical_asset_reference_blocks_delete_after_current_reference_removed(
+        tmp_path, monkeypatch):
+    storage, root, payload, library_data, store, v1 = _saved_shared_asset(
+        tmp_path, monkeypatch)
+    film_without = _REAL_B1_FILM.replace(' data-asset-id="lib-clip"', "")
+    (root / "film.html").write_text(film_without, encoding="utf-8")
+    v2 = store.save(label="v2")
+    assert _asset_entry(v1)["asset_id"] == "lib-clip"
+    assert not any(entry.get("entry_type") == "asset_id"
+                   for entry in v2["entries"])
+    before_library = _asset_library_state(storage)
+
+    from video_director import asset_catalog as ac
+    single = ac.delete_asset("lib-clip")
+    assert single["ok"] is False
+    assert single["code"] == "ASSET_IN_USE"
+    assert single["used_in"] == ["p1"]
+    assert single["used_in_versions"] == [{
+        "project_id": "p1", "version_id": v1["version_id"]}]
+    batch = ac.delete_assets(["lib-clip"])
+    assert batch["ok"] is False
+    assert batch["code"] == "ASSET_IN_USE"
+    assert batch["used_in"]["lib-clip"] == ["p1"]
+    assert batch["used_in_versions"] == [{
+        "asset_id": "lib-clip",
+        "project_id": "p1",
+        "version_id": v1["version_id"],
+    }]
+    assert payload.read_bytes() == library_data
+    assert _asset_library_state(storage) == before_library
+
+
+@pytest.mark.parametrize("mode", ["asset_id", "lut"])
+def test_current_film_document_asset_reference_without_manifest_blocks_delete(
+        tmp_path, monkeypatch, mode):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    asset_id = "lib-direct" if mode == "asset_id" else "lut-direct"
+    payload, _digest = _shared_library_asset(
+        storage, asset_id, b"library-direct", asset_type="video")
+    root = storage / "p1"
+    (root / "media").mkdir(parents=True)
+    (root / "media" / "clip.mp4").write_bytes(b"clip-bytes")
+    if mode == "asset_id":
+        film = _REAL_B1_FILM.replace("lib-clip", asset_id)
+    else:
+        grade = json.dumps({
+            "version": 1,
+            "basic": {"exposure_ev": 0.1},
+            "lut": {"asset_id": asset_id},
+        })
+        film = _REAL_B1_FILM.replace(
+            'data-asset-id="lib-clip"',
+            f"data-film-grade='{grade}'",
+        )
+    (root / "film.html").write_text(film, encoding="utf-8")
+    assert not (root / "assets" / "manifest.json").exists()
+
+    from video_director import asset_catalog as ac
+    details = ac.asset_usage_details(asset_id)
+    assert details["used_in"] == ["p1"]
+    result = ac.delete_asset(asset_id)
+    assert result["ok"] is False
+    assert result["code"] == "ASSET_IN_USE"
+    assert result["used_in"] == ["p1"]
+    assert result["used_in_versions"] == []
+    assert payload.is_file()
+
+
+def test_retained_version_branches_report_all_history_references(
+        tmp_path, monkeypatch):
+    _storage, root, payload, library_data, store, v1 = _saved_shared_asset(
+        tmp_path, monkeypatch)
+    film_without = _REAL_B1_FILM.replace(' data-asset-id="lib-clip"', "")
+    (root / "film.html").write_text(film_without, encoding="utf-8")
+    v2 = store.save(label="v2-no-asset")
+    store.restore(v1["version_id"])
+    (root / "film.html").write_text(
+        _REAL_B1_FILM.replace('id="v1"', 'id="v1" data-label="branch"'),
+        encoding="utf-8")
+    v3 = store.save(label="v3-branch")
+
+    from video_director import asset_catalog as ac
+    details = ac.asset_usage_details("lib-clip")
+    expected = {
+        ("p1", v1["version_id"]),
+        ("p1", v3["version_id"]),
+    }
+    found = {
+        (item["project_id"], item["version_id"])
+        for item in details["used_in_versions"]
+    }
+    assert found == expected
+    assert ("p1", v2["version_id"]) not in found
+    result = ac.delete_asset("lib-clip")
+    assert result["code"] == "ASSET_IN_USE"
+    assert result["ok"] is False
+    assert {item["version_id"] for item in result["used_in_versions"]} == {
+        v1["version_id"], v3["version_id"]}
+    assert payload.read_bytes() == library_data
+
+
+@pytest.mark.parametrize("mode", [
+    "missing_cas", "corrupt_manifest", "partial_history", "malformed_version_ref",
+])
+def test_delete_fails_closed_for_corrupt_retained_history(
+        tmp_path, monkeypatch, mode):
+    storage, _root, payload, library_data, store, saved = _saved_shared_asset(
+        tmp_path, monkeypatch)
+    from video_director import history_git_store as git_store
+    if mode == "missing_cas":
+        entry = _asset_entry(saved)
+        history._object_path("p1", entry["kind"], entry["cas"]).unlink()
+    elif mode == "corrupt_manifest":
+        git_dir = store.existing_git_dir()
+        blob = git_store.write_blob(git_dir, store.work_tree, b"x")
+        tree = git_store.build_tree(git_dir, store.work_tree, {"film.html": blob})
+        bad = git_store.commit_tree(
+            git_dir, store.work_tree, tree,
+            message="VERSION not-json", parents=[])
+        git_store.update_ref(
+            git_dir, store.work_tree,
+            f"{history.VERSION_REF_PREFIX}/{bad}", bad)
+    elif mode == "partial_history":
+        (_history_root("p1") / "format.json").unlink()
+    else:
+        git_store.update_ref(
+            store.existing_git_dir(), store.work_tree,
+            f"{history.VERSION_REF_PREFIX}/not-a-pin", saved["version_id"])
+    catalog_before = _catalog_file(storage).read_bytes()
+    payload_before = payload.read_bytes()
+
+    from video_director import asset_catalog as ac
+    single = ac.delete_asset("lib-clip")
+    assert single["ok"] is False
+    assert single["code"] == "ASSET_USAGE_UNKNOWN"
+    batch = ac.delete_assets(["lib-clip"])
+    assert batch["ok"] is False
+    assert batch["code"] == "ASSET_USAGE_UNKNOWN"
+    assert _catalog_file(storage).read_bytes() == catalog_before
+    assert payload.read_bytes() == payload_before == library_data
+
+
+def test_restore_recreates_missing_shared_library_asset_from_trusted_cas(
+        tmp_path, monkeypatch):
+    storage, root, payload, library_data, store, saved = _saved_shared_asset(
+        tmp_path, monkeypatch)
+    catalog_path = _catalog_file(storage)
+    other_payload = storage / "assets" / "local" / "other-asset.mp4"
+    other_payload.write_bytes(b"other-asset-bytes")
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    other_row = {
+        "asset_id": "other-asset", "type": "video", "source": "user",
+        "file": str(other_payload),
+        "content_hash": hashlib.sha256(b"other-asset-bytes").hexdigest(),
+    }
+    catalog["other-asset"] = other_row
+    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+
+    film_without = _REAL_B1_FILM.replace(' data-asset-id="lib-clip"', "")
+    (root / "film.html").write_text(film_without, encoding="utf-8")
+    payload.unlink()
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    catalog.pop("lib-clip")
+    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+    catalog_before = catalog_path.read_bytes()
+
+    result = store.restore(saved["version_id"])
+
+    assert result["asset_entries"] == 1
+    assert result["restored_library_assets"] == ["lib-clip"]
+    assert payload.read_bytes() == library_data
+    assert 'data-asset-id="lib-clip"' in (root / "film.html").read_text(encoding="utf-8")
+    restored_catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    row = restored_catalog["lib-clip"]
+    assert row["asset_id"] == "lib-clip"
+    assert row["type"] == "video"
+    assert row["source"] == "user"
+    assert os.path.normcase(row["file"]) == os.path.normcase(str(payload))
+    assert row["content_hash"] in (
+        hashlib.sha256(library_data).hexdigest(),
+        hashlib.sha256(library_data).hexdigest()[:24],
+    )
+    assert restored_catalog["other-asset"] == other_row
+    assert other_payload.read_bytes() == b"other-asset-bytes"
+    assert catalog_path.read_bytes() != catalog_before
+    assert store.pending_transactions() == []
+
+    second = store.restore(saved["version_id"])
+    assert second["restored_library_assets"] == []
+    assert payload.read_bytes() == library_data
+    assert store.verify()["problems"] == []
+
+
+@pytest.mark.parametrize("failure", ["catalog_write", "payload_write"])
+def test_restore_library_failure_leaves_no_dangling_catalog_or_removed_asset(
+        tmp_path, monkeypatch, failure):
+    storage, root, payload, _library_data, store, saved = _saved_shared_asset(
+        tmp_path, monkeypatch)
+    catalog_path = _catalog_file(storage)
+    keep_payload = storage / "assets" / "local" / "keep-asset.mp4"
+    keep_payload.write_bytes(b"keep-existing-bytes")
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    keep_row = {
+        "asset_id": "keep-asset", "type": "video", "source": "user",
+        "file": str(keep_payload),
+        "content_hash": hashlib.sha256(b"keep-existing-bytes").hexdigest(),
+    }
+    catalog["keep-asset"] = keep_row
+    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+    payload.unlink()
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    catalog.pop("lib-clip")
+    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+
+    film_without = _REAL_B1_FILM.replace(' data-asset-id="lib-clip"', "")
+    (root / "film.html").write_text(film_without, encoding="utf-8")
+    film_before = (root / "film.html").read_bytes()
+    clip_before = (root / "media" / "clip.mp4").read_bytes()
+    catalog_before = catalog_path.read_bytes()
+    head_before = store.head()
+
+    from video_director import asset_catalog as ac
+    if failure == "catalog_write":
+        def fail_catalog(_catalog):
+            raise OSError("simulated catalog write failure")
+        monkeypatch.setattr(ac, "_save_catalog", fail_catalog)
+    else:
+        def fail_replace(*_args, **_kwargs):
+            raise OSError("simulated payload write failure")
+        monkeypatch.setattr(store_module, "atomic_replace", fail_replace)
+
+    with pytest.raises(history.HistoryError):
+        store.restore(saved["version_id"])
+
+    assert not payload.exists()
+    assert catalog_path.read_bytes() == catalog_before
+    assert keep_payload.read_bytes() == b"keep-existing-bytes"
+    assert json.loads(catalog_path.read_text(encoding="utf-8"))["keep-asset"] == keep_row
+    assert (root / "film.html").read_bytes() == film_before
+    assert (root / "media" / "clip.mp4").read_bytes() == clip_before
+    assert store.head() == head_before
+    assert store.pending_transactions() == []
+    assert list(payload.parent.glob(".*.tmp")) == []
+
+
+def test_asset_usage_scan_is_read_only_without_history_or_lock_side_effects(
+        tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    payload, digest = _shared_library_asset(
+        storage, "lib-read", b"library-readonly", asset_type="video")
+    root = storage / "p1"
+    (root / "media").mkdir(parents=True)
+    (root / "media" / "clip.mp4").write_bytes(b"clip-bytes")
+    film = _REAL_B1_FILM.replace("lib-clip", "lib-read")
+    (root / "film.html").write_text(film, encoding="utf-8")
+    (root / "assets").mkdir()
+    (root / "assets" / "manifest.json").write_text(json.dumps([{
+        "id": "lib-read", "type": "video", "file": str(payload),
+        "content_hash": digest,
+    }]), encoding="utf-8")
+    before = _project_file_hashes(root)
+
+    from video_director import asset_catalog as ac
+    details = ac.asset_usage_details("lib-read")
+    assert details == {"used_in": ["p1"], "used_in_versions": []}
+    assert _project_file_hashes(root) == before
+    assert not (root / ".video-director").exists()
+    assert not (root / "plans").exists()
+
+    result = ac.delete_asset("lib-read")
+    assert result["ok"] is False
+    assert result["code"] == "ASSET_IN_USE"
+    assert _project_file_hashes(root) == before
+    assert not (root / ".video-director").exists()
+    assert not (root / "plans").exists()
+    assert payload.read_bytes() == b"library-readonly"
+
+
+def test_asset_usage_scan_with_existing_history_is_read_only(
+        tmp_path, monkeypatch):
+    _storage, root, payload, library_data, _store, saved = _saved_shared_asset(
+        tmp_path, monkeypatch)
+    before = _project_file_hashes(root)
+
+    from video_director import asset_catalog as ac
+    details = ac.asset_usage_details("lib-clip")
+    assert details["used_in"] == ["p1"]
+    assert details["used_in_versions"] == [{
+        "project_id": "p1", "version_id": saved["version_id"]}]
+    assert _project_file_hashes(root) == before
+    assert payload.read_bytes() == library_data
+
+
+def test_concurrent_restore_and_delete_finish_without_deadlock_or_dangling(
+        tmp_path, monkeypatch):
+    storage, root, payload, library_data, store, saved = _saved_shared_asset(
+        tmp_path, monkeypatch)
+    payload.unlink()
+    catalog_path = _catalog_file(storage)
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    catalog.pop("lib-clip")
+    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+
+    restore_process = _child_process(
+        "import sys\n"
+        "from video_director import project_history as history\n"
+        "result = history.restore_project_version('p1', sys.argv[1])\n"
+        "print(result['restored_library_assets'])\n",
+        tmp_path, "child_restore", saved["version_id"])
+    delete_process = _child_process(
+        "import json\n"
+        "from video_director import asset_catalog as ac\n"
+        "print(json.dumps(ac.delete_asset('lib-clip'), ensure_ascii=False))\n",
+        tmp_path, "child_delete")
+    restore_code, restore_out, restore_err = _finish_child(restore_process)
+    delete_code, delete_out, delete_err = _finish_child(delete_process)
+    assert restore_code == 0, (restore_out, restore_err)
+    assert delete_code == 0, (delete_out, delete_err)
+    delete_result = json.loads(delete_out.strip().splitlines()[-1])
+    assert delete_result["code"] in {"ASSET_IN_USE", "NOT_FOUND"}
+
+    assert payload.read_bytes() == library_data
+    restored_catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    assert restored_catalog["lib-clip"]["asset_id"] == "lib-clip"
+    assert (root / "film.html").read_text(encoding="utf-8") == _REAL_B1_FILM
+    assert store.pending_transactions() == []
+    for row in restored_catalog.values():
+        assert Path(row["file"]).is_file()
+
+
+def test_concurrent_save_and_delete_finish_without_deadlock_or_dangling(
+        tmp_path, monkeypatch):
+    storage, root, _payload, _library_data, store, _saved = _saved_shared_asset(
+        tmp_path, monkeypatch)
+    catalog_path = _catalog_file(storage)
+    unused_payload = storage / "assets" / "local" / "unused-asset.mp4"
+    unused_payload.write_bytes(b"unused-asset-bytes")
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    catalog["unused-asset"] = {
+        "asset_id": "unused-asset", "type": "video", "source": "user",
+        "file": str(unused_payload),
+        "content_hash": hashlib.sha256(b"unused-asset-bytes").hexdigest(),
+    }
+    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+
+    save_process = _child_process(
+        "from video_director import project_history as history\n"
+        "saved = history.save_project_version('p1', label='concurrent-save')\n"
+        "print(saved['version_id'])\n",
+        tmp_path, "child_save")
+    delete_process = _child_process(
+        "import json\n"
+        "from video_director import asset_catalog as ac\n"
+        "print(json.dumps(ac.delete_asset('unused-asset'), ensure_ascii=False))\n",
+        tmp_path, "child_delete_unused")
+    save_code, save_out, save_err = _finish_child(save_process)
+    delete_code, delete_out, delete_err = _finish_child(delete_process)
+    assert save_code == 0, (save_out, save_err)
+    assert delete_code == 0, (delete_out, delete_err)
+    saved_result = json.loads(delete_out.strip().splitlines()[-1])
+    assert saved_result["ok"] is True
+    assert saved_result["asset_id"] == "unused-asset"
+
+    final_catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    assert "unused-asset" not in final_catalog
+    assert "lib-clip" in final_catalog
+    assert not unused_payload.exists()
+    for row in final_catalog.values():
+        assert Path(row["file"]).is_file()
+    version_id = save_out.strip().splitlines()[-1]
+    assert len(version_id) == 40
+    assert store.load(version_id)["film_revision"]
+    assert (root / "film.html").read_text(encoding="utf-8") == _REAL_B1_FILM
+
+
+def test_interrupted_restore_recovers_shared_library_asset_before_head(
+        tmp_path, monkeypatch):
+    storage, root, payload, library_data, store, saved = _saved_shared_asset(
+        tmp_path, monkeypatch)
+    payload.unlink()
+    catalog_path = _catalog_file(storage)
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    catalog.pop("lib-clip")
+    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+    film_without = _REAL_B1_FILM.replace(' data-asset-id="lib-clip"', "")
+    (root / "film.html").write_text(film_without, encoding="utf-8")
+
+    process = _child_process(
+        "import sys, time\n"
+        "from video_director import project_version_store as sm\n"
+        "from video_director import project_history as ph\n"
+        "def blocked(self, *args, **kwargs):\n"
+        "    time.sleep(60)\n"
+        "    return original(self, *args, **kwargs)\n"
+        "original = sm.ProjectVersionStore._apply_shared_asset_restores\n"
+        "sm.ProjectVersionStore._apply_shared_asset_restores = blocked\n"
+        "ph.restore_project_version('p1', sys.argv[1])\n",
+        tmp_path, "child_interrupted_restore", saved["version_id"])
+    deadline = time.time() + 30
+    ready = False
+    while time.time() < deadline:
+        film_now = (root / "film.html").read_text(encoding="utf-8")
+        if ('data-asset-id="lib-clip"' in film_now
+                and journal.list_pending("p1")):
+            ready = True
+            break
+        if process.poll() is not None:
+            break
+        time.sleep(0.05)
+    process.kill()
+    process.wait()
+    assert ready, "restore did not reach the pre-library-apply journal state"
+    assert not payload.exists()
+    assert _asset_entry(saved)["asset_id"] == "lib-clip"
+
+    recovered = history.recover_interrupted_restore("p1")
+    assert recovered["recovered"]
+    assert payload.read_bytes() == library_data
+    restored_catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    assert restored_catalog["lib-clip"]["asset_id"] == "lib-clip"
+    assert (root / "film.html").read_text(encoding="utf-8") == _REAL_B1_FILM
+    assert store.head() == saved["version_id"]
+    assert journal.list_pending("p1") == []

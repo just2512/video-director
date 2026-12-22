@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import stat
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ from video_director.project_history import (
 from video_director.project_history import (
     _read_cas_object as _read_cas_leaf,
 )
+from video_director.storage_durability import atomic_replace
 
 # Every saved version is pinned under its own ref so restoring an old version
 # and saving again can never make the discarded tip unreachable.
@@ -57,6 +59,14 @@ _SCOPE_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _ORIGINAL_COMPOSER_STORAGE_ROOT = config.composer_storage_root
 _POINTER_KINDS = ("object", "media")
+_LIBRARY_ZONES = ("local", "generated", "stock")
+_ASSET_SUFFIX_RE = re.compile(r"^\.[A-Za-z0-9]{1,16}$")
+_ASSET_CATALOG_METADATA_KEYS = (
+    "type", "source", "source_id", "source_page", "creator",
+    "width", "height", "duration", "fps", "has_audio", "codec",
+    "orientation", "tags", "description", "commercial_status",
+    "license_note", "created_at", "content_hash",
+)
 
 _ASSET_MISSING_STATUSES = frozenset({"MISSING", "CATALOG_ENTRY_MISSING"})
 _ASSET_INVALID_STATUSES = frozenset({
@@ -244,6 +254,89 @@ def _degrade_closure_status(base: str, extra: str) -> str:
     return base if base_rank <= extra_rank else extra
 
 
+def _sanitize_asset_catalog_metadata(entry: Any) -> dict:
+    """Keep only path-free, bounded, JSON-finite Asset Catalog metadata."""
+    if not isinstance(entry, dict):
+        return {}
+    result: dict[str, Any] = {}
+    for key in _ASSET_CATALOG_METADATA_KEYS:
+        if key not in entry:
+            continue
+        value = entry[key]
+        if value is None or isinstance(value, (str, int, float, bool)):
+            try:
+                json.dumps(value, allow_nan=False)
+            except (TypeError, ValueError):
+                continue
+            result[key] = value
+        elif isinstance(value, list) and all(
+            isinstance(item, (str, int, float, bool)) for item in value
+        ):
+            try:
+                json.dumps(value, allow_nan=False)
+            except (TypeError, ValueError):
+                continue
+            result[key] = list(value)
+    return result
+
+
+def _normalize_asset_metadata(
+    metadata: Any, version_id: str, ref: str,
+) -> dict:
+    if not isinstance(metadata, dict):
+        raise HistoryError(
+            f"version asset entry has invalid metadata: {version_id}: {ref}")
+    if set(metadata) - {"zone", "suffix", "catalog"}:
+        raise HistoryError(
+            f"version asset entry has unknown metadata fields: {version_id}: {ref}")
+    zone = metadata.get("zone")
+    if not isinstance(zone, str) or zone not in _LIBRARY_ZONES:
+        raise HistoryError(
+            f"version asset entry has an invalid Library zone: {version_id}: {ref}")
+    suffix = metadata.get("suffix")
+    if not isinstance(suffix, str) or not _ASSET_SUFFIX_RE.fullmatch(suffix):
+        raise HistoryError(
+            f"version asset entry has an invalid file suffix: {version_id}: {ref}")
+    catalog = metadata.get("catalog", {})
+    if not isinstance(catalog, dict):
+        raise HistoryError(
+            f"version asset entry has invalid catalog metadata: {version_id}: {ref}")
+    clean: dict[str, Any] = {}
+    for key, value in catalog.items():
+        if key not in _ASSET_CATALOG_METADATA_KEYS:
+            raise HistoryError(
+                f"version asset entry has unknown catalog metadata: {version_id}: {ref}")
+        if (value is not None
+                and not isinstance(value, (str, int, float, bool))
+                and not (isinstance(value, list) and all(
+                    isinstance(item, (str, int, float, bool)) for item in value
+                ))):
+            raise HistoryError(
+                f"version asset entry has invalid catalog metadata: {version_id}: {ref}")
+        try:
+            json.dumps(value, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise HistoryError(
+                f"version asset entry has invalid catalog metadata: {version_id}: {ref}") from exc
+        clean[key] = list(value) if isinstance(value, list) else value
+    return {"zone": zone, "suffix": suffix, "catalog": clean}
+
+
+def _recorded_content_hash_conflicts(recorded: Any, sha256: str) -> bool:
+    if recorded is None:
+        return False
+    if not isinstance(recorded, str):
+        return True
+    text = recorded.strip().lower()
+    if not text:
+        return False
+    if _HEX64_RE.fullmatch(text):
+        return text != sha256
+    if re.fullmatch(r"[0-9a-f]{24}", text):
+        return not sha256.startswith(text)
+    return True
+
+
 def _normalize_entry(entry: Any, version_id: str) -> dict:
     """Validate and normalize one manifest entry (legacy or asset entry)."""
     if not isinstance(entry, dict):
@@ -302,6 +395,9 @@ def _normalize_entry(entry: Any, version_id: str) -> dict:
             "asset_type": asset_type,
             "storage_scope": storage_scope,
         })
+        if "asset_metadata" in entry:
+            normalized["asset_metadata"] = _normalize_asset_metadata(
+                entry.get("asset_metadata"), version_id, ref)
     elif "asset_id" in entry and entry.get("asset_id") not in (None, ""):
         raise HistoryError(
             f"version project entry must not carry asset_id: {version_id}: {ref}")
@@ -322,6 +418,8 @@ def _manifest_entry_record(ref: str, item: dict) -> dict:
         record["asset_id"] = item["asset_id"]
         record["asset_type"] = item["asset_type"]
         record["storage_scope"] = item["storage_scope"]
+        if item.get("asset_metadata") is not None:
+            record["asset_metadata"] = item["asset_metadata"]
     return record
 
 
@@ -567,8 +665,20 @@ class ProjectVersionStore:
 
     # -------------------------------------------------------------------- save
 
-    def save(self, *, label: str | None = None) -> dict:
-        """Store the current film version as a new commit on the DAG."""
+    def save(self, *, label: str | None = None,
+             _catalog_lock_held: bool = False) -> dict:
+        """Store the current film version as a new commit on the DAG.
+
+        The catalog lock is acquired before any catalog/source read so a
+        concurrent delete cannot remove a Library asset between closure
+        calculation and snapshot. Public callers acquire catalog -> project;
+        direct callers still receive the catalog lock here.
+        """
+        if not _catalog_lock_held:
+            from video_director.asset_catalog import _catalog_lock
+            with _catalog_lock():
+                return self.save(
+                    label=label, _catalog_lock_held=True)
         self.ensure_format()
         # A save must never run over a half-applied restore.
         self.recover_interrupted()
@@ -671,6 +781,17 @@ class ProjectVersionStore:
                 if not isinstance(asset_type, str) or not _ASSET_TYPE_RE.fullmatch(asset_type):
                     asset_type = "other"
                 payload_path = _resolve_library_payload(asset_id, catalog, storage)
+                zone = payload_path.parent.name
+                suffix = payload_path.suffix
+                if zone not in _LIBRARY_ZONES or not _ASSET_SUFFIX_RE.fullmatch(suffix):
+                    raise HistoryError(
+                        f"共享素材 {asset_id} 的 Library 分区或扩展名不合法，拒绝保存工程版本")
+                asset_metadata = {
+                    "zone": zone,
+                    "suffix": suffix,
+                    "catalog": _sanitize_asset_catalog_metadata(
+                        catalog.get(asset_id) or {}),
+                }
                 ref = _asset_entry_ref(asset_id)
                 if ref in tree_entries or ref in cas_index:
                     raise HistoryError(f"共享素材引用与项目文件冲突：{asset_id}")
@@ -693,6 +814,7 @@ class ProjectVersionStore:
                     "asset_id": asset_id,
                     "asset_type": asset_type,
                     "storage_scope": _ASSET_SCOPE_LIBRARY,
+                    "asset_metadata": asset_metadata,
                 }
                 total += len(data)
 
@@ -931,6 +1053,11 @@ class ProjectVersionStore:
         keeps its journal and raises ``ROLLBACK_INCOMPLETE`` after the other
         independent transactions were processed.
         """
+        from video_director.asset_catalog import _catalog_lock
+        with _catalog_lock():
+            return self._recover_interrupted_locked()
+
+    def _recover_interrupted_locked(self) -> dict:
         self._ensure_git()
         outcomes = []
         incomplete: list[dict] = []
@@ -950,11 +1077,28 @@ class ProjectVersionStore:
             version_id = str(record.get("version_id") or "")
             journal.mark_state(self.project_id, transaction_id, "IN_PROGRESS")
 
-            # Phase 1: every destination must hold exactly the recorded bytes.
+            # Phase 1: every destination must hold exactly the recorded bytes,
+            # and any shared Library asset in that version is restored from
+            # verified CAS before HEAD can move.
             try:
                 self._validate_journal_objects(record)
                 manifest_codec._complete_journal(
                     self.project_id, record, self._restore_destination)
+                manifest = self.load_existing(version_id)
+                asset_entries = [
+                    entry for entry in manifest.get("entries") or []
+                    if entry.get("entry_type") == manifest_codec.ENTRY_TYPE_ASSET_ID
+                ]
+                if asset_entries:
+                    prepared = [
+                        (entry, self._read_cas_entry_bytes(entry))
+                        for entry in asset_entries
+                    ]
+                    plans, catalog_work, storage = (
+                        self._prepare_shared_asset_restores(prepared, manifest)
+                    )
+                    self._apply_shared_asset_restores(
+                        plans, catalog_work, storage)
             except Exception:  # noqa: BLE001 - materialization failure rolls back
                 outcome = self._rollback_transaction(transaction_id, record)
                 outcomes.append(outcome)
@@ -1077,7 +1221,365 @@ class ProjectVersionStore:
                 raise HistoryError(f"工程版本引用不在允许范围内：{ref}: {exc}") from exc
         return destination
 
-    def restore(self, version_id: str) -> dict:
+    def _load_catalog_for_restore(self, storage: Path) -> dict[str, Any]:
+        """Read the existing Asset Catalog without creating Library dirs."""
+        from video_director import asset_catalog as ac
+
+        assets_dir = storage / "assets"
+        try:
+            ac._ensure_library_path_has_no_redirects(storage)
+            ac._ensure_library_path_has_no_redirects(assets_dir)
+        except (ac.AssetLibraryError, OSError) as exc:
+            raise HistoryError(f"共享素材库路径不安全，拒绝恢复：{exc}") from exc
+        try:
+            assets_info = assets_dir.lstat()
+        except FileNotFoundError:
+            return {}
+        except OSError as exc:
+            raise HistoryError(f"共享素材库不可读，拒绝恢复：{exc}") from exc
+        if _is_link_stat(assets_info) or not stat.S_ISDIR(assets_info.st_mode):
+            raise HistoryError("共享素材库不是可信普通目录，拒绝恢复")
+        catalog_path = assets_dir / "catalog.json"
+        try:
+            catalog_info = catalog_path.lstat()
+        except FileNotFoundError:
+            return {}
+        except OSError as exc:
+            raise HistoryError(f"共享素材台账不可读，拒绝恢复：{exc}") from exc
+        if _is_link_stat(catalog_info) or not stat.S_ISREG(catalog_info.st_mode):
+            raise HistoryError("共享素材台账不是可信普通文件，拒绝恢复")
+        try:
+            raw = ac._read_catalog_text_verified(catalog_path)
+            catalog = json.loads(raw)
+        except (ac.AssetLibraryError, OSError, UnicodeError, ValueError) as exc:
+            raise HistoryError(f"共享素材台账损坏或不可读，拒绝恢复：{exc}") from exc
+        if not isinstance(catalog, dict):
+            raise HistoryError("共享素材台账结构无效，拒绝恢复")
+        return catalog
+
+    def _restore_library_target(
+        self, asset_id: str, entry: dict, storage: Path, library_root: Path,
+    ) -> Path:
+        """Validate an existing catalog row's payload path without writing it."""
+        from video_director import asset_catalog as ac
+
+        if not isinstance(entry, dict):
+            raise HistoryError(f"共享素材 Catalog 条目无效：{asset_id}")
+        recorded_id = entry.get("asset_id")
+        if isinstance(recorded_id, str) and recorded_id and recorded_id != asset_id:
+            raise HistoryError(f"共享素材 Catalog 条目 ID 不一致：{asset_id}")
+        raw = entry.get("file")
+        if not isinstance(raw, str) or not raw.strip():
+            raise HistoryError(f"共享素材 Catalog 条目缺少文件路径：{asset_id}")
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            raise HistoryError(f"共享素材文件路径不是绝对路径：{asset_id}")
+        try:
+            ac._ensure_library_path_has_no_redirects(candidate)
+            if ac._is_library_redirect(candidate):
+                raise HistoryError(f"共享素材文件路径包含链接或重定向：{asset_id}")
+            allowed = {
+                os.path.normcase(str((library_root / zone).resolve(strict=False)))
+                for zone in _LIBRARY_ZONES
+            }
+            parent_resolved = candidate.parent.resolve(strict=False)
+            lexical_parent = Path(os.path.abspath(str(candidate.parent)))
+        except HistoryError:
+            raise
+        except (ac.AssetLibraryError, OSError, ValueError) as exc:
+            raise HistoryError(f"共享素材文件路径无法安全核验：{asset_id}") from exc
+        if os.path.normcase(str(parent_resolved)) not in allowed:
+            raise HistoryError(f"共享素材文件不在 Library 分区内：{asset_id}")
+        if os.path.normcase(str(parent_resolved)) != os.path.normcase(str(lexical_parent)):
+            raise HistoryError(f"共享素材文件路径包含链接或重定向：{asset_id}")
+        if candidate.stem != asset_id or not _ASSET_SUFFIX_RE.fullmatch(candidate.suffix):
+            raise HistoryError(f"共享素材文件名与 asset_id 不一致：{asset_id}")
+        return candidate
+
+    def _restore_asset_metadata(
+        self, entry: dict, manifest: dict,
+    ) -> tuple[str, str, dict[str, Any]]:
+        """Resolve validated Library backend metadata for one historical asset."""
+        metadata = entry.get("asset_metadata")
+        if isinstance(metadata, dict):
+            normalized = _normalize_asset_metadata(
+                metadata, "restore", str(entry.get("ref") or ""))
+            return (
+                normalized["zone"],
+                normalized["suffix"],
+                dict(normalized["catalog"]),
+            )
+        # Legacy version without asset_metadata: derive only from the version's
+        # own assets/manifest.json row, never from the live project or guesswork.
+        asset_id = entry["asset_id"]
+        manifest_entry = next((
+            item for item in manifest.get("entries") or []
+            if item.get("ref") == "assets/manifest.json"
+            and item.get("entry_type", manifest_codec.ENTRY_TYPE_PROJECT_FILE)
+            == manifest_codec.ENTRY_TYPE_PROJECT_FILE
+        ), None)
+        if manifest_entry is not None:
+            try:
+                raw = self._read_cas_entry_bytes(manifest_entry)
+                rows = json.loads(raw.decode("utf-8"))
+            except (HistoryError, OSError, UnicodeError, ValueError):
+                rows = None
+            if isinstance(rows, list):
+                row = next((
+                    item for item in rows
+                    if isinstance(item, dict)
+                    and (item.get("id") == asset_id or item.get("asset_id") == asset_id)
+                ), None)
+                if isinstance(row, dict):
+                    raw_file = row.get("file")
+                    suffix = Path(raw_file).suffix if isinstance(raw_file, str) else ""
+                    zone = None
+                    if isinstance(raw_file, str):
+                        parts = Path(raw_file).parts
+                        for candidate_zone in _LIBRARY_ZONES:
+                            if candidate_zone in parts:
+                                zone = candidate_zone
+                                break
+                    if zone is None:
+                        if asset_id.startswith("generated-"):
+                            zone = "generated"
+                        elif asset_id.startswith("stock-"):
+                            zone = "stock"
+                        elif asset_id.startswith("local-"):
+                            zone = "local"
+                    if zone in _LIBRARY_ZONES and _ASSET_SUFFIX_RE.fullmatch(suffix):
+                        metadata = {
+                            "zone": zone,
+                            "suffix": suffix,
+                            "catalog": _sanitize_asset_catalog_metadata(row),
+                        }
+                        normalized = _normalize_asset_metadata(
+                            metadata, "restore", str(entry.get("ref") or ""))
+                        return (
+                            normalized["zone"],
+                            normalized["suffix"],
+                            dict(normalized["catalog"]),
+                        )
+        raise HistoryError(f"历史版本缺少共享素材恢复元数据：{asset_id}")
+
+    def _prepare_shared_asset_restores(
+        self, prepared: list[tuple[dict, bytes]], manifest: dict,
+    ) -> tuple[list[dict], dict[str, Any], Path]:
+        """Preflight every historical shared asset before any mutation."""
+        from video_director import asset_catalog as ac
+
+        storage = _readonly_storage_root().resolve()
+        library_root = storage / "assets"
+        catalog = self._load_catalog_for_restore(storage)
+        catalog_work = dict(catalog)
+        plans: list[dict] = []
+        seen: set[str] = set()
+        for entry, data in prepared:
+            asset_id = entry.get("asset_id")
+            if not isinstance(asset_id, str) or not ASSET_ID_RE.fullmatch(asset_id):
+                raise HistoryError("历史版本共享素材 asset_id 不合法")
+            if entry.get("storage_scope") != _ASSET_SCOPE_LIBRARY:
+                raise HistoryError(f"共享素材条目作用域不是 Asset Library：{asset_id}")
+            if asset_id in seen:
+                raise HistoryError(f"历史版本重复共享素材条目：{asset_id}")
+            seen.add(asset_id)
+            sha256 = entry["sha256"]
+            if _sha256_bytes(data) != sha256:
+                raise HistoryError(f"共享素材历史 CAS 校验失败：{asset_id}")
+            existing = catalog_work.get(asset_id)
+            catalog_entry: dict[str, Any] | None = None
+            if existing is not None:
+                if not isinstance(existing, dict):
+                    raise HistoryError(f"共享素材 Catalog 条目无效：{asset_id}")
+                if _recorded_content_hash_conflicts(existing.get("content_hash"), sha256):
+                    raise HistoryError(
+                        f"共享素材 {asset_id} 已存在但内容 SHA 不一致，拒绝恢复")
+                target = self._restore_library_target(
+                    asset_id, existing, storage, library_root)
+                zone = target.parent.name
+                suffix = target.suffix
+                need_catalog = False
+            else:
+                zone, suffix, catalog_fields = self._restore_asset_metadata(
+                    entry, manifest)
+                target = library_root / zone / f"{asset_id}{suffix}"
+                try:
+                    ac._ensure_library_path_has_no_redirects(target)
+                except (ac.AssetLibraryError, OSError) as exc:
+                    raise HistoryError(
+                        f"共享素材恢复路径不安全：{asset_id}：{exc}") from exc
+                if _recorded_content_hash_conflicts(
+                    catalog_fields.get("content_hash"), sha256
+                ):
+                    raise HistoryError(
+                        f"历史版本共享素材元数据 SHA 不一致：{asset_id}")
+                catalog_entry = dict(catalog_fields)
+                catalog_entry["asset_id"] = asset_id
+                if not isinstance(catalog_entry.get("type"), str) or not catalog_entry["type"]:
+                    catalog_entry["type"] = entry.get("asset_type") or "other"
+                catalog_entry["file"] = str(target)
+                if not catalog_entry.get("content_hash"):
+                    catalog_entry["content_hash"] = sha256[:24]
+                catalog_work[asset_id] = catalog_entry
+                need_catalog = True
+            try:
+                info = target.lstat()
+            except FileNotFoundError:
+                info = None
+            except OSError as exc:
+                raise HistoryError(f"共享素材目标无法核验：{asset_id}：{exc}") from exc
+            if info is not None:
+                if _is_link_stat(info) or not stat.S_ISREG(info.st_mode):
+                    raise HistoryError(f"共享素材目标不是普通文件：{asset_id}")
+                try:
+                    digest = _sha256_bytes(_read_stable(target, f"asset:{asset_id}"))
+                except Exception as exc:
+                    raise HistoryError(f"共享素材目标不可读：{asset_id}：{exc}") from exc
+                if digest != sha256:
+                    raise HistoryError(
+                        f"共享素材 {asset_id} 已存在但内容 SHA 不一致，拒绝覆盖")
+                need_file = False
+            else:
+                need_file = True
+            plans.append({
+                "asset_id": asset_id,
+                "data": data,
+                "sha256": sha256,
+                "zone": zone,
+                "suffix": suffix,
+                "target": target,
+                "need_file": need_file,
+                "need_catalog": need_catalog,
+                "catalog_entry": catalog_entry,
+            })
+        return plans, catalog_work, storage
+
+    def _write_library_payload(
+        self, target: Path, data: bytes, asset_id: str,
+    ) -> None:
+        """Publish one missing Library payload without overwriting existing bytes."""
+        from video_director import asset_catalog as ac
+
+        parent = target.parent
+        try:
+            ac._ensure_library_path_has_no_redirects(parent)
+            ac._ensure_library_path_has_no_redirects(target)
+            parent_info = parent.lstat()
+        except (ac.AssetLibraryError, OSError) as exc:
+            raise HistoryError(f"共享素材目标目录不安全：{asset_id}：{exc}") from exc
+        if _is_link_stat(parent_info) or not stat.S_ISDIR(parent_info.st_mode):
+            raise HistoryError(f"共享素材目标目录不是可信普通目录：{asset_id}")
+        try:
+            target.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise HistoryError(f"共享素材目标无法核验：{asset_id}：{exc}") from exc
+        else:
+            raise HistoryError(f"共享素材目标已存在，拒绝覆盖：{asset_id}")
+        descriptor: int | None = None
+        temporary: Path | None = None
+        try:
+            descriptor, temp_name = tempfile.mkstemp(
+                prefix=f".{asset_id}.", suffix=".tmp", dir=str(parent))
+            temporary = Path(temp_name)
+            ac._ensure_library_path_has_no_redirects(temporary)
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise HistoryError(f"共享素材临时文件不是普通文件：{asset_id}")
+            with os.fdopen(descriptor, "wb") as stream:
+                descriptor = None
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            ac._ensure_library_path_has_no_redirects(parent)
+            ac._ensure_library_path_has_no_redirects(target)
+            try:
+                target.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise HistoryError(f"共享素材目标已存在，拒绝覆盖：{asset_id}")
+            if not atomic_replace(temporary, target):
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise HistoryError(f"共享素材文件持久化未确认：{asset_id}")
+            temporary = None
+        except HistoryError:
+            raise
+        except (OSError, ac.AssetLibraryError) as exc:
+            raise HistoryError(f"共享素材文件恢复失败：{asset_id}：{exc}") from exc
+        finally:
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _cleanup_new_library_files(
+        self, created: list[Path], storage: Path,
+    ) -> None:
+        """Remove only files this restore created and no catalog row references."""
+        current: dict[str, Any] | None
+        try:
+            current = self._load_catalog_for_restore(storage)
+        except HistoryError:
+            current = None
+        referenced = {
+            os.path.normcase(os.path.abspath(str(item.get("file"))))
+            for item in (current or {}).values()
+            if isinstance(item, dict) and isinstance(item.get("file"), str)
+        }
+        for path in created:
+            if os.path.normcase(os.path.abspath(str(path))) in referenced:
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _apply_shared_asset_restores(
+        self, plans: list[dict], catalog_work: dict[str, Any], storage: Path,
+    ) -> list[str]:
+        if not plans:
+            return []
+        from video_director import asset_catalog as ac
+
+        needs_file = [plan for plan in plans if plan["need_file"]]
+        needs_catalog = any(plan["need_catalog"] for plan in plans)
+        if not needs_file and not needs_catalog:
+            return []
+        created: list[Path] = []
+        try:
+            if needs_file:
+                root = ac.library_root()
+                for plan in needs_file:
+                    ac._ensure_library_subdir(root, plan["zone"])
+                    ac._ensure_library_path_has_no_redirects(plan["target"])
+                    self._write_library_payload(
+                        plan["target"], plan["data"], plan["asset_id"])
+                    created.append(plan["target"])
+            if needs_catalog:
+                ac._save_catalog(catalog_work)
+        except Exception as exc:
+            self._cleanup_new_library_files(created, storage)
+            if isinstance(exc, HistoryError):
+                raise
+            raise HistoryError(
+                f"共享素材恢复失败，已清理新建且未被引用的文件：{exc}") from exc
+        return [
+            plan["asset_id"] for plan in plans
+            if plan["need_file"] or plan["need_catalog"]
+        ]
+
+    def restore(self, version_id: str, *,
+                _catalog_lock_held: bool = False) -> dict:
         """Restore a version with a durable, crash-safe transaction.
 
         Ordering is the crash-safety contract: the journal is persisted before
@@ -1086,7 +1588,15 @@ class ProjectVersionStore:
         and only then cleared.  A kill at any point leaves either the complete
         target version (resumed on the next start) or the complete original
         bytes (rolled back), never a partial file.
+
+        Shared Library assets are restored from the version's verified private
+        CAS when missing, or refused without overwriting when the same Asset ID
+        now maps to different content.
         """
+        if not _catalog_lock_held:
+            from video_director.asset_catalog import _catalog_lock
+            with _catalog_lock():
+                return self.restore(version_id, _catalog_lock_held=True)
         self.ensure_format()
         self.recover_interrupted()
         if not _commit_id(version_id):
@@ -1101,9 +1611,6 @@ class ProjectVersionStore:
         except journal.TransactionError as exc:
             raise HistoryError(f"工程版本引用集合不合法：{exc}") from exc
 
-        # Shared Library asset entries are read-only history content: restore
-        # verifies their CAS objects but never writes them into the project or
-        # over the global Asset Catalog.
         asset_entries = [
             entry for entry in manifest["entries"]
             if entry.get("entry_type") == manifest_codec.ENTRY_TYPE_ASSET_ID
@@ -1113,8 +1620,18 @@ class ProjectVersionStore:
             if entry.get("entry_type", manifest_codec.ENTRY_TYPE_PROJECT_FILE)
             == manifest_codec.ENTRY_TYPE_PROJECT_FILE
         ]
-        for entry in asset_entries:
-            self._read_cas_entry_bytes(entry)
+        prepared_assets = [
+            (entry, self._read_cas_entry_bytes(entry))
+            for entry in asset_entries
+        ]
+        if prepared_assets:
+            asset_plans, catalog_work, library_storage = (
+                self._prepare_shared_asset_restores(prepared_assets, manifest)
+            )
+        else:
+            asset_plans, catalog_work, library_storage = (
+                [], {}, _readonly_storage_root().resolve()
+            )
 
         transaction_id = journal.new_transaction_id()
         operations: list[dict[str, Any]] = []
@@ -1160,6 +1677,8 @@ class ProjectVersionStore:
                 if (not destination.is_file()
                         or _sha256_bytes(destination.read_bytes()) != operation["after_sha"]):
                     raise HistoryError(f"恢复后文件校验失败：{operation['ref']}")
+            restored_library_assets = self._apply_shared_asset_restores(
+                asset_plans, catalog_work, library_storage)
         except Exception as exc:
             self._rollback_after_failure(transaction_id, exc)
             raise
@@ -1176,6 +1695,7 @@ class ProjectVersionStore:
         # Phase 3: HEAD is durable.  A terminal-bookkeeping failure must not
         # roll the files back; the journal stays and the next recovery resumes.
         report = manifest_codec._restore_report(version_id, manifest)
+        report["restored_library_assets"] = restored_library_assets
         report["journal_pending"] = not self._finish_transaction(transaction_id)
         return report
 

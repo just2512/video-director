@@ -25,8 +25,8 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import stat
+import subprocess
 import tempfile
 import threading
 import time
@@ -34,6 +34,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import unquote
 
 from loguru import logger
 
@@ -41,6 +42,7 @@ from video_director import config
 from video_director.storage_durability import atomic_replace
 
 _CATALOG_THREAD_LOCK = threading.RLock()
+_CATALOG_LOCK_STATE = threading.local()
 
 #: §26 目录结构（storage/assets 四子目录）
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
@@ -500,10 +502,26 @@ def _catalog_file_lock():
 
 @contextmanager
 def _catalog_lock():
-    """Thread + process lock for catalog read/modify/write transactions."""
-    with _CATALOG_THREAD_LOCK:
-        with _catalog_file_lock():
+    """Thread + process lock for catalog read/modify/write transactions.
+
+    Re-entering from the same thread (for example a public history transaction
+    that owns the catalog lock and calls an inner saver/restorer) must not try
+    to take the process file lock a second time on a new descriptor.
+    """
+    depth = getattr(_CATALOG_LOCK_STATE, "depth", 0)
+    if depth:
+        _CATALOG_LOCK_STATE.depth = depth + 1
+        try:
             yield
+        finally:
+            _CATALOG_LOCK_STATE.depth = depth
+        return
+    with _CATALOG_THREAD_LOCK, _catalog_file_lock():
+        _CATALOG_LOCK_STATE.depth = 1
+        try:
+            yield
+        finally:
+            _CATALOG_LOCK_STATE.depth = 0
 
 
 def _save_catalog(catalog: dict) -> None:
@@ -1162,30 +1180,297 @@ def list_assets(kind: Optional[str] = None, source: Optional[str] = None,
     return out
 
 
-def asset_usage(asset_id: str) -> List[str]:
-    """扫描项目 manifest；任何引用状态不明时都拒绝给出「未使用」结论。"""
-    used = []
-    root = config.composer_storage_root()
+_ASSET_USAGE_ZONES = ("local", "generated", "stock")
+
+
+def _usage_storage_root() -> Path:
+    """Resolve the storage root without creating it when possible."""
+    try:
+        return config.composer_storage_root(create=False)
+    except TypeError:
+        return config.composer_storage_root()
+
+
+def _usage_unknown(message: str) -> AssetLibraryError:
+    return AssetLibraryError("ASSET_USAGE_UNKNOWN", message)
+
+
+def _usage_is_reparse(path: Path, metadata: os.stat_result) -> bool:
+    if stat.S_ISLNK(metadata.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if int(getattr(metadata, "st_file_attributes", 0) or 0) & reparse_flag:
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction and is_junction())
+
+
+def _usage_manifest_rows(project_dir: Path, project_id: str) -> list[dict]:
+    """Read assets/manifest.json without creating locks or project files."""
+    assets = project_dir / "assets"
+    try:
+        assets_info = assets.lstat()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise _usage_unknown(f"项目 {project_id} 的 assets 目录无法核验：{exc}") from exc
+    if _usage_is_reparse(assets, assets_info) or not stat.S_ISDIR(assets_info.st_mode):
+        raise _usage_unknown(f"项目 {project_id} 的 assets 目录不是可信普通目录")
+    manifest = assets / "manifest.json"
+    try:
+        info = manifest.lstat()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise _usage_unknown(f"项目 {project_id} 的素材清单无法核验：{exc}") from exc
+    if _usage_is_reparse(manifest, info) or not stat.S_ISREG(info.st_mode):
+        raise _usage_unknown(f"项目 {project_id} 的素材清单不是可信普通文件")
+    try:
+        raw = manifest.read_bytes()
+        rows = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _usage_unknown(f"项目 {project_id} 的素材清单损坏或不可读：{exc}") from exc
+    if not isinstance(rows, list) or any(not isinstance(item, dict) for item in rows):
+        raise _usage_unknown(f"项目 {project_id} 的素材清单结构无效")
+    return rows
+
+
+def _asset_id_from_library_reference(
+    raw: object, project_root: Path, storage_root: Path,
+) -> str | None:
+    """Extract an Asset Library id from a path pointing at assets/<zone>/<id>.*."""
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip().split("#", 1)[0].strip()
+    if not value:
+        return None
+    value = unquote(value)
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value) and not re.match(
+        r"^[A-Za-z]:[\\/]", value
+    ):
+        return None
+    try:
+        candidate = Path(value)
+        if not candidate.is_absolute():
+            candidate = Path(os.path.normpath(str(project_root / value)))
+        else:
+            candidate = Path(os.path.normpath(str(candidate)))
+        assets_root = Path(os.path.normpath(str(storage_root / "assets")))
+        rel = os.path.relpath(
+            os.path.normcase(str(candidate)), os.path.normcase(str(assets_root))
+        )
+    except (OSError, ValueError, TypeError):
+        return None
+    if rel in ("", ".") or rel == ".." or rel.startswith(".." + os.sep):
+        return None
+    parts = rel.split(os.sep)
+    if len(parts) != 2 or parts[0] not in _ASSET_USAGE_ZONES:
+        return None
+    stem = Path(parts[1]).stem
+    return stem if _ASSET_ID_RE.fullmatch(stem) else None
+
+
+def _manifest_rows_asset_ids(
+    rows: list[dict], project_root: Path, storage_root: Path,
+) -> set[str]:
+    ids: set[str] = set()
+    for row in rows:
+        for key in ("id", "asset_id"):
+            value = row.get(key)
+            if isinstance(value, str) and value.strip():
+                ids.add(value.strip())
+        ref_id = _asset_id_from_library_reference(
+            row.get("file"), project_root, storage_root
+        )
+        if ref_id:
+            ids.add(ref_id)
+    return ids
+
+
+def _document_asset_ids(
+    doc: dict, project_root: Path, storage_root: Path, project_id: str,
+) -> set[str]:
+    from video_director.film_dependency_closure import _parse_clip_grade
+
+    ids: set[str] = set()
+    for track in doc.get("tracks", []) or []:
+        if not isinstance(track, dict):
+            continue
+        for clip in track.get("clips", []) or []:
+            if not isinstance(clip, dict):
+                continue
+            attrs = clip.get("attrs") or {}
+            if not isinstance(attrs, dict):
+                continue
+            asset_id = attrs.get("data-asset-id")
+            if isinstance(asset_id, str) and asset_id.strip():
+                ids.add(asset_id.strip())
+            if "data-film-grade" in attrs:
+                grade = _parse_clip_grade(attrs)
+                if grade is None or grade.get("invalid"):
+                    raise _usage_unknown(
+                        f"项目 {project_id} 的 FilmDocument 调色数据损坏，引用状态无法核验"
+                    )
+                lut_id = grade.get("lut_asset_id")
+                if isinstance(lut_id, str) and lut_id.strip():
+                    ids.add(lut_id.strip())
+            for key in ("src", "poster"):
+                ref_id = _asset_id_from_library_reference(
+                    attrs.get(key), project_root, storage_root
+                )
+                if ref_id:
+                    ids.add(ref_id)
+    return ids
+
+
+def _film_asset_ids(
+    project_dir: Path, project_id: str, storage_root: Path,
+) -> set[str]:
+    from video_director import film_document as fd
+
+    film_path = project_dir / fd.FILM_NAME
+    try:
+        info = film_path.lstat()
+    except FileNotFoundError:
+        return set()
+    except OSError as exc:
+        raise _usage_unknown(f"项目 {project_id} 的 film.html 无法核验：{exc}") from exc
+    if _usage_is_reparse(film_path, info) or not stat.S_ISREG(info.st_mode):
+        raise _usage_unknown(f"项目 {project_id} 的 film.html 不是可信普通文件")
+    try:
+        text = film_path.read_bytes().decode("utf-8")
+        doc = fd.parse_film(text)
+    except (OSError, UnicodeDecodeError, fd.FilmError, ValueError) as exc:
+        raise _usage_unknown(f"项目 {project_id} 的 film.html 损坏或不可读：{exc}") from exc
+    return _document_asset_ids(doc, project_dir, storage_root, project_id)
+
+
+def _history_asset_ids(
+    project_id: str, project_dir: Path, storage_root: Path,
+) -> tuple[set[str], list[dict]]:
+    from video_director import film_document as fd
+    from video_director import history_read_service as read_service
+
+    metadata_root = project_dir / ".video-director"
+    try:
+        metadata_info = metadata_root.lstat()
+    except FileNotFoundError:
+        return set(), []
+    except OSError as exc:
+        raise _usage_unknown(f"项目 {project_id} 的历史元数据目录无法核验：{exc}") from exc
+    if _usage_is_reparse(metadata_root, metadata_info) or not stat.S_ISDIR(
+        metadata_info.st_mode
+    ):
+        raise _usage_unknown(f"项目 {project_id} 的历史元数据目录不是可信普通目录")
+    history_root = metadata_root / "history"
+    try:
+        history_info = history_root.lstat()
+    except FileNotFoundError:
+        return set(), []
+    except OSError as exc:
+        raise _usage_unknown(f"项目 {project_id} 的历史目录无法核验：{exc}") from exc
+    if _usage_is_reparse(history_root, history_info) or not stat.S_ISDIR(
+        history_info.st_mode
+    ):
+        raise _usage_unknown(f"项目 {project_id} 的历史目录不是可信普通目录")
+
+    try:
+        listed = read_service.list_versions(project_id)
+    except Exception as exc:
+        raise _usage_unknown(f"项目 {project_id} 的历史版本无法核验：{exc}") from exc
+    status = listed.get("status") if isinstance(listed, dict) else None
+    if status == "UNINITIALIZED":
+        return set(), []
+    if status != "READY":
+        raise _usage_unknown(f"项目 {project_id} 的历史版本状态无法核验")
+    ids: set[str] = set()
+    version_refs: list[dict] = []
+    verified: set[tuple] = set()
+    for row in listed.get("versions") or []:
+        if not isinstance(row, dict):
+            raise _usage_unknown(f"项目 {project_id} 的历史版本记录无效")
+        version_id = row.get("version_id")
+        try:
+            manifest = read_service.read_manifest(project_id, version_id)
+            read_service.verify_manifest_objects(
+                project_id, manifest, verified=verified
+            )
+        except Exception as exc:
+            raise _usage_unknown(
+                f"项目 {project_id} 历史版本 {version_id} 损坏或缺失：{exc}"
+            ) from exc
+        version_ids: set[str] = set()
+        entries = manifest.get("entries") or []
+        entry_by_ref: dict[str, dict] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise _usage_unknown(f"项目 {project_id} 历史版本条目无效")
+            ref = entry.get("ref")
+            if isinstance(ref, str):
+                entry_by_ref[ref] = entry
+            if entry.get("entry_type") == "asset_id" or (
+                isinstance(ref, str) and ref.startswith("asset-id/")
+            ):
+                asset_id = entry.get("asset_id")
+                if (not isinstance(asset_id, str) or not asset_id) and isinstance(ref, str):
+                    asset_id = ref[len("asset-id/"):] if ref.startswith("asset-id/") else None
+                if not isinstance(asset_id, str) or not _ASSET_ID_RE.fullmatch(asset_id):
+                    raise _usage_unknown(f"项目 {project_id} 历史版本素材引用无效")
+                version_ids.add(asset_id)
+        for ref in (fd.FILM_NAME, "assets/manifest.json"):
+            if ref not in entry_by_ref:
+                continue
+            try:
+                data = read_service.read_version_file(project_id, version_id, ref)["data"]
+                if ref == fd.FILM_NAME:
+                    doc = fd.parse_film(data.decode("utf-8"))
+                    version_ids |= _document_asset_ids(
+                        doc, project_dir, storage_root, project_id
+                    )
+                else:
+                    rows = json.loads(data.decode("utf-8"))
+                    if not isinstance(rows, list) or any(
+                        not isinstance(item, dict) for item in rows
+                    ):
+                        raise ValueError("manifest structure invalid")
+                    version_ids |= _manifest_rows_asset_ids(
+                        rows, project_dir, storage_root
+                    )
+            except Exception as exc:
+                raise _usage_unknown(
+                    f"项目 {project_id} 历史版本 {version_id} 的 {ref} 无法核验：{exc}"
+                ) from exc
+        if version_ids:
+            ids |= version_ids
+            version_refs.append({
+                "project_id": project_id,
+                "version_id": version_id,
+            })
+    return ids, version_refs
+
+
+def asset_usage_details(asset_id: str) -> dict:
+    """Return project and retained history-version references for one asset.
+
+    The scan is read-only: it never initializes Project History, creates locks
+    or modifies project files. Any trusted-state failure is reported as
+    ``ASSET_USAGE_UNKNOWN`` rather than being treated as "unused".
+    """
+    used: list[str] = []
+    used_versions: list[dict] = []
+    root = _usage_storage_root()
     try:
         root_metadata = root.lstat()
     except FileNotFoundError:
-        return used
+        return {"used_in": used, "used_in_versions": used_versions}
     except OSError as exc:
-        raise AssetLibraryError(
-            "ASSET_USAGE_UNKNOWN", f"无法检查项目素材根目录：{exc}"
-        ) from exc
-    if stat.S_ISLNK(root_metadata.st_mode) or not stat.S_ISDIR(root_metadata.st_mode):
-        raise AssetLibraryError(
-            "ASSET_USAGE_UNKNOWN", "项目素材根目录不是可信的普通目录，已拒绝删除"
-        )
-    from video_director import project_manifest
-
+        raise _usage_unknown(f"无法检查项目素材根目录：{exc}") from exc
+    if _usage_is_reparse(root, root_metadata) or not stat.S_ISDIR(root_metadata.st_mode):
+        raise _usage_unknown("项目素材根目录不是可信的普通目录，已拒绝删除")
     try:
         projects = list(root.iterdir())
     except OSError as exc:
-        raise AssetLibraryError(
-            "ASSET_USAGE_UNKNOWN", f"无法枚举项目素材清单：{exc}"
-        ) from exc
+        raise _usage_unknown(f"无法枚举项目素材清单：{exc}") from exc
     for project_dir_path in projects:
         try:
             project_metadata = project_dir_path.lstat()
@@ -1196,31 +1481,52 @@ def asset_usage(asset_id: str) -> List[str]:
             # cleanup into an indeterminate asset-reference scan.
             continue
         except OSError as exc:
-            raise AssetLibraryError(
-                "ASSET_USAGE_UNKNOWN", f"无法检查项目目录 {project_dir_path.name}：{exc}"
+            raise _usage_unknown(
+                f"无法检查项目目录 {project_dir_path.name}：{exc}"
             ) from exc
-        if stat.S_ISLNK(project_metadata.st_mode):
-            raise AssetLibraryError(
-                "ASSET_USAGE_UNKNOWN", f"项目目录 {project_dir_path.name} 是符号链接，引用状态无法核验"
+        if _usage_is_reparse(project_dir_path, project_metadata):
+            raise _usage_unknown(
+                f"项目目录 {project_dir_path.name} 是符号链接，引用状态无法核验"
             )
         if not stat.S_ISDIR(project_metadata.st_mode):
             continue
-        manifest = project_dir_path / "assets" / "manifest.json"
-        if not manifest.exists() and not manifest.is_symlink():
-            continue
+        project_id = project_dir_path.name
+        matched = False
         try:
-            # The project-level lock prevents a concurrent manifest update from
-            # being observed halfway through. Corrupt/unreadable/unsafe manifests
-            # are not equivalent to an empty reference list.
-            rows = project_manifest.read_project_manifest(project_dir_path.name)
+            rows = _usage_manifest_rows(project_dir_path, project_id)
+            if asset_id in _manifest_rows_asset_ids(rows, project_dir_path, root):
+                matched = True
+            if asset_id in _film_asset_ids(project_dir_path, project_id, root):
+                matched = True
+            history_ids, history_refs = _history_asset_ids(
+                project_id, project_dir_path, root
+            )
+            if asset_id in history_ids:
+                matched = True
+                used_versions.extend(history_refs)
+        except AssetLibraryError:
+            raise
         except Exception as exc:
-            raise AssetLibraryError(
-                "ASSET_USAGE_UNKNOWN",
-                f"项目 {project_dir_path.name} 的素材引用无法核验：{exc}",
+            raise _usage_unknown(
+                f"项目 {project_id} 的素材引用无法核验：{exc}"
             ) from exc
-        if any(item.get("id") == asset_id for item in rows):
-            used.append(project_dir_path.name)
-    return used
+        if matched:
+            used.append(project_id)
+    unique: dict[tuple[str, str], dict] = {}
+    for item in used_versions:
+        unique[(item["project_id"], item["version_id"])] = item
+    ordered_versions = [
+        unique[key] for key in sorted(unique, key=lambda key: (key[0], key[1]))
+    ]
+    return {
+        "used_in": sorted(set(used)),
+        "used_in_versions": ordered_versions,
+    }
+
+
+def asset_usage(asset_id: str) -> List[str]:
+    """扫描项目 manifest、FilmDocument 与保留历史版本引用。"""
+    return asset_usage_details(asset_id)["used_in"]
 
 
 def delete_asset(asset_id: str, *, require_unused: bool = True) -> dict:
@@ -1236,6 +1542,12 @@ def delete_asset(asset_id: str, *, require_unused: bool = True) -> dict:
         }
 
 
+def _format_usage_versions(versions: list[dict]) -> str:
+    return ", ".join(
+        f"{item['project_id']}@{item['version_id']}" for item in versions
+    )
+
+
 def _delete_asset_transaction(asset_id: str, *, require_unused: bool = True) -> dict:
     """Execute a single-asset deletion while holding the catalog lock."""
     with _catalog_lock():
@@ -1246,19 +1558,34 @@ def _delete_asset_transaction(asset_id: str, *, require_unused: bool = True) -> 
         try:
             payload_path = _validated_asset_payload_path(asset_id, entry)
             thumbnail_path = _validated_thumbnail_path(asset_id)
-            used_in = asset_usage(asset_id) if require_unused else []
+            details = (
+                asset_usage_details(asset_id)
+                if require_unused
+                else {"used_in": [], "used_in_versions": []}
+            )
+            used_in = details["used_in"]
+            used_in_versions = details["used_in_versions"]
         except AssetLibraryError as exc:
             code = exc.code if exc.code == "ASSET_PATH_INVALID" else "ASSET_USAGE_UNKNOWN"
             return {
                 "ok": False, "code": code,
                 "error": f"素材路径或项目引用无法安全核验，已拒绝删除：{exc}",
             }
-        if used_in:
-            return {"ok": False, "code": "ASSET_IN_USE", "error": f"素材正在被项目引用：{', '.join(used_in)}", "used_in": used_in}
+        if used_in or used_in_versions:
+            message = f"素材正在被项目引用：{', '.join(used_in)}"
+            if used_in_versions:
+                message += f"；历史版本：{_format_usage_versions(used_in_versions)}"
+            return {
+                "ok": False,
+                "code": "ASSET_IN_USE",
+                "error": message,
+                "used_in": used_in,
+                "used_in_versions": used_in_versions,
+            }
         catalog.pop(asset_id, None)
         try:
             _save_catalog(catalog)
-        except OSError as exc:
+        except (OSError, AssetLibraryError) as exc:
             return {"ok": False, "code": "CATALOG_WRITE_FAILED", "error": f"素材台账写入失败，原素材保留：{exc}"}
         try:
             payload_path.unlink()
@@ -1290,6 +1617,7 @@ def _delete_assets_transaction(asset_ids: List[str]) -> dict:
         catalog = _load_catalog()
         missing = [x for x in ids if x not in catalog]
         usage = {}
+        usage_versions = {}
         payload_paths = {}
         thumbnail_paths = {}
         try:
@@ -1297,9 +1625,10 @@ def _delete_assets_transaction(asset_ids: List[str]) -> dict:
                 if aid in catalog:
                     payload_paths[aid] = _validated_asset_payload_path(aid, catalog[aid])
                     thumbnail_paths[aid] = _validated_thumbnail_path(aid)
-                    refs = asset_usage(aid)
-                    if refs:
-                        usage[aid] = refs
+                    details = asset_usage_details(aid)
+                    if details["used_in"] or details["used_in_versions"]:
+                        usage[aid] = details["used_in"]
+                        usage_versions[aid] = details["used_in_versions"]
         except AssetLibraryError as exc:
             code = exc.code if exc.code == "ASSET_PATH_INVALID" else "ASSET_USAGE_UNKNOWN"
             return {
@@ -1309,8 +1638,26 @@ def _delete_assets_transaction(asset_ids: List[str]) -> dict:
         if missing:
             return {"ok": False, "code": "NOT_FOUND", "error": "存在不存在的素材：" + ",".join(missing)}
         if usage:
-            detail = "；".join(f"{aid} → {','.join(refs)}" for aid, refs in usage.items())
-            return {"ok": False, "code": "ASSET_IN_USE", "error": "所选素材仍被项目引用：" + detail}
+            detail = "；".join(
+                f"{aid} → {','.join(refs)}"
+                + (
+                    f" 历史版本：{_format_usage_versions(usage_versions.get(aid) or [])}"
+                    if usage_versions.get(aid) else ""
+                )
+                for aid, refs in usage.items()
+            )
+            all_versions = [
+                {"asset_id": aid, **item}
+                for aid, items in usage_versions.items()
+                for item in items
+            ]
+            return {
+                "ok": False,
+                "code": "ASSET_IN_USE",
+                "error": "所选素材仍被项目引用：" + detail,
+                "used_in": usage,
+                "used_in_versions": all_versions,
+            }
 
         # Commit the catalog removal atomically before unlinking payloads. If a
         # file unlink fails, the remaining file is an orphan (recoverable), not
@@ -1318,7 +1665,14 @@ def _delete_assets_transaction(asset_ids: List[str]) -> dict:
         entries = [catalog[aid] for aid in ids]
         for aid in ids:
             catalog.pop(aid, None)
-        _save_catalog(catalog)
+        try:
+            _save_catalog(catalog)
+        except (OSError, AssetLibraryError) as exc:
+            return {
+                "ok": False,
+                "code": "CATALOG_WRITE_FAILED",
+                "error": f"素材台账写入失败，原素材保留：{exc}",
+            }
 
         deleted = []
         for aid, entry in zip(ids, entries):
