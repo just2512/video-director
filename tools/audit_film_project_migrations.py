@@ -689,17 +689,18 @@ def _verify_migration_document_revision_history(
     creates history directories, or rewrites project files.
     """
     try:
-        from unittest.mock import patch
-
         from video_director import config, history_git_store
         from video_director.project_version_store import ProjectVersionStore
 
+        configured_root = Path(config.composer_storage_root(create=False)).resolve()
+        if configured_root != Path(storage_root).resolve():
+            return "UNKNOWN"
+
         store = ProjectVersionStore(project_id)
-        with patch.object(config, "composer_storage_root", return_value=storage_root):
-            git_dir = store.existing_git_dir()
-            refs = history_git_store.list_refs(git_dir, project_root)
-            if not refs:
-                return "UNKNOWN"
+        git_dir = store.existing_git_dir()
+        refs = history_git_store.list_refs(git_dir, project_root)
+        if not refs:
+            return "UNKNOWN"
 
             commit_ids: set[str] = set()
             scan_incomplete = False
@@ -749,7 +750,7 @@ def _verify_migration_document_revision_history(
                         or not isinstance(digest, str)
                         or not re.fullmatch(r"[0-9a-f]{64}", digest)
                         or cas != digest
-                        or manifest_digest != digest
+                        or (manifest_digest is not None and manifest_digest != digest)
                         or not isinstance(size, int)
                         or isinstance(size, bool)
                         or size < 0):
