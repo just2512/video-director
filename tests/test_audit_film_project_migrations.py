@@ -370,20 +370,30 @@ def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
 
 
 def test_migration_document_revision_without_history_proof_is_unknown(tmp_path):
-    from tools import audit_film_project_migrations as auditor
     from video_director.film_document import revision_of
 
-    storage = tmp_path / "composer"
-    project = storage / "web-migrated-no-history-proof"
-    project.mkdir(parents=True)
+    root = tmp_path / "composer"
+    project_id = "web-migrated-no-history-proof"
+    _create_db(root, (project_id,))
+    project = root / project_id
+    plans = project / "plans"
+    plans.mkdir(parents=True)
     source = _composition_bytes()
     source_sha = hashlib.sha256(source).hexdigest()
+    (plans / "composition.json").write_bytes(source)
+    (plans / "composition_version.json").write_text(
+        json.dumps({"version": 1}), encoding="utf-8"
+    )
+    (project / "assets").mkdir()
+    (project / "assets" / "present.png").write_bytes(b"fixture-image")
     migration_film = _film_bytes()
     current_film = migration_film.replace(
         'data-label="主画面"'.encode("utf-8"),
         'data-label="主画面 edited"'.encode("utf-8"),
     )
     (project / "film.html").write_bytes(current_film)
+    (project / "migration").mkdir()
+    (project / "migration" / "source-composition.json").write_bytes(source)
     (project / "film-migration.json").write_text(json.dumps({
         "format": "video-director-film-migration/1",
         "source_composition_version": 1,
@@ -398,15 +408,17 @@ def test_migration_document_revision_without_history_proof_is_unknown(tmp_path):
             "status": "written",
         },
     }), encoding="utf-8")
-    current_revision = revision_of(current_film.decode("utf-8"))
 
-    result = auditor._inspect_migration_record(
-        project, current_revision, json.loads(source.decode("utf-8")),
-        1, source_sha, storage_root=storage, project_id="web-migrated-no-history-proof",
+    result, payload = _run(
+        root, env={"VIDEO_DIRECTOR_STORAGE_ROOT": str(root)}
     )
 
-    assert result["state"] == "UNKNOWN"
-    assert result["code"] == "MIGRATION_DOCUMENT_REVISION_HISTORY_UNVERIFIED"
+    item = _project(payload, project_id)
+    assert item["terminal_status"] == "UNKNOWN"
+    assert item["reason_code"] == "MIGRATION_DOCUMENT_REVISION_HISTORY_UNVERIFIED"
+    assert payload["unknown_count"] == 1
+    # A failed proof is read-only: it must not initialize a new History store.
+    assert not (project / ".video-director").exists()
 
 
 def test_migration_marker_with_stale_composition_revision_is_blocked(tmp_path):
