@@ -1,7 +1,7 @@
 /* File-backed Studio UI. Each edit commits by stable clip ID and authoritative film revision. */
 (function () {
   'use strict';
-  var S = {open:false, projectId:'', rev:'', runtimeRev:'', runtimeReady:false, runtimeDocument:null, runtimeCommand:'', seekGeneration:0, data:null, migration:null, selectedId:'', selectedIds:[], selectionAnchor:'', skipNextClipClick:false, proposal:null, previewProposalActive:false, events:null, broken:false, waveformPending:Object.create(null), envelopeMode:false, slideMode:false, slipMode:false, playhead:0, duration:10, pxPerSec:36, busy:false, pendingTransaction:null, rendering:false, drag:null, envelopeDrag:null, pendingExternalRevision:'', loadGeneration:0, initializingRequests:Object.create(null), poll:null, messages:[], aiController:null, aiRequestId:'', aiRequestGeneration:0, aiActiveMessage:'', aiPendingSteer:'', aiStreamText:'', aiLiveMessageIndex:-1, snapEnabled:true, assetMode:'clips', libraryAssets:[], directorNodes:[], insertMode:false, overwriteMode:false, clipClipboard:null, elementInspect:false, selectedElement:null, bannerDismissed:false, filmStrip:null, filmStripGeneration:0, monitorZoom:1, monitorPanX:0, monitorPanY:0, reviewItems:[], reviewGeneration:0, reviewTool:'', reviewDraft:null, reviewRangeStart:null, reviewRangeEnd:null, reviewError:'', reviewRevisionReloadPending:false, reviewLoadedRevision:''};
+  var S = {open:false, projectId:'', rev:'', runtimeRev:'', runtimeReady:false, runtimeDocument:null, runtimeCommand:'', seekGeneration:0, data:null, migration:null, selectedId:'', selectedIds:[], selectionAnchor:'', skipNextClipClick:false, proposal:null, previewProposalActive:false, events:null, broken:false, waveformPending:Object.create(null), envelopeMode:false, slideMode:false, slipMode:false, playhead:0, duration:10, pxPerSec:36, busy:false, pendingTransaction:null, rendering:false, drag:null, envelopeDrag:null, pendingExternalRevision:'', loadGeneration:0, initializingRequests:Object.create(null), poll:null, messages:[], aiController:null, aiRequestId:'', aiRequestGeneration:0, aiActiveMessage:'', aiPendingSteer:'', aiStreamText:'', aiLiveMessageIndex:-1, snapEnabled:true, assetMode:'clips', libraryAssets:[], directorNodes:[], insertMode:false, overwriteMode:false, clipClipboard:null, elementInspect:false, selectedElement:null, bannerDismissed:false, filmStrip:null, filmStripGeneration:0, monitorZoom:1, monitorPanX:0, monitorPanY:0, reviewItems:[], reviewGeneration:0, aiReviewItemId:'', reviewTool:'', reviewDraft:null, reviewRangeStart:null, reviewRangeEnd:null, reviewError:'', reviewRevisionReloadPending:false, reviewLoadedRevision:''};
   var gestureDomRefs = null;
   var envelopeDomCanvas = null;
   var skipClipClickGeneration = 0;
@@ -2803,7 +2803,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
     if(r&&r.ok&&r.exists){
       mountDirectorPlanning(false);
       if(S.rev&&r.rev!==S.rev){
-        S.selectedElement=null;
+        S.selectedElement=null;S.aiReviewItemId='';
         var elementBox=$('fs-element-selection');if(elementBox)elementBox.hidden=true;
       }
       S.data=r;S.rev=r.rev;S.broken=false;S.migration=null;S.bannerDismissed=false;
@@ -3968,20 +3968,33 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
     var list=$('fs-review-list');if(!list)return;
     while(list.firstChild)list.removeChild(list.firstChild);
     (S.reviewItems||[]).forEach(function(item){
-      if(!item||(item.type!=='comment'&&item.type!=='question'))return;
+      if(!item||(item.type!=='annotation'&&item.type!=='comment'&&item.type!=='question'))return;
+      var annotation=item.type==='annotation';
+      var current=item.film_revision===S.rev;
       var row=document.createElement('div');
       row.className='fs-review-entry';row.setAttribute('data-review-id',item.id);
       var head=document.createElement('span');head.className='fs-review-entry-head';
-      head.textContent=(item.type==='comment'?'评论':'问题')+
-        (item.film_revision===S.rev?' · 当前':' · 历史 '+(item.film_revision||'').slice(0,12));
+      head.textContent=(annotation?'画面标注':(item.type==='comment'?'评论':'问题'))+
+        (current?' · 当前':' · 历史 '+(item.film_revision||'').slice(0,12));
       row.appendChild(head);
       var text=document.createElement('span');text.className='fs-review-entry-text';
-      text.textContent=item.text||'';row.appendChild(text);
+      text.textContent=annotation
+        ?((item.geometry&&item.geometry.kind||'标注')+' · '+fmtTime(item.time))
+        :(item.text||'');
+      row.appendChild(text);
       var meta=document.createElement('span');meta.className='fs-review-entry-meta';
       var range=Array.isArray(item.time_range)
-        ?fmtTime(item.time_range[0])+'–'+fmtTime(item.time_range[1]):'';
+        ?fmtTime(item.time_range[0])+'–'+fmtTime(item.time_range[1])
+        :(annotation?fmtTime(item.time):'');
       meta.textContent=(range||'')+(item.clip_id?' · clip '+item.clip_id:'');
       row.appendChild(meta);
+      if(annotation){
+        var action=document.createElement('button');action.type='button';action.className='fs-btn';
+        action.setAttribute('data-review-ai',item.id);
+        action.textContent=S.aiReviewItemId===item.id?'取消 AI 依据':'AI 按此标注修改';
+        action.disabled=!current||!item.clip_id||!item.geometry||!item.screenshot||!item.resource_snapshot;
+        row.appendChild(action);
+      }
       list.appendChild(row);
     });
   }
@@ -3994,12 +4007,17 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
     var save=$('fs-review-save');if(save)save.disabled=!S.reviewDraft;
     var label=$('fs-review-range-label');
     if(label)label.textContent=(S.reviewRangeStart==null?'--':fmtTime(S.reviewRangeStart))+' → '+(S.reviewRangeEnd==null?'--':fmtTime(S.reviewRangeEnd));
+    if(S.aiReviewItemId&&!reviewCurrentItems().find(function(item){
+      return item.id===S.aiReviewItemId&&item.type==='annotation'&&item.clip_id&&
+        item.geometry&&item.screenshot&&item.resource_snapshot;
+    }))S.aiReviewItemId='';
     var status=$('fs-review-status');
     if(status){
       var current=reviewCurrentItems().length,historical=(S.reviewItems||[]).length-current;
       status.textContent=(S.reviewError?S.reviewError+' · ':'')+'当前 rev '+current+' 条'+
         (historical?' / 历史 '+historical+' 条':'')+
-        (S.reviewTool?' · 正在使用'+REVIEW_TOOL_LABELS[S.reviewTool]:'');
+        (S.reviewTool?' · 正在使用'+REVIEW_TOOL_LABELS[S.reviewTool]:'')+
+        (S.aiReviewItemId?' · 已选择 AI 视觉依据':'');
     }
     renderReviewList();
     var svg=reviewOverlay();if(svg)svg.style.pointerEvents=S.reviewTool?'auto':'none';
@@ -4022,7 +4040,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
       '<span id="fs-review-range-label">-- → --</span>'+
       '<button type="button" class="fs-btn" id="fs-review-save" disabled>保存标注</button>'+
       '<span id="fs-review-status" class="fs-review-status"></span>'+
-      '<div id="fs-review-list" class="fs-review-list" aria-label="已保存的评论和问题"></div>';
+      '<div id="fs-review-list" class="fs-review-list" aria-label="已保存的标注、评论和问题"></div>';
     stage.parentNode.insertBefore(bar,stage.nextSibling);
     bar.addEventListener('click',function(event){
       var target=event.target;
@@ -4030,6 +4048,17 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
       if(tool){setReviewTool(S.reviewTool===tool?'':tool);return;}
       var add=target&&target.getAttribute&&target.getAttribute('data-review-add');
       if(add){void addReviewTextItem(add);return;}
+      var aiReviewId=target&&target.getAttribute&&target.getAttribute('data-review-ai');
+      if(aiReviewId){
+        var evidence=reviewCurrentItems().find(function(item){return item.id===aiReviewId;});
+        if(!evidence||evidence.type!=='annotation'||!evidence.clip_id||!evidence.geometry||!evidence.screenshot||!evidence.resource_snapshot){
+          S.aiReviewItemId='';S.reviewError='所选 AI 审看证据已失效，请重新选择当前版本标注';
+        }else{
+          S.aiReviewItemId=S.aiReviewItemId===aiReviewId?'':aiReviewId;S.reviewError='';
+          var chat=$('fs-chat-input')||$('fs-static-chat-input');if(chat)chat.focus();
+        }
+        updateReviewStatus();return;
+      }
       if(target&&target.id==='fs-review-range-start'){S.reviewRangeStart=reviewRound(S.playhead);updateReviewStatus();return;}
       if(target&&target.id==='fs-review-range-end'){S.reviewRangeEnd=reviewRound(S.playhead);updateReviewStatus();return;}
       if(target&&target.id==='fs-review-save'){void saveReviewDraft();}
@@ -4040,7 +4069,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
   }
   function clearReviewState(){
     S.reviewGeneration=Math.max(0,num(S.reviewGeneration,0))+1;
-    S.reviewItems=[];S.reviewTool='';S.reviewDraft=null;
+    S.reviewItems=[];S.aiReviewItemId='';S.reviewTool='';S.reviewDraft=null;
     S.reviewRangeStart=null;S.reviewRangeEnd=null;S.reviewError='';S.reviewRevisionReloadPending=false;S.reviewLoadedRevision='';
     var svg=reviewOverlay();if(svg&&svg.parentNode)svg.parentNode.removeChild(svg);
     updateReviewStatus();
@@ -4248,7 +4277,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
   window.filmStudioReviewState=function(){
     return {projectId:S.projectId,revision:S.rev,tool:S.reviewTool,items:(S.reviewItems||[]).slice(),
       draft:S.reviewDraft,range:{start:S.reviewRangeStart,end:S.reviewRangeEnd},error:S.reviewError||'',
-      loadedRevision:S.reviewLoadedRevision||''};
+      loadedRevision:S.reviewLoadedRevision||'',aiReviewItemId:S.aiReviewItemId||''};
   };
 
   window.filmStudioLoad=filmStudioLoad;window.filmStudioInitialize=filmStudioInitialize;
@@ -5875,6 +5904,15 @@ window.filmStudioCopyClips=function(){
     if(hasUncommittedInspectorEdits()){showStatus('请先应用 Inspector 属性草稿，或重新载入并确认丢弃，再请求 AI 修改。','error');return;}
     if(!S.data||!S.data.exists){showStatus('请先初始化影片文档。','error');return;}
     if(S.broken){showStatus('影片文件无效，已暂停 AI 编辑；修复后重新载入。','error');return;}
+    var reviewEvidenceItem=null;
+    if(S.aiReviewItemId){
+      reviewEvidenceItem=reviewCurrentItems().find(function(item){return item.id===S.aiReviewItemId;});
+      if(!reviewEvidenceItem||reviewEvidenceItem.type!=='annotation'||!reviewEvidenceItem.clip_id||!reviewEvidenceItem.geometry||
+          !reviewEvidenceItem.screenshot||!reviewEvidenceItem.resource_snapshot){
+        S.aiReviewItemId='';updateReviewStatus();
+        showStatus('AI 审看依据已失效；请重新选择当前版本的画面标注。','error');return;
+      }
+    }
     if(S.proposal){window.filmStudioRejectProposal();}
     if(!alreadyShown)appendMessage(message,'user');
     input.value='';S.busy=true;S.aiActiveMessage=message;S.aiStreamText='';
@@ -5889,8 +5927,12 @@ window.filmStudioCopyClips=function(){
     appendMessage('AI 正在读取影片上下文并生成修改计划…','assistant');
     var controller=new AbortController();S.aiController=controller;
     try{
-      var request={project_id:S.projectId,base:S.rev,message:message,selected_clip_id:S.selectedId,stream:true,request_id:requestId};
-      if(S.selectedElement&&S.selectedElement.clipId===S.selectedId){
+      var request={project_id:S.projectId,base:S.rev,message:message,
+        selected_clip_id:reviewEvidenceItem?reviewEvidenceItem.clip_id:S.selectedId,
+        stream:true,request_id:requestId};
+      if(reviewEvidenceItem)request.review_item_id=reviewEvidenceItem.id;
+      if(S.selectedElement&&S.selectedElement.clipId===S.selectedId&&
+          (!reviewEvidenceItem||S.selectedElement.clipId===reviewEvidenceItem.clip_id)){
         if(S.selectedElement.baseRevision!==S.rev){
           appendMessage('画布元素上下文已过期，请在当前预览中重新选中该元素后再指挥修改。','assistant');
           showStatus('画布元素上下文已过期，请重新选择元素。','error');

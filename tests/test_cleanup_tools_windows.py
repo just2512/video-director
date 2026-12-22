@@ -68,6 +68,8 @@ def test_cleanup_and_run_temp_tool_fixtures(tmp_path):
     assert "job_marker_run_id_mismatch_retains" in result.stdout, combined
     assert "job_marker_job_name_mismatch_retains" in result.stdout, combined
     assert "job_name_missing_with_valid_marker_allows" in result.stdout, combined
+    assert "job_authority_ignores_legacy_stale_pid" in result.stdout, combined
+    assert "job_authority_orphan_sweep_removes_stale_pid_dir" in result.stdout, combined
     assert "job_current_handle_zero_allows_without_marker" in result.stdout, combined
     assert "killed_keeper_without_marker_retains" in result.stdout, combined
     assert "killed_keeper_after_member_exit_still_retains" in result.stdout, combined
