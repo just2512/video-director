@@ -264,13 +264,13 @@ def test_film_document_shared_library_src_and_poster_are_external_not_unresolved
     _write(storage, "assets/posters/shared.png", b"shared-poster")
     _write(storage, "audio_library/music/shared.mp3", b"shared-audio")
     _write(root, "film.html", (
-        '<html><body><section id="track">'
-        '<video id="v1" src="../assets/videos/shared.mp4" '
-        'poster="../assets/posters/shared.png"></video>'
-        '<audio id="a1" src="../audio_library/music/shared.mp3"></audio>'
-        '<img id="outside" src="../../outside.png">'
-        '</section></body></html>'
-    ).encode("utf-8"))
+        b'<html><body><section id="track">'
+        b'<video id="v1" src="../assets/videos/shared.mp4" '
+        b'poster="../assets/posters/shared.png"></video>'
+        b'<audio id="a1" src="../audio_library/music/shared.mp3"></audio>'
+        b'<img id="outside" src="../../outside.png">'
+        b'</section></body></html>'
+    ))
 
     report = compute_dependency_closure("shared-film")
 
@@ -293,11 +293,11 @@ def test_shared_library_fallback_does_not_apply_to_nested_html_or_missing_files(
     root.mkdir(parents=True)
     _write(storage, "assets/videos/shared.mp4", b"shared-video")
     _write(root, "film.html", (
-        '<html><body><section id="track">'
-        '<iframe id="scene" src="scene.html"></iframe>'
-        '<video id="missing" src="../assets/videos/missing.mp4"></video>'
-        '</section></body></html>'
-    ).encode("utf-8"))
+        b'<html><body><section id="track">'
+        b'<iframe id="scene" src="scene.html"></iframe>'
+        b'<video id="missing" src="../assets/videos/missing.mp4"></video>'
+        b'</section></body></html>'
+    ))
     _write(root, "scene.html",
            b'<html><body><video src="../assets/videos/shared.mp4"></video></body></html>')
 
