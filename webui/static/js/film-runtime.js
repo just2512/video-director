@@ -22,6 +22,29 @@
   };
   const EXPOSURE_DOMAINS = ['display', 'linear'];
   const ASSET_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+  const V3_TOP_LEVEL_KEYS = [
+    'version', 'space', 'exposure_domain', 'basic', 'wheels', 'curves', 'hsl', 'lut',
+  ];
+  const WHEEL_CHANNELS = ['r', 'g', 'b', 'm'];
+  const WHEEL_DEFAULTS = Object.freeze({
+    lift: Object.freeze({ r: 0, g: 0, b: 0, m: 0 }),
+    gamma: Object.freeze({ r: 1, g: 1, b: 1, m: 1 }),
+    gain: Object.freeze({ r: 1, g: 1, b: 1, m: 1 }),
+  });
+  const WHEEL_RANGES = { lift: [-1, 1], gamma: [0.01, 4], gain: [0, 4] };
+  const CURVE_NAMES = ['master', 'red', 'green', 'blue'];
+  const HSL_BAND_NAMES = [
+    'red', 'orange', 'yellow', 'green', 'cyan', 'blue', 'purple', 'magenta',
+  ];
+  const HSL_CENTERS = Object.freeze({
+    red: 0, orange: 30, yellow: 60, green: 120, cyan: 180, blue: 240, purple: 270, magenta: 300,
+  });
+  const HSL_FIELD_NAMES = ['hue', 'saturation', 'lightness'];
+  const HSL_FIELD_RANGES = { hue: [-180, 180], saturation: [-100, 100], lightness: [-100, 100] };
+  const HSL_CURVE_KEYS = ['hue', 'saturation', 'lightness'];
+  const HSL_CURVE_STRIDE = 20;
+  const HSL_CURVE_COUNT = HSL_CURVE_KEYS.length;
+  const HSL_CURVE_TOTAL = HSL_CURVE_STRIDE * HSL_CURVE_COUNT;
 
   function fail(code, message) {
     const error = new Error(message);
@@ -69,6 +92,113 @@
         'lut.strength', 0, 1),
     };
   }
+  function strictNum(value, name, low, high) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw fail('INVALID_GRADE', name + ' 必须是有限数字');
+    }
+    if (value < low || value > high) throw fail('INVALID_GRADE', name + ' 超出范围');
+    return value;
+  }
+  function strictObject(value, label, keys) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      throw fail('INVALID_GRADE', label + ' 必须是对象');
+    }
+    for (const key of Object.keys(value)) {
+      if (!keys.includes(key)) throw fail('INVALID_GRADE', '未知 ' + label + ' 字段：' + key);
+    }
+    for (const key of keys) {
+      if (!Object.prototype.hasOwnProperty.call(value, key)) {
+        throw fail('INVALID_GRADE', label + ' 缺少字段：' + key);
+      }
+    }
+    return value;
+  }
+  function parseV3Basic(value) {
+    const keys = Object.keys(V2_BASIC_DEFAULTS);
+    const basic = strictObject(value, 'basic', keys);
+    const result = {};
+    for (const key of keys) {
+      const range = V2_BASIC_RANGES[key];
+      result[key] = strictNum(basic[key], 'basic.' + key, range[0], range[1]);
+    }
+    return result;
+  }
+  function parseV3Wheels(value) {
+    const wheels = strictObject(value, 'wheels', ['lift', 'gamma', 'gain']);
+    const result = {};
+    for (const name of ['lift', 'gamma', 'gain']) {
+      const wheel = strictObject(wheels[name], 'wheels.' + name, WHEEL_CHANNELS);
+      const range = WHEEL_RANGES[name];
+      result[name] = {};
+      for (const channel of WHEEL_CHANNELS) {
+        result[name][channel] = strictNum(wheel[channel],
+          'wheels.' + name + '.' + channel, range[0], range[1]);
+      }
+    }
+    return result;
+  }
+  function parseV3Curve(value, name) {
+    if (!Array.isArray(value)) throw fail('INVALID_GRADE', 'curves.' + name + ' 必须是数组');
+    if (value.length < 2 || value.length > 32) {
+      throw fail('INVALID_GRADE', 'curves.' + name + ' 必须包含 2 到 32 个点');
+    }
+    const points = [];
+    for (let index = 0; index < value.length; index += 1) {
+      const point = value[index];
+      const label = 'curves.' + name + '[' + index + ']';
+      if (!Array.isArray(point) || point.length !== 2) {
+        throw fail('INVALID_GRADE', label + ' 必须是两个数字的数组');
+      }
+      const x = strictNum(point[0], label + '.x', 0, 1);
+      const y = strictNum(point[1], label + '.y', 0, 1);
+      if (index > 0) {
+        if (x <= points[index - 1][0]) throw fail('INVALID_GRADE', 'curves.' + name + ' x 必须严格递增');
+        if (y < points[index - 1][1]) throw fail('INVALID_GRADE', 'curves.' + name + ' y 不能递减');
+      }
+      points.push([x, y]);
+    }
+    if (points[0][0] !== 0 || points[points.length - 1][0] !== 1) {
+      throw fail('INVALID_GRADE', 'curves.' + name + ' 首尾 x 必须分别为 0 和 1');
+    }
+    return points;
+  }
+  function parseV3Curves(value) {
+    const curves = strictObject(value, 'curves', CURVE_NAMES);
+    const result = {};
+    for (const name of CURVE_NAMES) result[name] = parseV3Curve(curves[name], name);
+    return result;
+  }
+  function parseV3Hsl(value) {
+    const hsl = strictObject(value, 'hsl', HSL_BAND_NAMES);
+    const result = {};
+    for (const band of HSL_BAND_NAMES) {
+      const bandValue = strictObject(hsl[band], 'hsl.' + band, HSL_FIELD_NAMES);
+      result[band] = {};
+      for (const field of HSL_FIELD_NAMES) {
+        const range = HSL_FIELD_RANGES[field];
+        result[band][field] = strictNum(bandValue[field],
+          'hsl.' + band + '.' + field, range[0], range[1]);
+      }
+    }
+    return result;
+  }
+  function parseV3Lut(value) {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'object' || Array.isArray(value)) {
+      throw fail('INVALID_GRADE', 'lut 必须是对象或 null');
+    }
+    for (const key of Object.keys(value)) {
+      if (!['asset_id', 'strength'].includes(key)) throw fail('INVALID_GRADE', '未知 lut 字段：' + key);
+    }
+    if (typeof value.asset_id !== 'string' || !ASSET_ID.test(value.asset_id)) {
+      throw fail('INVALID_GRADE', 'lut.asset_id 无效');
+    }
+    return {
+      asset_id: value.asset_id,
+      strength: value.strength === undefined ? 1
+        : strictNum(value.strength, 'lut.strength', 0, 1),
+    };
+  }
   function parseGrade(text) {
     let value = text;
     if (typeof value === 'string') {
@@ -78,8 +208,33 @@
     if (value == null) return null;
     if (typeof value !== 'object' || Array.isArray(value)) throw fail('INVALID_GRADE', 'Grade 必须是对象');
     const version = value.version;
-    if (typeof version !== 'number' || (version !== 1 && version !== 2)) {
-      throw fail('INVALID_GRADE', 'Grade version 必须是数字 1 或 2');
+    if (typeof version !== 'number' || (version !== 1 && version !== 2 && version !== 3)) {
+      throw fail('INVALID_GRADE', 'Grade version 必须是数字 1、2 或 3');
+    }
+    if (version === 3) {
+      for (const key of Object.keys(value)) {
+        if (!V3_TOP_LEVEL_KEYS.includes(key)) throw fail('INVALID_GRADE', '未知 Grade 字段：' + key);
+      }
+      if (value.space !== undefined && value.space !== 'rec709') throw fail('INVALID_GRADE', '只支持 rec709');
+      const domain = value.exposure_domain === undefined ? 'display' : value.exposure_domain;
+      if (typeof domain !== 'string' || !EXPOSURE_DOMAINS.includes(domain)) {
+        throw fail('INVALID_GRADE', 'exposure_domain 只支持 display 或 linear');
+      }
+      for (const section of ['basic', 'wheels', 'curves', 'hsl']) {
+        if (!Object.prototype.hasOwnProperty.call(value, section)) {
+          throw fail('INVALID_GRADE', 'Grade v3 缺少字段：' + section);
+        }
+      }
+      return {
+        version: 3,
+        space: 'rec709',
+        exposure_domain: domain,
+        basic: parseV3Basic(value.basic),
+        wheels: parseV3Wheels(value.wheels),
+        curves: parseV3Curves(value.curves),
+        hsl: parseV3Hsl(value.hsl),
+        lut: parseV3Lut(value.lut),
+      };
     }
     if (version === 2) {
       for (const key of Object.keys(value)) {
@@ -117,6 +272,29 @@
   function isNeutral(grade) {
     if (!grade) return true;
     if (grade.lut) return false;
+    if (grade.version === 3) {
+      if (!Object.keys(V2_BASIC_DEFAULTS).every(
+        (key) => Math.abs(grade.basic[key] - V2_BASIC_DEFAULTS[key]) <= 1e-9)) return false;
+      if (grade.exposure_domain !== 'display'
+          && Math.abs(grade.basic.exposure_ev) > 1e-9) return false;
+      for (const name of ['lift', 'gamma', 'gain']) {
+        const defaults = WHEEL_DEFAULTS[name];
+        if (!WHEEL_CHANNELS.every(
+          (channel) => Math.abs(grade.wheels[name][channel] - defaults[channel]) <= 1e-9)) {
+          return false;
+        }
+      }
+      for (const name of CURVE_NAMES) {
+        if (!grade.curves[name].every((point) => Math.abs(point[0] - point[1]) <= 1e-9)) {
+          return false;
+        }
+      }
+      for (const band of HSL_BAND_NAMES) {
+        if (!HSL_FIELD_NAMES.every(
+          (field) => Math.abs(grade.hsl[band][field]) <= 1e-9)) return false;
+      }
+      return true;
+    }
     if (grade.version === 2) {
       if (grade.exposure_domain !== 'display') return false;
       return Object.keys(V2_BASIC_DEFAULTS).every(
@@ -203,7 +381,7 @@
       + (basic.whites / 100) * 0.30 * whites;
   }
   function applyBasic(r, g, b, basic, options) {
-    const v2 = !!(options && options.version === 2);
+    const v2 = !!(options && (options.version === 2 || options.version === 3));
     const linear = v2 && options.exposure_domain === 'linear';
     const exposure = Math.pow(2, basic.exposure_ev);
     let rr, gg, bb;
@@ -242,6 +420,288 @@
     gg = luma + (gg - luma) * basic.saturation;
     bb = luma + (bb - luma) * basic.saturation;
     return [rr, gg, bb];
+  }
+  function modValue(value, modulus) {
+    const result = value % modulus;
+    return result < 0 ? result + modulus : result;
+  }
+  function applyWheels(r, g, b, wheels) {
+    const values = { r, g, b };
+    const out = {};
+    for (const channel of ['r', 'g', 'b']) {
+      const lift = wheels.lift[channel] + wheels.lift.m;
+      const gexp = Math.max(0.01, Math.min(16, wheels.gamma[channel] * wheels.gamma.m));
+      const gain = wheels.gain[channel] * wheels.gain.m;
+      let c = values[channel] + lift;
+      c = Math.pow(Math.max(c, 0), 1 / gexp);
+      c = clamp01(c * gain);
+      out[channel] = c;
+    }
+    return [out.r, out.g, out.b];
+  }
+  function evalCurve(points, x) {
+    const value = clamp01(x);
+    if (value <= points[0][0]) return clamp01(points[0][1]);
+    for (let index = 1; index < points.length; index += 1) {
+      if (value <= points[index][0]) {
+        const x0 = points[index - 1][0], y0 = points[index - 1][1];
+        const x1 = points[index][0], y1 = points[index][1];
+        const span = x1 - x0;
+        const t = span > 0 ? (value - x0) / span : 0;
+        return clamp01(y0 + (y1 - y0) * t);
+      }
+    }
+    return clamp01(points[points.length - 1][1]);
+  }
+  function applyCurves(r, g, b, curves) {
+    return [
+      evalCurve(curves.master, evalCurve(curves.red, clamp01(r))),
+      evalCurve(curves.master, evalCurve(curves.green, clamp01(g))),
+      evalCurve(curves.master, evalCurve(curves.blue, clamp01(b))),
+    ];
+  }
+  function rgbToHsl(r, g, b) {
+    const max = Math.max(r, g, b), min = Math.min(r, g, b);
+    const delta = max - min;
+    const l = (max + min) / 2;
+    let h = 0, s = 0;
+    if (delta > 0) {
+      s = l <= 0.5
+        ? delta / Math.max(max + min, 1e-10)
+        : delta / Math.max(2 - max - min, 1e-10);
+      if (max === r) h = modValue((g - b) / delta, 6);
+      else if (max === g) h = (b - r) / delta + 2;
+      else h = (r - g) / delta + 4;
+      h *= 60;
+      if (h < 0) h += 360;
+    }
+    return [h, s, l];
+  }
+  function hslToRgb(h, s, l) {
+    const hue = modValue(h, 360);
+    const c = (1 - Math.abs(2 * l - 1)) * s;
+    const hp = hue / 60;
+    const x = c * (1 - Math.abs(modValue(hp, 2) - 1));
+    let r = 0, g = 0, b = 0;
+    if (hp < 1) { r = c; g = x; }
+    else if (hp < 2) { r = x; g = c; }
+    else if (hp < 3) { g = c; b = x; }
+    else if (hp < 4) { g = x; b = c; }
+    else if (hp < 5) { r = x; b = c; }
+    else { r = c; b = x; }
+    const m = l - c / 2;
+    return [clamp01(r + m), clamp01(g + m), clamp01(b + m)];
+  }
+  // Periodic quadratic B-spline influence curves through the eight HSL band
+  // anchors (OpenColorIO GradingHueCurve / OpenFilm bspline.mjs). Fitted once on
+  // the CPU; the CPU path and the WebGL2 shader evaluate the same fitted knots
+  // and coefficients.
+  const hslFround = Math.fround;
+
+  function prepHslCurveData(points) {
+    const n = points.length;
+    const out = points.map(([x, y]) => {
+      if (x < 0) return [hslFround(x + 1), y];
+      if (x >= 1) return [hslFround(x - 1), y];
+      return [x, y];
+    });
+    for (let i = 0; i < n; i += 1) {
+      let min = i;
+      for (let j = i + 1; j < n; j += 1) {
+        if (out[j][0] < out[min][0]) min = j;
+      }
+      const swap = out[i];
+      out[i] = out[min];
+      out[min] = swap;
+    }
+    const tol = hslFround(2e-3);
+    const xSpan = hslFround(out[n - 1][0] - out[0][0]);
+    for (let i = 1; i < n; i += 1) {
+      const minGap = hslFround(xSpan * tol);
+      if (hslFround(out[i][0] - out[i - 1][0]) < minGap) {
+        out[i][0] = hslFround(out[i - 1][0] + minGap);
+      }
+    }
+    const last = out[n - 1];
+    out.unshift([hslFround(last[0] - 1), last[1]]);
+    const first = out[1];
+    out.push([hslFround(first[0] + 1), first[1]]);
+    return out;
+  }
+
+  function estimateHslSlopes(pts) {
+    const n = pts.length;
+    const secantSlope = [];
+    for (let i = 0; i < n - 1; i += 1) {
+      const dx = hslFround(pts[i + 1][0] - pts[i][0]);
+      const dy = hslFround(pts[i + 1][1] - pts[i][1]);
+      secantSlope.push(hslFround(dy / dx));
+    }
+    if (n === 2) return [secantSlope[0], secantSlope[0]];
+    const slopes = [0];
+    for (let i = 1; i < n - 1; i += 1) {
+      const denom = hslFround(secantSlope[i] + secantSlope[i - 1]);
+      const d = Math.abs(denom) < hslFround(1e-3)
+        ? (denom < 0 ? hslFround(-1e-3) : hslFround(1e-3)) : denom;
+      let s = hslFround(hslFround(hslFround(2 * secantSlope[i]) * secantSlope[i - 1]) / d);
+      if (hslFround(secantSlope[i] * secantSlope[i - 1]) <= 0) s = 0;
+      slopes.push(s);
+    }
+    slopes.push(hslFround(0.5 * hslFround(hslFround(3 * secantSlope[n - 2]) - slopes[n - 2])));
+    slopes[0] = hslFround(0.5 * hslFround(hslFround(3 * secantSlope[0]) - slopes[1]));
+    for (let i = 0; i < n - 1; i += 1) {
+      let k = hslFround(0.2);
+      if (Math.abs(slopes[i]) > Math.abs(slopes[i + 1])) k = hslFround(1 - k);
+      const mNearMin = hslFround(slopes[i] + hslFround(k * hslFround(slopes[i + 1] - slopes[i])));
+      let scale = 1;
+      if (mNearMin !== 0) {
+        scale = hslFround(hslFround(hslFround(0.75 * 2) * secantSlope[i]) / mNearMin);
+      }
+      if (scale < 1) {
+        slopes[i] = hslFround(scale * slopes[i]);
+        slopes[i + 1] = hslFround(scale * slopes[i + 1]);
+      }
+    }
+    slopes[0] = slopes[n - 2];
+    slopes[n - 1] = slopes[1];
+    return slopes;
+  }
+
+  function calcHslKsi(i, pts, slopes) {
+    const [x0, y0] = pts[i];
+    const [x1, y1] = pts[i + 1];
+    const k = hslFround(0.2);
+    const dx = hslFround(x1 - x0);
+    let secant = hslFround(hslFround(y1 - y0) / dx);
+    let m0 = slopes[i];
+    let m1 = slopes[i + 1];
+    if (secant < 0) {
+      m0 = -slopes[i];
+      m1 = -slopes[i + 1];
+      secant = -secant;
+    }
+    const xMid = hslFround(x0 + hslFround(0.5 * dx));
+    const leftBnd = hslFround(x0 + hslFround(dx * k));
+    const rightBnd = hslFround(x1 - hslFround(dx * k));
+    let topBnd = leftBnd;
+    let bottomBnd = rightBnd;
+    let mMin = m0;
+    let mMax = m1;
+    if (m0 > m1) {
+      mMax = m0;
+      mMin = m1;
+      topBnd = rightBnd;
+      bottomBnd = leftBnd;
+    }
+    const dm = hslFround(mMax - mMin);
+    const b = hslFround(1 - hslFround(0.5 * k));
+    const bHigh = hslFround(mMin + hslFround(b * dm));
+    const bLow = hslFround(mMin + hslFround(hslFround(1 - b) * dm));
+    const bbb = hslFround(mMax * 4);
+    const bb = hslFround(mMax * hslFround(1.1));
+    const mRelDiff = hslFround(dm / Math.max(hslFround(0.01), mMax));
+    const alpha = Math.max(0, Math.min(hslFround(hslFround(mRelDiff - hslFround(0.05))
+      / hslFround(hslFround(0.75) - hslFround(0.05))), 1));
+    topBnd = hslFround(xMid + hslFround(alpha * hslFround(topBnd - xMid)));
+    bottomBnd = hslFround(xMid + hslFround(alpha * hslFround(bottomBnd - xMid)));
+    if (secant >= bbb) return xMid;
+    if (secant > bb) {
+      return hslFround(topBnd + hslFround(hslFround(hslFround(secant - bb) / hslFround(bbb - bb))
+        * hslFround(xMid - topBnd)));
+    }
+    if (secant >= bHigh) return topBnd;
+    if (secant > bLow && bHigh !== bLow) {
+      return hslFround(bottomBnd + hslFround(hslFround(hslFround(secant - bLow)
+        / hslFround(bHigh - bLow)) * hslFround(topBnd - bottomBnd)));
+    }
+    return bottomBnd;
+  }
+
+  function fitHslPeriodicCurve(points, identity) {
+    if (points.length < 2 || points.every((point) => point[1] === identity)) return null;
+    const pts = prepHslCurveData(points);
+    const slopes = estimateHslSlopes(pts);
+    const fit = { knots: [pts[0][0]], A: [], B: [], C: [] };
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      const [x0, y0] = pts[i];
+      const [x1, y1] = pts[i + 1];
+      const dx = hslFround(x1 - x0);
+      const secant = hslFround(hslFround(y1 - y0) / dx);
+      if (Math.abs(hslFround(hslFround(slopes[i] + slopes[i + 1])
+        - hslFround(2 * secant))) <= hslFround(1e-5)) {
+        fit.C.push(y0);
+        fit.B.push(slopes[i]);
+        fit.A.push(hslFround(hslFround(0.5 * hslFround(slopes[i + 1] - slopes[i])) / dx));
+      } else {
+        const ksi = calcHslKsi(i, pts, slopes);
+        const mBar = hslFround(hslFround(hslFround(2 * secant) - slopes[i + 1])
+          + hslFround(hslFround(hslFround(slopes[i + 1] - slopes[i]) * hslFround(ksi - x0))
+            / hslFround(x1 - x0)));
+        const eta = hslFround(hslFround(mBar - slopes[i]) / hslFround(ksi - x0));
+        const start = hslFround(y0 + hslFround(slopes[i] * hslFround(ksi - x0)));
+        fit.C.push(y0);
+        fit.B.push(slopes[i]);
+        fit.A.push(hslFround(0.5 * eta));
+        fit.C.push(hslFround(start + hslFround(hslFround(hslFround(0.5 * eta) * hslFround(ksi - x0))
+          * hslFround(ksi - x0))));
+        fit.B.push(mBar);
+        fit.A.push(hslFround(hslFround(0.5 * hslFround(slopes[i + 1] - mBar))
+          / hslFround(x1 - ksi)));
+        fit.knots.push(ksi);
+      }
+      fit.knots.push(x1);
+    }
+    return fit;
+  }
+
+  function hslIdentityFit(identity) {
+    return { knots: [0, 1], A: [0], B: [0], C: [identity] };
+  }
+
+  function prepareHslCurves(hsl) {
+    const points = (valueOf) => HSL_BAND_NAMES.map((name) => [
+      HSL_CENTERS[name] / 360,
+      valueOf(hsl[name]),
+    ]);
+    return {
+      hue: fitHslPeriodicCurve(points((band) => band.hue / 360), 0) || hslIdentityFit(0),
+      saturation: fitHslPeriodicCurve(points((band) => 1 + band.saturation / 100), 1)
+        || hslIdentityFit(1),
+      lightness: fitHslPeriodicCurve(points((band) => band.lightness / 100), 0)
+        || hslIdentityFit(0),
+    };
+  }
+
+  function evalHslSpline(fit, x) {
+    const { knots, A, B, C } = fit;
+    const n = A.length;
+    const last = knots.length - 1;
+    if (x <= knots[0]) return (x - knots[0]) * B[0] + C[0];
+    if (x >= knots[last]) {
+      const t = knots[last] - knots[last - 1];
+      const slope = 2 * A[n - 1] * t + B[n - 1];
+      const offs = (A[n - 1] * t + B[n - 1]) * t + C[n - 1];
+      return (x - knots[last]) * slope + offs;
+    }
+    let i = 0;
+    while (i < last - 1 && !(x < knots[i + 1])) i += 1;
+    const t = x - knots[i];
+    return (A[i] * t + B[i]) * t + C[i];
+  }
+
+  function applyHsl(r, g, b, fits) {
+    if (Math.max(r, g, b) - Math.min(r, g, b) <= 1e-10) return [r, g, b];
+    let [h, s, l] = rgbToHsl(r, g, b);
+    const x = h / 360;
+    h = modValue(h + evalHslSpline(fits.hue, x) * 360, 360);
+    s = clamp01(s * Math.max(0, evalHslSpline(fits.saturation, x)));
+    l = clamp01(l + evalHslSpline(fits.lightness, x));
+    return hslToRgb(h, s, l);
+  }
+  function applyGradeV3(r, g, b, grade, hslFits) {
+    const wheeled = applyWheels(r, g, b, grade.wheels);
+    const curved = applyCurves(wheeled[0], wheeled[1], wheeled[2], grade.curves);
+    return applyHsl(curved[0], curved[1], curved[2], hslFits);
   }
   function lerp(a, b, t) { return a + (b - a) * t; }
   function sample1d(lut, value, channel) {
@@ -298,14 +758,23 @@
       void main(){ vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`;
       const fragment = `#version 300 es
       precision highp float;
+      precision highp int;
       in vec2 vUv; out vec4 outColor;
       uniform sampler2D uSource;
       uniform float uExposure, uContrast, uSaturation, uTemp, uTint;
       uniform float uVibrance, uHighlights, uShadows, uWhites, uBlacks;
-      uniform float uGradeV2, uLinearExposure;
+      uniform float uGradeV2, uLinearExposure, uGradeV3;
       uniform int uLutKind; uniform float uLutStrength, uLutSize;
       uniform sampler3D uLut3D; uniform sampler2D uLut2D;
       uniform vec3 uDomainMin, uDomainMax;
+      uniform vec4 uLift, uGamma, uGain;
+      uniform vec4 uCurvePts[64];
+      uniform int uCurveCount[4];
+      uniform float uHslKnots[60];
+      uniform float uHslA[60];
+      uniform float uHslB[60];
+      uniform float uHslC[60];
+      uniform int uHslCount[3];
       float srgbToLinear(float c){
         c = clamp(c, 0.0, 1.0);
         return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
@@ -358,9 +827,119 @@
         float b = texture(uLut2D, vec2((t.b * (uLutSize - 1.0) + 0.5) / uLutSize, 0.5)).b;
         return vec3(r, g, b);
       }
+      vec3 applyWheels(vec3 c){
+        vec3 lifted = c + uLift.rgb + vec3(uLift.a);
+        vec3 gexp = clamp(uGamma.rgb * uGamma.a, 0.01, 16.0);
+        vec3 gammaCorrected = pow(max(lifted, vec3(0.0)), 1.0 / gexp);
+        return clamp(gammaCorrected * (uGain.rgb * uGain.a), 0.0, 1.0);
+      }
+      vec2 curvePoint(int curve, int index){
+        vec4 slot = uCurvePts[curve * 16 + index / 2];
+        return (index % 2 == 0) ? slot.xy : slot.zw;
+      }
+      float evalCurve(int curve, float x){
+        x = clamp(x, 0.0, 1.0);
+        int count = uCurveCount[curve];
+        vec2 prev = curvePoint(curve, 0);
+        if (x <= prev.x) return clamp(prev.y, 0.0, 1.0);
+        for (int i = 1; i < 32; i++) {
+          if (i >= count) break;
+          vec2 cur = curvePoint(curve, i);
+          if (x <= cur.x) {
+            float span = cur.x - prev.x;
+            float t = span > 0.0 ? (x - prev.x) / span : 0.0;
+            return clamp(prev.y + (cur.y - prev.y) * t, 0.0, 1.0);
+          }
+          prev = cur;
+        }
+        return clamp(prev.y, 0.0, 1.0);
+      }
+      vec3 applyCurves(vec3 c){
+        vec3 clamped = clamp(c, 0.0, 1.0);
+        vec3 curved = vec3(
+          evalCurve(0, evalCurve(1, clamped.r)),
+          evalCurve(0, evalCurve(2, clamped.g)),
+          evalCurve(0, evalCurve(3, clamped.b)));
+        return clamp(curved, 0.0, 1.0);
+      }
+      vec3 rgb2hsl(vec3 c){
+        float mx = max(max(c.r, c.g), c.b);
+        float mn = min(min(c.r, c.g), c.b);
+        float delta = mx - mn;
+        float l = (mx + mn) * 0.5;
+        float h = 0.0, s = 0.0;
+        if (delta > 0.0) {
+          s = l <= 0.5 ? delta / max(mx + mn, 1e-10) : delta / max(2.0 - mx - mn, 1e-10);
+          if (mx == c.r) h = mod((c.g - c.b) / delta, 6.0);
+          else if (mx == c.g) h = (c.b - c.r) / delta + 2.0;
+          else h = (c.r - c.g) / delta + 4.0;
+          h *= 60.0;
+          if (h < 0.0) h += 360.0;
+        }
+        return vec3(h, s, l);
+      }
+      vec3 hsl2rgb(vec3 hsl){
+        float hue = mod(hsl.x, 360.0);
+        float s = hsl.y, l = hsl.z;
+        float c = (1.0 - abs(2.0 * l - 1.0)) * s;
+        float hp = hue / 60.0;
+        float x = c * (1.0 - abs(mod(hp, 2.0) - 1.0));
+        vec3 rgb;
+        if (hp < 1.0) rgb = vec3(c, x, 0.0);
+        else if (hp < 2.0) rgb = vec3(x, c, 0.0);
+        else if (hp < 3.0) rgb = vec3(0.0, c, x);
+        else if (hp < 4.0) rgb = vec3(0.0, x, c);
+        else if (hp < 5.0) rgb = vec3(x, 0.0, c);
+        else rgb = vec3(c, 0.0, x);
+        float m = l - c * 0.5;
+        return clamp(rgb + vec3(m), 0.0, 1.0);
+      }
+      float evalHslCurve(int curve, float x){
+        int base = curve * 20;
+        int count = uHslCount[curve];
+        if (x <= uHslKnots[base]) {
+          return (x - uHslKnots[base]) * uHslB[base] + uHslC[base];
+        }
+        int last = count;
+        float kLast = uHslKnots[base + last];
+        if (x >= kLast) {
+          int seg = last - 1;
+          float t = kLast - uHslKnots[base + seg];
+          float slope = 2.0 * uHslA[base + seg] * t + uHslB[base + seg];
+          float offs = (uHslA[base + seg] * t + uHslB[base + seg]) * t + uHslC[base + seg];
+          return (x - kLast) * slope + offs;
+        }
+        int seg = 0;
+        for (int j = 0; j < 20; j++) {
+          if (j >= count - 1) break;
+          if (!(x < uHslKnots[base + j + 1])) seg = j + 1;
+          else break;
+        }
+        float t = x - uHslKnots[base + seg];
+        return (uHslA[base + seg] * t + uHslB[base + seg]) * t + uHslC[base + seg];
+      }
+      vec3 applyHsl(vec3 c){
+        float mx = max(max(c.r, c.g), c.b);
+        float mn = min(min(c.r, c.g), c.b);
+        if (mx - mn <= 1e-10) return c;
+        vec3 hsl = rgb2hsl(c);
+        float x = hsl.x / 360.0;
+        float hueDelta = evalHslCurve(0, x);
+        float satGain = max(0.0, evalHslCurve(1, x));
+        float lightDelta = evalHslCurve(2, x);
+        float h = mod(hsl.x + hueDelta * 360.0, 360.0);
+        float s = clamp(hsl.y * satGain, 0.0, 1.0);
+        float l = clamp(hsl.z + lightDelta, 0.0, 1.0);
+        return hsl2rgb(vec3(h, s, l));
+      }
       void main(){
         vec4 source = texture(uSource, vUv);
         vec3 c = basic(source.rgb);
+        if (uGradeV3 > 0.5) {
+          c = applyWheels(c);
+          c = applyCurves(c);
+          c = applyHsl(c);
+        }
         if (uLutKind > 0) c = mix(c, sampleLut(c), uLutStrength);
         outColor = vec4(clamp(c, 0.0, 1.0), source.a);
       }`;
@@ -389,8 +968,12 @@
         gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
         for (const name of ['uSource', 'uExposure', 'uContrast', 'uSaturation', 'uTemp', 'uTint',
           'uVibrance', 'uHighlights', 'uShadows', 'uWhites', 'uBlacks', 'uGradeV2', 'uLinearExposure',
+          'uGradeV3', 'uLift', 'uGamma', 'uGain', 'uCurvePts', 'uCurveCount',
+          'uHslKnots', 'uHslA', 'uHslB', 'uHslC', 'uHslCount',
           'uLutKind', 'uLutStrength', 'uLutSize', 'uLut3D', 'uLut2D', 'uDomainMin', 'uDomainMax']) {
-          uniforms[name] = gl.getUniformLocation(program, name);
+          let location = gl.getUniformLocation(program, name);
+          if (location === null) location = gl.getUniformLocation(program, name + '[0]');
+          uniforms[name] = location;
         }
         sourceTex = gl.createTexture();
         gl.activeTexture(gl.TEXTURE0);
@@ -463,10 +1046,51 @@
       gl.uniform1f(uniforms.uSaturation, grade.basic.saturation);
       gl.uniform1f(uniforms.uTemp, grade.basic.temperature_shift / 100);
       gl.uniform1f(uniforms.uTint, grade.basic.tint_shift / 100);
-      const v2 = grade.version === 2;
+      const v2 = grade.version === 2 || grade.version === 3;
+      const v3 = grade.version === 3;
       gl.uniform1f(uniforms.uGradeV2, v2 ? 1 : 0);
       gl.uniform1f(uniforms.uLinearExposure,
         v2 && grade.exposure_domain === 'linear' ? 1 : 0);
+      gl.uniform1f(uniforms.uGradeV3, v3 ? 1 : 0);
+      if (v3) {
+        const lift = grade.wheels.lift, gamma = grade.wheels.gamma, gain = grade.wheels.gain;
+        gl.uniform4f(uniforms.uLift, lift.r, lift.g, lift.b, lift.m);
+        gl.uniform4f(uniforms.uGamma, gamma.r, gamma.g, gamma.b, gamma.m);
+        gl.uniform4f(uniforms.uGain, gain.r, gain.g, gain.b, gain.m);
+        const points = new Float32Array(64 * 4);
+        const counts = new Int32Array(4);
+        CURVE_NAMES.forEach((name, curveIndex) => {
+          const curve = grade.curves[name];
+          counts[curveIndex] = curve.length;
+          for (let index = 0; index < curve.length; index += 1) {
+            const slot = curveIndex * 64 + Math.floor(index / 2) * 4 + (index % 2) * 2;
+            points[slot] = curve[index][0];
+            points[slot + 1] = curve[index][1];
+          }
+        });
+        gl.uniform4fv(uniforms.uCurvePts, points);
+        gl.uniform1iv(uniforms.uCurveCount, counts);
+        const fits = prepareHslCurves(grade.hsl);
+        const knots = new Float32Array(HSL_CURVE_TOTAL);
+        const coefA = new Float32Array(HSL_CURVE_TOTAL);
+        const coefB = new Float32Array(HSL_CURVE_TOTAL);
+        const coefC = new Float32Array(HSL_CURVE_TOTAL);
+        const hslCounts = new Int32Array(HSL_CURVE_COUNT);
+        HSL_CURVE_KEYS.forEach((key, curveIndex) => {
+          const fit = fits[key];
+          const base = curveIndex * HSL_CURVE_STRIDE;
+          hslCounts[curveIndex] = fit.A.length;
+          fit.knots.forEach((value, index) => { knots[base + index] = value; });
+          fit.A.forEach((value, index) => { coefA[base + index] = value; });
+          fit.B.forEach((value, index) => { coefB[base + index] = value; });
+          fit.C.forEach((value, index) => { coefC[base + index] = value; });
+        });
+        gl.uniform1fv(uniforms.uHslKnots, knots);
+        gl.uniform1fv(uniforms.uHslA, coefA);
+        gl.uniform1fv(uniforms.uHslB, coefB);
+        gl.uniform1fv(uniforms.uHslC, coefC);
+        gl.uniform1iv(uniforms.uHslCount, hslCounts);
+      }
       gl.uniform1f(uniforms.uVibrance, v2 ? grade.basic.vibrance : 0);
       gl.uniform1f(uniforms.uHighlights, v2 ? grade.basic.highlights : 0);
       gl.uniform1f(uniforms.uShadows, v2 ? grade.basic.shadows : 0);
@@ -506,8 +1130,14 @@
       const image = context.getImageData(0, 0, width, height);
       const pixels = image.data;
       const strength = grade.lut && lut ? grade.lut.strength : 1;
+      const neutral = isNeutral(grade);
+      const hslFits = grade.version === 3 && !neutral ? prepareHslCurves(grade.hsl) : null;
       for (let index = 0; index < pixels.length; index += 4) {
+        if (neutral) continue;
         let [r, g, b] = applyBasic(pixels[index] / 255, pixels[index + 1] / 255, pixels[index + 2] / 255, grade.basic, grade);
+        if (grade.version === 3) {
+          [r, g, b] = applyGradeV3(r, g, b, grade, hslFits);
+        }
         if (lut) {
           const mapped = lut.kind === '3d'
             ? sample3d(lut, r, g, b)
