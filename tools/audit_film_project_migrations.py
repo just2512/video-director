@@ -699,12 +699,36 @@ def _verify_migration_document_revision_history(
         store = ProjectVersionStore(project_id)
         git_dir = store.existing_git_dir()
         refs = history_git_store.list_refs(git_dir, project_root)
-        if not refs:
+
+        # Include both pinned refs and HEAD. for-each-ref does not report a
+        # detached HEAD, while it is still a reachable, existing History tip.
+        # A malformed/unreadable ref or HEAD makes the complete proof UNKNOWN,
+        # even if another reachable commit happens to contain the target bytes.
+        root_commits: set[str] = set()
+        scan_incomplete = False
+        for ref_commit in refs.values():
+            if isinstance(ref_commit, str) and re.fullmatch(r"[0-9a-f]{40}", ref_commit):
+                root_commits.add(ref_commit)
+            else:
+                scan_incomplete = True
+
+        head_result = history_git_store.run_git(
+            git_dir, project_root, "rev-parse", "--verify", "HEAD", check=False,
+        )
+        if head_result.returncode == 0:
+            head_commit = head_result.stdout.decode("ascii", "replace").strip()
+            if re.fullmatch(r"[0-9a-f]{40}", head_commit):
+                root_commits.add(head_commit)
+            else:
+                scan_incomplete = True
+        else:
+            scan_incomplete = True
+
+        if not root_commits:
             return "UNKNOWN"
 
         commit_ids: set[str] = set()
-        scan_incomplete = False
-        for ref_commit in sorted(set(refs.values())):
+        for ref_commit in sorted(root_commits):
             history = history_git_store.run_git(
                 git_dir, project_root, "log", "--format=%H", ref_commit,
                 check=False,
@@ -719,6 +743,7 @@ def _verify_migration_document_revision_history(
                     scan_incomplete = True
 
         revision_seen = False
+        verified_revision_found = False
         for commit_id in sorted(commit_ids):
             try:
                 manifest = store.load_existing(commit_id)
@@ -775,12 +800,18 @@ def _verify_migration_document_revision_history(
                 scan_incomplete = True
                 continue
             if revision_of(historical_text) == expected_revision:
-                return "VERIFIED"
-            scan_incomplete = True
+                verified_revision_found = True
+            else:
+                scan_incomplete = True
 
-        if scan_incomplete or revision_seen:
+        if scan_incomplete:
+            return "UNKNOWN"
+        if verified_revision_found:
+            return "VERIFIED"
+        if revision_seen:
             return "UNKNOWN"
         return "NOT_FOUND"
+
     except Exception:  # noqa: BLE001 - absent or unreadable History remains unverified
         return "UNKNOWN"
 
