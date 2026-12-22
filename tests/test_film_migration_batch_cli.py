@@ -8,7 +8,7 @@ import pytest
 from tools import run_film_migration_batch as cli
 
 
-def test_default_invocation_is_read_only_and_uses_existing_batch(capsys, tmp_path):
+def test_default_invocation_is_read_only_and_preserves_configured_storage_root(monkeypatch, capsys, tmp_path):
     captured = {}
 
     def runner(storage_root, **kwargs):
@@ -24,6 +24,7 @@ def test_default_invocation_is_read_only_and_uses_existing_batch(capsys, tmp_pat
         }
 
     root = tmp_path / "composer"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", "configured-storage-root")
     result = cli.main(["--storage-root", str(root)], runner=runner)
 
     assert result == 0
@@ -35,7 +36,7 @@ def test_default_invocation_is_read_only_and_uses_existing_batch(capsys, tmp_pat
         "project_ids": None,
         "include_ids": False,
     }
-    assert os.environ["VIDEO_DIRECTOR_STORAGE_ROOT"] == str(root)
+    assert os.environ["VIDEO_DIRECTOR_STORAGE_ROOT"] == "configured-storage-root"
     assert json.loads(capsys.readouterr().out)["read_only"] is True
 
 
@@ -78,6 +79,17 @@ def test_warning_acceptance_cannot_be_used_during_dry_run(tmp_path):
         cli.main([
             "--storage-root", str(tmp_path / "composer"),
             "--accept-warnings",
+        ], runner=lambda *_args, **_kwargs: {})
+    assert error.value.code == 2
+
+
+def test_warning_acceptance_requires_exactly_one_project(tmp_path):
+    with pytest.raises(SystemExit) as error:
+        cli.main([
+            "--storage-root", str(tmp_path / "composer"),
+            "--apply", "--accept-warnings",
+            "--project-id", "project-a",
+            "--project-id", "project-b",
         ], runner=lambda *_args, **_kwargs: {})
     assert error.value.code == 2
 
