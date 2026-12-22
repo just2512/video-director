@@ -689,7 +689,7 @@ def _verify_migration_document_revision_history(
     creates history directories, or rewrites project files.
     """
     try:
-        from video_director import config, history_git_store
+        from video_director import config, history_git_store, history_manifest
         from video_director.project_version_store import ProjectVersionStore
 
         configured_root = Path(config.composer_storage_root(create=False)).resolve()
@@ -700,10 +700,11 @@ def _verify_migration_document_revision_history(
         git_dir = store.existing_git_dir()
         refs = history_git_store.list_refs(git_dir, project_root)
 
-        # Include both pinned refs and HEAD. for-each-ref does not report a
-        # detached HEAD, while it is still a reachable, existing History tip.
-        # A malformed/unreadable ref or HEAD makes the complete proof UNKNOWN,
-        # even if another reachable commit happens to contain the target bytes.
+        # ProjectVersionStore does not use Git's native bare-repository HEAD.
+        # Its authoritative head is HEAD_REF (refs/heads/main), and every
+        # version is separately pinned under refs/heads/version/<commit>.
+        # Validate both the complete ref set and the custom head descriptor;
+        # do not mistake an unused, unborn native refs/heads/master for damage.
         root_commits: set[str] = set()
         scan_incomplete = False
         for ref_commit in refs.values():
@@ -712,14 +713,16 @@ def _verify_migration_document_revision_history(
             else:
                 scan_incomplete = True
 
-        head_result = history_git_store.run_git(
-            git_dir, project_root, "rev-parse", "--verify", "HEAD", check=False,
-        )
-        if head_result.returncode == 0:
-            head_commit = head_result.stdout.decode("ascii", "replace").strip()
-            if re.fullmatch(r"[0-9a-f]{40}", head_commit):
+        head_commit, head_health = history_manifest.read_head_ref(project_id)
+        if head_health == "corrupt":
+            scan_incomplete = True
+        elif head_health == "ok":
+            if isinstance(head_commit, str) and re.fullmatch(r"[0-9a-f]{40}", head_commit):
                 root_commits.add(head_commit)
             else:
+                scan_incomplete = True
+        elif head_health == "missing":
+            if root_commits:
                 scan_incomplete = True
         else:
             scan_incomplete = True
