@@ -19,6 +19,7 @@ from typing import Any
 from video_director import config
 from video_director import editor as vd_editor
 from video_director import film_document as fd
+from video_director.asset_catalog import _catalog_lock
 from video_director.film_dependency_closure import compute_dependency_closure
 from video_director.project_history import HistoryError, _closure_status
 from video_director.project_lock import project_lock
@@ -229,7 +230,7 @@ def _apply_candidate(project_id: str, record: Mapping[str, Any], preview: dict[s
     try:
         # Initialization and the History snapshot form one project transaction:
         # no concurrent writer may modify film.html between them.
-        with project_lock(project_id):
+        with _catalog_lock(), project_lock(project_id):
             fd._initialize_project_film_locked(
                 project_id, plan["document"], plan["pages"],
                 int(preview["source_version"]), warnings,
@@ -291,7 +292,7 @@ def _resume_revision_guard_locked(project_id: str) -> str:
 
 def _resume_batch_project(project_id: str, warnings: list[str]) -> dict[str, Any]:
     try:
-        with project_lock(project_id):
+        with _catalog_lock(), project_lock(project_id):
             marker_revision = _resume_revision_guard_locked(project_id)
             version_id, verify = _ensure_history_locked(project_id)
             outcome = _closure_outcome(project_id, warnings)
