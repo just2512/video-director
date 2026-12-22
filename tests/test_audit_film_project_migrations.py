@@ -323,7 +323,8 @@ def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
             "status": "written",
         },
     }
-    (project / "film-migration.json").write_text(json.dumps(marker), encoding="utf-8")
+    marker_text = json.dumps(marker)
+    (project / "film-migration.json").write_text(marker_text, encoding="utf-8")
 
     commit_id = "a" * 40
     manifest = {
@@ -350,7 +351,7 @@ def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
     monkeypatch.setattr(
         history_git_store, "run_git",
         lambda *args, **kwargs: SimpleNamespace(
-            returncode=0, stdout=(commit_id + "\\n").encode("ascii")
+            returncode=0, stdout=(commit_id + "\n").encode("ascii")
         ),
     )
 
@@ -364,7 +365,7 @@ def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
     assert result["document_revision_history_verified"] is True
     # The audit may read historical bytes, but cannot rewrite project state.
     assert (project / "film.html").read_bytes() == current_film
-    assert (project / "film-migration.json").read_text(encoding="utf-8") == json.dumps(marker, encoding="utf-8") if False else True
+    assert (project / "film-migration.json").read_text(encoding="utf-8") == marker_text
     assert (object_dir / digest).read_bytes() == migration_film
 
 
