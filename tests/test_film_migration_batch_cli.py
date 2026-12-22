@@ -94,6 +94,35 @@ def test_warning_acceptance_requires_exactly_one_project(tmp_path):
     assert error.value.code == 2
 
 
+def test_cli_does_not_override_configured_storage_root(capsys, monkeypatch, tmp_path):
+    from video_director import config
+    from video_director.film_migration_batch import run_film_migration_batch
+
+    configured_root = tmp_path / "configured-storage"
+    requested_root = tmp_path / "different-storage"
+    configured_root.mkdir()
+    requested_root.mkdir()
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(configured_root))
+
+    before_configured = sorted(path.relative_to(configured_root).as_posix()
+                               for path in configured_root.rglob("*"))
+    before_requested = sorted(path.relative_to(requested_root).as_posix()
+                              for path in requested_root.rglob("*"))
+    result = cli.main([
+        "--storage-root", str(requested_root),
+    ], runner=run_film_migration_batch)
+
+    assert result == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "CENSUS_INCOMPLETE"
+    assert "STORAGE_ROOT_CONFIG_MISMATCH" in payload["error_codes"]
+    assert sorted(path.relative_to(configured_root).as_posix()
+                  for path in configured_root.rglob("*")) == before_configured
+    assert sorted(path.relative_to(requested_root).as_posix()
+                  for path in requested_root.rglob("*")) == before_requested
+    assert config.composer_storage_root(create=False) == configured_root
+
+
 def test_duplicate_variant_selection_is_rejected(tmp_path):
     with pytest.raises(SystemExit) as error:
         cli.main([
