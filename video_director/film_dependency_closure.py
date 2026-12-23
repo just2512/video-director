@@ -520,7 +520,12 @@ def _resolve_local(value: str, page_src: str, project_id: str) -> str | None:
 
 
 def _discover(
-    ref: str, suffix: str, text: str, project_id: str
+    ref: str,
+    suffix: str,
+    text: str,
+    project_id: str,
+    root: Path,
+    storage: Path,
 ) -> list[tuple[str, str, str | None]]:
     """Discover references with the shared grammar, then apply closure policy.
 
@@ -560,6 +565,25 @@ def _discover(
             found.append((target, "external", None))
         elif bucket == "unsafe":
             found.append((target, "unsafe", None))
+        elif (
+            bucket == "unresolved"
+            and ref == fd.FILM_NAME
+            and reference.kind == "attribute"
+            and reference.attribute in {"src", "poster"}
+        ):
+            # FilmDocument media paths have a deliberately wider allowlist than
+            # generic HTML references: ../assets and ../audio_library may point
+            # to the two configured shared libraries. The generic URL grammar
+            # correctly refuses traversal above the project root, so let the
+            # existing read-only Film media-path policy prove this narrow case.
+            # Nested scene HTML, CSS/JS and arbitrary attributes never use this
+            # fallback. Missing or out-of-root paths remain unresolved.
+            try:
+                _readonly_media_path(project_id, reference.value, root, storage)
+            except (fd.FilmError, OSError):
+                found.append((target, "unresolved", None))
+            else:
+                found.append((target, "external", None))
         else:
             found.append((target, "unresolved", None))
     return found
@@ -1786,7 +1810,7 @@ def compute_dependency_closure(
                 nodes[key]["reason"] = "NON_UTF8_DISCOVERY_SKIPPED"
                 continue
             for child, child_relation, child_reason in _discover(
-                    key, suffix, text, pid):
+                    key, suffix, text, pid, root, storage):
                 if child_relation == "external":
                     externals.append({"ref": child, "discovered_from": key})
                     continue

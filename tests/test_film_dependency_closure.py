@@ -251,6 +251,66 @@ def test_css_and_js_references_are_never_silently_dropped(tmp_path, monkeypatch)
     assert "lib/traversal.js" not in {item["ref"] for item in report["unresolved"]}
 
 
+def test_film_document_shared_library_src_and_poster_are_external_not_unresolved(
+        tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "shared-film"
+    root.mkdir(parents=True)
+    shared_video = storage / "assets" / "videos" / "shared.mp4"
+    shared_poster = storage / "assets" / "posters" / "shared.png"
+    shared_audio = storage / "audio_library" / "music" / "shared.mp3"
+    _write(storage, "assets/videos/shared.mp4", b"shared-video")
+    _write(storage, "assets/posters/shared.png", b"shared-poster")
+    _write(storage, "audio_library/music/shared.mp3", b"shared-audio")
+    _write(root, "film.html", (
+        b'<html><body><section id="track">'
+        b'<video id="v1" src="../assets/videos/shared.mp4" '
+        b'poster="../assets/posters/shared.png"></video>'
+        b'<audio id="a1" src="../audio_library/music/shared.mp3"></audio>'
+        b'<img id="outside" src="../../outside.png">'
+        b'</section></body></html>'
+    ))
+
+    report = compute_dependency_closure("shared-film")
+
+    external = {(item["ref"], item["discovered_from"]) for item in report["external"]}
+    unresolved = {(item["ref"], item["discovered_from"]) for item in report["unresolved"]}
+    assert ("../assets/videos/shared.mp4", "film.html") in external
+    assert ("../assets/posters/shared.png", "film.html") in external
+    assert ("../audio_library/music/shared.mp3", "film.html") in external
+    assert ("../../outside.png", "film.html") in unresolved
+    assert report["missing"] == []
+    assert all(path.is_file() for path in (shared_video, shared_poster, shared_audio))
+    assert not (root / ".video-director").exists()
+
+
+def test_shared_library_fallback_does_not_apply_to_nested_html_or_missing_files(
+        tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "shared-scope"
+    root.mkdir(parents=True)
+    _write(storage, "assets/videos/shared.mp4", b"shared-video")
+    _write(root, "film.html", (
+        b'<html><body><section id="track">'
+        b'<iframe id="scene" src="scene.html"></iframe>'
+        b'<video id="missing" src="../assets/videos/missing.mp4"></video>'
+        b'</section></body></html>'
+    ))
+    _write(root, "scene.html",
+           b'<html><body><video src="../assets/videos/shared.mp4"></video></body></html>')
+
+    report = compute_dependency_closure("shared-scope")
+
+    unresolved = {(item["ref"], item["discovered_from"]) for item in report["unresolved"]}
+    assert ("../assets/videos/missing.mp4", "film.html") in unresolved
+    assert ("../assets/videos/shared.mp4", "scene.html") in unresolved
+    assert not any(item["ref"] == "../assets/videos/shared.mp4"
+                   and item["discovered_from"] == "film.html"
+                   for item in report["unresolved"])
+
+
 def test_closure_reports_unknown_when_file_changes_during_read(tmp_path, monkeypatch):
     """A file mutated inside the read window must not yield a trusted snapshot."""
     storage = tmp_path / "storage"
