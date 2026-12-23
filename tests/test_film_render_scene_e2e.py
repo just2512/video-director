@@ -2578,6 +2578,51 @@ def test_studio_range_export_browser_ui_in_out_invalidation_and_download(tmp_pat
                 page.locator('#fs-timeline .fs-clip[data-clip="clip-a"]').wait_for(state="visible")
                 range_button = page.locator('#fs-react-toolbar [data-film-action="render-range"]')
                 range_button.wait_for(state="visible")
+                status = page.locator('#fs-react-toolbar [data-export-range-status="true"]')
+                clear_button = page.locator('#fs-react-toolbar [data-film-action="export-range-clear"]')
+
+                # Frame 0 is a valid In value, so Clear must stay enabled and reset both bounds.
+                page.evaluate("window.filmStudioSeek(0)")
+                page.wait_for_function(
+                    "() => Math.abs((window.filmStudioStore?.getField('playhead') ?? -1)) < 0.001",
+                    timeout=5000,
+                )
+                page.locator('#fs-react-toolbar [data-film-action="export-range-in"]').click()
+                page.wait_for_function(
+                    "() => window.filmStudioStore?.getField('exportRangeStartFrame') === 0 && window.filmStudioStore?.getField('exportRangeEndFrame') === null",
+                    timeout=5000,
+                )
+                assert clear_button.is_enabled()
+                assert range_button.is_disabled()
+                assert "帧 0" in status.inner_text()
+                clear_button.click()
+                page.wait_for_function(
+                    "() => window.filmStudioStore?.getField('exportRangeStartFrame') === null && window.filmStudioStore?.getField('exportRangeEndFrame') === null",
+                    timeout=5000,
+                )
+                assert range_button.is_disabled()
+                assert "In 未设置 / Out 未设置" in status.inner_text()
+
+                # In=0 with Out=0 is invalid, but Clear remains available and resets both bounds.
+                page.locator('#fs-react-toolbar [data-film-action="export-range-in"]').click()
+                page.wait_for_function(
+                    "() => window.filmStudioStore?.getField('exportRangeStartFrame') === 0",
+                    timeout=5000,
+                )
+                page.locator('#fs-react-toolbar [data-film-action="export-range-out"]').click()
+                page.wait_for_function(
+                    "() => window.filmStudioStore?.getField('exportRangeEndFrame') === 0",
+                    timeout=5000,
+                )
+                assert clear_button.is_enabled()
+                assert range_button.is_disabled()
+                clear_button.click()
+                page.wait_for_function(
+                    "() => window.filmStudioStore?.getField('exportRangeStartFrame') === null && window.filmStudioStore?.getField('exportRangeEndFrame') === null",
+                    timeout=5000,
+                )
+                assert range_button.is_disabled()
+                assert "In 未设置 / Out 未设置" in status.inner_text()
 
                 page.evaluate("window.filmStudioSeek(0.2)")
                 page.wait_for_function(

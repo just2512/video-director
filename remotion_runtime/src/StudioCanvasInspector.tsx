@@ -3046,7 +3046,7 @@ const StudioToolbar: React.FC = () => {
           disabled={rendering || !filmValue}
           title="将当前播放头帧设为区间终点（不包含）">设 Out</button>
         <button className="fs-btn" type="button" data-film-action="export-range-clear"
-          disabled={rendering || (!rangeStart && !rangeEnd)}
+          disabled={rendering || (rangeStart == null && rangeEnd == null)}
           title="清除本次 Studio 会话的区间选择">清除区间</button>
         <button className="fs-btn fs-primary" type="button" data-film-action="render-range"
           disabled={!rangeValid} aria-busy={rendering}

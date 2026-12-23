@@ -30383,7 +30383,7 @@
                 className: "fs-btn",
                 type: "button",
                 "data-film-action": "export-range-clear",
-                disabled: rendering || !rangeStart && !rangeEnd,
+                disabled: rendering || rangeStart == null && rangeEnd == null,
                 title: "\u6E05\u9664\u672C\u6B21 Studio \u4F1A\u8BDD\u7684\u533A\u95F4\u9009\u62E9",
                 children: "\u6E05\u9664\u533A\u95F4"
               }
