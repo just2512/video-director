@@ -1861,7 +1861,7 @@ def render_project_film(
                 if frame_error:
                     raise _frame_capture_error(
                         "FRAME_RENDER_FAILED",
-                        f"第 {output_frame_index} 帧（时间线帧 {timeline_frame}）失败：{frame_error}",
+                        f"第 {output_frame_index} 帧失败（时间线帧 {timeline_frame}）：{frame_error}",
                         500, frame_capture_telemetry, timeline_frame,
                     )
                 page.locator("#runtime").screenshot(
