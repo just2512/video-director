@@ -136,8 +136,119 @@ MAX_LOOK_SAMPLES = 24
 VISUAL_CLIP_TAGS = frozenset({"video", "img", "iframe", "unmatched", "gap"})
 _MEDIA_CHUNK = 64 * 1024
 _RENDER_WORKDIR_RE = re.compile(r"^\.film-render-([0-9a-f]{64})-(\d+)-(\d+)\.work$")
-_QC_TEMP_RE = re.compile(r"^\.film-(?:final|non-final)-([0-9a-f]{64})\.json\.(\d+)\.(\d+)\.tmp$")
+_QC_TEMP_RE = re.compile(
+    r"^\.film-(?P<kind>final|non-final)"
+    r"(?:-range-(?P<start>\d+)-(?P<end>\d+))?"
+    r"-(?P<revision>[0-9a-f]{64})\.json\.(?P<pid>\d+)\.(?P<ns>\d+)\.tmp$"
+)
 _DELETE_TEMP_RE = re.compile(r"^\.film-delete-(\d+)-(\d+)\.tmp$")
+
+
+def _is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _render_artifact_names(
+    revision: str,
+    artifact_kind: str,
+    range_start_frame: int | None = None,
+    range_end_frame: int | None = None,
+) -> tuple[str, str]:
+    if (range_start_frame is None) != (range_end_frame is None):
+        raise ValueError("range_start_frame and range_end_frame must be paired")
+    if range_start_frame is None:
+        stem = f"film-{artifact_kind}-{revision}"
+    else:
+        stem = (
+            f"film-{artifact_kind}-range-{int(range_start_frame)}-"
+            f"{int(range_end_frame)}-{revision}"
+        )
+    return stem + ".mp4", stem + ".json"
+
+
+def _validate_frame_range_values(
+    range_start_frame: int | None,
+    range_end_frame: int | None,
+    *,
+    timeline_frame_count: int,
+) -> tuple[int, int] | None:
+    """Validate the shared half-open frame range contract (None,None = full export)."""
+    if range_start_frame is None and range_end_frame is None:
+        return None
+    if range_start_frame is None or range_end_frame is None:
+        raise FilmRenderError(
+            "INVALID_FRAME_RANGE",
+            "range_start_frame 与 range_end_frame 必须同时提供，或同时省略。",
+            422,
+        )
+    if not (_is_strict_int(range_start_frame) and _is_strict_int(range_end_frame)):
+        raise FilmRenderError(
+            "INVALID_FRAME_RANGE",
+            "range_start_frame 与 range_end_frame 必须是整数帧号。",
+            422,
+        )
+    if range_start_frame < 0 or range_end_frame <= range_start_frame:
+        raise FilmRenderError(
+            "INVALID_FRAME_RANGE",
+            "帧区间无效：必须满足 0 <= range_start_frame < range_end_frame。",
+            422,
+        )
+    if range_end_frame > timeline_frame_count:
+        raise FilmRenderError(
+            "INVALID_FRAME_RANGE",
+            f"帧区间超出时间线：range_end_frame={range_end_frame}，"
+            f"当前时间线共 {timeline_frame_count} 帧。",
+            422,
+        )
+    return range_start_frame, range_end_frame
+
+
+def _timeline_frame_count_from_doc(doc: dict, fps: int) -> tuple[float, int]:
+    clips = [clip for track in doc.get("tracks", []) for clip in track.get("clips", [])]
+    if not clips:
+        raise FilmRenderError("EMPTY_FILM", "影片文档没有任何片段，无法导出。", 422)
+    ends = []
+    for clip in clips:
+        duration = fd.clip_duration(clip)
+        if duration is None:
+            raise FilmRenderError(
+                "SOURCE_RANGE_REQUIRED",
+                f"片段 {clip.get('id', '')} 缺少明确源区间，无法计算帧范围。",
+                422,
+            )
+        end = fd.clip_end(clip)
+        if end is None:
+            raise FilmRenderError(
+                "SOURCE_RANGE_REQUIRED",
+                f"片段 {clip.get('id', '')} 缺少明确结束时间，无法计算帧范围。",
+                422,
+            )
+        ends.append(float(end))
+    duration = max(ends)
+    if not math.isfinite(duration) or duration <= 0 or duration > MAX_RENDER_SECONDS:
+        raise FilmRenderError(
+            "DURATION_LIMIT",
+            f"影片时长必须大于 0 且不超过 {MAX_RENDER_SECONDS} 秒。",
+            422,
+        )
+    return duration, int(math.ceil(duration * fps - 1e-8))
+
+
+def validate_frame_range_for_document(
+    doc: dict,
+    fps: int,
+    range_start_frame: int | None,
+    range_end_frame: int | None,
+) -> tuple[int, int] | None:
+    """Shared preflight for workflow/worker/API layers using the same field names."""
+    if range_start_frame is None and range_end_frame is None:
+        return None
+    _duration, frame_count = _timeline_frame_count_from_doc(doc, fps)
+    return _validate_frame_range_values(
+        range_start_frame,
+        range_end_frame,
+        timeline_frame_count=frame_count,
+    )
 
 
 def _process_identity(pid: int) -> str | None:
@@ -300,7 +411,7 @@ def _recover_render_publication(project_root: Path, workdir: Path, revision: str
         not isinstance(payload, dict)
         or isinstance(schema_version, bool)
         or not isinstance(schema_version, int)
-        or schema_version not in {1, 2, 3}
+        or schema_version not in {1, 2, 3, 4}
         or not isinstance(revision, str)
         or not re.fullmatch(r"[0-9a-f]{64}", revision)
         or payload.get("revision") != revision
@@ -309,6 +420,8 @@ def _recover_render_publication(project_root: Path, workdir: Path, revision: str
     ):
         raise RuntimeError("render publication journal is invalid")
     artifact_kind = "final"
+    output_name = f"film-final-{revision}.mp4"
+    report_name = f"film-final-{revision}.json"
     if schema_version == 3:
         artifact_kind = payload.get("artifact_kind")
         expected_output_name = f"film-non-final-{revision}.mp4" if artifact_kind == "non-final" else None
@@ -319,9 +432,31 @@ def _recover_render_publication(project_root: Path, workdir: Path, revision: str
             or payload.get("report_name") != expected_report_name
         ):
             raise RuntimeError("render publication journal artifact kind or names are invalid")
+        output_name, report_name = expected_output_name, expected_report_name
+    elif schema_version == 4:
+        artifact_kind = payload.get("artifact_kind")
+        range_start_frame = payload.get("range_start_frame")
+        range_end_frame = payload.get("range_end_frame")
+        if (
+            artifact_kind not in {"final", "non-final"}
+            or not _is_strict_int(range_start_frame)
+            or not _is_strict_int(range_end_frame)
+            or range_start_frame < 0
+            or range_end_frame <= range_start_frame
+        ):
+            raise RuntimeError("render publication journal artifact kind or names are invalid")
+        expected_output_name, expected_report_name = _render_artifact_names(
+            revision, artifact_kind, range_start_frame, range_end_frame
+        )
+        if (
+            payload.get("output_name") != expected_output_name
+            or payload.get("report_name") != expected_report_name
+        ):
+            raise RuntimeError("render publication journal artifact kind or names are invalid")
+        output_name, report_name = expected_output_name, expected_report_name
     qc_temp_name = payload.get("qc_temp_name")
     # v1/v2 are historical final-only journals. v3 records an allowlisted
-    # artifact kind and exact names so recovery cannot cross namespaces.
+    # artifact kind and exact names; v4 records a bounded range namespace.
     if schema_version == 1 and qc_temp_name in (None, ""):
         qc_temp_name = None
     else:
@@ -329,14 +464,14 @@ def _recover_render_publication(project_root: Path, workdir: Path, revision: str
         if (
             qc_temp_match is None
             or Path(qc_temp_name).name != qc_temp_name
-            or qc_temp_match.group(1) != revision
-            or int(qc_temp_match.group(2)) != pid
-            or not qc_temp_name.startswith(f".film-{artifact_kind}-")
+            or qc_temp_match.group("revision") != revision
+            or int(qc_temp_match.group("pid")) != pid
+            or not qc_temp_name.startswith(f".{report_name}.")
         ):
             raise RuntimeError("render publication journal QC temporary path is invalid")
     phase = payload.get("phase")
-    output = project_root / "render" / f"film-{artifact_kind}-{revision}.mp4"
-    report = project_root / "qc" / f"film-{artifact_kind}-{revision}.json"
+    output = project_root / "render" / output_name
+    report = project_root / "qc" / report_name
     for parent in (output.parent, report.parent):
         if parent.is_symlink() or not parent.is_dir():
             raise RuntimeError(f"render artifact directory is missing or unsafe: {parent.name}")
@@ -428,7 +563,7 @@ def cleanup_orphaned_render_artifacts(storage_root: Path | None = None) -> dict:
                         match = _QC_TEMP_RE.fullmatch(temporary.name)
                         if not match or temporary.is_symlink() or not temporary.is_file():
                             continue
-                        if _render_process_is_alive(int(match.group(2))):
+                        if _render_process_is_alive(int(match.group("pid"))):
                             continue
                         try:
                             temporary.unlink()
@@ -1163,8 +1298,17 @@ def _run_ffmpeg(command: list[str], timeout: int):
         raise FilmRenderError("FFMPEG_FAILED", detail[-2400:], 500)
 
 
-def _mux_audio(ffmpeg: str, silent_video: Path, output: Path, specs: list[dict], duration: float,
-               work_dir: Path):
+def _mux_audio(
+    ffmpeg: str,
+    silent_video: Path,
+    output: Path,
+    specs: list[dict],
+    duration: float,
+    work_dir: Path,
+    *,
+    timeline_start: float = 0.0,
+    trim_duration: float | None = None,
+):
     if not specs:
         shutil.copy2(silent_video, output)
         return
@@ -1190,17 +1334,30 @@ def _mux_audio(ffmpeg: str, silent_video: Path, output: Path, specs: list[dict],
         filters.append(f"[{idx}:a:0]{','.join(chain)}[{label}]")
         labels.append(f"[{label}]")
     if len(labels) == 1:
-        filters.append(f"{labels[0]}atrim=duration={_fmt(duration)}[aout]")
+        mix = f"{labels[0]}atrim=duration={_fmt(duration)}"
     else:
-        filters.append(
+        mix = (
             "".join(labels) +
             f"amix=inputs={len(labels)}:duration=longest:dropout_transition=0,"
-            f"alimiter=limit=0.97,atrim=duration={_fmt(duration)}[aout]"
+            f"alimiter=limit=0.97,atrim=duration={_fmt(duration)}"
         )
+    range_trim = timeline_start > 0 or trim_duration is not None
+    if range_trim:
+        trim_end = timeline_start + (
+            float(trim_duration) if trim_duration is not None else max(0.0, duration - timeline_start)
+        )
+        filters.append(
+            f"{mix},atrim=start={_fmt(timeline_start)}:end={_fmt(trim_end)},"
+            "asetpts=PTS-STARTPTS[aout]"
+        )
+        output_duration = float(trim_duration) if trim_duration is not None else trim_end - timeline_start
+    else:
+        filters.append(f"{mix}[aout]")
+        output_duration = duration
     command.extend([
         "-filter_complex", ";".join(filters), "-map", "0:v:0", "-map", "[aout]",
         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-        "-t", _fmt(duration), "-movflags", "+faststart", str(output),
+        "-t", _fmt(output_duration), "-movflags", "+faststart", str(output),
     ])
     _run_ffmpeg(command, timeout=max(180, int(duration * 10 + 120)))
 
@@ -1283,13 +1440,19 @@ def _audio_signal_qc(ffmpeg: str, path: Path, duration: float) -> dict:
     return {"status": status, "mean_volume_db": mean_db, "max_volume_db": max_db}
 
 
-def _visual_frame_qc(path: Path, frame_number: int, fps: int) -> dict:
+def _visual_frame_qc(
+    path: Path, frame_number: int, fps: int, timeline_start_frame: int = 0
+) -> dict:
     with Image.open(path) as source:
         image = source.convert("RGB")
     stats = ImageStat.Stat(image)
     return {
         "frame": frame_number,
+        "timeline_frame": timeline_start_frame + frame_number,
         "timestamp_seconds": round(frame_number / fps, 6),
+        "timeline_timestamp_seconds": round(
+            (timeline_start_frame + frame_number) / fps, 6
+        ),
         "width": image.width,
         "height": image.height,
         "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
@@ -1353,20 +1516,36 @@ def _publish_render_artifacts(
     temp_root: Path,
     resource_snapshot=None,
     artifact_kind: str = "final",
+    range_start_frame: int | None = None,
+    range_end_frame: int | None = None,
 ) -> tuple[Path, dict]:
     """Publish MP4/QC in an allowlisted artifact namespace with crash recovery."""
     if not isinstance(artifact_kind, str) or artifact_kind not in {"final", "non-final"}:
         raise ValueError("unsupported render artifact kind")
+    if (range_start_frame is None) != (range_end_frame is None):
+        raise FilmRenderError(
+            "INVALID_FRAME_RANGE", "range_start_frame 与 range_end_frame 必须同时提供。", 422
+        )
+    range_export = range_start_frame is not None
+    if range_export and (
+        not (_is_strict_int(range_start_frame) and _is_strict_int(range_end_frame))
+        or range_start_frame < 0
+        or range_end_frame <= range_start_frame
+    ):
+        raise FilmRenderError("INVALID_FRAME_RANGE", "帧区间无效。", 422)
+    output_name, report_name = _render_artifact_names(
+        revision, artifact_kind, range_start_frame, range_end_frame
+    )
     project_root = config.project_dir(project_id)
     render_dir = project_root / "render"
-    expected_output = render_dir / f"film-{artifact_kind}-{revision}.mp4"
+    expected_output = render_dir / output_name
     if output != expected_output:
         raise ValueError("render output path does not match artifact kind")
     qc_dir = project_root / "qc"
     qc_dir.mkdir(parents=True, exist_ok=True)
     if render_dir.is_symlink() or qc_dir.is_symlink() or not render_dir.is_dir() or not qc_dir.is_dir():
         raise FilmRenderError("UNSAFE_ARTIFACT_DIRECTORY", "render or QC artifact directory is unsafe", 409)
-    report_path = qc_dir / f"film-{artifact_kind}-{revision}.json"
+    report_path = qc_dir / report_name
     qc_temp = qc_dir / f".{report_path.name}.{os.getpid()}.{time.time_ns()}.tmp"
     output_backup = temp_root / "previous-output.mp4"
     report_backup = temp_root / "previous-qc.json"
@@ -1410,7 +1589,7 @@ def _publish_render_artifacts(
             # Backups must be durable before the prepared journal can authorize rollback.
             _fsync_directory(temp_root)
             transaction = {
-                "schema_version": 2 if artifact_kind == "final" else 3,
+                "schema_version": 4 if range_export else (2 if artifact_kind == "final" else 3),
                 "revision": revision,
                 "phase": "prepared",
                 "had_output": had_output,
@@ -1419,7 +1598,15 @@ def _publish_render_artifacts(
                 "report_backup": _file_metadata(report_backup) if had_report else None,
                 "qc_temp_name": qc_temp.name,
             }
-            if artifact_kind == "non-final":
+            if range_export:
+                transaction.update({
+                    "artifact_kind": artifact_kind,
+                    "range_start_frame": range_start_frame,
+                    "range_end_frame": range_end_frame,
+                    "output_name": output.name,
+                    "report_name": report_path.name,
+                })
+            elif artifact_kind == "non-final":
                 transaction.update({
                     "artifact_kind": "non-final",
                     "output_name": output.name,
@@ -1486,6 +1673,8 @@ def render_project_film(
     expected_revision: str,
     fps: int | None = None,
     unmatched_export_mode: str = "final",
+    range_start_frame: int | None = None,
+    range_end_frame: int | None = None,
 ) -> dict:
     """Render only the exact, exportable FilmDocument revision requested by the caller."""
     pid = fd.validate_project_id(project_id)
@@ -1563,6 +1752,27 @@ def render_project_film(
     frame_count = int(math.ceil(duration * fps - 1e-8))
     if frame_count <= 0 or frame_count > MAX_RENDER_FRAMES:
         raise FilmRenderError("FRAME_LIMIT", f"需要渲染 {frame_count} 帧，超出单次导出上限 {MAX_RENDER_FRAMES} 帧。", 422)
+    timeline_duration = duration
+    timeline_frame_count = frame_count
+    frame_range = _validate_frame_range_values(
+        range_start_frame, range_end_frame, timeline_frame_count=timeline_frame_count
+    )
+    range_export = frame_range is not None
+    if range_export:
+        range_start_frame, range_end_frame = frame_range
+        render_start_frame, render_end_frame = range_start_frame, range_end_frame
+    else:
+        range_start_frame = None
+        range_end_frame = None
+        render_start_frame, render_end_frame = 0, timeline_frame_count
+    output_frame_count = render_end_frame - render_start_frame
+    output_duration = output_frame_count / fps if range_export else timeline_duration
+    if output_frame_count <= 0 or output_frame_count > MAX_RENDER_FRAMES:
+        raise FilmRenderError(
+            "FRAME_LIMIT",
+            f"需要渲染 {output_frame_count} 帧，超出单次导出上限 {MAX_RENDER_FRAMES} 帧。",
+            422,
+        )
 
     style_css = _style_blocks(doc.get("head_html", ""))
     # Iframe pages are checked when a frame is requested: generated subtitle
@@ -1584,7 +1794,10 @@ def render_project_film(
         raise FilmRenderError("UNSAFE_ARTIFACT_DIRECTORY", "render artifact directory is a symlink", 409)
     fps_dir.mkdir(parents=True, exist_ok=True)
     artifact_kind = "non-final" if unmatched_export_mode == "placeholder" else "final"
-    output = fps_dir / f"film-{artifact_kind}-{revision}.mp4"
+    output_name, _report_name = _render_artifact_names(
+        revision, artifact_kind, range_start_frame, range_end_frame
+    )
+    output = fps_dir / output_name
     temp_root = fps_dir / f".film-render-{revision}-{os.getpid()}-{time.time_ns()}.work"
     temp_root.mkdir(parents=True, exist_ok=False)
     try:
@@ -1628,50 +1841,54 @@ def render_project_film(
                 {"data": payload, "rev": revision},
             )
             page.wait_for_function("arg => window.__runtimeRev === arg", arg=revision, timeout=30000)
-            for frame_number in range(frame_count):
-                timestamp = frame_number / fps
-                frame_capture_telemetry.begin_frame(frame_number)
+            for output_frame_index in range(output_frame_count):
+                timeline_frame = render_start_frame + output_frame_index
+                timestamp = timeline_frame / fps
+                frame_capture_telemetry.begin_frame(timeline_frame)
                 page.evaluate(
                     "(arg) => {window.__lastFrameReady=null;window.__frameError=null;"
                     "document.getElementById('runtime').contentWindow.postMessage("
                     "{type:'film-runtime:render-frame',time:arg.time,frame:arg.frame},location.origin);}",
-                    {"time": timestamp, "frame": frame_number},
+                    {"time": timestamp, "frame": timeline_frame},
                 )
                 page.wait_for_function(
                     "(frame) => window.__lastFrameReady === frame",
-                    arg=frame_number, timeout=20000,
+                    arg=timeline_frame, timeout=20000,
                 )
                 frame_error = page.evaluate("window.__frameError")
                 _raise_for_external_scene_resources(blocked_external)
                 _raise_for_scene_resource_failures(failed_project_resources)
                 if frame_error:
                     raise _frame_capture_error(
-                        "FRAME_RENDER_FAILED", f"第 {frame_number} 帧失败：{frame_error}", 500,
-                        frame_capture_telemetry, frame_number,
+                        "FRAME_RENDER_FAILED",
+                        f"第 {output_frame_index} 帧（时间线帧 {timeline_frame}）失败：{frame_error}",
+                        500, frame_capture_telemetry, timeline_frame,
                     )
                 page.locator("#runtime").screenshot(
-                    path=str(frame_dir / f"{frame_number + 1:08d}.png"),
+                    path=str(frame_dir / f"{output_frame_index + 1:08d}.png"),
                     animations="disabled", timeout=20000,
                 )
             # Revisit representative timestamps in reverse order, like an editor scrubbing.
-            sample_frames = sorted(set([0, frame_count // 2, frame_count - 1]))
+            sample_frames = sorted(set([0, output_frame_count // 2, output_frame_count - 1]))
             for sample_frame in reversed(sample_frames):
-                frame_capture_telemetry.begin_frame(sample_frame)
+                timeline_frame = render_start_frame + sample_frame
+                frame_capture_telemetry.begin_frame(timeline_frame)
                 page.evaluate(
                     "(arg) => {window.__lastFrameReady=null;window.__frameError=null;"
                     "document.getElementById('runtime').contentWindow.postMessage("
                     "{type:'film-runtime:render-frame',time:arg.time,frame:arg.frame},location.origin);}",
-                    {"time": sample_frame / fps, "frame": sample_frame},
+                    {"time": timeline_frame / fps, "frame": timeline_frame},
                 )
                 page.wait_for_function(
                     "(frame) => window.__lastFrameReady === frame",
-                    arg=sample_frame, timeout=20000,
+                    arg=timeline_frame, timeout=20000,
                 )
                 frame_error = page.evaluate("window.__frameError")
                 if frame_error:
                     raise _frame_capture_error(
-                        "FRAME_RENDER_FAILED", f"确定性抽样第 {sample_frame} 帧失败：{frame_error}", 500,
-                        frame_capture_telemetry, sample_frame,
+                        "FRAME_RENDER_FAILED",
+                        f"确定性抽样第 {sample_frame} 帧（时间线帧 {timeline_frame}）失败：{frame_error}",
+                        500, frame_capture_telemetry, timeline_frame,
                     )
                 repeated_png = page.locator("#runtime").screenshot(animations="disabled", timeout=20000)
                 _assert_frame_deterministic(
@@ -1686,14 +1903,22 @@ def render_project_film(
         _run_ffmpeg([
             ffmpeg, "-y", "-loglevel", "error", "-framerate", str(fps),
             "-start_number", "1", "-i", str(frame_dir / "%08d.png"),
-            "-frames:v", str(frame_count), "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-frames:v", str(output_frame_count), "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
             "-an", "-r", str(fps), "-c:v", config.DEFAULT_VIDEO_CODEC,
             "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
             "-movflags", "+faststart", str(silent_video),
-        ], timeout=max(240, int(duration * 15 + 180))
+        ], timeout=max(240, int(output_duration * 15 + 180))
         )
-        audio_specs = _audio_specs(pid, doc, duration, resource_snapshot)
-        _mux_audio(ffmpeg, silent_video, output_temp, audio_specs, duration, temp_root)
+        audio_specs = _audio_specs(pid, doc, timeline_duration, resource_snapshot)
+        if range_export:
+            _mux_audio(
+                ffmpeg, silent_video, output_temp, audio_specs,
+                timeline_duration, temp_root,
+                timeline_start=render_start_frame / fps,
+                trim_duration=output_duration,
+            )
+        else:
+            _mux_audio(ffmpeg, silent_video, output_temp, audio_specs, timeline_duration, temp_root)
         if not output_temp.is_file() or output_temp.stat().st_size <= 0:
             raise FilmRenderError("OUTPUT_MISSING", "渲染结束后没有生成 MP4。", 500)
 
@@ -1712,21 +1937,25 @@ def render_project_film(
                 f"预期 {expected_width}×{expected_height}。",
                 500,
             )
-        if probe.duration is None or abs(float(probe.duration) - duration) > max(0.25, 2.0 / fps):
+        if probe.duration is None or abs(float(probe.duration) - output_duration) > max(0.25, 2.0 / fps):
+            expected_label = "选定区间" if range_export else "时间线"
             raise FilmRenderError(
                 "QC_DURATION_MISMATCH",
-                f"导出时长与时间线不一致：检测到 {probe.duration} 秒，预期约 {duration:.3f} 秒。",
+                f"导出时长与{expected_label}不一致：检测到 {probe.duration} 秒，预期约 {output_duration:.3f} 秒。",
                 500,
             )
         if audio_specs and not probe.has_audio_stream:
             raise FilmRenderError("QC_AUDIO_STREAM_MISSING", "时间线含音频片段，但导出文件没有音频流。", 500)
 
         ffmpeg = renderer._ffmpeg()
-        audio_qc = (_audio_signal_qc(ffmpeg, output_temp, duration) if probe.has_audio_stream else {
+        audio_qc = (_audio_signal_qc(ffmpeg, output_temp, output_duration) if probe.has_audio_stream else {
             "status": "NOT_PRESENT", "mean_volume_db": None, "max_volume_db": None,
         })
         visual_samples = [
-            _visual_frame_qc(frame_dir / f"{frame_number + 1:08d}.png", frame_number, fps)
+            _visual_frame_qc(
+                frame_dir / f"{frame_number + 1:08d}.png",
+                frame_number, fps, render_start_frame,
+            )
             for frame_number in sample_frames
         ]
         # The film may be edited by Studio or an external Agent while Chromium
@@ -1750,6 +1979,8 @@ def render_project_film(
             {"name": "timeline_duration", "status": "PASS"},
             {"name": "audio_stream", "status": "PASS" if (probe.has_audio_stream or not audio_specs) else "FAIL"},
         ]
+        if range_export:
+            qc_checks.append({"name": "range_duration", "status": "PASS"})
         if audio_signal_check is not None:
             qc_checks.append(audio_signal_check)
         qc_checks.append({"name": "deterministic_frames", "status": "PASS"})
@@ -1771,7 +2002,10 @@ def render_project_film(
                 "height": probe.height,
                 "fps": fps,
                 "duration_seconds": float(probe.duration),
+                "frame_count": output_frame_count,
             },
+            "timeline_duration_seconds": timeline_duration,
+            "timeline_frame_count": timeline_frame_count,
             "audio": {
                 **audio_qc,
                 "stream_present": bool(probe.has_audio_stream),
@@ -1795,28 +2029,45 @@ def render_project_film(
                 "unmatched_slot_ids": [item["clip_id"] for item in unmatched_issues],
                 "unmatched_diagnostics": unmatched_issues,
             })
+        if range_export:
+            qc_report.update({
+                "artifact_kind": f"{artifact_kind}-range",
+                "range_start_frame": render_start_frame,
+                "range_end_frame": render_end_frame,
+                "range_frame_count": output_frame_count,
+                "range_duration_seconds": output_duration,
+            })
         qc_path, after = _publish_render_artifacts(
             pid, revision, output_temp, output, qc_report, temp_root,
             resource_snapshot, artifact_kind=artifact_kind,
+            range_start_frame=range_start_frame, range_end_frame=range_end_frame,
         )
-        return {
+        result = {
             "ok": True, "project_id": pid, "mp4_path": str(output),
             "rendered_revision": revision, "current_revision": after.get("rev"),
             "current": current_match, "revision_status": revision_status,
             "fps": fps, "width": width, "height": height,
-            "duration": duration, "frame_count": frame_count,
+            "duration": output_duration, "frame_count": output_frame_count,
+            "timeline_duration": timeline_duration,
+            "timeline_frame_count": timeline_frame_count,
+            "range_start_frame": range_start_frame,
+            "range_end_frame": range_end_frame,
             "audio_tracks_mixed": len(audio_specs),
             "determinism_status": "PASS", "determinism_samples": determinism_samples,
             "qc_status": qc_report["status"], "qc_report_path": str(qc_path),
             "audio_signal_status": audio_qc["status"], "warnings": warnings,
-            **({
-                "artifact_kind": "non-final",
+        }
+        if range_export:
+            result["artifact_kind"] = f"{artifact_kind}-range"
+        if artifact_kind == "non-final":
+            result.update({
+                "artifact_kind": f"{artifact_kind}-range" if range_export else "non-final",
                 "delivery_status": "NON_FINAL",
                 "finalizable": False,
                 "unmatched_slot_ids": [item["clip_id"] for item in unmatched_issues],
                 "unmatched_diagnostics": unmatched_issues,
-            } if artifact_kind == "non-final" else {}),
-        }
+            })
+        return result
     except FilmRenderError:
         raise
     except Exception as exc:

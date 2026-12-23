@@ -1885,3 +1885,817 @@ def test_cross_clip_split_keyframes_match_browser_look_and_real_mp4(tmp_path, mo
         [("red", 44.0), ("red", 80.0), ("red", 104.0), ("red", 128.0)],
         expected_duration=1.0,
     )
+
+
+def _write_range_export_fixture(
+    tmp_path, monkeypatch, *, include_audio=False, fps=10
+):
+    from video_director import config, film_document as fd, renderer
+
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(tmp_path / "composer"))
+    project_id = "range-export-e2e"
+    project = config.project_dir(project_id)
+    assets = project / "assets"
+    scenes = project / "scenes"
+    assets.mkdir(parents=True, exist_ok=True)
+    scenes.mkdir(parents=True, exist_ok=True)
+    ffmpeg = renderer._ffmpeg()
+    video = subprocess.run(
+        [ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi",
+         "-i", "color=c=0x00cc00:s=160x90:r=10:d=2", "-an",
+         "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8",
+         "-b:v", "100k", "-pix_fmt", "yuv420p", str(assets / "green.webm")],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert video.returncode == 0, video.stderr[-2000:]
+    Image.new("RGB", (20, 20), (0, 0, 220)).save(assets / "blue.png")
+    if include_audio:
+        tone = subprocess.run(
+            [ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi",
+             "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+             "-c:a", "pcm_s16le", str(assets / "tone.wav")],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert tone.returncode == 0, tone.stderr[-2000:]
+    scene_html = '''<!doctype html>
+<html><head><meta charset="utf-8"><style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}
+#bg{position:fixed;inset:0}
+</style></head><body><div id="bg"></div><script>
+window.film={duration:2,ready:Promise.resolve(),frame:function(t){
+  var idx=Math.round(t*10+0.0001);
+  var r=Math.min(220,20+idx*15);
+  var b=Math.max(20,220-idx*15);
+  document.getElementById('bg').style.backgroundColor='rgb('+r+',40,'+b+')';
+}};
+</script></body></html>'''
+    (scenes / "opening.html").write_text(scene_html, encoding="utf-8")
+    audio_html = ""
+    if include_audio:
+        audio_html = (
+            '<section id="audio-track" data-label="音频层">'
+            '<audio id="tone" src="assets/tone.wav#t=0,2" at="0" speed="1.5" '
+            'fade="0.2,0.3" volume="0.8"></audio></section>'
+        )
+    film_html = f'''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=160,height=90">
+<meta name="film-fps" content="{fps}">
+<style>html,body{{margin:0;width:100%;height:100%;overflow:hidden;background:#000}}</style>
+</head><body>
+<section id="scene-track" data-label="HTML场景">
+<iframe id="scene-bg" src="scenes/opening.html#t=0,2" at="0"
+ style="left:0px;top:0px;width:160px;height:90px"></iframe>
+</section>
+<section id="video-track" data-label="视频层">
+<video id="video-green" src="assets/green.webm#t=0,2" at="0"
+ style="left:0px;top:0px;width:40px;height:40px;object-fit:fill"></video>
+</section>
+<section id="image-track" data-label="图片层">
+<img id="image-blue" src="assets/blue.png#t=0,2" at="0"
+ style="left:140px;top:0px;width:20px;height:20px;object-fit:fill"/>
+</section>
+{audio_html}
+</body></html>'''
+    (project / fd.FILM_NAME).write_text(film_html, encoding="utf-8")
+    state = fd.read_project_film(project_id)
+    assert state["exists"], state
+    if include_audio:
+        saved = fd.edit_project_film(
+            project_id, state["rev"],
+            [{"op": "set", "clip": "tone", "field": "volume_envelope",
+              "value": [{"t": 0, "v": 1}, {"t": 1.333333, "v": 0.25}]}],
+            require_base=True, source="range-audio-fixture",
+        )
+        assert saved["ok"], saved
+        state = fd.read_project_film(project_id)
+    return project_id, state["rev"], project
+
+
+def _extract_mp4_frames(ffmpeg: str, output: Path, tmp_path: Path, indices, prefix: str):
+    selection = "+".join(f"eq(n\\,{index})" for index in indices)
+    pattern = tmp_path / f"{prefix}-%02d.png"
+    completed = subprocess.run(
+        [ffmpeg, "-y", "-loglevel", "error", "-i", str(output),
+         "-vf", f"select={selection}", "-fps_mode", "passthrough",
+         "-frames:v", str(len(indices)), str(pattern)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert completed.returncode == 0, completed.stderr[-2000:]
+    return [tmp_path / f"{prefix}-{index + 1:02d}.png" for index in range(len(indices))]
+
+
+def _decode_pcm(ffmpeg: str, path: Path):
+    from array import array
+    import sys
+    completed = subprocess.run(
+        [ffmpeg, "-v", "error", "-i", str(path), "-vn", "-ac", "1",
+         "-ar", "48000", "-f", "f32le", "pipe:1"],
+        capture_output=True, timeout=30,
+    )
+    assert completed.returncode == 0, completed.stderr.decode("utf-8", errors="replace")[-2000:]
+    samples = array("f")
+    samples.frombytes(completed.stdout)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples
+
+
+def _pcm_rms(samples, start: float, end: float) -> float:
+    import math
+    chunk = samples[int(start * 48000):int(end * 48000)]
+    assert chunk, (start, end, len(samples))
+    return math.sqrt(sum(float(value) * float(value) for value in chunk) / len(chunk))
+
+
+def test_range_export_renders_exact_absolute_timeline_frames_and_multitrack(tmp_path, monkeypatch):
+    pytest.importorskip("playwright.sync_api")
+    from video_director import film_document as fd, film_render, prober, renderer
+
+    try:
+        ffmpeg = renderer._ffmpeg()
+    except Exception as exc:  # pragma: no cover - environment-dependent binary
+        pytest.skip(f"FFmpeg is unavailable in this environment: {exc}")
+
+    project_id, revision, project = _write_range_export_fixture(tmp_path, monkeypatch)
+    film_before = (project / fd.FILM_NAME).read_bytes()
+    history_dir = project / ".video-director"
+    assert not history_dir.exists()
+
+    result = film_render.render_project_film(
+        project_id, revision, fps=10, range_start_frame=3, range_end_frame=7
+    )
+
+    output = Path(result["mp4_path"])
+    qc_path = Path(result["qc_report_path"])
+    assert result["ok"] is True
+    assert result["rendered_revision"] == revision
+    assert result["current"] is True
+    assert result["revision_status"] == "CURRENT"
+    assert result["artifact_kind"] == "final-range"
+    assert result["range_start_frame"] == 3
+    assert result["range_end_frame"] == 7
+    assert result["frame_count"] == 4
+    assert result["duration"] == pytest.approx(0.4)
+    assert result["timeline_frame_count"] == 20
+    assert result["timeline_duration"] == pytest.approx(2.0)
+    assert output.name == f"film-final-range-3-7-{revision}.mp4"
+    assert qc_path.name == f"film-final-range-3-7-{revision}.json"
+    assert output.is_file() and output.stat().st_size > 0
+    assert qc_path.is_file()
+    assert not (project / "render" / f"film-final-{revision}.mp4").exists()
+    assert not (project / "qc" / f"film-final-{revision}.json").exists()
+
+    probe = prober.probe_media(str(output))
+    assert probe.has_video_stream is True
+    assert probe.duration is not None and abs(float(probe.duration) - 0.4) <= 0.15
+    qc = json.loads(qc_path.read_text(encoding="utf-8"))
+    assert qc["status"] == "PASS"
+    assert qc["artifact_kind"] == "final-range"
+    assert qc["range_start_frame"] == 3
+    assert qc["range_end_frame"] == 7
+    assert qc["range_frame_count"] == 4
+    assert qc["range_duration_seconds"] == pytest.approx(0.4)
+    assert qc["output"]["frame_count"] == 4
+    assert qc["output"]["duration_seconds"] == pytest.approx(0.4, abs=0.15)
+    assert qc["visual_samples"][0]["frame"] == 0
+    assert qc["visual_samples"][0]["timeline_frame"] == 3
+    assert qc["visual_samples"][-1]["timeline_frame"] == 6
+    assert qc["current_revision_match"] is True
+    assert qc["source_revision"] == revision
+
+    frames = _extract_mp4_frames(
+        ffmpeg, output, tmp_path, [0, 1, 2, 3], "range-frame"
+    )
+    for output_index, frame_path in enumerate(frames):
+        timeline_index = 3 + output_index
+        with Image.open(frame_path) as frame:
+            rgb = frame.convert("RGB")
+        assert rgb.size == (160, 90)
+        expected_r = min(220, 20 + timeline_index * 15)
+        expected_b = max(20, 220 - timeline_index * 15)
+        center = rgb.getpixel((80, 45))
+        assert abs(center[0] - expected_r) <= 35, (timeline_index, center, expected_r)
+        assert abs(center[1] - 40) <= 35, (timeline_index, center)
+        assert abs(center[2] - expected_b) <= 35, (timeline_index, center, expected_b)
+        video_pixel = rgb.getpixel((10, 10))
+        assert video_pixel[1] > 150 and video_pixel[0] < 90 and video_pixel[2] < 90, (
+            timeline_index, video_pixel
+        )
+        image_pixel = rgb.getpixel((150, 10))
+        assert image_pixel[2] > 150 and image_pixel[0] < 90 and image_pixel[1] < 90, (
+            timeline_index, image_pixel
+        )
+
+    assert (project / fd.FILM_NAME).read_bytes() == film_before
+    assert fd.read_project_film(project_id)["rev"] == revision
+    assert not history_dir.exists()
+
+
+def test_range_export_audio_matches_full_timeline_mix_without_envelope_reset(tmp_path, monkeypatch):
+    pytest.importorskip("playwright.sync_api")
+    from video_director import film_document as fd, film_render, renderer
+
+    try:
+        ffmpeg = renderer._ffmpeg()
+    except Exception as exc:  # pragma: no cover - environment-dependent binary
+        pytest.skip(f"FFmpeg is unavailable in this environment: {exc}")
+
+    project_id, revision, _project = _write_range_export_fixture(
+        tmp_path, monkeypatch, include_audio=True
+    )
+    full = film_render.render_project_film(project_id, revision, fps=2)
+    ranged = film_render.render_project_film(
+        project_id, revision, fps=2, range_start_frame=1, range_end_frame=3
+    )
+    assert full["duration"] == pytest.approx(2.0)
+    assert ranged["duration"] == pytest.approx(1.0)
+    assert ranged["range_start_frame"] == 1 and ranged["range_end_frame"] == 3
+    assert ranged["audio_tracks_mixed"] == 1
+
+    full_pcm = _decode_pcm(ffmpeg, Path(full["mp4_path"]))
+    range_pcm = _decode_pcm(ffmpeg, Path(ranged["mp4_path"]))
+    assert len(full_pcm) >= 48000 * 2
+    assert len(range_pcm) >= int(48000 * 0.9)
+    full_slice = full_pcm[int(0.5 * 48000):int(1.5 * 48000)]
+    count = min(len(full_slice), len(range_pcm))
+    assert count >= int(48000 * 0.9)
+    full_rms = _pcm_rms(full_slice[:count], 0.0, count / 48000)
+    range_rms = _pcm_rms(range_pcm[:count], 0.0, count / 48000)
+    assert full_rms > 0.02 and range_rms > 0.02
+    assert abs(range_rms - full_rms) / full_rms < 0.25, (full_rms, range_rms)
+    # Boundary windows must reflect the original envelope/fade instead of
+    # restarting from the clip's local 0s or a fresh fade-in.
+    for start, end in ((0.0, 0.2), (0.3, 0.5), (0.55, 0.7)):
+        full_window = _pcm_rms(full_slice[:count], start, min(end, count / 48000))
+        range_window = _pcm_rms(range_pcm[:count], start, min(end, count / 48000))
+        assert abs(range_window - full_window) / max(full_window, 1e-6) < 0.30, (
+            start, end, full_window, range_window
+        )
+    assert fd.read_project_film(project_id)["rev"] == revision
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (1, None),
+        (None, 2),
+        (True, 2),
+        (0, False),
+        (0.0, 2),
+        (0, 2.0),
+        ("0", 2),
+        (0, "2"),
+        (-1, 2),
+        (2, 2),
+        (3, 2),
+        (0, 21),
+    ],
+)
+def test_range_export_invalid_bounds_fail_closed_before_workflow_or_artifacts(
+    tmp_path, monkeypatch, start, end
+):
+    from video_director import film_document as fd, film_render, workflow_run as wf
+
+    project_id, revision, project = _write_range_export_fixture(tmp_path, monkeypatch)
+    created_runs = []
+    monkeypatch.setattr(wf, "start_run", lambda *args, **kwargs: created_runs.append((args, kwargs)))
+    with pytest.raises(fd.FilmError) as rejected:
+        wf.run_film_render_async(
+            project_id, revision, fps=10, range_start_frame=start, range_end_frame=end
+        )
+    assert rejected.value.code == "INVALID_FRAME_RANGE"
+    assert rejected.value.status == 422
+    with pytest.raises(film_render.FilmRenderError) as rejected_direct:
+        film_render.render_project_film(
+            project_id, revision, fps=10, range_start_frame=start, range_end_frame=end
+        )
+    assert rejected_direct.value.code == "INVALID_FRAME_RANGE"
+    assert rejected_direct.value.status == 422
+    assert created_runs == []
+    assert not (project / "render").exists()
+    assert not (project / "qc").exists()
+    assert (project / fd.FILM_NAME).read_bytes()
+
+
+def test_range_export_api_forwards_fields_and_rejects_invalid_bounds(tmp_path, monkeypatch):
+    import importlib
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from video_director import workflow_run as wf
+
+    project_id, revision, project = _write_range_export_fixture(tmp_path, monkeypatch)
+    import webui.server as web_server
+
+    web_server = importlib.reload(web_server)
+    web_server.COMPOSER_ROOT = tmp_path / "composer"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def post(payload):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_port}/api/editor/film/render",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Connection": "close"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read().decode("utf-8"))
+
+    try:
+        status, response = post({
+            "project_id": project_id, "expected_revision": revision,
+            "fps": 10, "range_start_frame": 0,
+        })
+        assert status == 422, response
+        assert response["code"] == "INVALID_FRAME_RANGE"
+
+        captured = []
+        monkeypatch.setattr(
+            wf, "run_film_render_async",
+            lambda *args, **kwargs: captured.append((args, kwargs)) or "range-api-run",
+        )
+        status, response = post({
+            "project_id": project_id, "expected_revision": revision,
+            "fps": 10, "range_start_frame": 2, "range_end_frame": 6,
+        })
+        assert status == 202, response
+        assert response["ok"] is True
+        assert response["run_id"] == "range-api-run"
+        assert response["range_start_frame"] == 2
+        assert response["range_end_frame"] == 6
+        assert captured[0][0][:2] == (project_id, revision)
+        assert captured[0][1]["range_start_frame"] == 2
+        assert captured[0][1]["range_end_frame"] == 6
+        assert not (project / "render").exists()
+        assert not (project / "qc").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_range_export_workflow_entrypoint_forwards_range_fields_to_worker(
+    tmp_path, monkeypatch
+):
+    from video_director import workflow_run as wf
+
+    project_id, revision, _project = _write_range_export_fixture(tmp_path, monkeypatch)
+    starts = []
+    threads = []
+
+    class CapturedThread:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+            self.started = False
+            threads.append(self)
+
+        def start(self):
+            self.started = True
+
+    monkeypatch.setattr(
+        wf, "start_run",
+        lambda kind, **kwargs: starts.append((kind, kwargs)) or "range-workflow-run",
+    )
+    monkeypatch.setattr(wf.threading, "Thread", CapturedThread)
+    run_id = wf.run_film_render_async(
+        project_id, revision, fps=10, range_start_frame=1, range_end_frame=3
+    )
+    assert run_id == "range-workflow-run"
+    assert starts[0][0] == "film_render_final"
+    assert len(threads) == 1 and threads[0].started is True
+    assert threads[0].kwargs["args"][4] == "final"
+    assert threads[0].kwargs["kwargs"]["range_start_frame"] == 1
+    assert threads[0].kwargs["kwargs"]["range_end_frame"] == 3
+
+
+def test_range_export_worker_forwards_range_fields_and_accepts_timeline_end(
+    tmp_path, monkeypatch
+):
+    from video_director import film_document as fd, film_render, prober, workflow_run as wf
+
+    project_id, revision, _project = _write_range_export_fixture(tmp_path, monkeypatch)
+    state = fd.read_project_film(project_id)
+    assert film_render.validate_frame_range_for_document(
+        state["doc"], 10, 18, 20
+    ) == (18, 20)
+    with pytest.raises(film_render.FilmRenderError) as rejected:
+        film_render.validate_frame_range_for_document(state["doc"], 10, 18, 21)
+    assert rejected.value.code == "INVALID_FRAME_RANGE"
+
+    captured = {}
+    output = tmp_path / "worker-range.mp4"
+    qc = tmp_path / "worker-range.json"
+    output.write_bytes(b"worker-range-mp4")
+    qc.write_text("{}", encoding="utf-8")
+
+    def fake_render(pid, **kwargs):
+        captured["pid"] = pid
+        captured.update(kwargs)
+        return {
+            "mp4_path": str(output), "qc_report_path": str(qc),
+            "duration": 0.2, "rendered_revision": revision, "current": True,
+        }
+
+    class FakeProbe:
+        has_video_stream = True
+        duration = 0.2
+
+    monkeypatch.setattr(film_render, "render_project_film", fake_render)
+    monkeypatch.setattr(prober, "probe_media", lambda _path: FakeProbe())
+    monkeypatch.setattr(wf, "step_update", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        wf, "finish_run",
+        lambda run_id, status, result=None: captured.update(
+            {"status": status, "result": result}
+        ),
+    )
+    wf._film_render_worker(
+        "range-worker-run", project_id, revision, 10, "final",
+        range_start_frame=2, range_end_frame=4,
+    )
+    assert captured["pid"] == project_id
+    assert captured["expected_revision"] == revision
+    assert captured["fps"] == 10
+    assert captured["range_start_frame"] == 2
+    assert captured["range_end_frame"] == 4
+    assert captured["status"] == wf.COMPLETED
+    assert captured["result"]["verified"] is True
+
+
+def test_range_export_revision_change_publishes_neither_range_mp4_nor_qc(tmp_path, monkeypatch):
+    pytest.importorskip("playwright.sync_api")
+    from video_director import film_document as fd, film_render, renderer
+
+    try:
+        renderer._ffmpeg()
+    except Exception as exc:  # pragma: no cover - environment-dependent binary
+        pytest.skip(f"FFmpeg is unavailable in this environment: {exc}")
+
+    project_id, revision, project = _write_range_export_fixture(tmp_path, monkeypatch)
+    original_run_ffmpeg = film_render._run_ffmpeg
+    mutation = {"done": False, "revision": None}
+
+    def change_document_after_encode(*args, **kwargs):
+        result = original_run_ffmpeg(*args, **kwargs)
+        if not mutation["done"]:
+            changed = fd.edit_project_film(
+                project_id, revision,
+                [{"op": "set", "clip": "video-green", "field": "title",
+                  "value": "在区间导出期间修改"}],
+                require_base=True, source="range-revision-change-test",
+            )
+            assert changed.get("ok") is True, changed
+            mutation["done"] = True
+            mutation["revision"] = changed["rev"]
+        return result
+
+    monkeypatch.setattr(film_render, "_run_ffmpeg", change_document_after_encode)
+    with pytest.raises(film_render.FilmRenderError) as rejected:
+        film_render.render_project_film(
+            project_id, revision, fps=4, range_start_frame=1, range_end_frame=3
+        )
+    assert mutation["done"] is True and mutation["revision"] != revision
+    assert rejected.value.code == "REVISION_CONFLICT"
+    assert rejected.value.status == 409
+    assert not (project / "render" / f"film-final-range-1-3-{revision}.mp4").exists()
+    assert not (project / "qc" / f"film-final-range-1-3-{revision}.json").exists()
+    assert not (project / "render" / f"film-final-{revision}.mp4").exists()
+
+
+def test_full_and_range_exports_do_not_overwrite_each_other(tmp_path, monkeypatch):
+    pytest.importorskip("playwright.sync_api")
+    from video_director import film_document as fd, film_render, renderer
+
+    try:
+        renderer._ffmpeg()
+    except Exception as exc:  # pragma: no cover - environment-dependent binary
+        pytest.skip(f"FFmpeg is unavailable in this environment: {exc}")
+
+    project_id, revision, project = _write_range_export_fixture(tmp_path, monkeypatch)
+    film_before = (project / fd.FILM_NAME).read_bytes()
+    full = film_render.render_project_film(project_id, revision, fps=2)
+    first = film_render.render_project_film(
+        project_id, revision, fps=2, range_start_frame=0, range_end_frame=1
+    )
+    second = film_render.render_project_film(
+        project_id, revision, fps=2, range_start_frame=1, range_end_frame=2
+    )
+    full_path = Path(full["mp4_path"])
+    first_path = Path(first["mp4_path"])
+    second_path = Path(second["mp4_path"])
+    assert full_path.name == f"film-final-{revision}.mp4"
+    assert first_path.name == f"film-final-range-0-1-{revision}.mp4"
+    assert second_path.name == f"film-final-range-1-2-{revision}.mp4"
+    assert len({full_path.name, first_path.name, second_path.name}) == 3
+    for item in (full, first, second):
+        assert Path(item["mp4_path"]).is_file()
+        assert Path(item["qc_report_path"]).is_file()
+        assert Path(item["qc_report_path"]).name.endswith(".json")
+    assert full_path.read_bytes() != first_path.read_bytes()
+    assert (project / fd.FILM_NAME).read_bytes() == film_before
+    assert fd.read_project_film(project_id)["rev"] == revision
+
+
+def test_range_export_preserves_unmatched_final_and_placeholder_gates(tmp_path, monkeypatch):
+    pytest.importorskip("playwright.sync_api")
+    from video_director import film_document as fd, film_render, renderer
+
+    try:
+        renderer._ffmpeg()
+    except Exception as exc:  # pragma: no cover - environment-dependent binary
+        pytest.skip(f"FFmpeg is unavailable in this environment: {exc}")
+
+    project_id, _revision, project = _write_range_export_fixture(tmp_path, monkeypatch)
+    state = fd.read_project_film(project_id)
+    document = state["doc"]
+    document["tracks"].append({
+        "id": "unmatched-track",
+        "attrs": {"data-label": "未匹配"},
+        "clips": [fd.create_unmatched_slot(
+            "People crossing a night street", 1.0, at=0,
+            reason="NO_CANDIDATE", clip_id="slot-range-1",
+        )],
+    })
+    (project / fd.FILM_NAME).write_bytes(fd.serialize_film(document).encode("utf-8"))
+    revision = fd.read_project_film(project_id)["rev"]
+
+    with pytest.raises(film_render.FilmRenderError) as rejected:
+        film_render.render_project_film(
+            project_id, revision, fps=2, range_start_frame=0, range_end_frame=1
+        )
+    assert rejected.value.code == "UNMATCHED_SLOTS_PRESENT"
+    assert rejected.value.status == 409
+    assert not (project / "render").exists()
+
+    result = film_render.render_project_film(
+        project_id, revision, fps=2, range_start_frame=0, range_end_frame=1,
+        unmatched_export_mode="placeholder",
+    )
+    output = Path(result["mp4_path"])
+    qc_path = Path(result["qc_report_path"])
+    assert result["delivery_status"] == "NON_FINAL"
+    assert result["finalizable"] is False
+    assert result["artifact_kind"] == "non-final-range"
+    assert result["range_start_frame"] == 0 and result["range_end_frame"] == 1
+    assert output.name == f"film-non-final-range-0-1-{revision}.mp4"
+    assert qc_path.name == f"film-non-final-range-0-1-{revision}.json"
+    assert output.is_file() and output.stat().st_size > 0
+    report = json.loads(qc_path.read_text(encoding="utf-8"))
+    assert report["status"] == "NON_FINAL"
+    assert report["artifact_kind"] == "non-final-range"
+    assert report["finalizable"] is False
+    assert report["unmatched_slot_ids"] == ["slot-range-1"]
+    assert not (project / "render" / f"film-final-{revision}.mp4").exists()
+    assert not (project / "render" / f"film-final-range-0-1-{revision}.mp4").exists()
+    assert not (project / "qc" / f"film-final-range-0-1-{revision}.json").exists()
+
+
+def test_studio_range_export_browser_ui_in_out_invalidation_and_download(tmp_path, monkeypatch):
+    pytest.importorskip("playwright.sync_api")
+    import importlib
+    import threading
+    from http.server import ThreadingHTTPServer
+    from playwright.sync_api import sync_playwright
+    from video_director import config, film_document as fd
+
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(tmp_path / "composer"))
+    project_id = "range-ui-project"
+    project = config.project_dir(project_id)
+    (project / "assets").mkdir(parents=True)
+    Image.new("RGB", (20, 20), (200, 30, 30)).save(project / "assets" / "still.png")
+    film_html = '''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=160,height=90">
+<meta name="film-fps" content="10">
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}</style>
+</head><body><section id="video-main" data-label="Main">
+<img id="clip-a" src="assets/still.png#t=0,1" at="0"
+ style="left:0px;top:0px;width:160px;height:90px;object-fit:fill"/>
+</section></body></html>'''
+    (project / fd.FILM_NAME).write_text(film_html, encoding="utf-8")
+    initial = fd.read_project_film(project_id)
+    revision = initial["rev"]
+    second_project_id = "range-ui-project-two"
+    second_project = config.project_dir(second_project_id)
+    (second_project / "assets").mkdir(parents=True)
+    Image.new("RGB", (20, 20), (30, 30, 200)).save(second_project / "assets" / "still.png")
+    (second_project / fd.FILM_NAME).write_text(film_html, encoding="utf-8")
+    second_revision = fd.read_project_film(second_project_id)["rev"]
+    render_dir = project / "render"
+    qc_dir = project / "qc"
+    render_dir.mkdir()
+    qc_dir.mkdir()
+    mp4_path = render_dir / f"film-final-range-2-6-{revision}.mp4"
+    qc_path = qc_dir / f"film-final-range-2-6-{revision}.json"
+    mp4_path.write_bytes(b"range-ui-mp4")
+    qc_path.write_text('{"status":"PASS"}', encoding="utf-8")
+
+    import webui.server as web_server
+
+    web_server = importlib.reload(web_server)
+    web_server.COMPOSER_ROOT = tmp_path / "composer"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    render_requests = []
+    run_id = "range-ui-run"
+
+    def handle_render(route):
+        payload = json.loads(route.request.post_data or "{}")
+        render_requests.append(payload)
+        route.fulfill(
+            status=202,
+            content_type="application/json",
+            body=json.dumps({
+                "ok": True, "run_id": run_id, "project_id": project_id,
+                "expected_revision": payload.get("expected_revision"),
+                "range_start_frame": payload.get("range_start_frame"),
+                "range_end_frame": payload.get("range_end_frame"),
+            }),
+        )
+
+    def handle_workflow(route):
+        expected = render_requests[-1].get("expected_revision", revision)
+        start = render_requests[-1].get("range_start_frame", 2)
+        end = render_requests[-1].get("range_end_frame", 6)
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({
+                "run_id": run_id, "status": "COMPLETED", "current": None,
+                "result": {
+                    "ok": True, "verified": True,
+                    "mp4_path": str(mp4_path), "qc_report_path": str(qc_path),
+                    "rendered_revision": expected, "current_revision": expected,
+                    "current": True, "revision_status": "CURRENT",
+                    "width": 160, "height": 90,
+                    "duration": (end - start) / 10.0,
+                    "frame_count": end - start,
+                    "range_start_frame": start, "range_end_frame": end,
+                    "artifact_kind": "final-range",
+                    "qc_status": "PASS", "determinism_status": "PASS",
+                    "audio_signal_status": "NOT_PRESENT", "warnings": [],
+                },
+            }, ensure_ascii=False),
+        )
+
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1440, "height": 1000})
+            page = context.new_page()
+            page_errors = []
+            page.on("pageerror", lambda error: page_errors.append(str(error)))
+            page.route("**/api/editor/film/render", handle_render)
+            page.route("**/api/workflows/" + run_id, handle_workflow)
+            try:
+                page.set_default_navigation_timeout(10_000)
+                response = page.goto(
+                    f"http://127.0.0.1:{server.server_port}/",
+                    wait_until="domcontentloaded",
+                )
+                assert response and response.status == 200
+                page.wait_for_function("typeof window.filmStudioToggle === 'function'")
+                page.locator("#tab-editor").click()
+                page.locator("#pane-editor").wait_for(state="visible")
+                page.wait_for_function(
+                    "() => { const select=document.querySelector('#editor-project'); return !!select && select.options.length>0; }"
+                )
+                page.evaluate("""pid => {
+                  const select=document.querySelector('#editor-project');
+                  let option=[...select.options].find(item=>item.value===pid);
+                  if(!option){option=new Option(pid,pid);select.add(option);}
+                  select.value=pid;
+                  select.dispatchEvent(new Event('change',{bubbles:true}));
+                }""", project_id)
+                page.locator("#film-studio-panel.fs-studio-expanded").wait_for(state="visible")
+                page.locator('#fs-timeline .fs-clip[data-clip="clip-a"]').wait_for(state="visible")
+                range_button = page.locator('#fs-react-toolbar [data-film-action="render-range"]')
+                range_button.wait_for(state="visible")
+
+                page.evaluate("window.filmStudioSeek(0.2)")
+                page.wait_for_function(
+                    "() => Math.abs((window.filmStudioStore?.getField('playhead') ?? -1) - 0.2) < 0.001",
+                    timeout=5000,
+                )
+                page.locator('#fs-react-toolbar [data-film-action="export-range-in"]').click()
+                page.wait_for_function(
+                    "() => window.filmStudioStore?.getField('exportRangeStartFrame') === 2",
+                    timeout=5000,
+                )
+                status = page.locator('#fs-react-toolbar [data-export-range-status="true"]')
+                assert "帧 2" in status.inner_text()
+                assert "00:00.200" in status.inner_text()
+                assert range_button.is_disabled()
+
+                page.evaluate("window.filmStudioSeek(0.6)")
+                page.wait_for_function(
+                    "() => Math.abs((window.filmStudioStore?.getField('playhead') ?? -1) - 0.6) < 0.001",
+                    timeout=5000,
+                )
+                page.locator('#fs-react-toolbar [data-film-action="export-range-out"]').click()
+                page.wait_for_function(
+                    "() => window.filmStudioStore?.getField('exportRangeEndFrame') === 6",
+                    timeout=5000,
+                )
+                assert "区间 2–6 帧（0.400 秒）" in status.inner_text()
+                assert range_button.is_enabled()
+
+                range_button.click()
+                page.wait_for_function(
+                    "() => window.filmStudioStore?.getField('rendering') === true",
+                    timeout=5000,
+                )
+                page.locator("#fs-render-result").wait_for(state="visible", timeout=10_000)
+                page.wait_for_function(
+                    "() => window.filmStudioStore?.getField('rendering') === false",
+                    timeout=5000,
+                )
+                assert render_requests == [{
+                    "project_id": project_id,
+                    "expected_revision": revision,
+                    "range_start_frame": 2,
+                    "range_end_frame": 6,
+                }], render_requests
+                result_text = page.locator("#fs-render-result-text").inner_text()
+                assert "区间帧 2–6" in result_text
+                assert "0.40 秒" in result_text
+                assert revision in result_text
+                link = page.locator("#fs-render-download")
+                assert link.is_visible()
+                assert link.get_attribute("href") == "/file?path=" + __import__("urllib.parse").parse.quote(str(mp4_path), safe="")
+                assert page.locator("#fs-qc-download").is_visible()
+
+                edited = fd.edit_project_film(
+                    project_id, revision,
+                    [{"op": "set", "clip": "clip-a", "field": "title", "value": "UI revision changed"}],
+                    require_base=True, source="range-ui-revision-change",
+                )
+                assert edited.get("ok") is True, edited
+                new_revision = edited["rev"]
+                assert new_revision != revision
+                page.evaluate("window.filmStudioReload()")
+                page.wait_for_function(
+                    "arg => window.filmStudioStore?.getField('revision') === arg",
+                    arg=new_revision, timeout=15000,
+                )
+                page.wait_for_function(
+                    "() => window.filmStudioStore?.getField('exportRangeStartFrame') === null && window.filmStudioStore?.getField('exportRangeEndFrame') === null",
+                    timeout=5000,
+                )
+                assert page.evaluate("window.filmStudioStore?.getField('exportRangeProjectId')") == ""
+                assert page.evaluate("window.filmStudioStore?.getField('exportRangeRevision')") == ""
+                range_button = page.locator('#fs-react-toolbar [data-film-action="render-range"]')
+                assert range_button.is_disabled()
+                assert "当前播放头帧" in status.inner_text()
+
+                # A second range selection is bound to the new revision, then
+                # invalidated again when the Studio switches projects.
+                page.evaluate("window.filmStudioSeek(0.1)")
+                page.locator('#fs-react-toolbar [data-film-action="export-range-in"]').click()
+                page.wait_for_function(
+                    "() => window.filmStudioStore?.getField('exportRangeStartFrame') === 1",
+                    timeout=5000,
+                )
+                page.evaluate("window.filmStudioSeek(0.3)")
+                page.locator('#fs-react-toolbar [data-film-action="export-range-out"]').click()
+                page.wait_for_function(
+                    "() => window.filmStudioStore?.getField('exportRangeEndFrame') === 3",
+                    timeout=5000,
+                )
+                assert range_button.is_enabled()
+                page.evaluate("""pid => {
+                  const select=document.querySelector('#editor-project');
+                  let option=[...select.options].find(item=>item.value===pid);
+                  if(!option){option=new Option(pid,pid);select.add(option);}
+                  select.value=pid;
+                  select.dispatchEvent(new Event('change',{bubbles:true}));
+                }""", second_project_id)
+                page.wait_for_function(
+                    "arg => window.filmStudioStore?.getField('projectId') === arg.projectId && window.filmStudioStore?.getField('revision') === arg.revision",
+                    arg={"projectId": second_project_id, "revision": second_revision},
+                    timeout=15000,
+                )
+                assert second_revision
+                page.wait_for_function(
+                    "() => window.filmStudioStore?.getField('exportRangeStartFrame') === null && window.filmStudioStore?.getField('exportRangeEndFrame') === null",
+                    timeout=5000,
+                )
+                assert page.evaluate("window.filmStudioStore?.getField('exportRangeProjectId')") == ""
+                assert page.evaluate("window.filmStudioStore?.getField('exportRangeRevision')") == ""
+                range_button = page.locator('#fs-react-toolbar [data-film-action="render-range"]')
+                assert range_button.is_disabled()
+                assert not page_errors, page_errors
+            finally:
+                context.close()
+                browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

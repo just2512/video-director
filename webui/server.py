@@ -2004,13 +2004,23 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(raw_fps, bool) or not isinstance(raw_fps, int) or not 1 <= raw_fps <= 60:
                     raise fd.FilmError("INVALID_FPS", "帧率必须是 1–60 的整数。", 422)
                 from video_director import workflow_run as vd_wf
+                range_start_frame = payload.get("range_start_frame")
+                range_end_frame = payload.get("range_end_frame")
                 run_id = vd_wf.run_film_render_async(
                     pid, expected_revision, fps=raw_fps,
                     unmatched_export_mode=unmatched_export_mode,
+                    range_start_frame=range_start_frame,
+                    range_end_frame=range_end_frame,
                 )
-                self._send_json({"ok": True, "run_id": run_id, "project_id": pid,
-                                 "expected_revision": expected_revision,
-                                 "delivery_mode": "NON_FINAL" if unmatched_export_mode == "placeholder" else "FINAL"}, 202)
+                response = {
+                    "ok": True, "run_id": run_id, "project_id": pid,
+                    "expected_revision": expected_revision,
+                    "delivery_mode": "NON_FINAL" if unmatched_export_mode == "placeholder" else "FINAL",
+                }
+                if range_start_frame is not None or range_end_frame is not None:
+                    response["range_start_frame"] = range_start_frame
+                    response["range_end_frame"] = range_end_frame
+                self._send_json(response, 202)
                 return True
 
             if route == "/api/editor/film/insert-asset":
