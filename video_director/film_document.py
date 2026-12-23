@@ -791,7 +791,7 @@ _FILM_CLIP_ATTRIBUTES = _FILM_GLOBAL_ATTRIBUTES | {
     "alt", "size", "width", "height", "opacity", "src_in", "src_out", "poster",
     "controls", "autoplay", "loop", "preload", "playsinline", "crossorigin",
     "target", "rel", "sandbox",
-    "data-asset-id", "data-clip-id", "data-clip-locked", "data-film-keyframes",
+    "data-asset-id", "data-clip-id", "data-clip-locked", "data-link", "data-film-keyframes",
     "data-film-grade",
     "data-film-mask-keyframes", "data-film-mask-space", "data-film-transform", "data-kind",
     "data-label", "data-motion-instance", "data-motion-recipe-id", "data-motion-recipe-version",
@@ -998,6 +998,13 @@ def _film_runtime_metadata_issues(clip: dict) -> list[str]:
     duration = clip_duration(clip)
     if duration is None or not math.isfinite(float(duration)) or duration <= 0:
         duration = None
+
+    link_value = attrs.get("data-link")
+    if link_value is not None:
+        if clip.get("tag") == "gap":
+            issues.append("data-link 不能用于 gap 片段")
+        elif not isinstance(link_value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", link_value):
+            issues.append("data-link 必须是 1–128 位字母、数字、下划线或连字符")
 
     transform_text = attrs.get("data-film-transform")
     if transform_text is not None:
@@ -2027,7 +2034,10 @@ def _validate_doc(doc: dict):
     _normalize_film_markers(doc.get("markers", []), max_time=_film_document_duration(doc))
 
 
-def _apply_ripple_delete(doc: dict, clip_id: str, requested_split_ids: Any = None) -> dict:
+def _apply_ripple_delete(
+    doc: dict, clip_id: str, requested_split_ids: Any = None,
+    split_link_halves: dict[str, list[str]] | None = None,
+) -> dict:
     """Delete the selected clip's timeline interval and ripple every unlocked track."""
     target_track, target_clip = _find_clip(doc, clip_id)
     _ensure_unlocked(target_track, target_clip)
@@ -2147,6 +2157,7 @@ def _apply_ripple_delete(doc: dict, clip_id: str, requested_split_ids: Any = Non
                 continue
 
             original_duration = end - at
+            original_link = attrs.get("data-link")
             left_fade = None
             right_fade = None
             if left_duration > eps:
@@ -2188,6 +2199,8 @@ def _apply_ripple_delete(doc: dict, clip_id: str, requested_split_ids: Any = Non
                     split_ids[cid] = new_id
                     right["id"] = new_id
                     right["attrs"]["id"] = new_id
+                    if original_link and split_link_halves is not None:
+                        split_link_halves.setdefault(str(original_link), []).append(new_id)
                 else:
                     # If only the right part survives, preserve its stable original ID.
                     right["id"] = cid
@@ -2355,7 +2368,10 @@ def _roll_trim(doc: dict, left_id: str, right_id: str, delta: Any) -> dict:
     return {"clip": left_id, "other_clip": right_id, "delta": _fmt(amount)}
 
 
-def _insert_ripple(doc: dict, track_id: str, raw_clip: Any, at_value: Any) -> dict:
+def _insert_ripple(
+    doc: dict, track_id: str, raw_clip: Any, at_value: Any,
+    split_link_halves: dict[str, list[str]] | None = None,
+) -> dict:
     """Insert a clip and ripple the target track plus explicitly sync-locked tracks."""
     target = _find_track(doc, track_id)
     _ensure_unlocked(target)
@@ -2436,6 +2452,7 @@ def _insert_ripple(doc: dict, track_id: str, raw_clip: Any, at_value: Any) -> di
             if offset <= 0.001 or old_duration - offset <= 0.001:
                 raise FilmError("INSERT_SPLIT_TOO_CLOSE", f"插入点过于接近片段 {clip['id']} 的边缘，无法安全切分", 422)
             left_fade, right_fade = _split_fade(clip_attrs.get("fade"), old_duration, offset)
+            original_link = clip_attrs.get("data-link")
             original_src = str(clip_attrs.get("src") or "")
             source_in, source_out = _source_range(original_src)
             if source_out is None:
@@ -2466,6 +2483,8 @@ def _insert_ripple(doc: dict, track_id: str, raw_clip: Any, at_value: Any) -> di
             _store_fade(clip_attrs, left_fade)
             _store_fade(right_attrs, right_fade)
             split_ids[clip["id"]] = right_id
+            if original_link and split_link_halves is not None:
+                split_link_halves.setdefault(str(original_link), []).append(right_id)
             rewritten.extend((clip, right))
             shifted_ids.append(right_id)
         track["clips"] = rewritten
@@ -2696,6 +2715,105 @@ def _shift_film_keyframes_for_extension(attrs: dict, extension: float) -> None:
     attrs["data-film-keyframes"] = json.dumps(channels, ensure_ascii=False, separators=(",", ":"))
 
 
+def _link_clip_targets(
+    doc: dict, op: dict, *, minimum: int,
+) -> list[tuple[dict, dict]]:
+    raw = op.get("clips")
+    if not isinstance(raw, list) or len(raw) < minimum:
+        raise FilmError("INVALID_LINK_TARGETS", f"link/unlink 需要至少 {minimum} 个片段 ID", 422)
+    ids: list[str] = []
+    seen: set[str] = set()
+    for value in raw:
+        if not isinstance(value, str) or not value:
+            raise FilmError("INVALID_LINK_TARGETS", "link/unlink 的片段 ID 必须是非空字符串", 422)
+        if value in seen:
+            raise FilmError("DUPLICATE_LINK_TARGET", f"link/unlink 包含重复片段 ID：{value}", 422)
+        seen.add(value)
+        ids.append(value)
+    picked = [_find_clip(doc, clip_id) for clip_id in ids]
+    for track, clip in picked:
+        _ensure_unlocked(track, clip)
+    return picked
+
+
+def _fresh_link_id(doc: dict, base: str) -> str:
+    used = {
+        str((clip.get("attrs") or {}).get("data-link"))
+        for track in doc["tracks"] for clip in track.get("clips") or []
+        if (clip.get("attrs") or {}).get("data-link")
+    }
+    candidate = base
+    suffix = 2
+    while candidate in used:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    return candidate
+
+
+def _relink_split_right_halves(doc: dict, split_links: dict[str, list[str]]) -> None:
+    """Give right halves cut from linked clips their own group, or unlink a lone half."""
+    if not split_links:
+        return
+    by_id: dict[str, tuple[dict, dict]] = {}
+    for track in doc["tracks"]:
+        for clip in track.get("clips") or []:
+            by_id[clip["id"]] = (track, clip)
+    grouped: dict[str, list[tuple[dict, dict]]] = {}
+    for original_link, right_ids in split_links.items():
+        live: list[tuple[dict, dict]] = []
+        seen: set[str] = set()
+        for right_id in right_ids:
+            if right_id in seen:
+                continue
+            seen.add(right_id)
+            found = by_id.get(right_id)
+            if found is None or (found[1].get("attrs") or {}).get("data-link") != original_link:
+                continue
+            live.append(found)
+        if live:
+            grouped[original_link] = live
+    if not grouped:
+        return
+    taken = {
+        str((clip.get("attrs") or {}).get("data-link"))
+        for track in doc["tracks"] for clip in track.get("clips") or []
+        if (clip.get("attrs") or {}).get("data-link")
+    }
+    for original_link, live in grouped.items():
+        if len(live) >= 2:
+            base = f"{original_link}-b"
+            candidate = base
+            suffix = 2
+            while candidate in taken:
+                candidate = f"{base}-{suffix}"
+                suffix += 1
+            taken.add(candidate)
+            for _track, clip in live:
+                clip["attrs"]["data-link"] = candidate
+        else:
+            _track, clip = live[0]
+            clip["attrs"].pop("data-link", None)
+
+
+def _prune_orphan_links(doc: dict) -> list[str]:
+    """Remove data-link from clips left alone in a group; fail closed on locked targets."""
+    groups: dict[str, list[tuple[dict, dict]]] = {}
+    for track in doc["tracks"]:
+        for clip in track.get("clips") or []:
+            link = (clip.get("attrs") or {}).get("data-link")
+            if link is not None:
+                groups.setdefault(str(link), []).append((track, clip))
+    cleared: list[str] = []
+    for members in groups.values():
+        if len(members) >= 2:
+            continue
+        track, clip = members[0]
+        _ensure_unlocked(track, clip)
+        clip["attrs"].pop("data-link", None)
+        cleared.append(clip["id"])
+    return cleared
+
+
 def apply_ops(
     doc: dict, ops: list[dict], *, allow_source_extension: bool = False,
 ) -> tuple[dict, list[dict]]:
@@ -2703,6 +2821,7 @@ def apply_ops(
         raise FilmError("INVALID_OPERATIONS", f"ops 必须是 1–{MAX_OPERATIONS} 项的数组")
     out = copy.deepcopy(doc)
     normalized = []
+    split_link_halves: dict[str, list[str]] = {}
     out.setdefault("markers", [])
     for index, op in enumerate(ops):
         if not isinstance(op, dict):
@@ -2750,6 +2869,24 @@ def apply_ops(
             else:
                 clip["attrs"].pop("data-clip-locked", None)
             normalized.append({"op": "clip_lock", "clip": clip["id"], "locked": locked})
+        elif kind == "link":
+            picked = _link_clip_targets(out, op, minimum=2)
+            ids = [clip["id"] for _track, clip in picked]
+            kept = next(
+                (str(clip["attrs"]["data-link"]) for _track, clip in picked
+                 if clip["attrs"].get("data-link")),
+                None,
+            )
+            link = kept or _fresh_link_id(out, ids[0])
+            for _track, clip in picked:
+                clip["attrs"]["data-link"] = link
+            normalized.append({"op": "link", "clips": ids, "link": link})
+        elif kind == "unlink":
+            picked = _link_clip_targets(out, op, minimum=1)
+            ids = [clip["id"] for _track, clip in picked]
+            for _track, clip in picked:
+                clip["attrs"].pop("data-link", None)
+            normalized.append({"op": "unlink", "clips": ids})
         elif kind == "element_set":
             normalized.append(_apply_element_set(out, op))
         elif kind == "set":
@@ -2865,7 +3002,7 @@ def apply_ops(
             if op.get("scope", "all") != "all":
                 raise FilmError("INVALID_RIPPLE_SCOPE", "当前只支持明确的全轨道波纹删除 scope='all'", 422)
             clip_id = str(op.get("clip") or "")
-            result = _apply_ripple_delete(out, clip_id, op.get("split_ids"))
+            result = _apply_ripple_delete(out, clip_id, op.get("split_ids"), split_link_halves)
             normalized.append({
                 "op": "ripple_delete", "clip": clip_id, "scope": "all",
                 "split_ids": result["split_ids"],
@@ -2932,7 +3069,7 @@ def apply_ops(
                 out["tracks"].remove(track)
                 normalized.append({"op": "track_remove", "track_id": track["id"], "reason": "auto_empty"})
         elif kind == "insert_ripple":
-            result = _insert_ripple(out, str(op.get("track_id") or ""), op.get("clip"), op.get("at"))
+            result = _insert_ripple(out, str(op.get("track_id") or ""), op.get("clip"), op.get("at"), split_link_halves)
             normalized.append({"op": "insert_ripple", "track_id": result["track_id"], "at": result["at"],
                                "clip": result["clip"], "split_ids": result["split_ids"],
                                "shifted_ids": result["shifted_ids"], "affected_tracks": result["affected_tracks"]})
@@ -3001,6 +3138,7 @@ def apply_ops(
             if any(right_id == c["id"] for t in out["tracks"] for c in t["clips"]):
                 raise FilmError("DUPLICATE_CLIP_ID", f"切分后 ID 已存在：{right_id}")
             original_id = clip["id"]
+            original_link = attrs.get("data-link")
             original_envelope = attrs.get("volume_envelope")
             original_keyframes = attrs.get("data-film-keyframes")
             original_fade = attrs.get("fade")
@@ -3025,6 +3163,8 @@ def apply_ops(
                 _slice_film_keyframes(right["attrs"], split_offset, duration)
             _store_fade(right["attrs"], right_fade)
             track["clips"].insert(track["clips"].index(clip) + 1, right)
+            if original_link:
+                split_link_halves.setdefault(str(original_link), []).append(right_id)
             normalized.append({"op": "split", "clip": original_id, "at": _fmt(at), "new_id": right_id})
         elif kind == "trim":
             track, clip = _find_clip(out, str(op.get("clip") or ""))
@@ -3164,6 +3304,8 @@ def apply_ops(
             normalized.append({"op": "track", "track_id": track["id"], "field": field, "value": value})
         else:
             raise FilmError("UNKNOWN_OPERATION", f"不支持的操作：{kind}")
+    _relink_split_right_halves(out, split_link_halves)
+    _prune_orphan_links(out)
     # FilmDocument order is canonical timeline order. serialize_film() emits
     # clips sorted by their timeline start; keep the in-memory result in that same
     # order so insert/overwrite operations round-trip without a false revision
@@ -3801,7 +3943,10 @@ def _replace_html_attribute(open_tag: str, name: str, value: Any) -> str:
     span = _attribute_token_span(open_tag, name)
     if value is None or value is False:
         if span:
-            return open_tag[:span[0]] + open_tag[span[1]:]
+            start, end = span
+            if start > 0 and open_tag[start - 1] in " \t":
+                start -= 1
+            return open_tag[:start] + open_tag[end:]
         return open_tag
     serialized = f'{name}="{html.escape(str(value), quote=True)}"'
     if span:

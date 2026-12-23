@@ -4567,3 +4567,245 @@ def test_review_evidence_vision_plan_still_rejected_by_existing_validation():
         )
     assert info.value.code == "LLM_INVALID_PLAN"
     assert info.value.status == 422
+
+
+def _link_attrs(doc):
+    return {
+        clip["id"]: (clip.get("attrs") or {}).get("data-link")
+        for track in doc["tracks"] for clip in track["clips"]
+    }
+
+
+def test_clip_link_unlink_merge_orphan_cleanup_and_roundtrip():
+    doc = fd.parse_film(SAMPLE)
+    linked, operations = fd.apply_ops(doc, [{
+        "op": "link", "clips": ["clip-a", "audio-1"],
+    }])
+    assert operations == [{"op": "link", "clips": ["clip-a", "audio-1"], "link": "clip-a"}]
+    assert _link_attrs(linked) == {
+        "clip-a": "clip-a", "clip-b": None, "audio-1": "clip-a",
+    }
+    reparsed = fd.parse_film(fd.serialize_film(linked))
+    assert _link_attrs(reparsed) == _link_attrs(linked)
+
+    merged, operations = fd.apply_ops(linked, [{
+        "op": "link", "clips": ["clip-b", "audio-1"],
+    }])
+    assert operations[0]["link"] == "clip-a"
+    assert _link_attrs(merged) == {
+        "clip-a": "clip-a", "clip-b": "clip-a", "audio-1": "clip-a",
+    }
+
+    partial, _ = fd.apply_ops(merged, [{"op": "unlink", "clips": ["clip-b"]}])
+    assert _link_attrs(partial) == {
+        "clip-a": "clip-a", "clip-b": None, "audio-1": "clip-a",
+    }
+    cleared, _ = fd.apply_ops(partial, [{"op": "unlink", "clips": ["audio-1"]}])
+    assert _link_attrs(cleared) == {"clip-a": None, "clip-b": None, "audio-1": None}
+
+    collision_html = SAMPLE.replace(
+        '<video id="clip-a" ', '<video id="clip-a" data-link="clip-b" ', 1,
+    ).replace(
+        '<audio id="audio-1" ', '<audio id="audio-1" data-link="clip-b" ', 1,
+    )
+    collision_doc = fd.parse_film(collision_html)
+    collision_doc, _ = fd.apply_ops(collision_doc, [{
+        "op": "insert", "track_id": "video-main",
+        "clip": {"id": "clip-c", "tag": "video",
+                 "attrs": {"src": "../assets/c.mp4#t=0,2", "at": "10"}},
+    }])
+    collision_linked, operations = fd.apply_ops(collision_doc, [{
+        "op": "link", "clips": ["clip-b", "clip-c"],
+    }])
+    assert operations[0]["link"] == "clip-b-2"
+    assert _link_attrs(collision_linked) == {
+        "clip-a": "clip-b", "clip-b": "clip-b-2",
+        "clip-c": "clip-b-2", "audio-1": "clip-b",
+    }
+
+
+def test_clip_link_split_relinks_right_halves_without_merging_left_and_right():
+    doc = fd.parse_film(SAMPLE)
+    linked, _ = fd.apply_ops(doc, [{"op": "link", "clips": ["clip-a", "audio-1"]}])
+    split, _ = fd.apply_ops(linked, [
+        {"op": "split", "clip": "clip-a", "at": 2, "new_id": "clip-a-right"},
+        {"op": "split", "clip": "audio-1", "at": 2, "new_id": "audio-1-right"},
+    ])
+    attrs = _link_attrs(split)
+    assert attrs == {
+        "clip-a": "clip-a", "clip-b": None,
+        "clip-a-right": "clip-a-b", "audio-1": "clip-a", "audio-1-right": "clip-a-b",
+    }
+    assert len({attrs["clip-a"], attrs["clip-a-right"]}) == 2
+
+    solo, _ = fd.apply_ops(linked, [
+        {"op": "split", "clip": "clip-a", "at": 1, "new_id": "clip-a-solo"},
+    ])
+    solo_attrs = _link_attrs(solo)
+    assert solo_attrs["clip-a"] == "clip-a"
+    assert solo_attrs["audio-1"] == "clip-a"
+    assert solo_attrs["clip-a-solo"] is None
+
+    second, _ = fd.apply_ops(split, [
+        {"op": "split", "clip": "clip-a", "at": 1, "new_id": "clip-a-2nd"},
+        {"op": "split", "clip": "audio-1", "at": 1, "new_id": "audio-1-2nd"},
+    ])
+    second_attrs = _link_attrs(second)
+    assert second_attrs["clip-a"] == "clip-a"
+    assert second_attrs["audio-1"] == "clip-a"
+    assert second_attrs["clip-a-2nd"] == "clip-a-b-2"
+    assert second_attrs["audio-1-2nd"] == "clip-a-b-2"
+    assert second_attrs["clip-a-right"] == "clip-a-b"
+    assert second_attrs["audio-1-right"] == "clip-a-b"
+
+
+LINK_RIPPLE_SAMPLE = '''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=1920,height=1080"></head>
+<body>
+<section id="video-main">
+<video id="v-long" src="../assets/a.mp4#t=0,10" at="0"></video>
+</section>
+<section id="audio-bed" sync-lock>
+<audio id="a-long" src="../assets/a.wav#t=0,10" at="0"></audio>
+</section>
+<section id="cut-track">
+<video id="cut-me" src="../assets/b.mp4#t=0,2" at="4"></video>
+</section>
+</body></html>'''
+
+
+def test_clip_link_ripple_delete_and_insert_ripple_split_right_halves():
+    base = fd.parse_film(LINK_RIPPLE_SAMPLE)
+    linked, _ = fd.apply_ops(base, [{"op": "link", "clips": ["v-long", "a-long"]}])
+    rippled, operations = fd.apply_ops(linked, [{
+        "op": "ripple_delete", "clip": "cut-me", "scope": "all",
+    }])
+    split_ids = operations[0]["split_ids"]
+    assert set(split_ids) == {"v-long", "a-long"}
+    rippled_attrs = _link_attrs(rippled)
+    assert rippled_attrs["v-long"] == "v-long"
+    assert rippled_attrs["a-long"] == "v-long"
+    assert rippled_attrs[split_ids["v-long"]] == "v-long-b"
+    assert rippled_attrs[split_ids["a-long"]] == "v-long-b"
+    assert "cut-me" not in rippled_attrs
+
+    linked_insert, _ = fd.apply_ops(base, [{"op": "link", "clips": ["v-long", "a-long"]}])
+    inserted, operations = fd.apply_ops(linked_insert, [{
+        "op": "insert_ripple", "track_id": "video-main", "at": 4,
+        "clip": {"id": "inserted", "tag": "video",
+                 "attrs": {"src": "../assets/new.mp4#t=0,2", "at": "4"}},
+    }])
+    split_ids = operations[0]["split_ids"]
+    assert set(split_ids) == {"v-long", "a-long"}
+    inserted_attrs = _link_attrs(inserted)
+    assert inserted_attrs["v-long"] == "v-long"
+    assert inserted_attrs["a-long"] == "v-long"
+    assert inserted_attrs[split_ids["v-long"]] == "v-long-b"
+    assert inserted_attrs[split_ids["a-long"]] == "v-long-b"
+    assert inserted_attrs["inserted"] is None
+
+    single = fd.parse_film(SAMPLE)
+    single, _ = fd.apply_ops(single, [{"op": "link", "clips": ["clip-a", "audio-1"]}])
+    single, operations = fd.apply_ops(single, [{
+        "op": "ripple_delete", "clip": "clip-b", "scope": "all",
+    }])
+    audio_right_id = operations[0]["split_ids"]["audio-1"]
+    single_attrs = _link_attrs(single)
+    assert single_attrs["clip-a"] == "clip-a"
+    assert single_attrs["audio-1"] == "clip-a"
+    assert single_attrs[audio_right_id] is None
+
+
+def test_clip_link_validation_locks_atomic_rollback_and_undo_redo(tmp_path, monkeypatch):
+    import copy
+
+    doc = fd.parse_film(SAMPLE)
+    for op, code in [
+        ({"op": "link", "clips": ["clip-a"]}, "INVALID_LINK_TARGETS"),
+        ({"op": "link", "clips": ["clip-a", "clip-a"]}, "DUPLICATE_LINK_TARGET"),
+        ({"op": "link", "clips": ["clip-a", 3]}, "INVALID_LINK_TARGETS"),
+        ({"op": "link", "clips": ["clip-a", "missing"]}, "CLIP_NOT_FOUND"),
+        ({"op": "unlink", "clips": []}, "INVALID_LINK_TARGETS"),
+    ]:
+        with pytest.raises(fd.FilmError) as info:
+            fd.apply_ops(doc, [op])
+        assert info.value.code == code
+    with pytest.raises(fd.FilmError):
+        fd.parse_film(SAMPLE.replace(
+            '<video id="clip-a" ', '<video id="clip-a" data-link="bad value" ', 1,
+        ))
+
+    locked_track = copy.deepcopy(doc)
+    locked_track["tracks"][0]["attrs"]["locked"] = ""
+    with pytest.raises(fd.FilmError, match="已锁定"):
+        fd.apply_ops(locked_track, [{"op": "link", "clips": ["clip-a", "audio-1"]}])
+
+    locked_clip = copy.deepcopy(doc)
+    locked_clip["tracks"][0]["clips"][0]["attrs"]["data-clip-locked"] = ""
+    with pytest.raises(fd.FilmError, match="已锁定"):
+        fd.apply_ops(locked_clip, [{"op": "link", "clips": ["clip-a", "audio-1"]}])
+
+    snapshot = copy.deepcopy(doc)
+    with pytest.raises(fd.FilmError) as info:
+        fd.apply_ops(doc, [
+            {"op": "set", "clip": "clip-b", "field": "at", "value": 7},
+            {"op": "link", "clips": ["clip-a", "missing"]},
+        ])
+    assert info.value.code == "CLIP_NOT_FOUND"
+    assert doc == snapshot
+
+    linked, _ = fd.apply_ops(doc, [{"op": "link", "clips": ["clip-a", "audio-1"]}])
+    locked_orphan, _ = fd.apply_ops(linked, [{"op": "clip_lock", "clip": "audio-1", "locked": True}])
+    with pytest.raises(fd.FilmError, match="已锁定"):
+        fd.apply_ops(locked_orphan, [{"op": "unlink", "clips": ["clip-a"]}])
+
+    moved, _ = fd.apply_ops(linked, [
+        {"op": "set", "clip": "clip-b", "field": "at", "value": 8},
+        {"op": "move", "clip": "clip-a", "at": 1},
+    ])
+    trimmed, _ = fd.apply_ops(moved, [{"op": "trim", "clip": "clip-a", "edge": "end", "end": 4.5}])
+    assert _link_attrs(trimmed)["clip-a"] == "clip-a"
+    assert _link_attrs(trimmed)["audio-1"] == "clip-a"
+    removed, _ = fd.apply_ops(trimmed, [{"op": "remove", "clip": "clip-a"}])
+    assert _link_attrs(removed)["audio-1"] is None
+
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(tmp_path / "composer"))
+    project_id = "film-clip-link"
+    root = tmp_path / "composer" / project_id
+    root.mkdir(parents=True)
+    film_path = root / fd.FILM_NAME
+    film_path.write_bytes(SAMPLE.encode("utf-8"))
+    original_bytes = film_path.read_bytes()
+    original = fd.read_project_film(project_id)
+    linked_result = fd.edit_project_film(
+        project_id, original["rev"],
+        [{"op": "link", "clips": ["clip-a", "audio-1"]}],
+        require_base=True, source="clip_link_test",
+    )
+    linked_bytes = film_path.read_bytes()
+    assert linked_result["rev"] != original["rev"]
+    assert b'data-link="clip-a"' in linked_bytes
+    linked_text = film_path.read_text(encoding="utf-8")
+    with pytest.raises(fd.FilmError) as info:
+        fd.edit_project_film(
+            project_id, original["rev"],
+            [{"op": "unlink", "clips": ["audio-1"]}],
+            require_base=True, source="clip_link_test",
+        )
+    assert info.value.code == "REVISION_CONFLICT"
+    assert info.value.status == 409
+    assert film_path.read_bytes() == linked_bytes
+
+    unlinked_result = fd.edit_project_film(
+        project_id, linked_result["rev"],
+        [{"op": "unlink", "clips": ["audio-1"]}],
+        require_base=True, source="clip_link_test",
+    )
+    assert film_path.read_bytes() == original_bytes
+    assert unlinked_result["rev"] == original["rev"]
+    undone = fd.undo_redo_project_film(project_id, unlinked_result["rev"], "undo")
+    assert undone["rev"] == linked_result["rev"]
+    assert film_path.read_text(encoding="utf-8") == linked_text
+    redone = fd.undo_redo_project_film(project_id, undone["rev"], "redo")
+    assert redone["rev"] == unlinked_result["rev"]
+    assert film_path.read_bytes() == original_bytes
