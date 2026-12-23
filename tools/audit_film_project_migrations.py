@@ -678,6 +678,55 @@ def _inspect_composition_revision(
         return "INVALID", None
 
 
+def _strict_history_refs(
+    git_dir: Path, project_root: Path, history_git_store: Any
+) -> tuple[bool, dict[str, str]]:
+    """Return ``(complete, refs)`` using Git's strict ref enumerator.
+
+    ``for-each-ref`` can warn about a malformed loose ref and still exit 0
+    while omitting it. ``show-ref --head`` fails on that damaged ref, so it is
+    the authoritative readability check. A legal bare History repository whose
+    native HEAD is an unborn default branch still succeeds; callers only use
+    the custom ProjectVersionStore refs as roots.
+    """
+    result = history_git_store.run_git(
+        git_dir, project_root, "show-ref", "--head", check=False)
+    if result.returncode != 0:
+        return False, {}
+    refs: dict[str, str] = {}
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            return False, {}
+        object_id, ref_name = parts
+        if ref_name == "HEAD":
+            if not re.fullmatch(r"[0-9a-f]{40}", object_id):
+                return False, {}
+            continue
+        if (not re.fullmatch(r"[0-9a-f]{40}", object_id)
+                or not ref_name.startswith("refs/")
+                or ref_name in refs):
+            return False, {}
+        refs[ref_name] = object_id
+    # Detect symbolic/dangling loose refs that even show-ref may silently omit.
+    refs_root = git_dir / "refs"
+    if refs_root.exists():
+        try:
+            for dirpath, dirnames, filenames in os.walk(
+                    refs_root, followlinks=False):
+                dirnames.sort()
+                filenames.sort()
+                base = Path(dirpath)
+                for filename in filenames:
+                    child = base / filename
+                    ref_name = "refs/" + child.relative_to(refs_root).as_posix()
+                    if ref_name not in refs:
+                        return False, {}
+        except OSError:
+            return False, {}
+    return True, refs
+
+
 def _verify_migration_document_revision_history(
     storage_root: Path, project_root: Path, project_id: str, expected_revision: str
 ) -> str:
@@ -699,13 +748,18 @@ def _verify_migration_document_revision_history(
         store = ProjectVersionStore(project_id)
         git_dir = store.existing_git_dir()
         refs = history_git_store.list_refs(git_dir, project_root)
+        strict_ok, strict_refs = _strict_history_refs(
+            git_dir, project_root, history_git_store)
 
         # ProjectVersionStore uses the custom HEAD_REF (refs/heads/main), plus
         # refs/heads/version/<commit> pins; native bare-repository HEAD is not
         # authoritative here. Every ref and the custom head must be readable.
         root_commits: set[str] = set()
-        scan_incomplete = False
-        for ref_commit in refs.values():
+        scan_incomplete = not strict_ok
+        for ref_name, ref_commit in refs.items():
+            if strict_ok and strict_refs.get(ref_name) != ref_commit:
+                scan_incomplete = True
+        for ref_commit in list(refs.values()) + list(strict_refs.values()):
             if isinstance(ref_commit, str) and re.fullmatch(r"[0-9a-f]{40}", ref_commit):
                 root_commits.add(ref_commit)
             else:
