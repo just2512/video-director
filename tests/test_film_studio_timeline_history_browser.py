@@ -592,6 +592,277 @@ def test_react_multi_select_drag_is_one_transaction_and_undo_redo_keeps_ui_in_sy
 
 
 
+LINKED_FILM = '''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=1920,height=1080">
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#182030}</style></head>
+<body>
+<section id="video-main" data-label="主画面">
+  <video id="clip-a" src="../assets/a.mp4#t=0,2" at="0" data-link="link-pair"></video>
+  <video id="clip-b" src="../assets/b.mp4#t=0,2" at="6" data-link="link-pair"></video>
+  <video id="clip-c" src="../assets/c.mp4#t=0,2" at="12"></video>
+</section>
+</body></html>'''
+
+
+def test_react_linked_group_move_expands_from_single_selected_member(
+    tmp_path, monkeypatch
+):
+    storage_root = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage_root))
+    import webui.server as web_server
+
+    web_server = importlib.reload(web_server)
+    web_server.COMPOSER_ROOT = storage_root
+
+    project_id = "film-studio-linked-group-move-browser"
+    project_root = storage_root / project_id
+    project_root.mkdir(parents=True)
+    film_path = project_root / fd.FILM_NAME
+    film_path.write_bytes(LINKED_FILM.encode("utf-8"))
+    original_text = film_path.read_text(encoding="utf-8")
+    initial = fd.read_project_film(project_id)
+    assert initial["exists"]
+    assert _clip_positions(project_id) == {"clip-a": 0.0, "clip-b": 6.0, "clip-c": 12.0}
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page_errors: list[str] = []
+            film_edit_requests: list[dict] = []
+            film_edit_responses: list[dict] = []
+            history_requests: list[dict] = []
+            history_responses: list[dict] = []
+
+            def capture_edit(request):
+                if request.method == "POST" and request.url.endswith("/api/editor/film/edit"):
+                    try:
+                        film_edit_requests.append(json.loads(request.post_data or "{}"))
+                    except json.JSONDecodeError:
+                        film_edit_requests.append({"_invalid_json": True})
+
+            page.on("pageerror", lambda error: page_errors.append(str(error)))
+            page.on("request", capture_edit)
+            try:
+                response = page.goto(
+                    f"http://127.0.0.1:{server.server_port}/",
+                    wait_until="domcontentloaded",
+                )
+                assert response and response.status == 200
+                page.wait_for_function("typeof window.filmStudioToggle === 'function'")
+                page.locator("#tab-editor").click()
+                page.locator("#pane-editor").wait_for(state="visible")
+                page.wait_for_function(
+                    "() => { const select=document.querySelector('#editor-project'); "
+                    "return !!select && select.options.length > 0; }"
+                )
+                page.evaluate(
+                    """pid => {
+                      const select=document.querySelector('#editor-project');
+                      let option=[...select.options].find(item=>item.value===pid);
+                      if(!option){option=new Option(pid,pid);select.add(option);}
+                      select.value=pid;
+                    }""",
+                    project_id,
+                )
+                page.evaluate("window.filmStudioToggle()")
+                page.locator("#film-studio-panel.fs-studio-expanded").wait_for(state="visible")
+                for clip_id in ("clip-a", "clip-b", "clip-c"):
+                    page.locator(f'#fs-timeline .fs-clip[data-clip="{clip_id}"]').wait_for(
+                        state="visible"
+                    )
+                page.wait_for_function(
+                    "() => typeof window.filmStudioReactTimeline?.renderSurface === 'function' "
+                    "&& !!document.querySelector('.fs-react-timeline-surface')",
+                    timeout=10000,
+                )
+                before_text = film_path.read_text(encoding="utf-8")
+                before_revision = fd.read_project_film(project_id)["rev"]
+
+                # Select ONLY the first linked member; the gesture must expand the
+                # data-link group itself, without a second selection store.
+                page.locator('#fs-timeline .fs-clip[data-clip="clip-a"]').click()
+                selected_ids = page.evaluate(
+                    "window.filmStudioStore.getSnapshot().selectedIds"
+                )
+                assert selected_ids == ["clip-a"], selected_ids
+
+                pixels_per_second = page.evaluate(
+                    "window.filmStudioStore.getSnapshot().pixelsPerSecond"
+                )
+                assert isinstance(pixels_per_second, (int, float)) and pixels_per_second > 0
+                clip = page.locator('#fs-timeline .fs-clip[data-clip="clip-a"]')
+                bounds = clip.bounding_box()
+                assert bounds
+                start_x = bounds["x"] + bounds["width"] / 2
+                start_y = bounds["y"] + bounds["height"] / 2
+                edit_count_before = len(film_edit_requests)
+                page.mouse.move(start_x, start_y)
+                page.mouse.down()
+                page.mouse.move(start_x + pixels_per_second, start_y, steps=6)
+
+                # Preview shows BOTH linked members moving; nothing is written yet.
+                page.wait_for_function(
+                    """() => {
+                      const state=window.filmStudioStore?.getSnapshot();
+                      const preview=state?.timelineGesturePreview;
+                      return !!state?.timelineGestureContext?.active &&
+                        !!preview?.['clip-a'] && !!preview?.['clip-b'] &&
+                        preview['clip-a'].left != null && preview['clip-b'].left != null;
+                    }""",
+                    timeout=5000,
+                )
+                assert len(film_edit_requests) == edit_count_before, film_edit_requests
+                assert film_path.read_text(encoding="utf-8") == before_text
+                assert page.evaluate(
+                    "window.filmStudioStore.getSnapshot().revision"
+                ) == before_revision
+
+                with page.expect_response(
+                    lambda response: response.request.method == "POST"
+                    and response.url.endswith("/api/editor/film/edit"),
+                    timeout=10000,
+                ) as edit_response:
+                    page.mouse.up()
+                film_edit_responses.append({
+                    "status": edit_response.value.status, "body": edit_response.value.text()
+                })
+                _wait_for_timeline_commit(
+                    page,
+                    """revision => {
+                      const state=window.filmStudioStore?.getSnapshot();
+                      const clips=(state?.film?.tracks||[]).flatMap(track=>track.clips||[]);
+                      const a=clips.find(clip=>clip.id==='clip-a');
+                      const b=clips.find(clip=>clip.id==='clip-b');
+                      const c=clips.find(clip=>clip.id==='clip-c');
+                      return !!state && !state.busy && state.pendingTransaction===null &&
+                        state.revision!==revision &&
+                        Math.abs(Number(a?.at)-1)<0.001 &&
+                        Math.abs(Number(b?.at)-7)<0.001 &&
+                        Math.abs(Number(c?.at)-12)<0.001 &&
+                        state.timelineGestureContext===null &&
+                        state.timelineGesturePreview===null;
+                    }""",
+                    before_revision, project_id, film_edit_requests, film_edit_responses, page_errors, "linked group move commit",
+                )
+                after_drag = fd.read_project_film(project_id)
+                after_drag_text = film_path.read_text(encoding="utf-8")
+                after_drag_revision = after_drag["rev"]
+                assert after_drag_revision != before_revision
+                # Both linked members moved with the same delta; original offsets
+                # preserved; the unlinked clip stayed put.
+                assert _clip_positions(project_id) == {
+                    "clip-a": 1.0, "clip-b": 7.0, "clip-c": 12.0
+                }
+                assert len(film_edit_requests) == edit_count_before + 1, film_edit_requests
+                request = film_edit_requests[-1]
+                ops = request.get("ops") or []
+                assert request.get("base") == before_revision, request
+                assert len(ops) == 2, request
+                assert {op.get("clip") for op in ops} == {"clip-a", "clip-b"}, request
+                assert all(op.get("op") == "move" for op in ops), request
+                moved = {op["clip"]: float(op["at"]) for op in ops}
+                assert moved == {"clip-a": 1.0, "clip-b": 7.0}, moved
+                assert page.evaluate(
+                    "window.filmStudioStore.getSnapshot().revision"
+                ) == after_drag_revision
+
+                # One undo restores the exact original bytes and revision.
+                undo_request_count = len(history_requests)
+                undo_response_count = len(history_responses)
+                with page.expect_request(
+                    lambda request: request.method == "POST"
+                    and request.url.endswith("/api/editor/film/undo"),
+                    timeout=10000,
+                ) as undo_request:
+                    with page.expect_response(
+                        lambda response: response.request.method == "POST"
+                        and response.url.endswith("/api/editor/film/undo"),
+                        timeout=10000,
+                    ) as undo_response:
+                        page.evaluate("() => window.filmStudioUndo()")
+                history_requests.append({
+                    "action": "undo", "payload": undo_request.value.post_data_json
+                })
+                history_responses.append({
+                    "action": "undo", "status": undo_response.value.status,
+                    "body": undo_response.value.text()
+                })
+                page.wait_for_function(
+                    """revision => {
+                      const state=window.filmStudioStore?.getSnapshot();
+                      return !!state && !state.busy && state.pendingTransaction===null &&
+                        state.revision===revision &&
+                        state.timelineGestureContext===null &&
+                        state.timelineGesturePreview===null;
+                    }""",
+                    arg=before_revision,
+                    timeout=10000,
+                )
+                _assert_history_four_way(
+                    page, project_id, "undo", after_drag_revision, before_revision,
+                    history_requests[undo_request_count:], history_responses[undo_response_count:],
+                )
+                assert film_path.read_text(encoding="utf-8") == original_text
+                assert _clip_positions(project_id) == {
+                    "clip-a": 0.0, "clip-b": 6.0, "clip-c": 12.0
+                }
+
+                # One redo restores the exact moved bytes and revision.
+                redo_request_count = len(history_requests)
+                redo_response_count = len(history_responses)
+                with page.expect_request(
+                    lambda request: request.method == "POST"
+                    and request.url.endswith("/api/editor/film/redo"),
+                    timeout=10000,
+                ) as redo_request:
+                    with page.expect_response(
+                        lambda response: response.request.method == "POST"
+                        and response.url.endswith("/api/editor/film/redo"),
+                        timeout=10000,
+                    ) as redo_response:
+                        page.evaluate("() => window.filmStudioRedo()")
+                history_requests.append({
+                    "action": "redo", "payload": redo_request.value.post_data_json
+                })
+                history_responses.append({
+                    "action": "redo", "status": redo_response.value.status,
+                    "body": redo_response.value.text()
+                })
+                page.wait_for_function(
+                    """revision => {
+                      const state=window.filmStudioStore?.getSnapshot();
+                      return !!state && !state.busy && state.pendingTransaction===null &&
+                        state.revision===revision &&
+                        state.timelineGestureContext===null &&
+                        state.timelineGesturePreview===null;
+                    }""",
+                    arg=after_drag_revision,
+                    timeout=10000,
+                )
+                _assert_history_four_way(
+                    page, project_id, "redo", before_revision, after_drag_revision,
+                    history_requests[redo_request_count:], history_responses[redo_response_count:],
+                )
+                assert film_path.read_text(encoding="utf-8") == after_drag_text
+                assert _clip_positions(project_id) == {
+                    "clip-a": 1.0, "clip-b": 7.0, "clip-c": 12.0
+                }
+                assert len(film_edit_requests) == edit_count_before + 1, film_edit_requests
+                assert not page_errors, f"browser JavaScript errors: {page_errors}"
+            finally:
+                page.close()
+                browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+
 def test_react_pointer_cancel_clears_snap_drop_and_preview_without_writing(tmp_path, monkeypatch):
     storage_root = tmp_path / "storage"
     monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage_root))
