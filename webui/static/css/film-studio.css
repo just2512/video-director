@@ -189,8 +189,8 @@ html.fs-studio-open,html.fs-studio-open body{overflow:hidden!important}
 .film-studio-panel.fs-studio-expanded #fs-chat-log{flex:1 1 auto;min-height:80px;max-height:none;overflow-y:auto}
 .film-studio-panel.fs-studio-expanded #fs-static-ai-director .fs-chat-input-row,
 .film-studio-panel.fs-studio-expanded #fs-react-ai-director .fs-chat-input-row{flex:0 0 auto}
-.film-studio-panel.fs-studio-expanded .fs-monitor-pane{min-height:0}
-.film-studio-panel.fs-studio-expanded .fs-monitor-stage{aspect-ratio:auto;min-height:0;flex:1 1 auto}
+.film-studio-panel.fs-studio-expanded .fs-monitor-pane{min-height:0;overflow-y:auto;overflow-x:hidden}
+.film-studio-panel.fs-studio-expanded .fs-monitor-stage{aspect-ratio:auto;min-height:clamp(180px,22vh,240px);flex:1 1 auto}
 .film-studio-panel.fs-studio-expanded .fs-timeline-pane{
   display:flex;flex-direction:column;flex:0 0 min(35vh,420px);min-height:200px;max-height:45vh;
   margin-top:0;
