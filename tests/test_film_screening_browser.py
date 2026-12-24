@@ -619,9 +619,10 @@ async def _wait_review_draw_geometry(runtime, timeout_ms=5000) -> dict:
     ``fs-preview-composition`` iframe (via ``window.frameElement``), the inner
     ``#viewport``/``#stage`` (with its computed transform) and the
     ``#fs-review-overlay`` SVG every requestAnimationFrame and only succeeds
-    once all of them move less than 0.25 CSS px for three consecutive frames.
-    No fixed sleeps. Returns the last sampled geometry snapshot; on timeout the
-    caller can attach it to an AssertionError.
+    once all of them move less than 0.25 CSS px for three consecutive frames,
+    with a finite positive stage transform scale. No fixed sleeps. Returns the
+    last sampled geometry snapshot; on timeout the caller can attach it to an
+    AssertionError.
     """
     return await runtime.evaluate("""(timeoutMs) => new Promise((resolve) => {
       const startedAt = performance.now();
@@ -648,9 +649,18 @@ async def _wait_review_draw_geometry(runtime, timeout_ms=5000) -> dict:
       };
       const validRect = (value) => value !== null && value.length === 4 &&
         value[2] > 0 && value[3] > 0;
+      const positiveScale = (value) => {
+        if (!value || value === 'none') return false;
+        const match = /matrix\\(([^)]+)\\)/.exec(value);
+        if (!match) return false;
+        const parts = match[1].split(',').map((part) => Number(part.trim()));
+        return parts.length === 6 && parts.every(Number.isFinite) &&
+          parts[0] > 0 && parts[3] > 0;
+      };
       const complete = (state) => state.outerFrame !== null &&
         state.viewport !== null && state.stage !== null &&
         state.overlay !== null && state.svgConnected === true &&
+        positiveScale(state.stageTransform) &&
         validRect(state.outerFrame) && validRect(state.viewport) &&
         validRect(state.stage) && validRect(state.overlay);
       const same = (a, b) => (a === null && b === null) ||
@@ -731,6 +741,8 @@ async def _draw_annotation(page, overlay, tool: str, start, end, expected_count:
     await page.wait_for_function(
         "(count) => window.filmStudioReviewState().items.length === count",
         arg=expected_count)
+    if runtime is not None:
+        await _wait_review_draw_geometry_or_fail(runtime)
 
 
 def _get_review_state(port: int, project_id: str) -> dict:
@@ -759,7 +771,8 @@ def _post_review_item(port: int, project_id: str, revision: str, item: dict):
         return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
-def _run_async_studio(tmp_path, monkeypatch, films: dict[str, str], scenario) -> None:
+def _run_async_studio(tmp_path, monkeypatch, films: dict[str, str], scenario, *,
+                      viewport=None) -> None:
     storage = tmp_path / "composer"
     storage.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
@@ -782,7 +795,8 @@ def _run_async_studio(tmp_path, monkeypatch, films: dict[str, str], scenario) ->
     async def run():
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True, args=["--no-sandbox"])
-            context = await browser.new_context(viewport={"width": 1440, "height": 1000})
+            context = await browser.new_context(
+                viewport=viewport or {"width": 1440, "height": 1000})
             page = await context.new_page()
             try:
                 await scenario(page, storage, server.server_port)
@@ -1132,7 +1146,11 @@ async def _review_view_snapshot(runtime):
 
 async def _review_shape_fraction(runtime):
     snapshot = await _review_view_snapshot(runtime)
-    assert snapshot["stage"] and snapshot["bboxFraction"], snapshot
+    stage = snapshot["stage"]
+    viewport = snapshot["viewport"]
+    assert stage and stage[2] > 0 and stage[3] > 0, snapshot
+    assert viewport and viewport[2] > 0 and viewport[3] > 0, snapshot
+    assert snapshot["bboxFraction"], snapshot
     return (snapshot["bboxFraction"][0], snapshot["bboxFraction"][1])
 
 
@@ -1251,6 +1269,7 @@ def test_review_ui_revision_expiry_project_switch_and_view_transform(tmp_path, m
         await page.locator('[data-review-add="comment"]').click()
         await page.wait_for_function(
             "() => window.filmStudioReviewState().items.length === 2")
+        await _wait_review_draw_geometry_or_fail(runtime)
 
         baseline_fraction = await _review_shape_fraction(runtime)
         baseline_geometry = await runtime.evaluate("""() => {
@@ -2071,3 +2090,52 @@ def test_review_ui_ai_command_uses_selected_annotation_evidence(tmp_path, monkey
 
     _run_async_studio(tmp_path, monkeypatch,
                        {"review-a": FILM_IMAGE, "review-b": FILM_IMAGE}, scenario)
+
+
+@pytest.mark.parametrize("viewport", [
+    {"width": 1440, "height": 1000},
+    {"width": 1100, "height": 820},
+])
+def test_review_ui_monitor_stage_keeps_usable_height_after_review_growth(
+        tmp_path, monkeypatch, viewport):
+    async def scenario(page, storage, port):
+        await _open_studio_async(page, port, "review-a")
+        runtime = _runtime_frame(page)
+        overlay = runtime.locator("#fs-review-overlay")
+        await overlay.wait_for(state="attached", timeout=15000)
+        await _draw_annotation(
+            page, overlay, "rect", (0.25, 0.25), (0.55, 0.6), 1, runtime=runtime)
+        await page.evaluate("window.filmStudioSeek(1)")
+        await page.locator("#fs-review-range-start").click()
+        await page.evaluate("window.filmStudioSeek(2)")
+        await page.locator("#fs-review-range-end").click()
+        await page.locator("#fs-review-text").fill("布局回归")
+        await page.locator('[data-review-add="comment"]').click()
+        await page.wait_for_function(
+            "() => window.filmStudioReviewState().items.length === 2")
+        geometry = await _wait_review_draw_geometry_or_fail(runtime)
+        for key in ("outerFrame", "viewport", "stage"):
+            assert geometry[key][2] > 0 and geometry[key][3] >= 120, (
+                key, geometry)
+        layout = await page.evaluate("""() => {
+          const rect = (selector) => {
+            const el = document.querySelector(selector);
+            if (!el) return null;
+            const box = el.getBoundingClientRect();
+            return [box.x, box.y, box.width, box.height];
+          };
+          return {
+            assets: rect('.fs-assets-pane'),
+            inspector: rect('.fs-inspector-pane'),
+            timeline: rect('.fs-timeline-pane'),
+          };
+        }""")
+        for name in ("assets", "inspector", "timeline"):
+            box = layout[name]
+            assert box and box[2] > 0 and box[3] > 0, (name, layout, geometry)
+        fraction = await _review_shape_fraction(runtime)
+        assert abs(fraction[0] - 0.4) < 0.03, (fraction, geometry)
+        assert abs(fraction[1] - 0.425) < 0.03, (fraction, geometry)
+
+    _run_async_studio(tmp_path, monkeypatch, {"review-a": FILM_IMAGE}, scenario,
+                      viewport=viewport)
