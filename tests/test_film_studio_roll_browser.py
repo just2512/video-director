@@ -9,6 +9,7 @@ import shutil
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import threading
+import time
 
 import pytest
 from playwright.sync_api import sync_playwright
@@ -997,6 +998,434 @@ def test_film_studio_ctrl_drag_roll_trim_updates_persisted_timeline(tmp_path, mo
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+_COMPOSITE_VIDEO_TRANSFORM = (
+    '{"x":0.5,"y":0.5,"scale":1,"rotation":0,"opacity":1,'
+    '"anchor":"center","stage_width":160,"stage_height":90,'
+    '"base_width":160,"base_height":90}'
+)
+_COMPOSITE_CLIP_ATTRS = (
+    f'data-film-transform=\'{_COMPOSITE_VIDEO_TRANSFORM}\' '
+    'style="left:0px;top:0px;width:160px;height:90px;object-fit:fill"'
+)
+COMPOSITE_REEXPORT_SAMPLE = (
+    '<!doctype html><html><head><meta charset="utf-8">'
+    '<meta name="viewport" content="width=160,height=90">'
+    '<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#111}</style>'
+    '</head><body>'
+    '<section id="video-main" data-label="主画面">'
+    f'<video id="clip-a" src="assets/media.webm#t=0,2" at="0" speed="1" {_COMPOSITE_CLIP_ATTRS}></video>'
+    f'<video id="clip-b" src="assets/media.webm#t=2,4" at="2" speed="1" {_COMPOSITE_CLIP_ATTRS}></video>'
+    '</section>'
+    '<section id="audio-bed" data-label="BGM">'
+    '<audio id="audio-1" src="assets/music.wav#t=0,4.5" at="0" volume="0.2"></audio>'
+    '</section></body></html>'
+)
+
+
+def test_film_studio_trim_roll_multistep_undo_redo_external_revision_then_reexport(
+        tmp_path, monkeypatch):
+    """Trim -> Roll -> two Undo/Redo -> external revision -> real re-export."""
+    pytest.importorskip("playwright.sync_api")
+    storage_root = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage_root))
+    import webui.server as web_server
+    web_server = importlib.reload(web_server)
+    web_server.COMPOSER_ROOT = storage_root
+
+    from video_director import film_render, prober, renderer
+
+    project_id = "film-studio-composite-history-browser"
+    project_root = storage_root / project_id
+    asset_root = project_root / "assets"
+    asset_root.mkdir(parents=True)
+    ffmpeg = renderer._ffmpeg()
+    generated_video = subprocess.run(
+        [ffmpeg, "-y", "-loglevel", "error",
+         "-f", "lavfi", "-i", "color=c=0x203050:s=160x90:r=10:d=8",
+         "-an", "-c:v", "libvpx", "-pix_fmt", "yuv420p",
+         "-deadline", "realtime", "-cpu-used", "8",
+         "-lag-in-frames", "0", "-auto-alt-ref", "0",
+         "-g", "1", "-keyint_min", "1",
+         str(asset_root / "media.webm")],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert generated_video.returncode == 0, generated_video.stderr[-1000:]
+    generated_audio = subprocess.run(
+        [ffmpeg, "-y", "-loglevel", "error",
+         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=6",
+         "-c:a", "pcm_s16le", str(asset_root / "music.wav")],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert generated_audio.returncode == 0, generated_audio.stderr[-1000:]
+
+    film_path = project_root / fd.FILM_NAME
+    film_path.write_bytes(COMPOSITE_REEXPORT_SAMPLE.encode("utf-8"))
+    initial = fd.read_project_film(project_id)
+    assert initial["exists"] and initial["doc"]["stage"] == {"width": 160, "height": 90}
+    initial_bytes = film_path.read_bytes()
+
+    def source_range(clip):
+        source = str(clip["attrs"]["src"])
+        assert "#t=" in source, source
+        start, end = source.rsplit("#t=", 1)[1].split(",", 1)
+        return float(start), float(end)
+
+    def clips_by_id(state):
+        return {
+            clip["id"]: clip
+            for track in state["doc"]["tracks"]
+            for clip in track["clips"]
+        }
+
+    def store_state():
+        return page.evaluate("""() => {
+          const state = window.filmStudioStore?.getSnapshot();
+          return state ? {projectId: state.projectId, revision: state.revision,
+            busy: state.busy, pendingTransaction: state.pendingTransaction} : null;
+        }""")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1440, "height": 1200})
+            try:
+                page = context.new_page()
+                page_errors: list[str] = []
+                film_edit_requests: list[dict] = []
+                history_requests: list[dict] = []
+                history_responses: list[dict] = []
+                page.on("pageerror", lambda error: page_errors.append(str(error)))
+
+                def capture_film_edit_request(request):
+                    if request.method == "POST" and request.url.endswith("/api/editor/film/edit"):
+                        try:
+                            film_edit_requests.append(request.post_data_json)
+                        except Exception:
+                            film_edit_requests.append({"raw": request.post_data})
+
+                page.on("request", capture_film_edit_request)
+                response = page.goto(
+                    f"http://127.0.0.1:{server.server_port}/", wait_until="domcontentloaded"
+                )
+                assert response and response.status == 200
+                page.wait_for_function("typeof window.filmStudioToggle === 'function'")
+                page.locator("#tab-editor").click()
+                page.locator("#pane-editor").wait_for(state="visible")
+                page.wait_for_function(
+                    "() => { const select = document.querySelector('#editor-project'); "
+                    "return !!select && select.options.length > 0; }"
+                )
+                page.evaluate("""(pid) => {
+                  const select = document.querySelector('#editor-project');
+                  if (!select) throw new Error('project selector is missing');
+                  let option = [...select.options].find(item => item.value === pid);
+                  if (!option) { option = new Option(pid, pid); select.add(option); }
+                  select.value = pid;
+                }""", project_id)
+                page.evaluate("window.filmStudioToggle()")
+                page.locator('#film-studio-panel.fs-studio-expanded').wait_for(state="visible")
+                page.wait_for_function(
+                    "revision => window.filmStudioStore?.getSnapshot()?.revision === revision",
+                    arg=initial["rev"], timeout=15000,
+                )
+                page.locator('#fs-timeline .fs-clip[data-clip="clip-a"]').wait_for(
+                    state="visible", timeout=15000)
+                page.locator('#fs-timeline .fs-clip[data-clip="clip-b"]').wait_for(
+                    state="visible", timeout=15000)
+                scale = float(page.evaluate(
+                    "window.filmStudioStore?.getSnapshot()?.pixelsPerSecond || 36"))
+
+                # 1) Real Trim: pointer preview is ephemeral, pointer-up is one trim transaction.
+                trim_handle = page.locator(
+                    '#fs-timeline .fs-clip[data-clip="clip-b"] [data-trim="end"]')
+                trim_handle.scroll_into_view_if_needed()
+                trim_box = trim_handle.bounding_box()
+                assert trim_box and trim_box["width"] > 0 and trim_box["height"] > 0
+                trim_edit_start = len(film_edit_requests)
+                tx = trim_box["x"] + trim_box["width"] / 2
+                ty = trim_box["y"] + trim_box["height"] / 2
+                page.mouse.move(tx, ty)
+                page.mouse.down()
+                page.mouse.move(tx + scale * 0.5, ty, steps=5)
+                page.wait_for_function("""() => {
+                  const preview = window.filmStudioStore?.getSnapshot()?.timelineGesturePreview?.['clip-b'];
+                  const node = document.querySelector('#fs-timeline .fs-clip[data-clip="clip-b"]');
+                  return !!preview && typeof preview.width === 'number'
+                    && node?.dataset.reactGesturePreview === 'true';
+                }""", timeout=5000)
+                assert film_path.read_bytes() == initial_bytes, "trim preview must not write film.html"
+                assert len(film_edit_requests) == trim_edit_start, film_edit_requests[trim_edit_start:]
+                with page.expect_response(
+                    lambda item: item.request.method == "POST"
+                    and item.url.endswith("/api/editor/film/edit"),
+                    timeout=15000,
+                ) as trim_response_info:
+                    page.mouse.up()
+                trim_response = trim_response_info.value
+                assert trim_response.status == 200
+                trim_response_body = trim_response.json()
+                page.wait_for_function("""revision => {
+                  const state = window.filmStudioStore?.getSnapshot();
+                  return !!state && state.revision === revision && !state.busy
+                    && state.pendingTransaction === null;
+                }""", arg=trim_response_body.get("rev"), timeout=15000)
+                trim_requests = film_edit_requests[trim_edit_start:]
+                assert len(trim_requests) == 1, trim_requests
+                trim_ops = trim_requests[0].get("ops") or []
+                assert len(trim_ops) == 1 and trim_ops[0].get("op") == "trim", trim_requests
+                assert trim_ops[0].get("edge") == "end", trim_requests
+                assert trim_requests[0].get("project_id") == project_id, trim_requests
+                assert trim_requests[0].get("base") == initial["rev"], trim_requests
+                assert trim_requests[0].get("require_base") is True, trim_requests
+                assert float(trim_ops[0].get("end")) == pytest.approx(4.5, abs=0.001)
+                trim_after = fd.read_project_film(project_id)
+                trim_bytes = film_path.read_bytes()
+                assert trim_after["rev"] == trim_response_body["rev"] != initial["rev"]
+                trim_clips = clips_by_id(trim_after)
+                assert source_range(trim_clips["clip-b"]) == pytest.approx((2.0, 4.5))
+                assert fd.clip_end(trim_clips["clip-b"]) == pytest.approx(4.5, abs=0.001)
+                trim_store = store_state()
+                assert trim_store and trim_store["projectId"] == project_id
+                assert trim_store["revision"] == trim_after["rev"]
+                assert trim_store["busy"] is False and trim_store["pendingTransaction"] is None
+
+                # 2) Real Roll: Ctrl+drag the adjacent boundary; preview ephemeral, one roll op.
+                roll_handle = page.locator(
+                    '#fs-timeline .fs-clip[data-clip="clip-a"] [data-trim="end"]')
+                roll_handle.scroll_into_view_if_needed()
+                roll_box = roll_handle.bounding_box()
+                assert roll_box and roll_box["width"] > 0 and roll_box["height"] > 0
+                roll_geometry_before = page.evaluate("""ids => Object.fromEntries(ids.map(id => {
+                  const node = document.querySelector('#fs-timeline .fs-clip[data-clip="' + id + '"]');
+                  return [id, node ? {left: node.style.left, width: node.style.width} : null];
+                }))""", ["clip-a", "clip-b"])
+                roll_edit_start = len(film_edit_requests)
+                roll_before_rev = trim_after["rev"]
+                rx = roll_box["x"] + roll_box["width"] / 2
+                ry = roll_box["y"] + roll_box["height"] / 2
+                page.keyboard.down("Control")
+                try:
+                    page.mouse.move(rx, ry)
+                    page.mouse.down()
+                    page.mouse.move(rx + scale * 0.5, ry, steps=5)
+                    page.wait_for_function("""args => {
+                      const ids = args.ids;
+                      const state = window.filmStudioStore?.getSnapshot();
+                      const preview = state?.timelineGesturePreview;
+                      const left = document.querySelector('#fs-timeline .fs-clip[data-clip="' + ids[0] + '"]');
+                      const right = document.querySelector('#fs-timeline .fs-clip[data-clip="' + ids[1] + '"]');
+                      return !!preview?.[ids[0]]?.width && !!preview?.[ids[1]]?.left
+                        && left?.dataset.reactGesturePreview === 'true'
+                        && right?.dataset.reactGesturePreview === 'true'
+                        && left.style.width !== args.leftWidthBefore
+                        && right.style.left !== args.rightLeftBefore;
+                    }""", arg={"ids": ["clip-a", "clip-b"],
+                               "leftWidthBefore": roll_geometry_before["clip-a"]["width"],
+                               "rightLeftBefore": roll_geometry_before["clip-b"]["left"]},
+                        timeout=5000)
+                    roll_preview = page.evaluate("""ids => ({
+                      store: window.filmStudioStore?.getSnapshot()?.timelineGesturePreview,
+                      left: document.querySelector('#fs-timeline .fs-clip[data-clip="' + ids[0] + '"]')?.style.width,
+                      right: document.querySelector('#fs-timeline .fs-clip[data-clip="' + ids[1] + '"]')?.style.left
+                    })""", ["clip-a", "clip-b"])
+                    assert roll_preview["store"]["clip-a"].get("mode") == "roll", roll_preview
+                    assert film_path.read_bytes() == trim_bytes, "roll preview must not write film.html"
+                    assert len(film_edit_requests) == roll_edit_start, film_edit_requests[roll_edit_start:]
+                    with page.expect_response(
+                        lambda item: item.request.method == "POST"
+                        and item.url.endswith("/api/editor/film/edit"),
+                        timeout=15000,
+                    ) as roll_response_info:
+                        page.mouse.up()
+                finally:
+                    page.keyboard.up("Control")
+                roll_response = roll_response_info.value
+                assert roll_response.status == 200
+                roll_response_body = roll_response.json()
+                page.wait_for_function("""revision => {
+                  const state = window.filmStudioStore?.getSnapshot();
+                  return !!state && state.revision === revision && !state.busy
+                    && state.pendingTransaction === null;
+                }""", arg=roll_response_body.get("rev"), timeout=15000)
+                roll_requests = film_edit_requests[roll_edit_start:]
+                assert len(roll_requests) == 1, roll_requests
+                roll_ops = roll_requests[0].get("ops") or []
+                assert len(roll_ops) == 1 and roll_ops[0].get("op") == "roll", roll_requests
+                assert roll_ops[0].get("clip") == "clip-a" and roll_ops[0].get("other_clip") == "clip-b"
+                assert abs(float(roll_ops[0].get("delta")) - 0.5) < 0.001, roll_requests
+                assert roll_requests[0].get("base") == roll_before_rev, roll_requests
+                assert roll_requests[0].get("require_base") is True, roll_requests
+                roll_after = fd.read_project_film(project_id)
+                roll_after_bytes = film_path.read_bytes()
+                assert roll_after["rev"] == roll_response_body["rev"] != roll_before_rev
+                roll_clips = clips_by_id(roll_after)
+                left_source = source_range(roll_clips["clip-a"])
+                right_source = source_range(roll_clips["clip-b"])
+                assert left_source == pytest.approx((0.0, 2.5))
+                assert right_source == pytest.approx((2.5, 4.5))
+                assert left_source[1] == pytest.approx(right_source[0])
+                assert float(roll_clips["clip-b"]["attrs"]["at"]) == pytest.approx(2.5, abs=0.001)
+                assert fd.clip_end(roll_clips["clip-b"]) == pytest.approx(4.5, abs=0.001)
+                roll_store = store_state()
+                assert roll_store and roll_store["projectId"] == project_id
+                assert roll_store["revision"] == roll_after["rev"]
+                assert roll_store["busy"] is False and roll_store["pendingTransaction"] is None
+
+                # 3) Two sequential Undo and two sequential Redo transactions.
+                def perform_history(action: str, base_rev: str, expected_rev: str,
+                                    expected_bytes: bytes) -> None:
+                    request_index = len(history_requests)
+                    response_index = len(history_responses)
+                    endpoint = f"/api/editor/film/{action}"
+                    with page.expect_request(
+                        lambda item: item.method == "POST" and item.url.endswith(endpoint),
+                        timeout=10000,
+                    ) as history_request_info:
+                        with page.expect_response(
+                            lambda item: item.request.method == "POST"
+                            and item.url.endswith(endpoint),
+                            timeout=10000,
+                        ) as history_response_info:
+                            page.evaluate(
+                                "action => action === 'undo' "
+                                "? window.filmStudioUndo() : window.filmStudioRedo()",
+                                action,
+                            )
+                    history_requests.append({
+                        "action": action,
+                        "payload": history_request_info.value.post_data_json,
+                    })
+                    history_responses.append({
+                        "action": action,
+                        "status": history_response_info.value.status,
+                        "body": history_response_info.value.text(),
+                    })
+                    page.wait_for_function("""revision => {
+                      const state = window.filmStudioStore?.getSnapshot();
+                      return !!state && state.revision === revision && !state.busy
+                        && state.pendingTransaction === null;
+                    }""", arg=expected_rev, timeout=10000)
+                    _assert_history_four_way(
+                        page, project_id, action, base_rev, expected_rev,
+                        history_requests[request_index:], history_responses[response_index:],
+                    )
+                    assert film_path.read_bytes() == expected_bytes, action
+                    assert fd.read_project_film(project_id)["rev"] == expected_rev
+
+                perform_history("undo", roll_after["rev"], trim_after["rev"], trim_bytes)
+                perform_history("undo", trim_after["rev"], initial["rev"], initial_bytes)
+                perform_history("redo", initial["rev"], trim_after["rev"], trim_bytes)
+                perform_history("redo", trim_after["rev"], roll_after["rev"], roll_after_bytes)
+
+                # 4) Safe external revision write (lock + exact base), watcher reload,
+                # and rejection of a stale operation from the previous revision.
+                external_result = fd.edit_project_film(
+                    project_id, roll_after["rev"], [
+                        {"op": "marker_add", "id": "external-marker", "at": 4.0,
+                         "label": "External revision"},
+                    ],
+                    require_base=True, source="external_agent",
+                )
+                assert external_result["ok"] is True, external_result
+                external_state = fd.read_project_film(project_id)
+                external_rev = external_state["rev"]
+                external_bytes = film_path.read_bytes()
+                assert external_rev == external_result["rev"] != roll_after["rev"]
+                assert external_bytes != roll_after_bytes
+                assert any(
+                    marker.get("id") == "external-marker"
+                    for marker in external_state["doc"].get("markers") or []
+                ), external_state["doc"].get("markers")
+                external_clips = clips_by_id(external_state)
+                assert source_range(external_clips["clip-a"]) == pytest.approx((0.0, 2.5))
+                assert source_range(external_clips["clip-b"]) == pytest.approx((2.5, 4.5))
+                assert float(external_clips["clip-b"]["attrs"]["at"]) == pytest.approx(2.5, abs=0.001)
+                watcher_deadline = time.monotonic() + 10.0
+                watcher_state = {}
+                while time.monotonic() < watcher_deadline:
+                    watcher_state = dict(
+                        web_server._FILM_REVISION_WATCHER._projects.get(project_id) or {})
+                    if watcher_state.get("last_revision") == external_rev:
+                        break
+                    time.sleep(0.05)
+                assert watcher_state.get("last_revision") == external_rev, watcher_state
+                page.wait_for_function("""expected => {
+                  const state = window.filmStudioStore?.getSnapshot();
+                  return !!state && state.revision === expected
+                    && !state.pendingExternalRevision && !state.busy
+                    && state.pendingTransaction === null;
+                }""", arg=external_rev, timeout=20000)
+                assert store_state()["revision"] == external_rev
+                stale = page.evaluate("""async args => {
+                  const response = await fetch('/api/editor/film/edit', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                      project_id: args.pid, base: args.base, require_base: true,
+                      ops: [{op: 'move', clip: 'clip-a', track_id: 'video-main', at: 1}]
+                    })
+                  });
+                  let body = {};
+                  try { body = await response.json(); } catch (_) {}
+                  return {status: response.status, body};
+                }""", {"pid": project_id, "base": roll_after["rev"]})
+                assert stale["status"] == 409, stale
+                assert stale["body"].get("code") == "REVISION_CONFLICT", stale
+                assert film_path.read_bytes() == external_bytes
+                assert fd.read_project_film(project_id)["rev"] == external_rev
+                assert not page_errors, f"browser JavaScript errors: {page_errors}"
+            finally:
+                context.close()
+                browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    # 5) Real Chromium + FFmpeg re-export bound to the external revision.
+    project_history_root = project_root / ".video-director"
+    assert not project_history_root.exists(), "test must not initialize Project History"
+    history_path = project_root / fd.HISTORY_NAME
+    history_before_render = history_path.read_bytes() if history_path.is_file() else None
+    film_before_render = film_path.read_bytes()
+    rendered = film_render.render_project_film(project_id, expected_revision=external_rev, fps=10)
+    assert rendered["ok"] is True
+    assert rendered["rendered_revision"] == external_rev
+    assert rendered["current_revision"] == external_rev
+    assert rendered["current"] is True
+    assert rendered["revision_status"] == "CURRENT"
+    assert rendered["frame_count"] == 45
+    assert float(rendered["duration"]) == pytest.approx(4.5, abs=1e-6)
+    assert rendered["audio_tracks_mixed"] >= 1
+    output = Path(rendered["mp4_path"])
+    assert output.is_file() and output.stat().st_size > 0
+    assert output.name == f"film-final-{external_rev}.mp4"
+    output_probe = prober.probe_media(str(output))
+    assert output_probe.has_video_stream and output_probe.has_audio_stream
+    assert (output_probe.width, output_probe.height) == (160, 90)
+    assert output_probe.duration is not None
+    assert abs(float(output_probe.duration) - 4.5) <= 0.25
+    qc_path = Path(rendered["qc_report_path"])
+    assert qc_path.is_file() and qc_path.stat().st_size > 0
+    qc = json.loads(qc_path.read_text(encoding="utf-8"))
+    assert rendered["qc_status"] == "PASS"
+    assert qc["status"] == "PASS"
+    assert qc["source_revision"] == external_rev
+    assert qc["current_revision"] == external_rev
+    assert qc["current_revision_match"] is True
+    assert qc["output"]["sha256"] and len(qc["output"]["sha256"]) == 64
+    assert qc["output"]["size_bytes"] == output.stat().st_size
+    assert qc["audio"]["stream_present"] is True
+    assert all(check["status"] == "PASS" for check in qc["checks"])
+    assert film_path.read_bytes() == film_before_render
+    assert fd.read_project_film(project_id)["rev"] == external_rev
+    assert not project_history_root.exists(), "render must not initialize Project History"
+    history_after_render = history_path.read_bytes() if history_path.is_file() else None
+    assert history_after_render == history_before_render
 
 
 CROSS_TRACK_SAMPLE = """<!doctype html>
