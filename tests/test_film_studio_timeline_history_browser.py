@@ -8,6 +8,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 import threading
 
+import pytest
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 from video_director import film_document as fd
@@ -29,6 +30,15 @@ def _clip_positions(project_id: str) -> dict[str, float]:
     state = fd.read_project_film(project_id)
     return {
         str(clip["id"]): float(clip["attrs"]["at"])
+        for track in state["doc"]["tracks"]
+        for clip in track["clips"]
+    }
+
+
+def _clip_tracks(project_id: str) -> dict[str, str]:
+    state = fd.read_project_film(project_id)
+    return {
+        str(clip["id"]): str(track["id"])
         for track in state["doc"]["tracks"]
         for clip in track["clips"]
     }
@@ -598,8 +608,10 @@ LINKED_FILM = '''<!doctype html>
 <body>
 <section id="video-main" data-label="主画面">
   <video id="clip-a" src="../assets/a.mp4#t=0,2" at="0" data-link="link-pair"></video>
-  <video id="clip-b" src="../assets/b.mp4#t=0,2" at="6" data-link="link-pair"></video>
   <video id="clip-c" src="../assets/c.mp4#t=0,2" at="12"></video>
+</section>
+<section id="video-secondary" data-label="备用画面">
+  <video id="clip-b" src="../assets/b.mp4#t=0,2" at="6" data-link="link-pair"></video>
 </section>
 </body></html>'''
 
@@ -623,6 +635,9 @@ def test_react_linked_group_move_expands_from_single_selected_member(
     initial = fd.read_project_film(project_id)
     assert initial["exists"]
     assert _clip_positions(project_id) == {"clip-a": 0.0, "clip-b": 6.0, "clip-c": 12.0}
+    assert _clip_tracks(project_id) == {
+        "clip-a": "video-main", "clip-b": "video-secondary", "clip-c": "video-main"
+    }
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -681,6 +696,14 @@ def test_react_linked_group_move_expands_from_single_selected_member(
                 )
                 before_text = film_path.read_text(encoding="utf-8")
                 before_revision = fd.read_project_film(project_id)["rev"]
+                assert page.locator(
+                    '#fs-timeline .fs-track[data-track="video-main"] '
+                    '.fs-clip[data-clip="clip-a"]'
+                ).count() == 1
+                assert page.locator(
+                    '#fs-timeline .fs-track[data-track="video-secondary"] '
+                    '.fs-clip[data-clip="clip-b"]'
+                ).count() == 1
 
                 # Select ONLY the first linked member; the gesture must expand the
                 # data-link group itself, without a second selection store.
@@ -757,6 +780,10 @@ def test_react_linked_group_move_expands_from_single_selected_member(
                 assert _clip_positions(project_id) == {
                     "clip-a": 1.0, "clip-b": 7.0, "clip-c": 12.0
                 }
+                assert _clip_tracks(project_id) == {
+                    "clip-a": "video-main", "clip-b": "video-secondary",
+                    "clip-c": "video-main"
+                }
                 assert len(film_edit_requests) == edit_count_before + 1, film_edit_requests
                 request = film_edit_requests[-1]
                 ops = request.get("ops") or []
@@ -764,6 +791,9 @@ def test_react_linked_group_move_expands_from_single_selected_member(
                 assert len(ops) == 2, request
                 assert {op.get("clip") for op in ops} == {"clip-a", "clip-b"}, request
                 assert all(op.get("op") == "move" for op in ops), request
+                assert {op["clip"]: op.get("track_id") for op in ops} == {
+                    "clip-a": "video-main", "clip-b": "video-secondary"
+                }, request
                 moved = {op["clip"]: float(op["at"]) for op in ops}
                 assert moved == {"clip-a": 1.0, "clip-b": 7.0}, moved
                 assert page.evaluate(
@@ -773,17 +803,19 @@ def test_react_linked_group_move_expands_from_single_selected_member(
                 # One undo restores the exact original bytes and revision.
                 undo_request_count = len(history_requests)
                 undo_response_count = len(history_responses)
-                with page.expect_request(
-                    lambda request: request.method == "POST"
-                    and request.url.endswith("/api/editor/film/undo"),
-                    timeout=10000,
-                ) as undo_request:
-                    with page.expect_response(
+                with (
+                    page.expect_request(
+                        lambda request: request.method == "POST"
+                        and request.url.endswith("/api/editor/film/undo"),
+                        timeout=10000,
+                    ) as undo_request,
+                    page.expect_response(
                         lambda response: response.request.method == "POST"
                         and response.url.endswith("/api/editor/film/undo"),
                         timeout=10000,
-                    ) as undo_response:
-                        page.evaluate("() => window.filmStudioUndo()")
+                    ) as undo_response,
+                ):
+                    page.evaluate("() => window.filmStudioUndo()")
                 history_requests.append({
                     "action": "undo", "payload": undo_request.value.post_data_json
                 })
@@ -814,17 +846,19 @@ def test_react_linked_group_move_expands_from_single_selected_member(
                 # One redo restores the exact moved bytes and revision.
                 redo_request_count = len(history_requests)
                 redo_response_count = len(history_responses)
-                with page.expect_request(
-                    lambda request: request.method == "POST"
-                    and request.url.endswith("/api/editor/film/redo"),
-                    timeout=10000,
-                ) as redo_request:
-                    with page.expect_response(
+                with (
+                    page.expect_request(
+                        lambda request: request.method == "POST"
+                        and request.url.endswith("/api/editor/film/redo"),
+                        timeout=10000,
+                    ) as redo_request,
+                    page.expect_response(
                         lambda response: response.request.method == "POST"
                         and response.url.endswith("/api/editor/film/redo"),
                         timeout=10000,
-                    ) as redo_response:
-                        page.evaluate("() => window.filmStudioRedo()")
+                    ) as redo_response,
+                ):
+                    page.evaluate("() => window.filmStudioRedo()")
                 history_requests.append({
                     "action": "redo", "payload": redo_request.value.post_data_json
                 })
@@ -852,6 +886,184 @@ def test_react_linked_group_move_expands_from_single_selected_member(
                     "clip-a": 1.0, "clip-b": 7.0, "clip-c": 12.0
                 }
                 assert len(film_edit_requests) == edit_count_before + 1, film_edit_requests
+                assert not page_errors, f"browser JavaScript errors: {page_errors}"
+            finally:
+                page.close()
+                browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+
+def _linked_film_with_lock(lock_variant: str) -> str:
+    if lock_variant == "clip":
+        return LINKED_FILM.replace(
+            '<video id="clip-b" ',
+            '<video id="clip-b" data-clip-locked ',
+            1,
+        )
+    if lock_variant == "track":
+        return LINKED_FILM.replace(
+            '<section id="video-secondary" data-label="备用画面">',
+            '<section id="video-secondary" data-label="备用画面" locked>',
+            1,
+        )
+    raise AssertionError(lock_variant)
+
+
+@pytest.mark.parametrize("lock_variant", ["clip", "track"])
+def test_react_linked_group_move_rejects_locked_member_atomically(
+    tmp_path, monkeypatch, lock_variant
+):
+    storage_root = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage_root))
+    import webui.server as web_server
+
+    web_server = importlib.reload(web_server)
+    web_server.COMPOSER_ROOT = storage_root
+
+    project_id = f"film-studio-linked-group-locked-{lock_variant}-browser"
+    project_root = storage_root / project_id
+    project_root.mkdir(parents=True)
+    film_path = project_root / fd.FILM_NAME
+    film_text = _linked_film_with_lock(lock_variant)
+    film_path.write_bytes(film_text.encode("utf-8"))
+    original_bytes = film_path.read_bytes()
+    original_text = film_path.read_text(encoding="utf-8")
+    initial = fd.read_project_film(project_id)
+    assert initial["exists"]
+    assert _clip_positions(project_id) == {"clip-a": 0.0, "clip-b": 6.0, "clip-c": 12.0}
+    assert _clip_tracks(project_id) == {
+        "clip-a": "video-main", "clip-b": "video-secondary", "clip-c": "video-main"
+    }
+    if lock_variant == "clip":
+        assert 'id="clip-b" data-clip-locked' in film_text
+        expected_status = "锁定片段 clip-b"
+    else:
+        assert 'id="video-secondary" data-label="备用画面" locked' in film_text
+        expected_status = "锁定轨道 video-secondary"
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web_server.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page_errors: list[str] = []
+            film_edit_requests: list[dict] = []
+
+            def capture_edit(request):
+                if request.method == "POST" and request.url.endswith("/api/editor/film/edit"):
+                    try:
+                        film_edit_requests.append(json.loads(request.post_data or "{}"))
+                    except json.JSONDecodeError:
+                        film_edit_requests.append({"_invalid_json": True})
+
+            page.on("pageerror", lambda error: page_errors.append(str(error)))
+            page.on("request", capture_edit)
+            try:
+                response = page.goto(
+                    f"http://127.0.0.1:{server.server_port}/",
+                    wait_until="domcontentloaded",
+                )
+                assert response and response.status == 200
+                page.wait_for_function("typeof window.filmStudioToggle === 'function'")
+                page.locator("#tab-editor").click()
+                page.locator("#pane-editor").wait_for(state="visible")
+                page.wait_for_function(
+                    "() => { const select=document.querySelector('#editor-project'); "
+                    "return !!select && select.options.length > 0; }"
+                )
+                page.evaluate(
+                    """pid => {
+                      const select=document.querySelector('#editor-project');
+                      let option=[...select.options].find(item=>item.value===pid);
+                      if(!option){option=new Option(pid,pid);select.add(option);}
+                      select.value=pid;
+                    }""",
+                    project_id,
+                )
+                page.evaluate("window.filmStudioToggle()")
+                page.locator("#film-studio-panel.fs-studio-expanded").wait_for(state="visible")
+                for clip_id in ("clip-a", "clip-b", "clip-c"):
+                    page.locator(f'#fs-timeline .fs-clip[data-clip="{clip_id}"]').wait_for(
+                        state="visible"
+                    )
+                page.wait_for_function(
+                    "() => typeof window.filmStudioReactTimeline?.renderSurface === 'function' "
+                    "&& !!document.querySelector('.fs-react-timeline-surface')",
+                    timeout=10000,
+                )
+                if lock_variant == "clip":
+                    assert page.locator(
+                        '#fs-timeline .fs-clip[data-clip="clip-b"]'
+                    ).get_attribute("data-clip-locked") == "true"
+                else:
+                    assert page.locator(
+                        '#fs-timeline .fs-track[data-track="video-secondary"]'
+                    ).evaluate("node => node.classList.contains('fs-track-locked')")
+
+                page.locator('#fs-timeline .fs-clip[data-clip="clip-a"]').click()
+                selected_ids = page.evaluate(
+                    "window.filmStudioStore.getSnapshot().selectedIds"
+                )
+                assert selected_ids == ["clip-a"], selected_ids
+
+                pixels_per_second = page.evaluate(
+                    "window.filmStudioStore.getSnapshot().pixelsPerSecond"
+                )
+                assert isinstance(pixels_per_second, (int, float)) and pixels_per_second > 0
+                clip = page.locator('#fs-timeline .fs-clip[data-clip="clip-a"]')
+                bounds = clip.bounding_box()
+                assert bounds
+                start_x = bounds["x"] + bounds["width"] / 2
+                start_y = bounds["y"] + bounds["height"] / 2
+
+                page.mouse.move(start_x, start_y)
+                page.mouse.down()
+                page.wait_for_function(
+                    """expected => {
+                      const text=document.querySelector('#film-studio-alert-text')?.textContent || '';
+                      return text.includes('整组移动已取消') && text.includes(expected);
+                    }""",
+                    arg=expected_status,
+                    timeout=5000,
+                )
+                page.mouse.move(start_x + pixels_per_second, start_y, steps=6)
+                page.mouse.up()
+                state = page.evaluate(
+                    """() => {
+                      const state=window.filmStudioStore.getSnapshot();
+                      return {
+                        context:state.timelineGestureContext,
+                        preview:state.timelineGesturePreview,
+                        busy:state.busy,
+                        pending:state.pendingTransaction,
+                        revision:state.revision,
+                      };
+                    }"""
+                )
+                assert state == {
+                    "context": None, "preview": None, "busy": False, "pending": None,
+                    "revision": initial["rev"],
+                }, state
+                alert = page.locator("#film-studio-alert-text").text_content() or ""
+                assert "整组移动已取消" in alert and expected_status in alert, alert
+                assert film_edit_requests == [], film_edit_requests
+                assert film_path.read_bytes() == original_bytes
+                assert film_path.read_text(encoding="utf-8") == original_text
+                persisted = fd.read_project_film(project_id)
+                assert persisted["rev"] == initial["rev"]
+                assert _clip_positions(project_id) == {
+                    "clip-a": 0.0, "clip-b": 6.0, "clip-c": 12.0
+                }
+                assert _clip_tracks(project_id) == {
+                    "clip-a": "video-main", "clip-b": "video-secondary",
+                    "clip-c": "video-main"
+                }
                 assert not page_errors, f"browser JavaScript errors: {page_errors}"
             finally:
                 page.close()
