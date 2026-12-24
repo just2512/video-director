@@ -3559,6 +3559,55 @@ def _commit_film_transaction(project_id: str, before_text: str, after_text: str,
         pass
 
 
+def _recorded_history_transition(history: dict, before_text: str, after_text: str) -> bool:
+    """Return True when the observed text jump is a contiguous stack transition.
+
+    The debounced watcher can coalesce several internal edits/undo/redo
+    transactions into one observed before -> after snapshot. Walking the top
+    of the active past/future stacks from the current settled text recognizes
+    that complete chain without searching arbitrary historical states, so a
+    genuine external edit that restores an old snapshot is still recorded.
+    """
+    before_revision = revision_of(before_text)
+    after_revision = revision_of(after_text)
+
+    def state(entry: dict, text_key: str, rev_key: str):
+        text = entry.get(text_key)
+        rev = entry.get(rev_key)
+        if not isinstance(text, str) or not isinstance(rev, str):
+            return None
+        if revision_of(text) != rev:
+            return None
+        return text, rev
+
+    cursor_text, cursor_rev = after_text, after_revision
+    for entry in reversed(history.get("past") or []):
+        if not isinstance(entry, dict):
+            break
+        if entry.get("after") != cursor_text or entry.get("after_rev") != cursor_rev:
+            break
+        previous = state(entry, "before", "before_rev")
+        if previous is None:
+            break
+        cursor_text, cursor_rev = previous
+        if cursor_text == before_text and cursor_rev == before_revision:
+            return True
+
+    cursor_text, cursor_rev = after_text, after_revision
+    for entry in reversed(history.get("future") or []):
+        if not isinstance(entry, dict):
+            break
+        if entry.get("before") != cursor_text or entry.get("before_rev") != cursor_rev:
+            break
+        following = state(entry, "after", "after_rev")
+        if following is None:
+            break
+        cursor_text, cursor_rev = following
+        if cursor_text == before_text and cursor_rev == before_revision:
+            return True
+    return False
+
+
 def record_external_film_revision(
     project_id: str, before_text: str, after_text: str, *, source: str = "external_file"
 ) -> dict:
@@ -3620,6 +3669,8 @@ def record_external_film_revision(
             and last_future.get("after") == before_text
             and last_future.get("after_rev") == before_revision
         ):
+            return {"status": "already_recorded", "revision": after_revision}
+        if _recorded_history_transition(history, before_text, after_text):
             return {"status": "already_recorded", "revision": after_revision}
         if past:
             last = past[-1]

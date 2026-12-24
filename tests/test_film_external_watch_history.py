@@ -315,6 +315,219 @@ def test_external_scene_file_change_publishes_separate_refresh_event_without_fil
         {"path": "scenes/titles/opening.html", "kind": "modified"}
     ]
 
+
+def _prepare_two_entry_history(tmp_path, monkeypatch, project_id):
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(tmp_path / "composer"))
+    project = config.project_dir(project_id)
+    project.mkdir(parents=True, exist_ok=True)
+    film_path = fd._film_path(project_id)
+    film_path.write_bytes(FILM.encode("utf-8"))
+    initial = fd.read_project_film(project_id)
+    initial_bytes = film_path.read_bytes()
+    trim = fd.edit_project_film(
+        project_id, initial["rev"],
+        [{"op": "set", "clip": "clip", "field": "title", "value": "trim"}],
+        source="studio",
+    )
+    assert trim.get("ok") is True
+    trim_bytes = film_path.read_bytes()
+    roll = fd.edit_project_film(
+        project_id, trim["rev"],
+        [{"op": "set", "clip": "clip", "field": "title", "value": "roll"}],
+        source="studio",
+    )
+    assert roll.get("ok") is True
+    roll_bytes = film_path.read_bytes()
+    assert initial["rev"] != trim["rev"]
+    assert trim["rev"] != roll["rev"]
+    return project_id, film_path, initial, initial_bytes, trim, trim_bytes, roll, roll_bytes
+
+
+def test_watcher_coalesced_consecutive_undo_preserves_redo_stack(tmp_path, monkeypatch):
+    (project_id, film_path, initial, initial_bytes, trim, trim_bytes,
+     roll, roll_bytes) = _prepare_two_entry_history(
+        tmp_path, monkeypatch, "watch-coalesced-undo")
+    roll_state = fd.read_project_film(project_id)
+    events = []
+    watcher = FilmRevisionWatcher(lambda topic, payload: events.append((topic, payload)))
+    watcher.watch(
+        project_id, initial_revision=roll_state["rev"], initial_text=roll_state["text"])
+
+    # Two internal Undo transactions happen before the watcher is polled; the
+    # watcher only sees the final initial snapshot.
+    fd.undo_redo_project_film(project_id, roll_state["rev"], "undo")
+    fd.undo_redo_project_film(project_id, trim["rev"], "undo")
+    assert film_path.read_bytes() == initial_bytes
+    history_before = fd._history_read(project_id)
+    assert history_before["past"] == []
+    assert len(history_before["future"]) == 2
+
+    _poll_changed_file(watcher)
+
+    assert events == []
+    assert fd._history_read(project_id) == history_before
+    assert watcher._projects[project_id]["last_history_result"] == {
+        "status": "already_recorded", "revision": initial["rev"]
+    }
+    assert watcher._projects[project_id]["last_revision"] == initial["rev"]
+    assert watcher._projects[project_id]["last_text"] == initial["text"]
+    assert fd.undo_redo_project_film(project_id, initial["rev"], "redo")["rev"] == trim["rev"]
+    assert film_path.read_bytes() == trim_bytes
+    assert fd.undo_redo_project_film(project_id, trim["rev"], "redo")["rev"] == roll["rev"]
+    assert film_path.read_bytes() == roll_bytes
+
+
+def test_watcher_coalesced_consecutive_redo_preserves_history(tmp_path, monkeypatch):
+    (project_id, film_path, initial, initial_bytes, trim, _trim_bytes,
+     roll, roll_bytes) = _prepare_two_entry_history(
+        tmp_path, monkeypatch, "watch-coalesced-redo")
+    fd.undo_redo_project_film(project_id, roll["rev"], "undo")
+    fd.undo_redo_project_film(project_id, trim["rev"], "undo")
+    assert film_path.read_bytes() == initial_bytes
+    events = []
+    watcher = FilmRevisionWatcher(lambda topic, payload: events.append((topic, payload)))
+    watcher.watch(
+        project_id, initial_revision=initial["rev"], initial_text=initial["text"])
+
+    # Two internal Redo transactions happen before the watcher is polled.
+    fd.undo_redo_project_film(project_id, initial["rev"], "redo")
+    fd.undo_redo_project_film(project_id, trim["rev"], "redo")
+    assert film_path.read_bytes() == roll_bytes
+    history_before = fd._history_read(project_id)
+    assert len(history_before["past"]) == 2
+    assert history_before["future"] == []
+
+    _poll_changed_file(watcher)
+
+    assert events == []
+    assert fd._history_read(project_id) == history_before
+    assert watcher._projects[project_id]["last_history_result"] == {
+        "status": "already_recorded", "revision": roll["rev"]
+    }
+    assert watcher._projects[project_id]["last_revision"] == roll["rev"]
+    assert watcher._projects[project_id]["last_text"] == roll_bytes.decode("utf-8")
+
+
+def test_watcher_coalesced_consecutive_studio_saves_do_not_add_bogus_history(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(tmp_path / "composer"))
+    project_id = "watch-coalesced-saves"
+    project = config.project_dir(project_id)
+    project.mkdir(parents=True, exist_ok=True)
+    film_path = fd._film_path(project_id)
+    film_path.write_bytes(FILM.encode("utf-8"))
+    initial = fd.read_project_film(project_id)
+    initial_bytes = film_path.read_bytes()
+    events = []
+    watcher = FilmRevisionWatcher(lambda topic, payload: events.append((topic, payload)))
+    watcher.watch(
+        project_id, initial_revision=initial["rev"], initial_text=initial["text"])
+
+    trim = fd.edit_project_film(
+        project_id, initial["rev"],
+        [{"op": "set", "clip": "clip", "field": "title", "value": "trim"}],
+        source="studio",
+    )
+    trim_bytes = film_path.read_bytes()
+    roll = fd.edit_project_film(
+        project_id, trim["rev"],
+        [{"op": "set", "clip": "clip", "field": "title", "value": "roll"}],
+        source="studio",
+    )
+    assert trim.get("ok") is True and roll.get("ok") is True
+    history_before = fd._history_read(project_id)
+    assert len(history_before["past"]) == 2
+    assert [entry["source"] for entry in history_before["past"]] == ["studio", "studio"]
+    assert history_before["future"] == []
+
+    _poll_changed_file(watcher)
+
+    assert events == []
+    assert fd._history_read(project_id) == history_before
+    assert watcher._projects[project_id]["last_history_result"] == {
+        "status": "already_recorded", "revision": roll["rev"]
+    }
+    assert fd.undo_redo_project_film(project_id, roll["rev"], "undo")["rev"] == trim["rev"]
+    assert film_path.read_bytes() == trim_bytes
+    assert fd.undo_redo_project_film(project_id, trim["rev"], "undo")["rev"] == initial["rev"]
+    assert film_path.read_bytes() == initial_bytes
+
+
+def test_watcher_genuine_external_write_after_undo_clears_future_and_publishes(
+        tmp_path, monkeypatch):
+    (project_id, film_path, initial, _initial_bytes, trim, _trim_bytes,
+     roll, _roll_bytes) = _prepare_two_entry_history(
+        tmp_path, monkeypatch, "watch-external-after-undo")
+    fd.undo_redo_project_film(project_id, roll["rev"], "undo")
+    fd.undo_redo_project_film(project_id, trim["rev"], "undo")
+    events = []
+    watcher = FilmRevisionWatcher(lambda topic, payload: events.append((topic, payload)))
+    watcher.watch(
+        project_id, initial_revision=initial["rev"], initial_text=initial["text"])
+
+    external = FILM.replace('at="0"', 'at="0.5"')
+    film_path.write_bytes(external.encode("utf-8"))
+    _poll_changed_file(watcher)
+
+    history = fd._history_read(project_id)
+    assert history["future"] == []
+    assert len(history["past"]) == 1
+    entry = history["past"][0]
+    assert entry["before"] == initial["text"]
+    assert entry["after"] == external
+    assert entry["before_rev"] == initial["rev"]
+    assert entry["after_rev"] == fd.revision_of(external)
+    assert entry["source"] == "external_file"
+    assert events == [("film", {
+        "phase": "revision_changed",
+        "project_id": project_id,
+        "revision": fd.revision_of(external),
+        "source": "external_file",
+    })]
+    assert watcher._projects[project_id]["last_history_result"] == {
+        "status": "recorded", "revision": fd.revision_of(external)
+    }
+    with pytest.raises(fd.FilmError) as redo_error:
+        fd.undo_redo_project_film(project_id, fd.revision_of(external), "redo")
+    assert redo_error.value.code == "NOTHING_TO_REDO"
+
+
+def test_watcher_external_write_restoring_history_snapshot_still_clears_future(
+        tmp_path, monkeypatch):
+    (project_id, film_path, initial, _initial_bytes, trim, _trim_bytes,
+     roll, roll_bytes) = _prepare_two_entry_history(
+        tmp_path, monkeypatch, "watch-external-restores-history")
+    fd.undo_redo_project_film(project_id, roll["rev"], "undo")
+    fd.undo_redo_project_film(project_id, trim["rev"], "undo")
+    events = []
+    watcher = FilmRevisionWatcher(lambda topic, payload: events.append((topic, payload)))
+    watcher.watch(
+        project_id, initial_revision=initial["rev"], initial_text=initial["text"])
+
+    # The external writer restores bytes that already exist in history. This is
+    # still an external write, not an internal Redo, so stale future must clear.
+    film_path.write_bytes(roll_bytes)
+    _poll_changed_file(watcher)
+
+    history = fd._history_read(project_id)
+    assert history["future"] == []
+    assert len(history["past"]) == 1
+    entry = history["past"][0]
+    assert entry["before"] == initial["text"]
+    assert entry["after"] == roll_bytes.decode("utf-8")
+    assert entry["before_rev"] == initial["rev"]
+    assert entry["after_rev"] == roll["rev"]
+    assert entry["source"] == "external_file"
+    assert events == [("film", {
+        "phase": "revision_changed",
+        "project_id": project_id,
+        "revision": roll["rev"],
+        "source": "external_file",
+    })]
+    assert watcher._projects[project_id]["last_history_result"] == {
+        "status": "recorded", "revision": roll["rev"]
+    }
+
 @pytest.mark.skipif(os.name == "nt", reason="Windows 创建 symlink 需开发者模式/管理员权限（WinError 1314）")
 def test_scene_watcher_ignores_scenes_root_symlink_to_external_directory(tmp_path, monkeypatch):
     monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(tmp_path / "composer"))
