@@ -646,15 +646,23 @@ async def _wait_review_draw_geometry(runtime, timeout_ms=5000) -> dict:
           innerViewport: [window.innerWidth, window.innerHeight],
         };
       };
+      const validRect = (value) => value !== null && value.length === 4 &&
+        value[2] > 0 && value[3] > 0;
+      const complete = (state) => state.outerFrame !== null &&
+        state.viewport !== null && state.stage !== null &&
+        state.overlay !== null && state.svgConnected === true &&
+        validRect(state.outerFrame) && validRect(state.viewport) &&
+        validRect(state.stage) && validRect(state.overlay);
       const same = (a, b) => (a === null && b === null) ||
         (a !== null && b !== null && a.length === b.length &&
           a.every((value, index) => Math.abs(value - b[index]) < 0.25));
-      const pairSame = (a, b) => same(a, b);
       const stable = (current, previous) => !!previous &&
-        pairSame(current.outerFrame, previous.outerFrame) &&
-        pairSame(current.viewport, previous.viewport) &&
-        pairSame(current.stage, previous.stage) &&
-        pairSame(current.overlay, previous.overlay);
+        complete(current) &&
+        same(current.outerFrame, previous.outerFrame) &&
+        same(current.viewport, previous.viewport) &&
+        same(current.stage, previous.stage) &&
+        current.stageTransform === previous.stageTransform &&
+        same(current.overlay, previous.overlay);
       let previous = null;
       let stableFrames = 0;
       const tick = () => {
@@ -678,7 +686,13 @@ async def _wait_review_draw_geometry(runtime, timeout_ms=5000) -> dict:
 
 async def _wait_review_draw_geometry_or_fail(runtime, timeout_ms=5000) -> dict:
     result = await _wait_review_draw_geometry(runtime, timeout_ms)
-    if not result["stable"] or not result["state"]["overlay"]:
+    state = result["state"]
+    if (not result["stable"] or state["outerFrame"] is None
+            or state["viewport"] is None or state["stage"] is None
+            or not state["overlay"] or state["svgConnected"] is not True
+            or any(value[2] <= 0 or value[3] <= 0 for value in (
+                state["outerFrame"], state["viewport"], state["stage"],
+                state["overlay"]))):
         raise AssertionError(
             "review overlay geometry did not stabilize before drawing: "
             f"{result['state']}")
