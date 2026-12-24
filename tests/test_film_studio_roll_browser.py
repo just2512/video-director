@@ -12,7 +12,7 @@ import threading
 import time
 
 import pytest
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
 from video_director import film_document as fd
 
@@ -75,6 +75,68 @@ def _assert_history_four_way(page, project_id: str, action: str, base_revision: 
         "disk_revision": persisted["rev"]
     }
     assert store["busy"] is False and store["pendingTransaction"] is None, store
+
+
+def _history_failure_diagnostics(page, project_id: str, action: str,
+                                 request: dict, response: dict,
+                                 expected_revision: str) -> dict:
+    """Capture fixture-only four-way history state for immediate 409 diagnostics."""
+    try:
+        response_json = json.loads(response.get("body", ""))
+    except (TypeError, ValueError):
+        response_json = response.get("body", "")
+    try:
+        store = page.evaluate("""() => {
+          const state = window.filmStudioStore?.getSnapshot();
+          return state ? {
+            revision: state.revision, busy: state.busy,
+            pendingTransaction: state.pendingTransaction,
+            pendingExternalRevision: state.pendingExternalRevision,
+          } : null;
+        }""")
+    except PlaywrightError as exc:
+        store = {"error": str(exc)}
+    try:
+        disk_revision = fd.read_project_film(project_id).get("rev")
+    except (fd.FilmError, OSError, UnicodeError, ValueError, TypeError, KeyError) as exc:
+        disk_revision = f"error:{exc}"
+    try:
+        history = fd._history_read(project_id)
+
+        def top_revision(stack):
+            if not stack:
+                return None
+            entry = stack[-1] if isinstance(stack[-1], dict) else {}
+            return {
+                "before_rev": entry.get("before_rev"),
+                "after_rev": entry.get("after_rev"),
+                "source": entry.get("source"),
+            }
+
+        history_state = {
+            "past_count": len(history["past"]),
+            "future_count": len(history["future"]),
+            "past_top": top_revision(history["past"]),
+            "future_top": top_revision(history["future"]),
+        }
+    except (fd.FilmError, OSError, UnicodeError, ValueError, TypeError, KeyError) as exc:
+        history_state = {"error": str(exc)}
+    try:
+        transaction_exists = fd._transaction_path(project_id).exists()
+    except (fd.FilmError, OSError, ValueError) as exc:
+        transaction_exists = f"error:{exc}"
+    payload = request.get("payload") if isinstance(request.get("payload"), dict) else {}
+    return {
+        "action": action,
+        "request_payload_base": payload.get("base"),
+        "http_status": response.get("status"),
+        "response_json": response_json,
+        "store": store,
+        "disk_revision": disk_revision,
+        "history": history_state,
+        "transaction_file_exists": transaction_exists,
+        "expected_revision": expected_revision,
+    }
 
 
 def test_film_studio_ctrl_drag_roll_trim_updates_persisted_timeline(tmp_path, monkeypatch):
@@ -1296,15 +1358,34 @@ def test_film_studio_trim_roll_multistep_undo_redo_external_revision_then_reexpo
                                 "? window.filmStudioUndo() : window.filmStudioRedo()",
                                 action,
                             )
-                    history_requests.append({
+                    history_request = history_request_info.value
+                    history_response = history_response_info.value
+                    try:
+                        request_payload = history_request.post_data_json
+                    except (PlaywrightError, ValueError, TypeError) as exc:
+                        request_payload = {"parse_error": str(exc)}
+                    request_entry = {"action": action, "payload": request_payload}
+                    response_entry = {
                         "action": action,
-                        "payload": history_request_info.value.post_data_json,
-                    })
-                    history_responses.append({
-                        "action": action,
-                        "status": history_response_info.value.status,
-                        "body": history_response_info.value.text(),
-                    })
+                        "status": history_response.status,
+                        "body": history_response.text(),
+                    }
+                    history_requests.append(request_entry)
+                    history_responses.append(response_entry)
+                    try:
+                        response_json = json.loads(response_entry["body"])
+                    except (TypeError, ValueError):
+                        response_json = None
+                    if (response_entry["status"] != 200
+                            or not isinstance(response_json, dict)
+                            or response_json.get("ok") is not True
+                            or response_json.get("action") != action
+                            or response_json.get("rev") != expected_rev):
+                        diagnostic = _history_failure_diagnostics(
+                            page, project_id, action, request_entry,
+                            response_entry, expected_rev)
+                        raise AssertionError(
+                            f"history {action} HTTP response failed: {diagnostic}")
                     page.wait_for_function("""revision => {
                       const state = window.filmStudioStore?.getSnapshot();
                       return !!state && state.revision === revision && !state.busy
