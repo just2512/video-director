@@ -367,6 +367,21 @@ try {
         Check "canonical_worktree_root_reported" ([string]$report.WorktreeRoots.Canonical -like "*.claude*worktrees*")
         Check "legacy_worktree_root_reported" ([string]$report.WorktreeRoots.Legacy -like "*legacy-worktrees*")
         Check "active_session_query_available" ([bool]$report.ActiveSessionQuery.Available)
+        $inventory = @($report.WorktreeInventory)
+        $mergedInventory = $inventory | Where-Object { [string]$_.Branch -eq "merged-wt-branch" } | Select-Object -First 1
+        Check "worktree_inventory_size_measured" ($null -ne $mergedInventory -and [int64]$mergedInventory.SizeBytes -gt 0 -and [int64]$report.ReclaimedSizeBytes -gt 0) "size=$($mergedInventory.SizeBytes) reclaimed=$($report.ReclaimedSizeBytes)"
+        Check "worktree_inventory_fields_reported" (
+            $null -ne $mergedInventory -and
+            [string]$mergedInventory.ManagedRoot -like "*.claude*worktrees*" -and
+            [string]$mergedInventory.Head -match "^[0-9a-f]{40}$" -and
+            $null -ne $mergedInventory.OwnedByRepo -and
+            $null -ne $mergedInventory.Dirty -and
+            $null -ne $mergedInventory.IgnoredUnknown -and
+            $null -ne $mergedInventory.Locked -and
+            $null -ne $mergedInventory.ActiveSession -and
+            [string]$mergedInventory.Result -eq "REMOVED" -and
+            [string]$mergedInventory.Reason -ne ""
+        ) "inventory=$($mergedInventory | ConvertTo-Json -Compress)"
     }
 
     # =====================================================================

@@ -97,3 +97,5 @@ def test_cleanup_and_run_temp_tool_fixtures(tmp_path):
     assert "unsafe_reparse_temp_root_fails_closed" in result.stdout, combined
     assert "canonical_worktree_root_reported" in result.stdout, combined
     assert "legacy_worktree_root_reported" in result.stdout, combined
+    assert "worktree_inventory_size_measured" in result.stdout, combined
+    assert "worktree_inventory_fields_reported" in result.stdout, combined
