@@ -685,3 +685,158 @@ def test_render_owner_marker_round_trips_current_process_identity(tmp_path):
     assert owner["pid"] == pid
     assert owner["identity"] not in ("", "UNKNOWN")
     assert film_render._render_owner_is_alive(workdir, pid)
+
+
+def _range_publication_layout(tmp_path: Path, monkeypatch):
+    from video_director import film_render
+
+    project_root = tmp_path / "range-publication"
+    render_dir = project_root / "render"
+    qc_dir = project_root / "qc"
+    workdir = render_dir / f".film-render-{REVISION}-987654321-1.work"
+    render_dir.mkdir(parents=True)
+    qc_dir.mkdir()
+    workdir.mkdir()
+    full_output = render_dir / f"film-final-{REVISION}.mp4"
+    full_report = qc_dir / f"film-final-{REVISION}.json"
+    full_output.write_bytes(b"immutable-full-mp4")
+    full_report.write_bytes(b'{"status":"FULL"}')
+    other_output = render_dir / f"film-final-range-1-2-{REVISION}.mp4"
+    other_report = qc_dir / f"film-final-range-1-2-{REVISION}.json"
+    other_output.write_bytes(b"immutable-other-range-mp4")
+    other_report.write_bytes(b'{"status":"OTHER-RANGE"}')
+    monkeypatch.setattr(film_render.config, "project_dir", lambda _project_id: project_root)
+    monkeypatch.setattr(film_render.fd, "project_lock", lambda _project_id: nullcontext())
+    monkeypatch.setattr(
+        film_render.fd, "read_project_film", lambda _project_id: {"rev": REVISION}
+    )
+    return (
+        film_render, project_root, workdir,
+        full_output, full_report, other_output, other_report,
+    )
+
+
+def test_range_publication_uses_bounded_namespace_without_touching_full_or_other_range(
+    tmp_path, monkeypatch,
+):
+    (
+        film_render, _root, workdir,
+        full_output, full_report, other_output, other_report,
+    ) = _range_publication_layout(tmp_path, monkeypatch)
+    output = workdir.parent / f"film-final-range-2-5-{REVISION}.mp4"
+    report_path = workdir.parent.parent / "qc" / f"film-final-range-2-5-{REVISION}.json"
+    output_temp = workdir / "final.mp4"
+    output_temp.write_bytes(b"new-range-mp4")
+    report = {
+        "source_revision": REVISION,
+        "status": "PASS",
+        "artifact_kind": "final-range",
+        "range_start_frame": 2,
+        "range_end_frame": 5,
+    }
+
+    published_report, current = film_render._publish_render_artifacts(
+        "range-pub", REVISION, output_temp, output, report, workdir,
+        artifact_kind="final", range_start_frame=2, range_end_frame=5,
+    )
+
+    assert current["rev"] == REVISION
+    assert output.read_bytes() == b"new-range-mp4"
+    assert published_report == report_path
+    stored = __import__("json").loads(report_path.read_text(encoding="utf-8"))
+    assert stored["range_start_frame"] == 2 and stored["range_end_frame"] == 5
+    assert full_output.read_bytes() == b"immutable-full-mp4"
+    assert full_report.read_bytes() == b'{"status":"FULL"}'
+    assert other_output.read_bytes() == b"immutable-other-range-mp4"
+    assert other_report.read_bytes() == b'{"status":"OTHER-RANGE"}'
+    assert not (workdir / "publish-transaction.json").exists()
+
+
+def test_range_recovery_rolls_back_only_matching_range_namespace(tmp_path, monkeypatch):
+    (
+        film_render, project_root, _workdir,
+        full_output, full_report, other_output, other_report,
+    ) = _range_publication_layout(tmp_path, monkeypatch)
+    render_dir = project_root / "render"
+    qc_dir = project_root / "qc"
+    workdir = render_dir / f".film-render-{REVISION}-987654321-7.work"
+    workdir.mkdir()
+    output = render_dir / f"film-final-range-2-5-{REVISION}.mp4"
+    report = qc_dir / f"film-final-range-2-5-{REVISION}.json"
+    output.write_bytes(b"partially-published-range")
+    report.write_bytes(b'{"status":"NEW"}')
+    output_backup = workdir / "previous-output.mp4"
+    report_backup = workdir / "previous-qc.json"
+    output_backup.write_bytes(b"old-range-mp4")
+    report_backup.write_bytes(b'{"status":"OLD-RANGE"}')
+    qc_temp_name = f".film-final-range-2-5-{REVISION}.json.987654321.7.tmp"
+    (qc_dir / qc_temp_name).write_bytes(b"staged-range-qc")
+    film_render._write_publish_journal(workdir, {
+        "schema_version": 4,
+        "revision": REVISION,
+        "phase": "prepared",
+        "had_output": True,
+        "had_report": True,
+        "output_backup": film_render._file_metadata(output_backup),
+        "report_backup": film_render._file_metadata(report_backup),
+        "qc_temp_name": qc_temp_name,
+        "artifact_kind": "final",
+        "range_start_frame": 2,
+        "range_end_frame": 5,
+        "output_name": output.name,
+        "report_name": report.name,
+    })
+
+    film_render._recover_render_publication(project_root, workdir, REVISION, 987654321)
+    film_render._recover_render_publication(project_root, workdir, REVISION, 987654321)
+
+    assert output.read_bytes() == b"old-range-mp4"
+    assert report.read_bytes() == b'{"status":"OLD-RANGE"}'
+    assert not (qc_dir / qc_temp_name).exists()
+    assert full_output.read_bytes() == b"immutable-full-mp4"
+    assert full_report.read_bytes() == b'{"status":"FULL"}'
+    assert other_output.read_bytes() == b"immutable-other-range-mp4"
+    assert other_report.read_bytes() == b'{"status":"OTHER-RANGE"}'
+
+
+@pytest.mark.parametrize(
+    ("artifact_kind", "start", "end", "output_name", "report_name"),
+    [
+        ("final", 2, 2, f"film-final-range-2-2-{REVISION}.mp4", f"film-final-range-2-2-{REVISION}.json"),
+        ("final", -1, 2, f"film-final-range--1-2-{REVISION}.mp4", f"film-final-range--1-2-{REVISION}.json"),
+        ("final", 2, 5, f"../film-final-{REVISION}.mp4", f"film-final-range-2-5-{REVISION}.json"),
+        ("non-final", 2, 5, f"film-final-range-2-5-{REVISION}.mp4", f"film-final-range-2-5-{REVISION}.json"),
+        ("unknown", 2, 5, f"film-final-range-2-5-{REVISION}.mp4", f"film-final-range-2-5-{REVISION}.json"),
+    ],
+)
+def test_range_recovery_rejects_invalid_bounds_kind_or_names_without_touching_full(
+    tmp_path, monkeypatch, artifact_kind, start, end, output_name, report_name,
+):
+    (
+        film_render, project_root, _workdir,
+        full_output, full_report, other_output, other_report,
+    ) = _range_publication_layout(tmp_path, monkeypatch)
+    workdir = project_root / "render" / f".film-render-{REVISION}-987654321-8.work"
+    workdir.mkdir()
+    film_render._write_publish_journal(workdir, {
+        "schema_version": 4,
+        "revision": REVISION,
+        "phase": "prepared",
+        "had_output": False,
+        "had_report": False,
+        "qc_temp_name": f".film-final-range-2-5-{REVISION}.json.987654321.8.tmp",
+        "artifact_kind": artifact_kind,
+        "range_start_frame": start,
+        "range_end_frame": end,
+        "output_name": output_name,
+        "report_name": report_name,
+    })
+
+    with pytest.raises(RuntimeError, match="artifact kind or names are invalid"):
+        film_render._recover_render_publication(
+            project_root, workdir, REVISION, 987654321
+        )
+    assert full_output.read_bytes() == b"immutable-full-mp4"
+    assert full_report.read_bytes() == b'{"status":"FULL"}'
+    assert other_output.read_bytes() == b"immutable-other-range-mp4"
+    assert other_report.read_bytes() == b'{"status":"OTHER-RANGE"}'
