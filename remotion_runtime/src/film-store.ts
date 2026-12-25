@@ -165,6 +165,10 @@ export interface FilmStudioStoreSnapshot {
   slideMode: boolean;
   slipMode: boolean;
   rendering: boolean;
+  exportRangeStartFrame: number | null;
+  exportRangeEndFrame: number | null;
+  exportRangeProjectId: string;
+  exportRangeRevision: string;
   busy: boolean;
   broken: boolean;
   pendingTransaction: FilmStudioPendingTransaction | null;
@@ -199,6 +203,9 @@ const asOptionalFiniteNumber = (value: unknown): number | undefined => {
   const parsed = typeof value === "number" ? value : Number(value);
   return Number.isFinite(parsed) ? parsed : undefined;
 };
+
+const asRangeFrame = (value: unknown): number | null =>
+  typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
 
 const asFilmStudioCanvasRect = (value: unknown): FilmStudioCanvasRect => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
@@ -534,6 +541,10 @@ class FilmStore implements FilmStudioStoreBridge {
       slideMode: false,
       slipMode: false,
       rendering: false,
+      exportRangeStartFrame: null,
+      exportRangeEndFrame: null,
+      exportRangeProjectId: "",
+      exportRangeRevision: "",
       busy: false,
       broken: false,
       pendingTransaction: null,
@@ -626,8 +637,11 @@ class FilmStore implements FilmStudioStoreBridge {
     }
     let normalized: unknown = value;
     if (key === "projectId" || key === "revision" || key === "selectedId" ||
-        key === "selectionAnchor" || key === "pendingExternalRevision") {
+        key === "selectionAnchor" || key === "pendingExternalRevision" ||
+        key === "exportRangeProjectId" || key === "exportRangeRevision") {
       normalized = asString(value);
+    } else if (key === "exportRangeStartFrame" || key === "exportRangeEndFrame") {
+      normalized = asRangeFrame(value);
     } else if (key === "assetMode") {
       normalized = asFilmStudioAssetMode(value);
     } else if (key === "libraryAssets") {
@@ -954,6 +968,10 @@ class FilmStore implements FilmStudioStoreBridge {
       slideMode: target.slideMode === true,
       slipMode: target.slipMode === true,
       rendering: target.rendering === true,
+      exportRangeStartFrame: asRangeFrame(target.exportRangeStartFrame),
+      exportRangeEndFrame: asRangeFrame(target.exportRangeEndFrame),
+      exportRangeProjectId: asString(target.exportRangeProjectId),
+      exportRangeRevision: asString(target.exportRangeRevision),
       busy: target.busy === true,
       broken: target.broken === true,
       pendingTransaction: asPendingTransaction(target.pendingTransaction),
@@ -988,6 +1006,10 @@ class FilmStore implements FilmStudioStoreBridge {
       ["slideMode", "slideMode"],
       ["slipMode", "slipMode"],
       ["rendering", "rendering"],
+      ["exportRangeStartFrame", "exportRangeStartFrame"],
+      ["exportRangeEndFrame", "exportRangeEndFrame"],
+      ["exportRangeProjectId", "exportRangeProjectId"],
+      ["exportRangeRevision", "exportRangeRevision"],
       ["busy", "busy"],
       ["broken", "broken"],
       ["pendingTransaction", "pendingTransaction"],

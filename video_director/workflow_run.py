@@ -1021,9 +1021,12 @@ def run_film_render_async(
     expected_revision: str,
     fps: int | None = None,
     unmatched_export_mode: str = "final",
+    range_start_frame: int | None = None,
+    range_end_frame: int | None = None,
 ) -> str:
     """Preflight and pin a final or explicitly non-final FilmDocument render."""
     from video_director import film_document as fd
+    from video_director import film_render
     from video_director.film_unmatched_qc import build_unmatched_qc_issues
 
     pid = fd.validate_project_id(project_id)
@@ -1073,11 +1076,24 @@ def run_film_render_async(
         if isinstance(fps, bool) or not isinstance(fps, int) or not 1 <= fps <= 60:
             raise fd.FilmError("INVALID_FPS", "\u5bfc\u51fa\u5e27\u7387\u5fc5\u987b\u662f 1\u201360 \u7684\u6574\u6570\u3002", 422)
 
+        try:
+            frame_range = film_render.validate_frame_range_for_document(
+                state["doc"], fps, range_start_frame, range_end_frame
+            )
+        except film_render.FilmRenderError as exc:
+            raise fd.FilmError(exc.code, str(exc), exc.status) from exc
+        if frame_range is not None:
+            range_start_frame, range_end_frame = frame_range
+
         run_kind = "film_render_placeholder" if unmatched_export_mode == "placeholder" else "film_render_final"
         run_id = start_run(run_kind, project_id=pid, steps=["render", "verify"])
         thread = threading.Thread(
             target=_film_render_worker,
             args=(run_id, pid, expected_revision, fps, unmatched_export_mode),
+            kwargs={
+                "range_start_frame": range_start_frame,
+                "range_end_frame": range_end_frame,
+            },
             daemon=True,
             name=f"film-render-{pid}",
         )
@@ -1091,6 +1107,8 @@ def _film_render_worker(
     expected_revision: str,
     fps: int,
     unmatched_export_mode: str = "final",
+    range_start_frame: int | None = None,
+    range_end_frame: int | None = None,
 ) -> None:
     active_step = "render"
     try:
@@ -1101,6 +1119,8 @@ def _film_render_worker(
             expected_revision=expected_revision,
             fps=fps,
             unmatched_export_mode=unmatched_export_mode,
+            range_start_frame=range_start_frame,
+            range_end_frame=range_end_frame,
         )
         step_update(run_id, "render", "DONE")
         active_step = "verify"

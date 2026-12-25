@@ -771,6 +771,10 @@ declare global {
     filmStudioJumpToKeyframe?: (clipId: string, at: number) => void;
     filmStudioAddTimelineMarker?: () => Promise<unknown> | unknown;
     filmStudioEditTimelineMarker?: (markerId: string) => Promise<unknown> | unknown;
+    filmStudioSetExportRangeIn?: () => number | null;
+    filmStudioSetExportRangeOut?: () => number | null;
+    filmStudioClearExportRange?: () => boolean;
+    filmStudioRenderRange?: () => Promise<void> | void;
     filmStudioTimelineMath?: FilmTimelineMathBridge;
     filmStudioTimelineController?: typeof filmTimelineGestureController;
     filmStudioZoom?: (direction: number, anchorClientX?: number) => void;
@@ -2995,11 +2999,59 @@ const StudioTimelineContextMenu: React.FC<{model: FilmTimelineContextMenu}> = ({
 
 const StudioToolbar: React.FC = () => {
   const rendering = useFilmStoreField("rendering");
+  const projectId = useFilmStoreField("projectId");
+  const revision = useFilmStoreField("revision");
+  const filmValue = useFilmStoreField("film") as {fps?: number; duration?: number} | null;
+  const durationValue = useFilmStoreField("duration");
+  const playhead = useFilmStoreField("playhead");
+  const rangeStart = useFilmStoreField("exportRangeStartFrame");
+  const rangeEnd = useFilmStoreField("exportRangeEndFrame");
+  const rangeProjectId = useFilmStoreField("exportRangeProjectId");
+  const rangeRevision = useFilmStoreField("exportRangeRevision");
+  const rawFps = Number(filmValue?.fps);
+  const fps = Number.isFinite(rawFps) && rawFps > 0 ? Math.max(1, Math.min(60, rawFps)) : 30;
+  const rawDuration = Number(filmValue?.duration);
+  const duration = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : Math.max(0, Number(durationValue) || 0);
+  const totalFrames = Math.max(0, Math.ceil(duration * fps - 1e-8));
+  const hasRange = rangeStart != null || rangeEnd != null;
+  const rangeBound = rangeProjectId === projectId && rangeRevision === revision;
+  const start = rangeBound ? rangeStart : null;
+  const end = rangeBound ? rangeEnd : null;
+  const rangeValid = !rendering && start != null && end != null &&
+    Number.isInteger(start) && Number.isInteger(end) &&
+    start >= 0 && start < end && end <= totalFrames;
+  const playheadFrame = Math.max(0, Math.min(totalFrames, Math.round((Number(playhead) || 0) * fps)));
+  const frameLabel = (frame: number | null): string =>
+    frame == null ? "未设置" : `帧 ${frame} · ${formatFilmTime(frame / fps)}`;
+  const rangeSummary = hasRange && !rangeBound
+    ? "区间已失效（项目或 revision 已变化），请重新设定"
+    : rangeValid
+      ? `区间 ${start}–${end} 帧（${((end! - start!) / fps).toFixed(3)} 秒）· 当前播放头帧 ${playheadFrame}`
+      : `当前播放头帧 ${playheadFrame} / 共 ${totalFrames} 帧`;
   return (
     <>
       <button className="fs-btn" type="button" data-film-action="undo">撤销</button>
       <button className="fs-btn" type="button" data-film-action="redo">重做</button>
       <button className="fs-btn" type="button" data-film-action="reload">重新载入</button>
+      <span className="fs-export-range" data-export-range="true"
+        style={{display:"inline-flex",alignItems:"center",gap:"4px",flexWrap:"wrap"}}>
+        <span data-export-range-status="true" title={rangeSummary}
+          style={{fontSize:"11px",color:"#a9bfba",maxWidth:"360px"}}>
+          In {frameLabel(start)} / Out {frameLabel(end)} · {rangeSummary}
+        </span>
+        <button className="fs-btn" type="button" data-film-action="export-range-in"
+          disabled={rendering || !filmValue}
+          title="将当前播放头帧设为区间起点（包含）">设 In</button>
+        <button className="fs-btn" type="button" data-film-action="export-range-out"
+          disabled={rendering || !filmValue}
+          title="将当前播放头帧设为区间终点（不包含）">设 Out</button>
+        <button className="fs-btn" type="button" data-film-action="export-range-clear"
+          disabled={rendering || (rangeStart == null && rangeEnd == null)}
+          title="清除本次 Studio 会话的区间选择">清除区间</button>
+        <button className="fs-btn fs-primary" type="button" data-film-action="render-range"
+          disabled={!rangeValid} aria-busy={rendering}
+          title={rangeValid ? "只导出所选帧区间到独立 MP4/QC" : "请先设定有效的 In/Out 帧区间"}>导出区间 MP4</button>
+      </span>
       <button className="fs-btn fs-primary" type="button" data-film-action="render"
         disabled={rendering} aria-busy={rendering}
         title={rendering ? "导出任务进行中" : undefined}>导出 MP4</button>

@@ -24579,6 +24579,7 @@
     const parsed = typeof value === "number" ? value : Number(value);
     return Number.isFinite(parsed) ? parsed : void 0;
   };
+  var asRangeFrame = (value) => typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
   var asFilmStudioCanvasRect = (value) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return {};
     const raw = value;
@@ -24874,6 +24875,10 @@
         slideMode: false,
         slipMode: false,
         rendering: false,
+        exportRangeStartFrame: null,
+        exportRangeEndFrame: null,
+        exportRangeProjectId: "",
+        exportRangeRevision: "",
         busy: false,
         broken: false,
         pendingTransaction: null
@@ -24952,8 +24957,10 @@
         return;
       }
       let normalized = value;
-      if (key === "projectId" || key === "revision" || key === "selectedId" || key === "selectionAnchor" || key === "pendingExternalRevision") {
+      if (key === "projectId" || key === "revision" || key === "selectedId" || key === "selectionAnchor" || key === "pendingExternalRevision" || key === "exportRangeProjectId" || key === "exportRangeRevision") {
         normalized = asString(value);
+      } else if (key === "exportRangeStartFrame" || key === "exportRangeEndFrame") {
+        normalized = asRangeFrame(value);
       } else if (key === "assetMode") {
         normalized = asFilmStudioAssetMode(value);
       } else if (key === "libraryAssets") {
@@ -25241,6 +25248,10 @@
         slideMode: target.slideMode === true,
         slipMode: target.slipMode === true,
         rendering: target.rendering === true,
+        exportRangeStartFrame: asRangeFrame(target.exportRangeStartFrame),
+        exportRangeEndFrame: asRangeFrame(target.exportRangeEndFrame),
+        exportRangeProjectId: asString(target.exportRangeProjectId),
+        exportRangeRevision: asString(target.exportRangeRevision),
         busy: target.busy === true,
         broken: target.broken === true,
         pendingTransaction: asPendingTransaction(target.pendingTransaction)
@@ -25274,6 +25285,10 @@
         ["slideMode", "slideMode"],
         ["slipMode", "slipMode"],
         ["rendering", "rendering"],
+        ["exportRangeStartFrame", "exportRangeStartFrame"],
+        ["exportRangeEndFrame", "exportRangeEndFrame"],
+        ["exportRangeProjectId", "exportRangeProjectId"],
+        ["exportRangeRevision", "exportRangeRevision"],
         ["busy", "busy"],
         ["broken", "broken"],
         ["pendingTransaction", "pendingTransaction"]
@@ -30291,10 +30306,103 @@
   };
   var StudioToolbar = () => {
     const rendering = useFilmStoreField("rendering");
+    const projectId = useFilmStoreField("projectId");
+    const revision = useFilmStoreField("revision");
+    const filmValue = useFilmStoreField("film");
+    const durationValue = useFilmStoreField("duration");
+    const playhead = useFilmStoreField("playhead");
+    const rangeStart = useFilmStoreField("exportRangeStartFrame");
+    const rangeEnd = useFilmStoreField("exportRangeEndFrame");
+    const rangeProjectId = useFilmStoreField("exportRangeProjectId");
+    const rangeRevision = useFilmStoreField("exportRangeRevision");
+    const rawFps = Number(filmValue?.fps);
+    const fps = Number.isFinite(rawFps) && rawFps > 0 ? Math.max(1, Math.min(60, rawFps)) : 30;
+    const rawDuration = Number(filmValue?.duration);
+    const duration = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : Math.max(0, Number(durationValue) || 0);
+    const totalFrames = Math.max(0, Math.ceil(duration * fps - 1e-8));
+    const hasRange = rangeStart != null || rangeEnd != null;
+    const rangeBound = rangeProjectId === projectId && rangeRevision === revision;
+    const start = rangeBound ? rangeStart : null;
+    const end = rangeBound ? rangeEnd : null;
+    const rangeValid = !rendering && start != null && end != null && Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start < end && end <= totalFrames;
+    const playheadFrame = Math.max(0, Math.min(totalFrames, Math.round((Number(playhead) || 0) * fps)));
+    const frameLabel = (frame) => frame == null ? "\u672A\u8BBE\u7F6E" : `\u5E27 ${frame} \xB7 ${formatFilmTime(frame / fps)}`;
+    const rangeSummary = hasRange && !rangeBound ? "\u533A\u95F4\u5DF2\u5931\u6548\uFF08\u9879\u76EE\u6216 revision \u5DF2\u53D8\u5316\uFF09\uFF0C\u8BF7\u91CD\u65B0\u8BBE\u5B9A" : rangeValid ? `\u533A\u95F4 ${start}\u2013${end} \u5E27\uFF08${((end - start) / fps).toFixed(3)} \u79D2\uFF09\xB7 \u5F53\u524D\u64AD\u653E\u5934\u5E27 ${playheadFrame}` : `\u5F53\u524D\u64AD\u653E\u5934\u5E27 ${playheadFrame} / \u5171 ${totalFrames} \u5E27`;
     return /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(import_jsx_runtime5.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "undo", children: "\u64A4\u9500" }),
       /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "redo", children: "\u91CD\u505A" }),
       /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { className: "fs-btn", type: "button", "data-film-action": "reload", children: "\u91CD\u65B0\u8F7D\u5165" }),
+      /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
+        "span",
+        {
+          className: "fs-export-range",
+          "data-export-range": "true",
+          style: { display: "inline-flex", alignItems: "center", gap: "4px", flexWrap: "wrap" },
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
+              "span",
+              {
+                "data-export-range-status": "true",
+                title: rangeSummary,
+                style: { fontSize: "11px", color: "#a9bfba", maxWidth: "360px" },
+                children: [
+                  "In ",
+                  frameLabel(start),
+                  " / Out ",
+                  frameLabel(end),
+                  " \xB7 ",
+                  rangeSummary
+                ]
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+              "button",
+              {
+                className: "fs-btn",
+                type: "button",
+                "data-film-action": "export-range-in",
+                disabled: rendering || !filmValue,
+                title: "\u5C06\u5F53\u524D\u64AD\u653E\u5934\u5E27\u8BBE\u4E3A\u533A\u95F4\u8D77\u70B9\uFF08\u5305\u542B\uFF09",
+                children: "\u8BBE In"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+              "button",
+              {
+                className: "fs-btn",
+                type: "button",
+                "data-film-action": "export-range-out",
+                disabled: rendering || !filmValue,
+                title: "\u5C06\u5F53\u524D\u64AD\u653E\u5934\u5E27\u8BBE\u4E3A\u533A\u95F4\u7EC8\u70B9\uFF08\u4E0D\u5305\u542B\uFF09",
+                children: "\u8BBE Out"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+              "button",
+              {
+                className: "fs-btn",
+                type: "button",
+                "data-film-action": "export-range-clear",
+                disabled: rendering || rangeStart == null && rangeEnd == null,
+                title: "\u6E05\u9664\u672C\u6B21 Studio \u4F1A\u8BDD\u7684\u533A\u95F4\u9009\u62E9",
+                children: "\u6E05\u9664\u533A\u95F4"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+              "button",
+              {
+                className: "fs-btn fs-primary",
+                type: "button",
+                "data-film-action": "render-range",
+                disabled: !rangeValid,
+                "aria-busy": rendering,
+                title: rangeValid ? "\u53EA\u5BFC\u51FA\u6240\u9009\u5E27\u533A\u95F4\u5230\u72EC\u7ACB MP4/QC" : "\u8BF7\u5148\u8BBE\u5B9A\u6709\u6548\u7684 In/Out \u5E27\u533A\u95F4",
+                children: "\u5BFC\u51FA\u533A\u95F4 MP4"
+              }
+            )
+          ]
+        }
+      ),
       /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
         "button",
         {
