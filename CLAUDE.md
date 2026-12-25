@@ -41,3 +41,21 @@ At every session start and end:
 - Do not run `git clean`, `git reset --hard`, bulk stash, or remove user files to make the tree appear clean.
 - Do not leave temporary logs, test exports, screenshots, patches, or debug files from this run in the repository or OS temp directory.
 - Follow GitHub-first execution. Local Claude work is limited to real Windows/data/media/build acceptance that hosted CI cannot establish.
+
+## Bounded task-batch execution
+
+Follow [docs/parallel-execution-protocol.md](docs/parallel-execution-protocol.md) for all repository work. In addition:
+
+1. The execution unit is a bounded task batch, not an individual PR.
+2. At batch start, read the current main SHA, the six-domain enhancement plan, open PRs, outstanding defects, task dependencies and CI status.
+3. Recover and continue existing work before creating new tasks or PRs.
+4. Classify work as independent, dependent or blocked.
+5. Parallelize only independent file ownership; one integration worker owns shared files and coupled modifications.
+6. A worker does not automatically require its own PR; tightly coupled work may be integrated by the same worker.
+7. Local Claude continuously reads, implements, tests, repairs and submits complete delivery batches.
+8. If one lane blocks, continue unrelated tasks.
+9. After a complete batch, publish exact SHA, diff, test evidence, CI run IDs and unresolved issues.
+10. Never merge `main` automatically; wait for explicit user merge authorization.
+11. After authorization and merge, verify the new main SHA and the required exact-main gates.
+12. Preserve failures and distinguish `PASS`, `REJECT`, `MISSING` and `UNKNOWN`.
+13. Reserve human intervention for actual missing data, architecture decisions, destructive operations and unresolved blockers, not routine implementation steps.

@@ -68,6 +68,8 @@ function Stop-Quietly {
 
 $root = Join-Path ([System.IO.Path]::GetTempPath()) ("vd-w6-tools-" + [guid]::NewGuid().ToString("N"))
 $dummyProcesses = New-Object System.Collections.Generic.List[object]
+$aclLockedDirs = New-Object System.Collections.Generic.List[string]
+$currentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $lockStream = $null
 try {
     New-Item -ItemType Directory -Path $root -Force | Out-Null
@@ -82,8 +84,14 @@ try {
     Invoke-GitIn -Path $repo -Arguments @("config", "user.name", "test") | Out-Null
     Invoke-GitIn -Path $repo -Arguments @("config", "commit.gpgsign", "false") | Out-Null
     Set-Content -LiteralPath (Join-Path $repo "main.txt") -Value "base"
+    Set-Content -LiteralPath (Join-Path $repo ".gitignore") -Value @(".claude/", ".env", "_*.md")
     Invoke-GitIn -Path $repo -Arguments @("add", ".") | Out-Null
     Invoke-GitIn -Path $repo -Arguments @("commit", "-q", "-m", "base") | Out-Null
+
+    $managedRoot = Join-Path (Join-Path $repo ".claude") "worktrees"
+    $legacyRoot = Join-Path $root "legacy-worktrees"
+    New-Item -ItemType Directory -Path $managedRoot -Force | Out-Null
+    New-Item -ItemType Directory -Path $legacyRoot -Force | Out-Null
 
     function New-BranchWithCommit {
         param([string]$Branch, [string]$File, [string]$Content)
@@ -146,22 +154,22 @@ try {
     # 7. Dirty linked worktree: must be retained with the dirty reason.
     $dirtySha = New-BranchWithCommit -Branch "dirty-worktree" -File "dirty.txt" -Content "dirty"
     $dirtyMerge = New-SquashCommit -Name "dirty-merge"
-    $dirtyWorktree = Join-Path $root "dirty-wt"
+    $dirtyWorktree = Join-Path $managedRoot "dirty-wt"
     Invoke-GitIn -Path $repo -Arguments @("worktree", "add", "-q", $dirtyWorktree, "dirty-worktree") | Out-Null
     Set-Content -LiteralPath (Join-Path $dirtyWorktree "untracked.txt") -Value "dirty state"
 
     # 8. Locked linked worktree: the lock reason is reported and never overridden.
     $lockedSha = New-BranchWithCommit -Branch "locked-worktree" -File "locked.txt" -Content "locked"
     $lockedMerge = New-SquashCommit -Name "locked-merge"
-    $lockedWorktree = Join-Path $root "locked-wt"
+    $lockedWorktree = Join-Path $managedRoot "locked-wt"
     Invoke-GitIn -Path $repo -Arguments @("worktree", "add", "-q", $lockedWorktree, "locked-worktree") | Out-Null
     Invoke-GitIn -Path $repo -Arguments @("worktree", "lock", "--reason", "owner-pinned", $lockedWorktree) | Out-Null
 
     # 9. Branch attached to a detached-instead worktree: deletable.
     $detachedSha = New-BranchWithCommit -Branch "detached-proof" -File "detached.txt" -Content "detached"
     $detachedMerge = New-SquashCommit -Name "detached-merge"
-    $detachedWorktree = Join-Path $root "detached-wt"
-    Invoke-GitIn -Path $repo -Arguments @("worktree", "add", "--detach", "-q", $detachedWorktree, "main") | Out-Null
+    $detachedWorktree = Join-Path $managedRoot "detached-wt"
+    Invoke-GitIn -Path $repo -Arguments @("worktree", "add", "--detach", "-q", $detachedWorktree, $detachedSha) | Out-Null
 
     # 10. Pagination proof: this branch's PR record is the 305th line of the
     #     fixture, past the old fixed 300-entry truncation.
@@ -172,6 +180,49 @@ try {
     #     script may move to main and delete it.
     $currentSha = New-BranchWithCommit -Branch "current-branch" -File "current.txt" -Content "current"
     $currentMerge = New-SquashCommit -Name "current-merge"
+
+    # 12. Merged attached clean worktree in the canonical root: physical removal.
+    $mergedWtSha = New-BranchWithCommit -Branch "merged-wt-branch" -File "merged-wt.txt" -Content "merged-wt"
+    $mergedWtMerge = New-SquashCommit -Name "merged-wt-merge"
+    $mergedWorktree = Join-Path $managedRoot "merged-wt"
+    Invoke-GitIn -Path $repo -Arguments @("worktree", "add", "-q", $mergedWorktree, "merged-wt-branch") | Out-Null
+
+    # 13. Merged attached clean worktree in the explicit legacy managed root.
+    $legacyWtSha = New-BranchWithCommit -Branch "legacy-wt-branch" -File "legacy-wt.txt" -Content "legacy-wt"
+    $legacyWtMerge = New-SquashCommit -Name "legacy-wt-merge"
+    $legacyWorktree = Join-Path $legacyRoot "legacy-wt"
+    Invoke-GitIn -Path $repo -Arguments @("worktree", "add", "-q", $legacyWorktree, "legacy-wt-branch") | Out-Null
+
+    # 14. Unmerged clean inactive worktree: checkout may be removed, branch kept.
+    $unmergedWtSha = New-BranchWithCommit -Branch "unmerged-wt-branch" -File "unmerged-wt.txt" -Content "unmerged-wt"
+    $unmergedWorktree = Join-Path $managedRoot "unmerged-wt"
+    Invoke-GitIn -Path $repo -Arguments @("worktree", "add", "-q", $unmergedWorktree, "unmerged-wt-branch") | Out-Null
+
+    # 15. Merged worktree with unknown ignored user data: must be retained.
+    $ignoredDataSha = New-BranchWithCommit -Branch "ignored-data-branch" -File "ignored-data.txt" -Content "ignored-data"
+    $ignoredDataMerge = New-SquashCommit -Name "ignored-data-merge"
+    $ignoredDataWorktree = Join-Path $managedRoot "ignored-data-wt"
+    Invoke-GitIn -Path $repo -Arguments @("worktree", "add", "-q", $ignoredDataWorktree, "ignored-data-branch") | Out-Null
+    Set-Content -LiteralPath (Join-Path $ignoredDataWorktree ".env") -Value "USER_SECRET_DATA=keep"
+
+    # 16. Merged worktree used by an active Claude session: must be retained.
+    $activeSha = New-BranchWithCommit -Branch "active-branch" -File "active.txt" -Content "active"
+    $activeMerge = New-SquashCommit -Name "active-merge"
+    $activeWorktree = Join-Path $managedRoot "active-wt"
+    Invoke-GitIn -Path $repo -Arguments @("worktree", "add", "-q", $activeWorktree, "active-branch") | Out-Null
+
+    # 17. Merged clean worktree with only known ignored caches, but one empty
+    #     cache directory denies list/read-attributes so size traversal fails.
+    #     It remains safe to remove; its partial size must not enter reclaimed.
+    $sizeIncompleteSha = New-BranchWithCommit -Branch "size-incomplete-branch" -File "size-incomplete.txt" -Content "size-incomplete"
+    $sizeIncompleteMerge = New-SquashCommit -Name "size-incomplete-merge"
+    $sizeIncompleteWorktree = Join-Path $managedRoot "size-incomplete-wt"
+    Invoke-GitIn -Path $repo -Arguments @("worktree", "add", "-q", $sizeIncompleteWorktree, "size-incomplete-branch") | Out-Null
+    $sizeIncompleteLockedDir = Join-Path (Join-Path $sizeIncompleteWorktree "node_modules") "locked"
+    New-Item -ItemType Directory -Path $sizeIncompleteLockedDir -Force | Out-Null
+    & icacls $sizeIncompleteLockedDir /deny "*${currentUserSid}:(RD)" /Q *> $null
+    if ($LASTEXITCODE -ne 0) { throw "failed to create incomplete-size ACL fixture" }
+    $aclLockedDirs.Add($sizeIncompleteLockedDir)
 
     Invoke-GitIn -Path $repo -Arguments @("update-ref", "refs/remotes/origin/main", "main") | Out-Null
     Invoke-GitIn -Path $repo -Arguments @("switch", "-q", "current-branch") | Out-Null
@@ -207,6 +258,11 @@ try {
     Add-Fixture -Number 107 -Head $lockedSha -Merge $lockedMerge
     Add-Fixture -Number 108 -Head $detachedSha -Merge $detachedMerge
     Add-Fixture -Number 109 -Head $currentSha -Merge $currentMerge
+    Add-Fixture -Number 111 -Head $mergedWtSha -Merge $mergedWtMerge
+    Add-Fixture -Number 112 -Head $legacyWtSha -Merge $legacyWtMerge
+    Add-Fixture -Number 113 -Head $ignoredDataSha -Merge $ignoredDataMerge
+    Add-Fixture -Number 114 -Head $activeSha -Merge $activeMerge
+    Add-Fixture -Number 115 -Head $sizeIncompleteSha -Merge $sizeIncompleteMerge
     # Keep the >300 fixture contract: this record is line 314.
     Add-Fixture -Number 110 -Head $paginationSha -Merge $paginationMerge
     Set-Content -LiteralPath $fixturePath -Value $lines -Encoding UTF8
@@ -221,20 +277,41 @@ try {
         'Get-Content -LiteralPath $env:VD_CLEANUP_PR_FIXTURE | Write-Output',
         'exit 0'
     )
+    $agentsFixture = Join-Path $stubDir "agents.json"
+    ConvertTo-Json -InputObject @(
+        [ordered]@{
+            id = "fixture-active"
+            cwd = $activeWorktree
+            state = "working"
+            pid = $PID
+        }
+    ) | Set-Content -LiteralPath $agentsFixture -Encoding UTF8
+    $claudeStub = Join-Path $stubDir "claude.cmd"
+    Set-Content -LiteralPath $claudeStub -Encoding ASCII -Value @(
+        "@echo off",
+        "type `"$agentsFixture`""
+    )
     $env:VD_CLEANUP_PR_FIXTURE = $fixturePath
     $oldPath = $env:PATH
+    $oldLegacyWorktreeRoot = $env:VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT
     $env:PATH = $stubDir + [System.IO.Path]::PathSeparator + $oldPath
+    $env:VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT = $legacyRoot
 
     $cleanupOutput = $null
     $cleanupExit = 1
     Push-Location $repo
     try {
         $cleanupOutput = & pwsh -NoProfile -ExecutionPolicy Bypass -File $cleanupScript `
-            -Remote origin -BaseRef refs/remotes/origin/main -Apply 2>$null
+            -Remote origin -BaseRef refs/remotes/origin/main -Apply 2>&1
         $cleanupExit = $LASTEXITCODE
     } finally {
         Pop-Location
         $env:PATH = $oldPath
+        if ($null -eq $oldLegacyWorktreeRoot) {
+            Remove-Item Env:\VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT -ErrorAction SilentlyContinue
+        } else {
+            $env:VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT = $oldLegacyWorktreeRoot
+        }
     }
     $cleanupText = ($cleanupOutput | Out-String)
     $report = $null
@@ -242,17 +319,23 @@ try {
 
     Check "cleanup_exit_code_zero" ($cleanupExit -eq 0) "exit=$cleanupExit"
     Check "cleanup_report_parsed" ($null -ne $report)
+    if ($null -eq $report) { Write-Host $cleanupText }
     if ($null -ne $report) {
         $cleaned = @($report.CleanedBranches)
         $retained = @($report.RetainedBranches)
         $cleanedNames = $cleaned | ForEach-Object { ($_ -split " \[")[0] }
         $retainedNames = $retained | ForEach-Object { ($_ -split " ::")[0] }
+        $removedWorktreeText = (@($report.RemovedWorktrees) -join "`n")
+        $retainedWorktreeText = (@($report.RetainedWorktrees) -join "`n")
 
+        Check "cleanup_status_pass" ([string]$report.CleanupStatus -eq "PASS") "status=$($report.CleanupStatus)"
         Check "normal_merge_deleted" ($cleanedNames -contains "normal-merged")
         Check "squash_merge_deleted" ($cleanedNames -contains "squash-merged")
         Check "ancestor_of_pr_head_deleted" ($cleanedNames -contains "ancestor-proof")
         Check "detached_worktree_branch_deleted" ($cleanedNames -contains "detached-proof")
         Check "current_clean_branch_deleted" ($cleanedNames -contains "current-branch")
+        Check "merged_worktree_branch_deleted" ($cleanedNames -contains "merged-wt-branch")
+        Check "legacy_worktree_branch_deleted" ($cleanedNames -contains "legacy-wt-branch")
         Check "pagination_beyond_300_proven" ($cleanedNames -contains "pagination-proof") "merged_pr_count=$($report.MergedPrCount)"
         Check "merged_pr_count_beyond_300" ([int]$report.MergedPrCount -gt 300) "count=$($report.MergedPrCount)"
 
@@ -261,19 +344,277 @@ try {
         Check "new_commits_after_merge_retained" ($retainedNames -contains "post-merge")
         Check "dirty_worktree_retained" ($retainedNames -contains "dirty-worktree")
         Check "locked_worktree_retained" ($retainedNames -contains "locked-worktree")
+        Check "unmerged_worktree_branch_retained" ($retainedNames -contains "unmerged-wt-branch")
+        Check "unknown_ignored_worktree_branch_retained" ($retainedNames -contains "ignored-data-branch")
+        Check "active_session_worktree_branch_retained" ($retainedNames -contains "active-branch")
         $lockedReason = ($retained | Where-Object { $_ -like "locked-worktree ::*" } | Select-Object -First 1)
         Check "locked_reason_reported" ([string]$lockedReason -like "*owner-pinned*") "line=$lockedReason"
 
         $branchesAfter = Invoke-GitIn -Path $repo -Arguments @("for-each-ref", "--format=%(refname:short)", "refs/heads")
         $branchesAfter = @($branchesAfter | ForEach-Object { $_.Trim() })
         Check "deleted_branch_absent" (-not ($branchesAfter -contains "squash-merged"))
+        Check "merged_worktree_branch_absent" (-not ($branchesAfter -contains "merged-wt-branch"))
+        Check "legacy_worktree_branch_absent" (-not ($branchesAfter -contains "legacy-wt-branch"))
         Check "retained_branch_present" ($branchesAfter -contains "unmerged")
         Check "locked_branch_present" ($branchesAfter -contains "locked-worktree")
         Check "dirty_branch_present" ($branchesAfter -contains "dirty-worktree")
+        Check "unmerged_checkout_branch_ref_present" ($branchesAfter -contains "unmerged-wt-branch")
+        Check "unknown_ignored_branch_present" ($branchesAfter -contains "ignored-data-branch")
+        Check "active_session_branch_present" ($branchesAfter -contains "active-branch")
+
+        Check "merged_worktree_physically_removed" (-not (Test-Path -LiteralPath $mergedWorktree))
+        Check "legacy_worktree_physically_removed" (-not (Test-Path -LiteralPath $legacyWorktree))
+        Check "detached_merged_worktree_physically_removed" (-not (Test-Path -LiteralPath $detachedWorktree))
+        Check "unmerged_checkout_physically_removed" (-not (Test-Path -LiteralPath $unmergedWorktree))
+        Check "dirty_worktree_directory_preserved" (Test-Path -LiteralPath $dirtyWorktree)
+        Check "locked_worktree_directory_preserved" (Test-Path -LiteralPath $lockedWorktree)
+        Check "unknown_ignored_directory_preserved" (Test-Path -LiteralPath $ignoredDataWorktree)
+        Check "unknown_ignored_file_preserved" (Test-Path -LiteralPath (Join-Path $ignoredDataWorktree ".env"))
+        Check "active_worktree_directory_preserved" (Test-Path -LiteralPath $activeWorktree)
+        Check "size_incomplete_worktree_physically_removed" (-not (Test-Path -LiteralPath $sizeIncompleteWorktree))
+        Check "removed_worktrees_reported" ($removedWorktreeText -like "*merged-wt*" -and $removedWorktreeText -like "*legacy-wt*" -and $removedWorktreeText -like "*detached-wt*" -and $removedWorktreeText -like "*unmerged-wt*")
+        Check "retained_worktree_reasons_reported" ($retainedWorktreeText -like "*dirty_or_untracked*" -and $retainedWorktreeText -like "*locked*" -and $retainedWorktreeText -like "*unknown_ignored_data*" -and $retainedWorktreeText -like "*active_claude_session*")
 
         $worktreeList = (Invoke-GitIn -Path $repo -Arguments @("worktree", "list", "--porcelain")) -join "`n"
         Check "locked_worktree_still_registered" ($worktreeList -like "*locked-wt*")
         Check "dirty_worktree_still_registered" ($worktreeList -like "*dirty-wt*")
+        Check "unknown_ignored_worktree_still_registered" ($worktreeList -like "*ignored-data-wt*")
+        Check "active_worktree_still_registered" ($worktreeList -like "*active-wt*")
+        Check "removed_worktrees_not_registered" (-not ($worktreeList -like "*merged-wt*") -and -not ($worktreeList -like "*legacy-wt*") -and -not ($worktreeList -like "*detached-wt*") -and -not ($worktreeList -like "*unmerged-wt*"))
+        Check "canonical_worktree_root_reported" ([string]$report.WorktreeRoots.Canonical -like "*.claude*worktrees*")
+        Check "legacy_worktree_root_reported" ([string]$report.WorktreeRoots.Legacy -like "*legacy-worktrees*")
+        Check "active_session_query_available" ([bool]$report.ActiveSessionQuery.Available)
+        Check "active_session_query_not_failed" (-not [bool]$report.ActiveSessionQuery.Failed)
+        Check "active_session_query_found_agent" ([int]$report.ActiveSessionQuery.Count -ge 1)
+        $inventory = @($report.WorktreeInventory)
+        $mergedInventory = $inventory | Where-Object { [string]$_.Branch -eq "merged-wt-branch" } | Select-Object -First 1
+        $activeInventory = $inventory | Where-Object { [string]$_.Branch -eq "active-branch" } | Select-Object -First 1
+        $sizeIncompleteInventory = $inventory | Where-Object { [string]$_.Branch -eq "size-incomplete-branch" } | Select-Object -First 1
+        Check "active_query_valid_active_agent_retained" (
+            $null -ne $activeInventory -and
+            [bool]$activeInventory.ActiveSession -and
+            (@($activeInventory.BlockingReasons) -join ",") -like "*active_claude_session*" -and
+            (Test-Path -LiteralPath $activeWorktree)
+        )
+        Check "worktree_inventory_size_measured" ($null -ne $mergedInventory -and [bool]$mergedInventory.SizeKnown -and [string]$mergedInventory.SizeReason -eq "measured" -and [int64]$mergedInventory.SizeBytes -gt 0 -and [int64]$report.ReclaimedSizeBytes -gt 0) "size=$($mergedInventory.SizeBytes) reclaimed=$($report.ReclaimedSizeBytes)"
+        Check "worktree_inventory_fields_reported" (
+            $null -ne $mergedInventory -and
+            [string]$mergedInventory.ManagedRoot -like "*.claude*worktrees*" -and
+            [string]$mergedInventory.Head -match "^[0-9a-f]{40}$" -and
+            $null -ne $mergedInventory.OwnedByRepo -and
+            $null -ne $mergedInventory.Dirty -and
+            $null -ne $mergedInventory.IgnoredUnknown -and
+            $null -ne $mergedInventory.Locked -and
+            $null -ne $mergedInventory.ActiveSession -and
+            $null -ne $mergedInventory.SizeReason -and
+            $null -ne $mergedInventory.SizeErrors -and
+            [string]$mergedInventory.Result -eq "REMOVED" -and
+            [string]$mergedInventory.Reason -ne ""
+        ) "inventory=$($mergedInventory | ConvertTo-Json -Compress)"
+        Check "size_incomplete_inventory_reported" (
+            $null -ne $sizeIncompleteInventory -and
+            -not [bool]$sizeIncompleteInventory.SizeKnown -and
+            [string]$sizeIncompleteInventory.SizeReason -eq "incomplete_measurement" -and
+            @($sizeIncompleteInventory.SizeErrors).Count -gt 0 -and
+            (@($sizeIncompleteInventory.SizeErrors) -join ";") -like "*ENUM_FAILED*" -and
+            [string]$sizeIncompleteInventory.Result -eq "REMOVED"
+        ) "inventory=$($sizeIncompleteInventory | ConvertTo-Json -Compress)"
+        $knownRemovedSum = [int64]0
+        foreach ($entry in $inventory) {
+            if ([string]$entry.Result -like "REMOVED*" -and [bool]$entry.SizeKnown) {
+                $knownRemovedSum += [int64]$entry.SizeBytes
+            }
+        }
+        Check "size_incomplete_excluded_from_reclaimed" (
+            [int64]$report.ReclaimedSizeBytes -eq $knownRemovedSum -and
+            -not [bool]$report.ReclaimedSizeComplete -and
+            (@($report.ReclaimedUnknownSizeWorktrees) -join "`n") -like "*size-incomplete-wt*" -and
+            (@($report.ReclaimedUnknownSizeWorktrees) -join "`n") -like "*incomplete_measurement*"
+        ) "reclaimed=$($report.ReclaimedSizeBytes) knownSum=$knownRemovedSum unknown=$(@($report.ReclaimedUnknownSizeWorktrees) -join '|')"
+    }
+
+    # =====================================================================
+    # Part A2: failed physical removal reports MISSING and retains branch
+    # =====================================================================
+    $failRepo = Join-Path $root "fail-repo"
+    New-Item -ItemType Directory -Path $failRepo -Force | Out-Null
+    Invoke-GitIn -Path $failRepo -Arguments @("init", "-q", "-b", "main") | Out-Null
+    Invoke-GitIn -Path $failRepo -Arguments @("config", "user.email", "test@example.invalid") | Out-Null
+    Invoke-GitIn -Path $failRepo -Arguments @("config", "user.name", "test") | Out-Null
+    Invoke-GitIn -Path $failRepo -Arguments @("config", "commit.gpgsign", "false") | Out-Null
+    Set-Content -LiteralPath (Join-Path $failRepo ".gitignore") -Value ".claude/"
+    Set-Content -LiteralPath (Join-Path $failRepo "base.txt") -Value "base"
+    Invoke-GitIn -Path $failRepo -Arguments @("add", ".") | Out-Null
+    Invoke-GitIn -Path $failRepo -Arguments @("commit", "-q", "-m", "base") | Out-Null
+    Invoke-GitIn -Path $failRepo -Arguments @("switch", "-q", "-c", "fail-remove", "main") | Out-Null
+    Set-Content -LiteralPath (Join-Path $failRepo "held.txt") -Value "held"
+    Invoke-GitIn -Path $failRepo -Arguments @("add", ".") | Out-Null
+    Invoke-GitIn -Path $failRepo -Arguments @("commit", "-q", "-m", "fail-remove commit") | Out-Null
+    Invoke-GitIn -Path $failRepo -Arguments @("switch", "-q", "main") | Out-Null
+    Invoke-GitIn -Path $failRepo -Arguments @("merge", "-q", "--no-ff", "-m", "merge fail-remove", "fail-remove") | Out-Null
+    Invoke-GitIn -Path $failRepo -Arguments @("update-ref", "refs/remotes/origin/main", "main") | Out-Null
+    $failManagedRoot = Join-Path (Join-Path $failRepo ".claude") "worktrees"
+    $failWorktree = Join-Path $failManagedRoot "fail-remove-wt"
+    New-Item -ItemType Directory -Path $failManagedRoot -Force | Out-Null
+    Invoke-GitIn -Path $failRepo -Arguments @("worktree", "add", "-q", $failWorktree, "fail-remove") | Out-Null
+    $heldPath = Join-Path $failWorktree "held.txt"
+    $heldStream = [System.IO.File]::Open($heldPath, "Open", "ReadWrite", "ReadWrite")
+    $oldNoGh = $env:VIDEO_DIRECTOR_CLEANUP_NO_GH
+    $env:VIDEO_DIRECTOR_CLEANUP_NO_GH = "1"
+    Push-Location $failRepo
+    try {
+        $failOutput = & pwsh -NoProfile -ExecutionPolicy Bypass -File $cleanupScript `
+            -Remote origin -BaseRef refs/remotes/origin/main -Apply 2>&1
+        $failExit = $LASTEXITCODE
+    } finally {
+        Pop-Location
+        if ($null -eq $oldNoGh) { Remove-Item Env:\VIDEO_DIRECTOR_CLEANUP_NO_GH -ErrorAction SilentlyContinue }
+        else { $env:VIDEO_DIRECTOR_CLEANUP_NO_GH = $oldNoGh }
+    }
+    try { $heldStream.Dispose() } catch { }
+    $failText = ($failOutput | Out-String)
+    $failReport = $null
+    try { $failReport = $failText.Substring($failText.IndexOf("{")).Trim() | ConvertFrom-Json } catch { }
+    Check "failed_removal_exit_nonzero" ($failExit -ne 0) "exit=$failExit"
+    Check "failed_removal_report_missing" ($null -ne $failReport -and [string]$failReport.CleanupStatus -eq "MISSING") "status=$($failReport.CleanupStatus)"
+    Check "failed_removal_operation_reported" ($null -ne $failReport -and (@($failReport.MissingOperations) -join "`n") -like "*worktree_remove_failed*")
+    Check "failed_removal_branch_retained" ($null -ne $failReport -and (@($failReport.RetainedBranches) -join "`n") -like "*fail-remove*")
+    $failBranchesAfter = @(Invoke-GitIn -Path $failRepo -Arguments @("for-each-ref", "--format=%(refname:short)", "refs/heads") | ForEach-Object { $_.Trim() })
+    Check "failed_removal_branch_ref_present" ($failBranchesAfter -contains "fail-remove")
+    Check "failed_removal_directory_still_exists" (Test-Path -LiteralPath $failWorktree)
+
+    # Invalid legacy root must fail closed and never scan an arbitrary path.
+    $oldLegacyForInvalid = $env:VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT
+    $env:VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT = [System.IO.Path]::GetPathRoot($failRepo)
+    Push-Location $failRepo
+    try {
+        $invalidLegacyOutput = & pwsh -NoProfile -ExecutionPolicy Bypass -File $cleanupScript `
+            -Remote origin -BaseRef refs/remotes/origin/main -Apply 2>&1
+        $invalidLegacyExit = $LASTEXITCODE
+    } finally {
+        Pop-Location
+        if ($null -eq $oldLegacyForInvalid) { Remove-Item Env:\VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT -ErrorAction SilentlyContinue }
+        else { $env:VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT = $oldLegacyForInvalid }
+    }
+    Check "invalid_legacy_root_fails_closed" ($invalidLegacyExit -ne 0 -and (($invalidLegacyOutput | Out-String) -like "*UNSAFE_LEGACY_WORKTREE_ROOT*")) "exit=$invalidLegacyExit"
+
+    # =====================================================================
+    # Part A3: active Claude session query fail-closed scenarios
+    # =====================================================================
+    $queryRepo = Join-Path $root "query-repo"
+    New-Item -ItemType Directory -Path $queryRepo -Force | Out-Null
+    Invoke-GitIn -Path $queryRepo -Arguments @("init", "-q", "-b", "main") | Out-Null
+    Invoke-GitIn -Path $queryRepo -Arguments @("config", "user.email", "test@example.invalid") | Out-Null
+    Invoke-GitIn -Path $queryRepo -Arguments @("config", "user.name", "test") | Out-Null
+    Invoke-GitIn -Path $queryRepo -Arguments @("config", "commit.gpgsign", "false") | Out-Null
+    Set-Content -LiteralPath (Join-Path $queryRepo ".gitignore") -Value ".claude/"
+    Set-Content -LiteralPath (Join-Path $queryRepo "base.txt") -Value "base"
+    Invoke-GitIn -Path $queryRepo -Arguments @("add", ".") | Out-Null
+    Invoke-GitIn -Path $queryRepo -Arguments @("commit", "-q", "-m", "base") | Out-Null
+    $queryManagedRoot = Join-Path (Join-Path $queryRepo ".claude") "worktrees"
+    New-Item -ItemType Directory -Path $queryManagedRoot -Force | Out-Null
+    $queryScenarios = @("missing", "nonzero", "malformed", "invalid-schema", "empty")
+    foreach ($scenario in $queryScenarios) {
+        $branch = "query-$scenario"
+        Invoke-GitIn -Path $queryRepo -Arguments @("switch", "-q", "-c", $branch, "main") | Out-Null
+        Set-Content -LiteralPath (Join-Path $queryRepo "$scenario.txt") -Value $scenario
+        Invoke-GitIn -Path $queryRepo -Arguments @("add", ".") | Out-Null
+        Invoke-GitIn -Path $queryRepo -Arguments @("commit", "-q", "-m", "$branch commit") | Out-Null
+        Invoke-GitIn -Path $queryRepo -Arguments @("switch", "-q", "main") | Out-Null
+        Invoke-GitIn -Path $queryRepo -Arguments @("merge", "-q", "--no-ff", "-m", "merge $branch", $branch) | Out-Null
+    }
+    foreach ($scenario in $queryScenarios) {
+        $branch = "query-$scenario"
+        $wt = Join-Path $queryManagedRoot "query-$scenario"
+        Invoke-GitIn -Path $queryRepo -Arguments @("worktree", "add", "-q", $wt, $branch) | Out-Null
+    }
+    Invoke-GitIn -Path $queryRepo -Arguments @("update-ref", "refs/remotes/origin/main", "main") | Out-Null
+
+    $pwshExe = (Get-Command pwsh -CommandType Application | Select-Object -First 1).Source
+    $gitDir = Split-Path -Parent (Get-Command git -CommandType Application | Select-Object -First 1).Source
+    $pwshDir = Split-Path -Parent $pwshExe
+    $baseNoClaudePath = @(
+        $gitDir,
+        $pwshDir,
+        (Join-Path $env:SystemRoot "System32"),
+        $env:SystemRoot
+    ) -join [System.IO.Path]::PathSeparator
+    $queryStubRoot = Join-Path $root "query-stubs"
+    New-Item -ItemType Directory -Path $queryStubRoot -Force | Out-Null
+
+    $queryExpectations = @(
+        @{ name = "missing"; label = "active_query_cli_missing_fail_closed"; available = $false; error = "CLAUDE_CLI_UNAVAILABLE"; script = $null },
+        @{ name = "nonzero"; label = "active_query_nonzero_exit_empty_stdout_fail_closed"; available = $true; error = "CLAUDE_AGENTS_NONZERO_EXIT_7"; script = @("@echo off", "exit /b 7") },
+        @{ name = "malformed"; label = "active_query_malformed_json_fail_closed"; available = $true; error = "CLAUDE_AGENTS_INVALID_JSON"; script = @("@echo off", 'echo [{"cwd": ]', "exit /b 0") },
+        @{ name = "invalid-schema"; label = "active_query_invalid_schema_fail_closed"; available = $true; error = "CLAUDE_AGENTS_INVALID_SCHEMA"; script = @("@echo off", 'echo [{"cwd":123}]', "exit /b 0") },
+        @{ name = "empty"; label = "active_query_valid_empty_result_removes_worktree"; available = $true; error = ""; script = @("@echo off", "echo []", "exit /b 0") }
+    )
+    $oldPathForQuery = $env:PATH
+    $oldNoGhForQuery = $env:VIDEO_DIRECTOR_CLEANUP_NO_GH
+    $oldLegacyForQuery = $env:VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT
+    $env:VIDEO_DIRECTOR_CLEANUP_NO_GH = "1"
+    Remove-Item Env:\VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT -ErrorAction SilentlyContinue
+    try {
+        foreach ($case in $queryExpectations) {
+            $scenario = [string]$case.name
+            $scenarioStubDir = Join-Path $queryStubRoot $scenario
+            New-Item -ItemType Directory -Path $scenarioStubDir -Force | Out-Null
+            if ($null -ne $case.script) {
+                Set-Content -LiteralPath (Join-Path $scenarioStubDir "claude.cmd") -Encoding ASCII -Value $case.script
+                $env:PATH = $scenarioStubDir + [System.IO.Path]::PathSeparator + $baseNoClaudePath
+            } else {
+                $env:PATH = $baseNoClaudePath
+            }
+            $queryOutput = $null
+            $queryExit = 1
+            Push-Location $queryRepo
+            try {
+                $queryOutput = & $pwshExe -NoProfile -ExecutionPolicy Bypass -File $cleanupScript `
+                    -Remote origin -BaseRef refs/remotes/origin/main -Apply 2>&1
+                $queryExit = $LASTEXITCODE
+            } finally {
+                Pop-Location
+            }
+            $queryText = ($queryOutput | Out-String)
+            $queryReport = $null
+            try { $queryReport = $queryText.Substring($queryText.IndexOf("{")).Trim() | ConvertFrom-Json } catch { }
+            $queryWt = Join-Path $queryManagedRoot "query-$scenario"
+            $queryBranch = "query-$scenario"
+            $queryBranches = @(Invoke-GitIn -Path $queryRepo -Arguments @("for-each-ref", "--format=%(refname:short)", "refs/heads") | ForEach-Object { $_.Trim() })
+            $queryInv = if ($null -ne $queryReport) {
+                @($queryReport.WorktreeInventory) | Where-Object { [string]$_.Branch -eq $queryBranch } | Select-Object -First 1
+            } else { $null }
+            if ($case.label -eq "active_query_valid_empty_result_removes_worktree") {
+                Check $case.label (
+                    $queryExit -eq 0 -and
+                    $null -ne $queryReport -and
+                    [bool]$queryReport.ActiveSessionQuery.Available -and
+                    -not [bool]$queryReport.ActiveSessionQuery.Failed -and
+                    [int]$queryReport.ActiveSessionQuery.Count -eq 0 -and
+                    -not (Test-Path -LiteralPath $queryWt) -and
+                    -not ($queryBranches -contains $queryBranch)
+                ) "exit=$queryExit query=$($queryReport.ActiveSessionQuery | ConvertTo-Json -Compress) exists=$(Test-Path -LiteralPath $queryWt)"
+            } else {
+                Check $case.label (
+                    $queryExit -eq 0 -and
+                    $null -ne $queryReport -and
+                    [bool]$queryReport.ActiveSessionQuery.Available -eq [bool]$case.available -and
+                    [bool]$queryReport.ActiveSessionQuery.Failed -and
+                    ([string]$queryReport.ActiveSessionQuery.Error) -like ("*" + [string]$case.error + "*") -and
+                    (Test-Path -LiteralPath $queryWt) -and
+                    ($queryBranches -contains $queryBranch) -and
+                    $null -ne $queryInv -and
+                    (@($queryInv.BlockingReasons) -join ",") -like "*active_session_query_failed*" -and
+                    [string]$queryInv.Result -eq "RETAINED"
+                ) "exit=$queryExit query=$($queryReport.ActiveSessionQuery | ConvertTo-Json -Compress) exists=$(Test-Path -LiteralPath $queryWt) inv=$($queryInv | ConvertTo-Json -Compress)"
+            }
+        }
+    } finally {
+        $env:PATH = $oldPathForQuery
+        if ($null -eq $oldNoGhForQuery) { Remove-Item Env:\VIDEO_DIRECTOR_CLEANUP_NO_GH -ErrorAction SilentlyContinue }
+        else { $env:VIDEO_DIRECTOR_CLEANUP_NO_GH = $oldNoGhForQuery }
+        if ($null -eq $oldLegacyForQuery) { Remove-Item Env:\VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT -ErrorAction SilentlyContinue }
+        else { $env:VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT = $oldLegacyForQuery }
     }
 
     # =====================================================================
@@ -697,6 +1038,22 @@ try {
     )
     $env:VD_CLEANUP_LOG = $cleanupLog
 
+    # Run the real wrapper source from the fixture repo with a spy helper that
+    # records TEMP/TMP/TMPDIR before dot-sourcing the real ClaudeRunTemp.ps1.
+    $fixtureWrapperScript = Join-Path $wrapperRoot "tools/Invoke-ClaudeCodeRun.ps1"
+    Copy-Item -LiteralPath $wrapperScript -Destination $fixtureWrapperScript -Force
+    $helperProbeFile = Join-Path $root "helper-env.txt"
+    $env:VD_HELPER_ENV_PROBE = $helperProbeFile
+    $realLibraryPath = (Resolve-Path -LiteralPath $tempLibrary).Path
+    $quotedRealLibrary = "'" + $realLibraryPath.Replace("'", "''") + "'"
+    $fixtureHelper = Join-Path $wrapperRoot "tools/ClaudeRunTemp.ps1"
+    Set-Content -LiteralPath $fixtureHelper -Encoding UTF8 -Value @(
+        'if ($env:VD_HELPER_ENV_PROBE -and -not (Test-Path -LiteralPath $env:VD_HELPER_ENV_PROBE)) {',
+        '    @("TEMP=$env:TEMP", "TMP=$env:TMP", "TMPDIR=$env:TMPDIR") | Set-Content -LiteralPath $env:VD_HELPER_ENV_PROBE',
+        '}',
+        ". $quotedRealLibrary"
+    )
+
     $probeFile = Join-Path $root "claude-env.txt"
     $env:CLAUDE_PROBE = $probeFile
     $claudeStub = Join-Path $stubDir "claude.cmd"
@@ -709,12 +1066,14 @@ try {
         "exit /b 0"
     )
 
+    # The machine temp (potentially C:) must never receive this project's runs.
     $wrapperTemp = Join-Path $root "machine-temp"
     New-Item -ItemType Directory -Path $wrapperTemp -Force | Out-Null
     $wrapperTempBase = Join-Path $wrapperTemp "video-director-claude-runs"
-    New-Item -ItemType Directory -Path $wrapperTempBase -Force | Out-Null
-    # A pre-existing orphan with provably dead identities must be swept.
-    $preOrphan = Join-Path $wrapperTempBase "pre-existing-orphan"
+    $repoTempBase = Join-Path (Join-Path (Join-Path $wrapperRoot ".claude") "tmp") "video-director-claude-runs"
+    New-Item -ItemType Directory -Path $repoTempBase -Force | Out-Null
+    # A pre-existing orphan in the D-drive repo temp base must be swept.
+    $preOrphan = Join-Path $repoTempBase "pre-existing-orphan"
     New-Item -ItemType Directory -Path $preOrphan -Force | Out-Null
     ([ordered]@{
         run_id = "pre-existing-orphan"
@@ -727,42 +1086,93 @@ try {
     } | ConvertTo-Json) | Set-Content -LiteralPath (Join-Path $preOrphan "run.json")
 
     $env:PATH = $stubDir + [System.IO.Path]::PathSeparator + $oldPath
-    # GetTempPath() prefers TMP over TEMP, so both must point at the fixture
-    # root for the wrapper's run directory to land inside it.
     $oldMachineTemp = $env:TEMP
     $oldMachineTmp = $env:TMP
+    $oldMachineTmpDir = $env:TMPDIR
     $env:TEMP = $wrapperTemp
     $env:TMP = $wrapperTemp
+    $env:TMPDIR = $wrapperTemp
     Push-Location $wrapperRoot
     try {
-        $wrapperOutput = & pwsh -NoProfile -ExecutionPolicy Bypass -File $wrapperScript 2>&1
+        $wrapperOutput = & pwsh -NoProfile -ExecutionPolicy Bypass -File $fixtureWrapperScript 2>&1
         $wrapperExit = $LASTEXITCODE
     } finally {
         Pop-Location
         $env:TEMP = $oldMachineTemp
         $env:TMP = $oldMachineTmp
+        $env:TMPDIR = $oldMachineTmpDir
         $env:PATH = $oldPath
+        Remove-Item Env:\VD_HELPER_ENV_PROBE -ErrorAction SilentlyContinue
     }
     $wrapperText = ($wrapperOutput | Out-String)
 
     Check "wrapper_exit_zero" ($wrapperExit -eq 0) "exit=$wrapperExit output=$wrapperText"
     Check "pre_existing_orphan_swept" (-not (Test-Path -LiteralPath $preOrphan))
+    Check "machine_temp_not_used" (-not (Test-Path -LiteralPath $wrapperTempBase))
 
-    $runDirs = @(Get-ChildItem -LiteralPath $wrapperTempBase -Directory -ErrorAction SilentlyContinue)
+    $runDirs = @(Get-ChildItem -LiteralPath $repoTempBase -Directory -ErrorAction SilentlyContinue)
     Check "wrapper_run_temp_removed" ($runDirs.Count -eq 0) "remaining=$($runDirs.Name -join ',')"
     Check "wrapper_reported_temp_cleanup_pass" ($wrapperText -like "*TEMP_CLEANUP=PASS*")
+
+    $helperProbe = if (Test-Path -LiteralPath $helperProbeFile) { Get-Content -LiteralPath $helperProbeFile } else { @() }
+    $helperTemp = (($helperProbe | Where-Object { $_ -like "TEMP=*" }) -replace "^TEMP=", "").Trim()
+    $helperTmp = (($helperProbe | Where-Object { $_ -like "TMP=*" }) -replace "^TMP=", "").Trim()
+    $helperTmpDir = (($helperProbe | Where-Object { $_ -like "TMPDIR=*" }) -replace "^TMPDIR=", "").Trim()
+    $expectedTempRoot = [System.IO.Path]::GetFullPath((Join-Path $wrapperRoot ".claude/tmp")).TrimEnd('\','/')
+    $helperTempFull = [System.IO.Path]::GetFullPath($helperTemp).TrimEnd('\','/')
+    $helperTmpFull = [System.IO.Path]::GetFullPath($helperTmp).TrimEnd('\','/')
+    $helperTmpDirFull = [System.IO.Path]::GetFullPath($helperTmpDir).TrimEnd('\','/')
+    Check "temp_redirected_before_helper" ($helperTempFull.Equals($expectedTempRoot, [System.StringComparison]::OrdinalIgnoreCase) -and $helperTmpFull.Equals($expectedTempRoot, [System.StringComparison]::OrdinalIgnoreCase) -and $helperTmpDirFull.Equals($expectedTempRoot, [System.StringComparison]::OrdinalIgnoreCase)) "TEMP=$helperTemp TMP=$helperTmp TMPDIR=$helperTmpDir expected=$expectedTempRoot"
 
     $probe = if (Test-Path -LiteralPath $probeFile) { Get-Content -LiteralPath $probeFile } else { @() }
     $probeText = ($probe | Out-String)
     $probeTemp = (($probe | Where-Object { $_ -like "TEMP=*" }) -replace "^TEMP=", "").Trim()
     $probeTmp = (($probe | Where-Object { $_ -like "TMP=*" }) -replace "^TMP=", "").Trim()
     $probeTmpDir = (($probe | Where-Object { $_ -like "TMPDIR=*" }) -replace "^TMPDIR=", "").Trim()
+    $probeRunTemp = (($probe | Where-Object { $_ -like "RUN_TEMP=*" }) -replace "^RUN_TEMP=", "").Trim()
     Check "claude_child_saw_isolated_temp" ($probeTemp -like "*video-director-claude-runs*") "TEMP=$probeTemp"
     Check "temp_tmp_tmpdir_agree" ($probeTemp -eq $probeTmp -and $probeTmp -eq $probeTmpDir) "TEMP=$probeTemp TMP=$probeTmp TMPDIR=$probeTmpDir"
     Check "run_temp_env_exposed" ($probeText -like "*RUN_TEMP=*video-director-claude-runs*")
+    $probeTempFull = [System.IO.Path]::GetFullPath($probeTemp).TrimEnd('\','/')
+    $probeRunTempFull = [System.IO.Path]::GetFullPath($probeRunTemp).TrimEnd('\','/')
+    $repoTempBaseFull = [System.IO.Path]::GetFullPath($repoTempBase).TrimEnd('\','/')
+    Check "child_temp_matches_run_temp_and_repo_temp_root" ($probeTempFull.Equals($probeRunTempFull, [System.StringComparison]::OrdinalIgnoreCase) -and $probeTempFull.StartsWith($repoTempBaseFull + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) "TEMP=$probeTemp RUN_TEMP=$probeRunTemp base=$repoTempBase"
 
     $cleanupCalls = if (Test-Path -LiteralPath $cleanupLog) { @(Get-Content -LiteralPath $cleanupLog) } else { @() }
     Check "branch_cleanup_ran_twice" ($cleanupCalls.Count -eq 2) "count=$($cleanupCalls.Count)"
+
+    # A reparse-point temp root must fail closed before writing any run temp.
+    $unsafeRoot = Join-Path $root "unsafe-wrapper"
+    New-Item -ItemType Directory -Path (Join-Path $unsafeRoot "tools") -Force | Out-Null
+    Invoke-GitIn -Path $unsafeRoot -Arguments @("init", "-q", "-b", "main") | Out-Null
+    Invoke-GitIn -Path $unsafeRoot -Arguments @("config", "user.email", "test@example.invalid") | Out-Null
+    Invoke-GitIn -Path $unsafeRoot -Arguments @("config", "user.name", "test") | Out-Null
+    Set-Content -LiteralPath (Join-Path $unsafeRoot "seed.txt") -Value "seed"
+    Invoke-GitIn -Path $unsafeRoot -Arguments @("add", ".") | Out-Null
+    Invoke-GitIn -Path $unsafeRoot -Arguments @("commit", "-q", "-m", "seed") | Out-Null
+    $unsafeClaudeDir = Join-Path $unsafeRoot ".claude"
+    New-Item -ItemType Directory -Path $unsafeClaudeDir -Force | Out-Null
+    $junctionTarget = Join-Path $root "junction-target"
+    New-Item -ItemType Directory -Path $junctionTarget -Force | Out-Null
+    $unsafeTmpLink = Join-Path $unsafeClaudeDir "tmp"
+    & cmd.exe /c mklink /J $unsafeTmpLink $junctionTarget *> $null
+    $junctionCreated = ($LASTEXITCODE -eq 0)
+    Check "unsafe_reparse_fixture_created" $junctionCreated
+    if ($junctionCreated) {
+        $unsafeWrapperScript = Join-Path $unsafeRoot "tools/Invoke-ClaudeCodeRun.ps1"
+        Copy-Item -LiteralPath $wrapperScript -Destination $unsafeWrapperScript -Force
+        Push-Location $unsafeRoot
+        try {
+            $unsafeOutput = & pwsh -NoProfile -ExecutionPolicy Bypass -File $unsafeWrapperScript 2>&1
+            $unsafeExit = $LASTEXITCODE
+        } finally {
+            Pop-Location
+        }
+        $unsafeText = ($unsafeOutput | Out-String)
+        Check "unsafe_reparse_temp_root_fails_closed" ($unsafeExit -ne 0 -and $unsafeText -like "*UNSAFE_TEMP_REPARSE_POINT*") "exit=$unsafeExit"
+        Check "unsafe_reparse_temp_root_not_written" (-not (Test-Path -LiteralPath (Join-Path $junctionTarget "video-director-claude-runs")))
+        & cmd.exe /c rmdir $unsafeTmpLink *> $null
+    }
 
     # =====================================================================
     # Summary
@@ -779,12 +1189,21 @@ try {
     foreach ($process in $dummyProcesses) { Stop-Quietly -Process $process }
     $env:PATH = if ($null -ne $oldPath) { $oldPath } else { $env:PATH }
     if (Test-Path -LiteralPath $root) {
+        $unsafeTmpCandidate = Join-Path (Join-Path $root "unsafe-wrapper") ".claude/tmp"
+        if (Test-Path -LiteralPath $unsafeTmpCandidate) {
+            & cmd.exe /c rmdir $unsafeTmpCandidate *> $null
+        }
         # Worktrees registered under the fixture repo are inside $root and are
         # removed with it; unlock first so git does not keep their metadata dirs
         # read-only on some Windows configurations.
+        foreach ($lockedDir in $aclLockedDirs) {
+            if ($lockedDir -and (Test-Path -LiteralPath $lockedDir)) {
+                try { & icacls $lockedDir /remove:d "*${currentUserSid}" /Q *> $null } catch { }
+            }
+        }
         try {
             Push-Location (Join-Path $root "repo")
-            Invoke-GitIn -Path (Join-Path $root "repo") -Arguments @("worktree", "unlock", (Join-Path $root "locked-wt")) 2>$null | Out-Null
+            Invoke-GitIn -Path (Join-Path $root "repo") -Arguments @("worktree", "unlock", (Join-Path $root "repo/.claude/worktrees/locked-wt")) 2>$null | Out-Null
         } catch { } finally { Pop-Location -ErrorAction SilentlyContinue }
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     }
