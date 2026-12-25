@@ -33,22 +33,78 @@ $repoRoot = (& git rev-parse --show-toplevel 2>$null)
 if (-not $repoRoot) { throw "Run this script from inside the video-director Git repository." }
 $repoRoot = [System.IO.Path]::GetFullPath($repoRoot.Trim())
 
-. (Join-Path $PSScriptRoot "ClaudeRunTemp.ps1")
+function Assert-SafeRepoTempRoot {
+    param([string]$RepositoryRoot, [string]$CandidatePath)
+    $repoFull = [System.IO.Path]::GetFullPath($RepositoryRoot).TrimEnd('\','/')
+    $candidateFull = [System.IO.Path]::GetFullPath($CandidatePath).TrimEnd('\','/')
+    $repoDrive = [System.IO.Path]::GetPathRoot($repoFull)
+    $candidateDrive = [System.IO.Path]::GetPathRoot($candidateFull)
+    if (-not $repoDrive -or -not $candidateDrive -or
+        -not $repoDrive.Equals($candidateDrive, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "UNSAFE_TEMP_ROOT_DRIVE_MISMATCH: $candidateFull"
+    }
+    $separator = [System.IO.Path]::DirectorySeparatorChar
+    if (-not ($candidateFull.Equals($repoFull, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $candidateFull.StartsWith($repoFull + $separator, [System.StringComparison]::OrdinalIgnoreCase))) {
+        throw "UNSAFE_TEMP_ROOT_OUTSIDE_REPO: $candidateFull"
+    }
+    $relative = $candidateFull.Substring($repoFull.Length).TrimStart('\','/')
+    $current = $repoFull
+    foreach ($part in ($relative -split '[\\/]+')) {
+        if (-not $part) { continue }
+        $current = Join-Path $current $part
+        if (Test-Path -LiteralPath $current) {
+            $attributes = [System.IO.File]::GetAttributes($current)
+            if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "UNSAFE_TEMP_REPARSE_POINT: $current"
+            }
+            if (($attributes -band [System.IO.FileAttributes]::Directory) -eq 0) {
+                throw "UNSAFE_TEMP_NOT_DIRECTORY: $current"
+            }
+        }
+    }
+}
 
 $runId = (Get-Date -Format "yyyyMMdd-HHmmss") + "-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
 $jobName = "Local\VideoDirectorClaudeRun_" + $runId
-$tempBase = Join-Path ([System.IO.Path]::GetTempPath()) "video-director-claude-runs"
+# The project temp root is derived only from the repository root, never from the
+# process machine temp directory, so a C-drive parent TEMP can never be used.
+$tempRoot = Join-Path (Join-Path $repoRoot ".claude") "tmp"
+$tempBase = Join-Path $tempRoot "video-director-claude-runs"
 $runTemp = Join-Path $tempBase $runId
 
-# --- Point temp at the run directory first, then do any work that writes. ----
+Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $tempRoot
+Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $tempBase
+Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $runTemp
+
+# --- Point temp at the D-drive project root before loading helpers or writing. ---
 $oldTemp = $env:TEMP
 $oldTmp = $env:TMP
 $oldTmpDir = $env:TMPDIR
 $oldRunTemp = $env:VIDEO_DIRECTOR_RUN_TEMP
 $oldRunId = $env:VIDEO_DIRECTOR_RUN_ID
 $oldPipeline = $env:VIDEO_DIRECTOR_RUN_PIPELINE
+$oldWorktreeRoot = $env:VIDEO_DIRECTOR_WORKTREE_ROOT
 
-New-Item -ItemType Directory -Path $runTemp -Force | Out-Null
+$env:TEMP = $tempRoot
+$env:TMP = $tempRoot
+$env:TMPDIR = $tempRoot
+
+[void][System.IO.Directory]::CreateDirectory($tempRoot)
+[void][System.IO.Directory]::CreateDirectory($tempBase)
+[void][System.IO.Directory]::CreateDirectory($runTemp)
+Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $runTemp
+
+. (Join-Path $PSScriptRoot "ClaudeRunTemp.ps1")
+
+$env:TEMP = $runTemp
+$env:TMP = $runTemp
+$env:TMPDIR = $runTemp
+$env:VIDEO_DIRECTOR_RUN_TEMP = $runTemp
+$env:VIDEO_DIRECTOR_RUN_ID = $runId
+if ([string]::IsNullOrWhiteSpace($env:VIDEO_DIRECTOR_WORKTREE_ROOT)) {
+    $env:VIDEO_DIRECTOR_WORKTREE_ROOT = Join-Path (Join-Path $repoRoot ".claude") "worktrees"
+}
 
 $jobHandle = [IntPtr]::Zero
 $jobCreated = $false
@@ -92,15 +148,6 @@ function Write-RunMetadata {
 }
 
 $cleanupScript = Join-Path $repoRoot "tools/cleanup_merged_local_branches.ps1"
-
-# Isolate temp before anything writes, including the orphan sweep below.  The
-# previous values are kept in variables only; the environment is restored in
-# the finally block after post-run cleanup has completed.
-$env:TEMP = $runTemp
-$env:TMP = $runTemp
-$env:TMPDIR = $runTemp
-$env:VIDEO_DIRECTOR_RUN_TEMP = $runTemp
-$env:VIDEO_DIRECTOR_RUN_ID = $runId
 
 function Invoke-BranchCleanup {
     param([string]$Phase)
@@ -321,6 +368,8 @@ try {
     else { $env:VIDEO_DIRECTOR_RUN_ID = $oldRunId }
     if ($null -eq $oldPipeline) { Remove-Item Env:\VIDEO_DIRECTOR_RUN_PIPELINE -ErrorAction SilentlyContinue }
     else { $env:VIDEO_DIRECTOR_RUN_PIPELINE = $oldPipeline }
+    if ($null -eq $oldWorktreeRoot) { Remove-Item Env:\VIDEO_DIRECTOR_WORKTREE_ROOT -ErrorAction SilentlyContinue }
+    else { $env:VIDEO_DIRECTOR_WORKTREE_ROOT = $oldWorktreeRoot }
 }
 
 exit $claudeExit

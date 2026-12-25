@@ -65,6 +65,274 @@ function Test-WorktreeClean {
     return (($status -join "").Length -eq 0)
 }
 
+function ConvertTo-NormalizedPath {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return "" }
+    try { return [System.IO.Path]::GetFullPath($Value).TrimEnd('\','/') } catch { return "" }
+}
+
+function Test-PathWithinRoot {
+    param([string]$Path, [string]$Root)
+    $p = ConvertTo-NormalizedPath $Path
+    $r = ConvertTo-NormalizedPath $Root
+    if (-not $p -or -not $r) { return $false }
+    if ($p.Equals($r, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    $separator = [System.IO.Path]::DirectorySeparatorChar
+    return $p.StartsWith($r + $separator, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-ManagedRootPath {
+    param([string]$Root, [string]$RepositoryRoot)
+    if ([string]::IsNullOrWhiteSpace($Root) -or -not [System.IO.Path]::IsPathRooted($Root)) { return $false }
+    $full = ConvertTo-NormalizedPath $Root
+    $repoFull = ConvertTo-NormalizedPath $RepositoryRoot
+    if (-not $full -or -not $repoFull) { return $false }
+    $driveRoot = ConvertTo-NormalizedPath ([System.IO.Path]::GetPathRoot($full))
+    if (-not $driveRoot -or $full.Equals($driveRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    if ($full.Equals($repoFull, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    $separator = [System.IO.Path]::DirectorySeparatorChar
+    if ($repoFull.StartsWith($full + $separator, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    return $true
+}
+
+function Get-WorktreeOwnership {
+    param([string]$WorktreePath, [string]$CommonGitDir)
+    $pathFull = ConvertTo-NormalizedPath $WorktreePath
+    if (-not (Test-Path -LiteralPath $pathFull -PathType Container)) {
+        return @{ Owned = $false; Reason = "path_missing"; GitDir = "" }
+    }
+    $dotGit = Join-Path $pathFull ".git"
+    if (-not (Test-Path -LiteralPath $dotGit -PathType Leaf)) {
+        return @{ Owned = $false; Reason = "gitdir_file_missing"; GitDir = "" }
+    }
+    $line = Get-Content -LiteralPath $dotGit -TotalCount 1 -ErrorAction SilentlyContinue
+    if (-not $line -or $line -notmatch '^gitdir:\s*(.+)$') {
+        return @{ Owned = $false; Reason = "gitdir_file_invalid"; GitDir = "" }
+    }
+    $target = $Matches[1].Trim()
+    if (-not [System.IO.Path]::IsPathRooted($target)) { $target = Join-Path $pathFull $target }
+    $targetFull = ConvertTo-NormalizedPath $target
+    $commonFull = ConvertTo-NormalizedPath $CommonGitDir
+    $worktreesDir = ConvertTo-NormalizedPath (Join-Path $commonFull "worktrees")
+    if (-not $targetFull -or -not $worktreesDir -or
+        $targetFull.Equals($worktreesDir, [System.StringComparison]::OrdinalIgnoreCase) -or
+        -not (Test-PathWithinRoot -Path $targetFull -Root $worktreesDir)) {
+        return @{ Owned = $false; Reason = "gitdir_outside_repo"; GitDir = $targetFull }
+    }
+    if (-not (Test-Path -LiteralPath $targetFull -PathType Container)) {
+        return @{ Owned = $false; Reason = "gitdir_metadata_missing"; GitDir = $targetFull }
+    }
+    $pointerPath = Join-Path $targetFull "gitdir"
+    if (-not (Test-Path -LiteralPath $pointerPath -PathType Leaf)) {
+        return @{ Owned = $false; Reason = "gitdir_pointer_missing"; GitDir = $targetFull }
+    }
+    $pointer = ([string](Get-Content -LiteralPath $pointerPath -Raw -ErrorAction SilentlyContinue)).Trim()
+    $pointerFull = ConvertTo-NormalizedPath $pointer
+    if (-not $pointerFull -or
+        -not $pointerFull.Equals((ConvertTo-NormalizedPath $dotGit), [System.StringComparison]::OrdinalIgnoreCase)) {
+        return @{ Owned = $false; Reason = "gitdir_pointer_mismatch"; GitDir = $targetFull }
+    }
+    return @{ Owned = $true; Reason = "ok"; GitDir = $targetFull }
+}
+
+function Test-KnownIgnoredPath {
+    param([string]$RelativePath)
+    $path = ([string]$RelativePath -replace '\\', '/').TrimEnd('/')
+    if (-not $path) { return $false }
+    if ($path -match '(^|/)(__pycache__|\.pytest_cache|\.ruff_cache|\.mypy_cache|node_modules)(/|$)') { return $true }
+    if ($path -match '\.pyc$') { return $true }
+    return $false
+}
+
+function Get-IgnoredClassification {
+    param([string]$WorktreePath)
+    $raw = @(& git -C $WorktreePath ls-files --others --ignored --exclude-standard --directory 2>$null)
+    if ($LASTEXITCODE -ne 0) {
+        return @{ Ok = $false; Known = @(); Unknown = @(); Error = "git_ls_files_ignored_failed" }
+    }
+    $known = New-Object System.Collections.Generic.List[string]
+    $unknown = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $raw) {
+        $relative = ([string]$line).Trim()
+        if (-not $relative) { continue }
+        if (Test-KnownIgnoredPath $relative) { $known.Add($relative) } else { $unknown.Add($relative) }
+    }
+    return @{
+        Ok = $true
+        Known = @($known | Sort-Object -Unique)
+        Unknown = @($unknown | Sort-Object -Unique)
+        Error = ""
+    }
+}
+
+function Get-ActiveClaudeSessionPaths {
+    $claude = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($null -eq $claude) {
+        return @{ Available = $false; Failed = $false; Paths = @(); Error = "" }
+    }
+    try {
+        $previousEncoding = [Console]::OutputEncoding
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        try {
+            $raw = (& $claude.Source agents --json --all 2>$null | Out-String)
+        } finally {
+            [Console]::OutputEncoding = $previousEncoding
+        }
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            return @{ Available = $true; Failed = $false; Paths = @(); Error = "" }
+        }
+        $items = $raw | ConvertFrom-Json
+    } catch {
+        return @{ Available = $true; Failed = $true; Paths = @(); Error = $_.Exception.Message }
+    }
+    $paths = New-Object System.Collections.Generic.List[string]
+    foreach ($item in @($items)) {
+        if ($null -eq $item) { continue }
+        $cwd = [string]$item.cwd
+        if (-not $cwd) { continue }
+        $state = ([string]$item.state).ToLowerInvariant()
+        $hasPid = $false
+        try {
+            if ($null -ne $item.pid -and [int]$item.pid -gt 0) { $hasPid = $true }
+        } catch { }
+        if ($hasPid -or ($state -and $state -notin @("done", "exited", "completed", "stopped", "failed"))) {
+            $normalized = ConvertTo-NormalizedPath $cwd
+            if ($normalized -and -not $paths.Contains($normalized)) { $paths.Add($normalized) }
+        }
+    }
+    return @{
+        Available = $true
+        Failed = $false
+        Paths = @($paths | Sort-Object)
+        Error = ""
+    }
+}
+
+function Get-ManagedWorktreeEvaluation {
+    param(
+        [string]$Path,
+        [string]$Branch,
+        [string]$HeadSha,
+        [bool]$Locked,
+        [string]$LockReason,
+        [bool]$Bare,
+        [string]$RepositoryRoot,
+        [string]$CurrentRootFull,
+        [string[]]$ManagedRoots,
+        [string]$CommonGitDir,
+        [hashtable]$ActiveSessionInfo
+    )
+    $pathFull = ConvertTo-NormalizedPath $Path
+    $inManaged = $false
+    $managedRoot = ""
+    foreach ($root in $ManagedRoots) {
+        if (-not $root) { continue }
+        $rootFull = ConvertTo-NormalizedPath $root
+        if (Test-PathWithinRoot -Path $pathFull -Root $rootFull) {
+            if (-not $pathFull.Equals($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $inManaged = $true
+                $managedRoot = $rootFull
+                break
+            }
+        }
+    }
+    $exists = Test-Path -LiteralPath $pathFull -PathType Container
+    $ownership = @{ Owned = $false; Reason = "path_missing"; GitDir = "" }
+    if ($exists) { $ownership = Get-WorktreeOwnership -WorktreePath $pathFull -CommonGitDir $CommonGitDir }
+    $dirtyLines = @()
+    $statusError = ""
+    $ignored = @{ Ok = $false; Known = @(); Unknown = @(); Error = "path_missing" }
+    if ($exists) {
+        $statusRaw = @(& git -C $pathFull status --porcelain --untracked-files=normal 2>$null)
+        if ($LASTEXITCODE -ne 0) {
+            $statusError = "git_status_failed"
+        } else {
+            $dirtyLines = @($statusRaw | ForEach-Object { ([string]$_).TrimEnd() } | Where-Object { $_ })
+        }
+        $ignored = Get-IgnoredClassification -WorktreePath $pathFull
+    }
+    $active = $false
+    foreach ($sessionCwd in @($ActiveSessionInfo.Paths)) {
+        if (-not $sessionCwd) { continue }
+        if (Test-PathWithinRoot -Path $sessionCwd -Root $pathFull) { $active = $true; break }
+    }
+    $blockingReasons = New-Object System.Collections.Generic.List[string]
+    if (-not $inManaged) { $blockingReasons.Add("outside_managed_worktree_roots") }
+    if ($pathFull.Equals($CurrentRootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $blockingReasons.Add("current_worktree")
+    }
+    if ($Branch -eq "main") { $blockingReasons.Add("main_branch_worktree") }
+    if ($Bare) { $blockingReasons.Add("bare_worktree") }
+    if ($Locked) {
+        $reasonText = if ($LockReason) { "locked:$LockReason" } else { "locked" }
+        $blockingReasons.Add($reasonText)
+    }
+    if ($statusError) { $blockingReasons.Add($statusError) }
+    elseif ($dirtyLines.Count -gt 0) { $blockingReasons.Add("dirty_or_untracked") }
+    if (-not $exists) {
+        $blockingReasons.Add("path_missing")
+    } else {
+        if (-not $ownership.Owned) { $blockingReasons.Add("unowned_worktree:" + $ownership.Reason) }
+        if (-not $ignored.Ok) { $blockingReasons.Add("ignored_check_failed") }
+        elseif (@($ignored.Unknown).Count -gt 0) { $blockingReasons.Add("unknown_ignored_data") }
+    }
+    if ($ActiveSessionInfo.Failed) { $blockingReasons.Add("active_session_query_failed") }
+    elseif ($active) { $blockingReasons.Add("active_claude_session") }
+    return @{
+        Path = $pathFull
+        Branch = $Branch
+        Head = $HeadSha
+        InManagedRoot = $inManaged
+        ManagedRoot = $managedRoot
+        Exists = $exists
+        Locked = $Locked
+        LockReason = $LockReason
+        OwnedByRepo = [bool]$ownership.Owned
+        OwnershipReason = [string]$ownership.Reason
+        Dirty = ($dirtyLines.Count -gt 0)
+        DirtySummary = @($dirtyLines)
+        IgnoredKnown = @($ignored.Known)
+        IgnoredUnknown = @($ignored.Unknown)
+        IgnoredError = [string]$ignored.Error
+        ActiveSession = $active
+        BlockingReasons = @($blockingReasons)
+        SafeToRemove = ($exists -and $inManaged -and $blockingReasons.Count -eq 0)
+        Result = "UNKNOWN"
+        Reason = ""
+        MergeProof = ""
+    }
+}
+
+function Invoke-PhysicalWorktreeRemoval {
+    param([string]$Path, [string]$RepositoryRoot)
+    $pathFull = ConvertTo-NormalizedPath $Path
+    $output = @(& git -C $RepositoryRoot worktree remove $pathFull 2>&1)
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        $detail = (($output | ForEach-Object { [string]$_ }) -join " ").Trim()
+        return @{ Success = $false; Error = "git_worktree_remove_failed:$code $detail" }
+    }
+    if (Test-Path -LiteralPath $pathFull) {
+        return @{ Success = $false; Error = "worktree_directory_still_exists" }
+    }
+    $registered = $false
+    $listLines = @(& git -C $RepositoryRoot worktree list --porcelain 2>$null)
+    foreach ($line in $listLines) {
+        if ([string]$line -match '^worktree (.+)$') {
+            $entry = ConvertTo-NormalizedPath $Matches[1]
+            if ($entry.Equals($pathFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $registered = $true
+                break
+            }
+        }
+    }
+    if ($registered) {
+        return @{ Success = $false; Error = "worktree_still_registered" }
+    }
+    return @{ Success = $true; Error = "" }
+}
+
 # ---------------------------------------------------------------------------
 # Squash / rebase merge proof.
 #
@@ -619,7 +887,7 @@ function Get-AncestorOfMergedPrHeadProofs {
     return $proofs
 }
 
-$rootFull = [System.IO.Path]::GetFullPath($repoRoot).TrimEnd('\','/')
+$rootFull = ConvertTo-NormalizedPath $repoRoot
 $currentWorktreeClean = Test-WorktreeClean -Path $repoRoot
 $githubProof = Get-MergedPullRequests
 $mergedPullRequests = @()
@@ -631,8 +899,30 @@ if ($null -ne $githubProof) {
 $mergedPrIndex = Get-MergedPrIndex -MergedPullRequests $mergedPullRequests
 $baseContainsCache = @{}
 
-# If the current branch is already contained in the fetched main, move away only when
-# the worktree is clean. A dirty current branch is preserved for the user to resolve.
+$commonDirRaw = (Invoke-Git -GitArgs @("rev-parse", "--git-common-dir") | Select-Object -First 1).Trim()
+if (-not [System.IO.Path]::IsPathRooted($commonDirRaw)) {
+    $commonDirRaw = Join-Path $repoRoot $commonDirRaw
+}
+$commonGitDir = ConvertTo-NormalizedPath $commonDirRaw
+
+$canonicalWorktreeRoot = ConvertTo-NormalizedPath (Join-Path (Join-Path $repoRoot ".claude") "worktrees")
+$legacyWorktreeRoot = ""
+$legacyRaw = $env:VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT
+if (-not [string]::IsNullOrWhiteSpace($legacyRaw)) {
+    if (-not (Test-ManagedRootPath -Root $legacyRaw -RepositoryRoot $repoRoot)) {
+        throw "UNSAFE_LEGACY_WORKTREE_ROOT: $legacyRaw"
+    }
+    $legacyWorktreeRoot = ConvertTo-NormalizedPath $legacyRaw
+}
+$managedRoots = New-Object System.Collections.Generic.List[string]
+if ($canonicalWorktreeRoot) { $managedRoots.Add($canonicalWorktreeRoot) }
+if ($legacyWorktreeRoot -and -not ($managedRoots -contains $legacyWorktreeRoot)) {
+    $managedRoots.Add($legacyWorktreeRoot)
+}
+$managedRootsArray = @($managedRoots.ToArray())
+
+$activeSessionInfo = Get-ActiveClaudeSessionPaths
+
 $proofs = @{}
 $branchShaSet = @{}
 $branchShaByName = @{}
@@ -642,6 +932,20 @@ foreach ($name in $localBranches) {
     $branchShaByName[$name] = $branchSha
     $branchShaSet[$branchSha] = $true
 }
+$worktreeHeadByPath = @{}
+foreach ($worktree in $worktrees) {
+    if ($worktree.Branch) { continue }
+    $wtPath = ConvertTo-NormalizedPath $worktree.Path
+    if (-not (Test-Path -LiteralPath $wtPath -PathType Container)) { continue }
+    $headOutput = @(& git -C $wtPath rev-parse HEAD 2>$null)
+    if ($LASTEXITCODE -eq 0 -and @($headOutput).Count -gt 0) {
+        $headSha = ([string]$headOutput[0]).Trim()
+        if ($headSha -match "^[0-9a-f]{40,64}$") {
+            $worktreeHeadByPath[$wtPath] = $headSha
+            $branchShaSet[$headSha] = $true
+        }
+    }
+}
 $ancestorProofs = Get-AncestorOfMergedPrHeadProofs -BaseSha $baseSha -MergedPrIndex $mergedPrIndex -BranchShaSet $branchShaSet
 foreach ($name in $localBranches) {
     $proof = Get-SquashMergeProof -BranchSha $branchShaByName[$name] -BaseSha $baseSha -MergedPrIndex $mergedPrIndex -BaseCache $baseContainsCache -AncestorProofs $ancestorProofs
@@ -650,18 +954,15 @@ foreach ($name in $localBranches) {
 $currentProof = $null
 if ($currentBranch -and $proofs.ContainsKey($currentBranch)) { $currentProof = $proofs[$currentBranch] }
 
-# If the current branch is already contained in the fetched main, move away only when
-# the worktree is clean and not locked. A dirty or locked current branch is preserved
-# for the owner to resolve; the branch itself is then retained below.
 $currentWorktreeRecord = $worktrees | Where-Object {
-    [System.IO.Path]::GetFullPath($_.Path).TrimEnd('\','/') -eq $rootFull
+    (ConvertTo-NormalizedPath $_.Path).Equals($rootFull, [System.StringComparison]::OrdinalIgnoreCase)
 } | Select-Object -First 1
 $currentWorktreeLocked = [bool]($currentWorktreeRecord -and $currentWorktreeRecord.Locked)
 $canMoveCurrentWorktree = ($currentWorktreeClean -and -not $currentWorktreeLocked)
 
 if ($canMoveCurrentWorktree -and $currentBranch -and $currentBranch -ne "main" -and $currentProof -and $Apply) {
     $mainWorktree = $worktrees | Where-Object { $_.Branch -eq "main" } | Select-Object -First 1
-    if ($null -eq $mainWorktree -or [System.IO.Path]::GetFullPath($mainWorktree.Path).TrimEnd('\','/') -eq $rootFull) {
+    if ($null -eq $mainWorktree -or (ConvertTo-NormalizedPath $mainWorktree.Path).Equals($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
         $localMainExists = $localBranches -contains "main"
         if ($localMainExists) {
             Invoke-Git -GitArgs @("switch", "main") | Out-Null
@@ -670,11 +971,54 @@ if ($canMoveCurrentWorktree -and $currentBranch -and $currentBranch -ne "main" -
         }
         $currentBranch = (Invoke-Git -GitArgs @("branch", "--show-current") | Select-Object -First 1).Trim()
     } else {
-        # main is already checked out in another worktree; detach this clean worktree
-        # at its current commit so its file contents are unchanged.
         $currentCommit = (Invoke-Git -GitArgs @("rev-parse", "HEAD") | Select-Object -First 1).Trim()
         Invoke-Git -GitArgs @("switch", "--detach", $currentCommit) | Out-Null
         $currentBranch = ""
+    }
+}
+
+$worktreeEvaluations = New-Object System.Collections.Generic.List[object]
+$evaluationByPath = @{}
+$inventoryEntries = New-Object System.Collections.Generic.List[object]
+$inventoryByPath = @{}
+foreach ($worktree in $worktrees) {
+    $pathFull = ConvertTo-NormalizedPath $worktree.Path
+    $branchName = [string]$worktree.Branch
+    $headSha = ""
+    if ($branchName -and $branchShaByName.ContainsKey($branchName)) {
+        $headSha = $branchShaByName[$branchName]
+    } elseif ($worktreeHeadByPath.ContainsKey($pathFull)) {
+        $headSha = $worktreeHeadByPath[$pathFull]
+    }
+    $eval = Get-ManagedWorktreeEvaluation -Path $pathFull -Branch $branchName -HeadSha $headSha `
+        -Locked ([bool]$worktree.Locked) -LockReason ([string]$worktree.LockReason) -Bare ([bool]$worktree.Bare) `
+        -RepositoryRoot $repoRoot -CurrentRootFull $rootFull -ManagedRoots $managedRootsArray `
+        -CommonGitDir $commonGitDir -ActiveSessionInfo $activeSessionInfo
+    $worktreeEvaluations.Add($eval)
+    $evaluationByPath[$pathFull] = $eval
+    if ($eval.InManagedRoot) {
+        $entry = [ordered]@{
+            Path = $eval.Path
+            ManagedRoot = $eval.ManagedRoot
+            Branch = $eval.Branch
+            Head = $eval.Head
+            Exists = $eval.Exists
+            Locked = $eval.Locked
+            LockReason = $eval.LockReason
+            OwnedByRepo = $eval.OwnedByRepo
+            OwnershipReason = $eval.OwnershipReason
+            Dirty = $eval.Dirty
+            DirtySummary = @($eval.DirtySummary)
+            IgnoredKnown = @($eval.IgnoredKnown)
+            IgnoredUnknown = @($eval.IgnoredUnknown)
+            ActiveSession = $eval.ActiveSession
+            BlockingReasons = @($eval.BlockingReasons)
+            MergeProof = ""
+            Result = "UNKNOWN"
+            Reason = ""
+        }
+        $inventoryEntries.Add($entry)
+        $inventoryByPath[$eval.Path] = $entry
     }
 }
 
@@ -689,11 +1033,15 @@ foreach ($worktree in $worktrees) {
 $cleaned = New-Object System.Collections.Generic.List[string]
 $retained = New-Object System.Collections.Generic.List[string]
 $wouldDelete = New-Object System.Collections.Generic.List[string]
+$removedWorktrees = New-Object System.Collections.Generic.List[string]
+$retainedWorktrees = New-Object System.Collections.Generic.List[string]
+$failures = New-Object System.Collections.Generic.List[string]
+$processedWorktreePaths = @{}
 
 foreach ($name in $localBranches) {
     if ($name -eq "main" -or $name -eq "master") { continue }
 
-    $branchSha = (Invoke-Git -GitArgs @("rev-parse", "--verify", "refs/heads/$name") | Select-Object -First 1).Trim()
+    $branchSha = $branchShaByName[$name]
     $proof = $proofs[$name]
     if (-not $proof) {
         $retained.Add("$name :: not provably merged (unmerged, closed-unmerged, or GitHub unavailable)")
@@ -701,7 +1049,9 @@ foreach ($name in $localBranches) {
     }
     if ($name -eq $currentBranch -and -not $canMoveCurrentWorktree) {
         if ($currentWorktreeLocked) {
-            $reason = if ($currentWorktreeRecord -and $currentWorktreeRecord.LockReason) { $currentWorktreeRecord.LockReason } else { "locked" }
+            $reason = if ($currentWorktreeRecord -and $currentWorktreeRecord.LockReason) {
+                $currentWorktreeRecord.LockReason
+            } else { "locked" }
             $retained.Add("$name :: current worktree is locked ($reason); branch is provably merged [$proof]")
         } else {
             $retained.Add("$name :: current worktree has uncommitted or untracked changes; branch is provably merged [$proof]")
@@ -713,53 +1063,253 @@ foreach ($name in $localBranches) {
     if (-not $Apply) { continue }
 
     $attached = $worktrees | Where-Object { $_.Branch -eq $name } | Select-Object -First 1
-    if ($null -ne $attached) {
-        $attachedPath = [System.IO.Path]::GetFullPath($attached.Path).TrimEnd('\','/')
-        # A locked worktree keeps its branch by design: the lock is the owner's
-        # statement that the checkout must not move, so it is never overridden.
-        if ($attached.Locked) {
-            $reason = if ($attached.LockReason) { $attached.LockReason } else { "locked" }
-            $retained.Add("$name :: linked worktree is locked ($reason)")
-            continue
-        }
-        if ($attached.Bare) {
-            $retained.Add("$name :: branch lives in the bare worktree and cannot be detached here")
-            continue
-        }
-        if (-not (Test-WorktreeClean -Path $attached.Path)) {
-            $retained.Add("$name :: linked worktree has uncommitted or untracked changes")
-            continue
-        }
-        # Detach at the same commit. This removes the branch checkout without changing
-        # working files or deleting caches/ignored files in that worktree.
-        Invoke-Git -GitArgs @("switch", "--detach", $branchSha) -WorkingDirectory $attached.Path | Out-Null
+    if ($null -eq $attached) {
+        Invoke-Git -GitArgs @("branch", "-D", "--", $name) | Out-Null
+        $cleaned.Add("$name [$proof]")
+        continue
     }
 
-    # -D is used only after the explicit full-SHA ancestry proof above. This is safe
-    # for a branch already reachable from the fetched origin/main and avoids a stale
-    # local-main merge-base check. No unmerged branch can pass the proof.
-    Invoke-Git -GitArgs @("branch", "-D", "--", $name) | Out-Null
-    $cleaned.Add("$name [$proof]")
+    $attachedPath = ConvertTo-NormalizedPath $attached.Path
+    if ($processedWorktreePaths.ContainsKey($attachedPath)) { continue }
+    $processedWorktreePaths[$attachedPath] = $true
+
+    if ($attachedPath.Equals($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        try {
+            Invoke-Git -GitArgs @("branch", "-D", "--", $name) | Out-Null
+            $cleaned.Add("$name [$proof]")
+            if ($inventoryByPath.ContainsKey($attachedPath)) {
+                $inventoryByPath[$attachedPath].Result = "BRANCH_DELETED_CURRENT_WORKTREE_KEPT"
+                $inventoryByPath[$attachedPath].Reason = "current_worktree_preserved"
+                $inventoryByPath[$attachedPath].MergeProof = $proof
+            }
+        } catch {
+            $failures.Add("branch_delete_failed branch=$name error=$($_.Exception.Message)")
+            $retained.Add("$name :: branch delete failed after current worktree preserve [$proof]")
+        }
+        continue
+    }
+
+    $eval = $evaluationByPath[$attachedPath]
+    if ($null -eq $eval) {
+        $failures.Add("worktree_evaluation_missing path=$attachedPath branch=$name")
+        $retained.Add("$name :: worktree evaluation missing; branch retained [$proof]")
+        continue
+    }
+    if (-not $eval.Exists) {
+        Invoke-Git -GitArgs @("worktree", "prune") | Out-Null
+        try {
+            Invoke-Git -GitArgs @("branch", "-D", "--", $name) | Out-Null
+            $cleaned.Add("$name [$proof]")
+            $removedWorktrees.Add("$attachedPath branch=$name head=$branchSha reason=registered_worktree_path_already_absent")
+            if ($inventoryByPath.ContainsKey($attachedPath)) {
+                $inventoryByPath[$attachedPath].Result = "REMOVED_ALREADY_ABSENT"
+                $inventoryByPath[$attachedPath].Reason = "path_already_absent"
+                $inventoryByPath[$attachedPath].MergeProof = $proof
+            }
+        } catch {
+            $failures.Add("branch_delete_failed branch=$name error=$($_.Exception.Message)")
+            $retained.Add("$name :: branch delete failed after stale prune [$proof]")
+        }
+        continue
+    }
+    if (-not $eval.SafeToRemove) {
+        $reasonText = if (@($eval.BlockingReasons).Count -gt 0) {
+            @($eval.BlockingReasons) -join ","
+        } else { "not_safe_to_remove" }
+        $retained.Add("$name :: worktree safe-cleanup refused ($reasonText) [$proof]")
+        $retainedWorktrees.Add("$attachedPath branch=$name head=$branchSha reason=$reasonText")
+        if ($inventoryByPath.ContainsKey($attachedPath)) {
+            $inventoryByPath[$attachedPath].Result = "RETAINED"
+            $inventoryByPath[$attachedPath].Reason = $reasonText
+            $inventoryByPath[$attachedPath].MergeProof = $proof
+        }
+        continue
+    }
+    $removal = Invoke-PhysicalWorktreeRemoval -Path $attachedPath -RepositoryRoot $repoRoot
+    if (-not $removal.Success) {
+        $failures.Add("worktree_remove_failed path=$attachedPath branch=$name error=$($removal.Error)")
+        $retained.Add("$name :: worktree physical removal failed; branch retained [$proof]")
+        $retainedWorktrees.Add("$attachedPath branch=$name head=$branchSha reason=$($removal.Error)")
+        if ($inventoryByPath.ContainsKey($attachedPath)) {
+            $inventoryByPath[$attachedPath].Result = "MISSING"
+            $inventoryByPath[$attachedPath].Reason = [string]$removal.Error
+            $inventoryByPath[$attachedPath].MergeProof = $proof
+        }
+        continue
+    }
+    $removedWorktrees.Add("$attachedPath branch=$name head=$branchSha reason=merged_worktree_removed proof=$proof")
+    try {
+        Invoke-Git -GitArgs @("branch", "-D", "--", $name) | Out-Null
+        $cleaned.Add("$name [$proof]")
+        if ($inventoryByPath.ContainsKey($attachedPath)) {
+            $inventoryByPath[$attachedPath].Result = "REMOVED"
+            $inventoryByPath[$attachedPath].Reason = "merged_worktree_removed_and_branch_deleted"
+            $inventoryByPath[$attachedPath].MergeProof = $proof
+        }
+    } catch {
+        $failures.Add("branch_delete_failed branch=$name error=$($_.Exception.Message)")
+        $retained.Add("$name :: worktree removed but branch delete failed [$proof]")
+        if ($inventoryByPath.ContainsKey($attachedPath)) {
+            $inventoryByPath[$attachedPath].Result = "REMOVED_WORKTREE_BRANCH_DELETE_FAILED"
+            $inventoryByPath[$attachedPath].Reason = [string]$_.Exception.Message
+            $inventoryByPath[$attachedPath].MergeProof = $proof
+        }
+    }
 }
 
+foreach ($eval in $worktreeEvaluations) {
+    if (-not $eval.InManagedRoot) { continue }
+    if ($processedWorktreePaths.ContainsKey($eval.Path)) { continue }
+    $processedWorktreePaths[$eval.Path] = $true
+    $entry = $inventoryByPath[$eval.Path]
+
+    if ($eval.Path.Equals($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $entry.Result = "RETAINED"
+        $entry.Reason = "current_worktree"
+        $retainedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) reason=current_worktree")
+        continue
+    }
+    if (-not $Apply) {
+        $entry.Result = "DRY_RUN"
+        $entry.Reason = (@($eval.BlockingReasons) -join ",")
+        continue
+    }
+    if (-not $eval.Exists) {
+        Invoke-Git -GitArgs @("worktree", "prune") | Out-Null
+        $entry.Result = "REMOVED_ALREADY_ABSENT"
+        $entry.Reason = "registered_worktree_path_missing"
+        $removedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) reason=registered_worktree_path_already_absent")
+        continue
+    }
+    if (@($eval.BlockingReasons).Count -gt 0) {
+        $reasonText = @($eval.BlockingReasons) -join ","
+        $entry.Result = "RETAINED"
+        $entry.Reason = $reasonText
+        $retainedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) reason=$reasonText")
+        continue
+    }
+    if ($eval.Branch) {
+        $branchProof = $proofs[$eval.Branch]
+        if ($branchProof) {
+            $entry.Result = "RETAINED"
+            $entry.Reason = "merged_branch_worktree_not_handled"
+            $retainedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) reason=merged_branch_worktree_not_handled proof=$branchProof")
+            continue
+        }
+        $removal = Invoke-PhysicalWorktreeRemoval -Path $eval.Path -RepositoryRoot $repoRoot
+        if (-not $removal.Success) {
+            $failures.Add("worktree_remove_failed path=$($eval.Path) branch=$($eval.Branch) error=$($removal.Error)")
+            $entry.Result = "MISSING"
+            $entry.Reason = [string]$removal.Error
+            $retainedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) reason=$($removal.Error)")
+            continue
+        }
+        try {
+            $null = Invoke-Git -GitArgs @("rev-parse", "--verify", "refs/heads/$($eval.Branch)")
+        } catch {
+            $failures.Add("unmerged_branch_ref_lost branch=$($eval.Branch) path=$($eval.Path)")
+        }
+        $removedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) reason=unmerged_checkout_removed_branch_retained")
+        $entry.Result = "REMOVED_CHECKOUT_BRANCH_RETAINED"
+        $entry.Reason = "inactive_clean_unmerged_checkout"
+        continue
+    }
+
+    $headSha = [string]$eval.Head
+    $proof = $null
+    if ($headSha) {
+        $proof = Get-SquashMergeProof -BranchSha $headSha -BaseSha $baseSha -MergedPrIndex $mergedPrIndex -BaseCache $baseContainsCache -AncestorProofs $ancestorProofs
+    }
+    if (-not $proof) {
+        $entry.Result = "RETAINED"
+        $entry.Reason = "detached_head_not_provably_merged"
+        $retainedWorktrees.Add("$($eval.Path) branch=(detached) head=$headSha reason=detached_head_not_provably_merged")
+        continue
+    }
+    $entry.MergeProof = [string]$proof
+    $removal = Invoke-PhysicalWorktreeRemoval -Path $eval.Path -RepositoryRoot $repoRoot
+    if (-not $removal.Success) {
+        $failures.Add("worktree_remove_failed path=$($eval.Path) branch=(detached) error=$($removal.Error)")
+        $entry.Result = "MISSING"
+        $entry.Reason = [string]$removal.Error
+        $retainedWorktrees.Add("$($eval.Path) branch=(detached) head=$headSha reason=$($removal.Error)")
+        continue
+    }
+    $removedWorktrees.Add("$($eval.Path) branch=(detached) head=$headSha reason=detached_merged_worktree_removed proof=$proof")
+    $entry.Result = "REMOVED"
+    $entry.Reason = "detached_merged_worktree_removed"
+}
+
+foreach ($entry in $inventoryEntries) {
+    if ($entry.Result -eq "UNKNOWN") {
+        $entry.Result = "RETAINED"
+        $entry.Reason = "unclassified_worktree_retained"
+        $retainedWorktrees.Add("$($entry.Path) branch=$($entry.Branch) head=$($entry.Head) reason=unclassified_worktree_retained")
+    }
+}
+
+$unregisteredManagedDirectories = New-Object System.Collections.Generic.List[string]
+foreach ($root in $managedRootsArray) {
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+    foreach ($dir in (Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
+        $dirFull = ConvertTo-NormalizedPath $dir.FullName
+        $registered = $false
+        foreach ($eval in $worktreeEvaluations) {
+            if ($eval.Path.Equals($dirFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $registered = $true
+                break
+            }
+        }
+        if (-not $registered) { $unregisteredManagedDirectories.Add($dirFull) }
+    }
+}
+
+$pruneExit = 0
 if ($Apply) {
-    # Prune only stale worktree administrative metadata; never delete worktree files.
-    Invoke-Git -GitArgs @("worktree", "prune") | Out-Null
+    try {
+        Invoke-Git -GitArgs @("worktree", "prune") | Out-Null
+    } catch {
+        $failures.Add("worktree_prune_failed error=$($_.Exception.Message)")
+        $pruneExit = 1
+    }
 }
 
-[pscustomobject]@{
+$cleanupStatus = if ($failures.Count -gt 0) { "MISSING" } else { "PASS" }
+$exitCode = if ($failures.Count -gt 0) { 1 } else { 0 }
+
+$result = [pscustomobject]@{
     Repository = $repoRoot
     BaseRef = $BaseRef
     BaseSha = $baseSha
     Apply = [bool]$Apply
     CurrentBranch = $currentBranch
     CurrentWorktreeClean = [bool]$currentWorktreeClean
-    CurrentWorktreeLocked = $currentWorktreeLocked
+    CurrentWorktreeLocked = [bool]$currentWorktreeLocked
     GitHubProofAvailable = [bool]$githubProofAvailable
     MergedPrCount = @($mergedPullRequests).Count
+    WorktreeRoots = [ordered]@{
+        Canonical = $canonicalWorktreeRoot
+        Legacy = $legacyWorktreeRoot
+        Managed = @($managedRootsArray)
+    }
+    ActiveSessionQuery = [ordered]@{
+        Available = [bool]$activeSessionInfo.Available
+        Failed = [bool]$activeSessionInfo.Failed
+        Count = @($activeSessionInfo.Paths).Count
+        Error = [string]$activeSessionInfo.Error
+    }
     WorktreeLocks = @($worktreeLocks)
+    WorktreeInventory = @($inventoryEntries.ToArray())
+    RemovedWorktrees = @($removedWorktrees.ToArray())
+    RetainedWorktrees = @($retainedWorktrees.ToArray())
+    UnregisteredManagedDirectories = @($unregisteredManagedDirectories.ToArray())
+    MissingOperations = @($failures.ToArray())
+    CleanupStatus = $cleanupStatus
+    WorktreePruneExit = $pruneExit
     CleanedBranches = @($cleaned)
     MergedBranchesFound = @($wouldDelete)
     RetainedBranches = @($retained)
-    ExitCode = 0
-} | ConvertTo-Json -Depth 4
+    ExitCode = $exitCode
+}
+$result | ConvertTo-Json -Depth 8
+exit $exitCode

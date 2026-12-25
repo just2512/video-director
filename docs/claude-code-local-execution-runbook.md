@@ -8,11 +8,14 @@
 在 Windows PowerShell 中进入仓库根目录，执行：
 
 ```powershell
-Set-Location "D:\path\to\video-director"
+Set-Location "<repo-root>"
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\Invoke-ClaudeCodeRun.ps1
 ```
 
-不要直接使用裸 `claude` 启动本项目任务。wrapper 在启动前后执行已合并本地分支清理，并为本次会话隔离临时目录。把仓库真实路径替换成维护者电脑上的 checkout 路径；不得将该私人路径写入 Git。
+不要直接使用裸 `claude` 启动本项目任务。wrapper 在启动前后执行已合并本地分支清理，并为本次会话隔离临时目录。把 `<repo-root>` 替换成维护者电脑上的 checkout 路径；不得将该私人路径写入 Git。
+
+- wrapper 的临时根目录固定由仓库根派生：`<repo-root>\.claude\tmp\video-director-claude-runs\<run_id>`；不读取 `GetTempPath()`，不回退到系统盘或仓库外路径。跨盘符、仓库外或路径链上存在 reparse point/符号链接时直接失败关闭（fail-closed），不得写入。
+- 新 worktree 默认根目录统一为 `<repo-root>\.claude\worktrees`。历史遗留的外部 worktree 根目录只有在显式设置 `VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT` 时才纳入扫描；不得在代码或文档中硬编码个人绝对路径。
 
 ## 2. 本地预检命令
 
@@ -35,6 +38,11 @@ git branch --merged refs/remotes/origin/main
 - 如果当前分支已经合入 main 且 worktree clean，清理脚本可安全切换到 main 并删除该本地分支。
 - 如果当前分支尚未合入，必须保留；不能为了让列表为空而强制删除。
 - 如果当前分支已合入但仍有未提交修改，必须保留并报告，先保存/提交用户有价值的改动，再清理。
+- 清理范围仅限已注册且归属本仓库的托管根目录 worktree（默认 `<repo-root>\.claude\worktrees`，以及显式 `VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT` 指定的遗留根）。脚本输出 `WorktreeRoots`、`WorktreeInventory`（路径、owner、HEAD、status、ignored 分类、lock、active session、size、merged proof、result、reason）、`RemovedWorktrees`、`RetainedWorktrees`、`UnregisteredManagedDirectories` 与 `MissingOperations`。
+- 对安全且已证明合并的 worktree，脚本先执行非 force 的 `git worktree remove <path>` 物理删除 checkout，验证目录消失且不再注册，再删除对应已合并分支；detached worktree 必须凭精确 HEAD 的合并证明才可删除。
+- 未合入但 clean、非活跃、归属明确的托管 worktree，可只删除 checkout 并明确保留分支 ref（`REMOVED_CHECKOUT_BRANCH_RETAINED`），不得删除分支或提交。
+- dirty、locked、活跃 Claude 会话使用中、非托管/未知归属、或含未知 ignored 内容的 worktree 必须保留并说明原因；只允许把明确可重建的缓存路径（`__pycache__`、`.pytest_cache`、`.ruff_cache`、`.mypy_cache`、`node_modules`、`*.pyc`）视为可丢弃，其余 ignored 内容按用户数据处理。
+- 物理删除失败、目录仍存在或 admin 元数据/分支状态不一致时，必须报告 `MISSING` 并保留分支与目录证据；`git worktree prune` 只清理 admin 元数据，不等于删除 worktree。
 
 ## 3. Claude Code 首轮提示词
 
@@ -141,13 +149,13 @@ python .\tools\run_film_migration_batch.py --storage-root "$storageRoot" --apply
 
 ## 5. 临时文件和进程规则
 
-- 当前会话临时根目录由 wrapper 设置为 `$env:VIDEO_DIRECTOR_RUN_TEMP`。
+- 当前会话临时根目录由 wrapper 设置为 `$env:VIDEO_DIRECTOR_RUN_TEMP`（位于 `<repo-root>\.claude\tmp\video-director-claude-runs\<run_id>`），且 wrapper 绝不把系统盘临时目录作为 bootstrap 或 fallback。
+- `TEMP`/`TMP`/`TMPDIR` 在 dot-source `ClaudeRunTemp.ps1`、创建目录、清理扫描或任何可能写文件的动作之前，先重定向到仓库内 `<repo-root>\.claude\tmp`；确认目录安全后才切到本次 run temp，并在子进程中与 `VIDEO_DIRECTOR_RUN_TEMP` 保持一致。路径跨盘符、位于仓库外或路径链包含 reparse point/符号链接时立即失败关闭，不创建/写入任何目录。
 - 浏览器截图、contact sheet、诊断 JSON、临时 MP4、patch、测试导出和日志默认写入该目录。
 - 只有被明确要求作为交付物或必须进入 Git 的脱敏结果才能移动到仓库指定目录。
 - 不在仓库根目录创建 `tmp/`、`temp/`、`output-debug/` 等临时文件夹。
 - 不删除缓存、依赖目录或用户数据；不使用 `git clean` 或 `git reset --hard`。
 - 测试/构建结束后关闭本次启动的子进程，检查退出码；wrapper finally 删除本次 run temp。
-- `TEMP`/`TMP`/`TMPDIR` 在 wrapper 启动后立即指向本次 run temp（在任何可能写文件的清理动作之前设置），直到 post-run 清理完成后才恢复，因此整个 wrapper 生命周期（含清理自身）的临时文件都落在 run temp 内。
 - 每次运行使用命名 Windows Job `Local\VideoDirectorClaudeRun_<run_id>` 作为进程生命周期权威：Claude 以 suspended 创建、加入 Job 并验证后才恢复执行；Job 设置默认限制（无 kill-on-close、无 breakaway）。Job 仍有活动成员或查询失败时，run temp 必须保留。
 - 命名 Job 在最后一个句柄关闭后会丢失名称（即使成员仍存活），因此一个 Job 外的 keeper 进程持有名称。只有 keeper 成功查询到 `ActiveProcesses == 0` 后，才原子发布 `job-empty.marker`（含 run_id、job_name、0 活动数、keeper 身份与观测时间）。下次扫描若 Job 名称不存在但标记缺失、损坏或 run_id/job_name 不匹配，一律按 UNKNOWN 保留；只有标记有效或 Job 可直接查询为空时才删除。
 - 上一次被强制终止（未走 finally）留下的 run temp 不会自动消失：下次启动时 wrapper 会扫描 `video-director-claude-runs/`，按上述 Job/标记规则判断；元数据缺失/损坏、Job 有成员、标记无效或文件被占用时保留并报告 `ORPHAN_TEMP_RETAINED` 与原因，不得强行删除。
@@ -163,7 +171,7 @@ git branch --merged refs/remotes/origin/main
 git worktree list --porcelain
 ```
 
-wrapper 正常退出后会执行同样的清理并删除当前 run temp。Claude Code 必须核对 wrapper 输出；清理脚本失败、临时目录仍存在、或仍有可删除的已合并本地分支时，不得宣称本次运行全部完成。
+wrapper 正常退出后会执行同样的清理并删除当前 run temp。Claude Code 必须核对 wrapper 输出中的 `CleanupStatus`、`RemovedWorktrees`、`RetainedWorktrees`、`MissingOperations`、`WorktreeRoots`、run-temp 路径与退出码；物理 worktree 删除失败、`CleanupStatus=MISSING`、临时目录仍存在、仍有可删除的已合并本地分支，或机器/仓库外临时目录出现新项目临时目录时，不得宣称本次运行全部完成。
 
 ## 7. 固定回复格式
 

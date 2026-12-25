@@ -316,15 +316,16 @@ For every Claude Code repository session, the local owner must use `tools/Invoke
 
 1. Repeat fetch/prune and merged-local-branch cleanup.
 2. Verify the remaining local branches with `git branch --merged refs/remotes/origin/main`.
-3. The run wrapper must remove the unique temporary directory created for that session in a `finally` block and restore the caller's TEMP/TMP environment variables.
-4. Report deleted branches, branches retained with reasons, run-temp path, cleanup exit code and any remaining files.
+3. The run wrapper must keep its temp root inside the repository (`<repo-root>\.claude\tmp\video-director-claude-runs\<run_id>`), redirect `TEMP`/`TMP`/`TMPDIR` to the repository temp root before dot-sourcing helpers or writing anything, and fail closed on cross-drive, out-of-repository, or reparse/symlink paths. It must remove the unique run temp created for that session in a `finally` block and restore the caller's TEMP/TMP/TMPDIR environment variables.
+4. Report deleted branches, physically removed worktrees, retained worktrees/branches with reasons, run-temp path, `CleanupStatus`, cleanup exit code and any remaining files.
 
 ### Safety and interpretation
 
-- The cleanup script removes only branches proven reachable from the latest fetched `origin/main`; it never deletes an unmerged branch.
-- If a merged branch is currently checked out in a dirty worktree, preserve the worktree and report the branch as retained until its changes are safely saved. This is a safety exception, not a PASS.
-- Linked worktrees are detached at their exact existing commit only after their working tree is proven clean; the cleanup does not remove user files or ignored caches.
-- `git worktree prune` may prune stale administrative records only; it must not remove active worktree directories.
-- `git clean -fdx`, `git reset --hard`, force-removing worktrees, and broad deletion under TEMP are forbidden.
-- A cleanup failure or leftover run-temp directory must be reported as MISSING; do not claim the session was fully cleaned.
+- Managed worktree roots are the canonical repository-local `<repo-root>\.claude\worktrees` plus an optional legacy root only when explicitly named by `VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT`; the legacy root is never assumed from a personal absolute path.
+- For a safe managed worktree whose branch is proven merged into the fetched `origin/main`, the cleanup script first physically removes the checkout with non-force `git worktree remove <path>`, verifies the directory is gone and unregistered, then deletes the branch. A detached worktree may be removed only with exact merge proof for its HEAD.
+- A clean, inactive, properly owned managed worktree for an unmerged branch may have its checkout physically removed while its branch ref is explicitly retained; branch deletion or commit loss is forbidden there.
+- Preserve dirty, locked, active-session, unowned/unknown-scope, or unknown-ignored-data worktrees and report the reason. Only explicitly known rebuildable caches (`__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `node_modules`, `*.pyc`) are treated as disposable ignored content; all other ignored paths are treated as user data.
+- Failed physical removal or still-registered/missing paths must be reported as `MISSING`; `git worktree prune` may prune stale administrative records only and must not be reported as physical worktree reclamation.
+- `git clean -fdx`, `git reset --hard`, force-removing worktrees (`git worktree remove --force`), and broad deletion under TEMP are forbidden.
+- A cleanup failure, a newly created machine-temp project directory, or a leftover run-temp directory must be reported as MISSING; do not claim the session was fully cleaned.
 - This rule applies to every task, not just the current OpenFilm enhancement plan.

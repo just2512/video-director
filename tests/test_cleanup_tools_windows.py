@@ -6,12 +6,18 @@ git repositories and process fixtures and asserts:
 * normal, squash and rebase-style merges are proven and deleted;
 * a branch tip that is an ancestor of a merged PR head is proven and deleted;
 * a merged-PR index larger than 300 entries is fully read (pagination);
+* merged worktrees in managed roots are physically removed before branch
+  deletion, detached merged worktrees are reclaimed, and safe inactive
+  unmerged checkouts are removed while keeping branch refs;
+* dirty, locked, active-session, unknown-ignored-data, and removal-failure
+  worktrees are retained with explicit reasons and MISSING status;
 * a closed-unmerged PR, new local commits after a merge, a dirty linked
   worktree and a locked linked worktree are retained with explicit reasons;
 * the run-temp orphan sweep checks wrapper and Claude child independently,
   detects PID reuse, and retains malformed or file-locked directories;
-* the wrapper keeps TEMP/TMP/TMPDIR on the run directory through post-run
-  cleanup and removes the run directory afterwards.
+* the wrapper derives its temp root from repoRoot/.claude/tmp, redirects
+  TEMP/TMP/TMPDIR before loading helpers, ignores a C-drive parent TEMP, and
+  removes the run directory afterwards.
 
 These checks need real Windows process and file-lock semantics, so the module is
 skipped on non-Windows hosts and when ``pwsh`` is unavailable.
@@ -74,3 +80,20 @@ def test_cleanup_and_run_temp_tool_fixtures(tmp_path):
     assert "killed_keeper_without_marker_retains" in result.stdout, combined
     assert "killed_keeper_after_member_exit_still_retains" in result.stdout, combined
     assert "temp_tmp_tmpdir_agree" in result.stdout, combined
+    assert "merged_worktree_physically_removed" in result.stdout, combined
+    assert "legacy_worktree_physically_removed" in result.stdout, combined
+    assert "detached_merged_worktree_physically_removed" in result.stdout, combined
+    assert "unmerged_checkout_physically_removed" in result.stdout, combined
+    assert "unmerged_checkout_branch_ref_present" in result.stdout, combined
+    assert "dirty_worktree_directory_preserved" in result.stdout, combined
+    assert "locked_worktree_directory_preserved" in result.stdout, combined
+    assert "unknown_ignored_file_preserved" in result.stdout, combined
+    assert "active_worktree_directory_preserved" in result.stdout, combined
+    assert "failed_removal_report_missing" in result.stdout, combined
+    assert "invalid_legacy_root_fails_closed" in result.stdout, combined
+    assert "machine_temp_not_used" in result.stdout, combined
+    assert "temp_redirected_before_helper" in result.stdout, combined
+    assert "child_temp_matches_run_temp_and_repo_temp_root" in result.stdout, combined
+    assert "unsafe_reparse_temp_root_fails_closed" in result.stdout, combined
+    assert "canonical_worktree_root_reported" in result.stdout, combined
+    assert "legacy_worktree_root_reported" in result.stdout, combined
