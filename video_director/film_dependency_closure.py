@@ -1182,6 +1182,28 @@ def _resolve_asset_node(
             storage_scope=storage_scope,
         )
 
+    # Project-local manifest records are verified against the stable-read file
+    # snapshot, not against global Catalog health.  A matching local file must
+    # not become a false Catalog/UNSAFE/UNREADABLE node when the global Catalog
+    # is corrupt, unsafe or lacks the same business id.  Healthy Catalog-backed
+    # shared Library/unknown-scope assets still take the catalog identity/path/
+    # hash path below and remain Catalog-authoritative fail-closed.
+    if (catalog_issue is not None or catalog_entry is None) and (
+            manifest_record is not None
+            and manifest_record.get("bucket") == "local"
+            and file_node is not None):
+        status, reason = _local_manifest_asset_status(
+            manifest_record, file_node)
+        return _asset_node(
+            asset_id,
+            status=status,
+            reason=reason,
+            sha256=sha256,
+            size_bytes=size_bytes,
+            asset_type=asset_type,
+            storage_scope="project",
+        )
+
     if catalog_issue is not None:
         status = (
             _ASSET_UNSAFE_PATH
@@ -1199,24 +1221,6 @@ def _resolve_asset_node(
         )
 
     if catalog_entry is None:
-        # Project-local manifest records are verified against the stable-read
-        # file snapshot, not against Catalog membership.  A matching local file
-        # must not become a false CATALOG_ENTRY_MISSING merely because the
-        # Asset Catalog has no row with the same business id.
-        if (manifest_record is not None
-                and manifest_record.get("bucket") == "local"
-                and file_node is not None):
-            status, reason = _local_manifest_asset_status(
-                manifest_record, file_node)
-            return _asset_node(
-                asset_id,
-                status=status,
-                reason=reason,
-                sha256=sha256,
-                size_bytes=size_bytes,
-                asset_type=asset_type,
-                storage_scope="project",
-            )
         if (manifest_record is not None
                 and manifest_record.get("bucket") == "missing"):
             return _asset_node(
@@ -1666,7 +1670,7 @@ def _asset_issue_propagation(
     asset_graph: dict[str, Any],
     local_ref_by_id: dict[str, str],
     missing_refs: set[str],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Copy Asset Graph issues into the legacy closure summary buckets.
 
     Existing consumers read ``missing``/``unresolved`` rather than
@@ -1675,6 +1679,11 @@ def _asset_issue_propagation(
     Asset ID records already belong to the declared ``external`` list, so their
     Catalog-missing node stays visible in ``asset_graph.issues`` without
     turning an explicitly external reference into a broken local dependency.
+
+    The boolean reports whether an Asset Graph missing issue was seen (even
+    when its project-relative file node already covers the detailed ``missing``
+    entry).  The caller then adds one aggregate unresolved blocker so legacy
+    audit consumers cannot report a missing-only Asset Graph closure as VALID.
     """
     nodes = asset_graph.get("nodes")
     scopes: dict[str, str] = {}
@@ -1685,9 +1694,10 @@ def _asset_issue_propagation(
                 scopes[node["id"]] = str(node.get("storage_scope") or "")
     missing_entries: list[dict[str, Any]] = []
     unresolved_entries: list[dict[str, Any]] = []
+    has_missing_issue = False
     issues = asset_graph.get("issues")
     if not isinstance(issues, list):
-        return missing_entries, unresolved_entries
+        return missing_entries, unresolved_entries, has_missing_issue
     for issue in issues:
         if not isinstance(issue, dict):
             continue
@@ -1702,6 +1712,7 @@ def _asset_issue_propagation(
         local_ref = (
             local_ref_by_id.get(asset_id) if isinstance(asset_id, str) else None)
         if status in _MISSING_LIKE_ASSET_STATUSES:
+            has_missing_issue = True
             if local_ref:
                 # A project-local missing file already appears in legacy
                 # ``missing`` from its file node; do not duplicate it.
@@ -1730,7 +1741,7 @@ def _asset_issue_propagation(
             )
             entry["discovered_from"] = "asset_graph"
         unresolved_entries.append(entry)
-    return missing_entries, unresolved_entries
+    return missing_entries, unresolved_entries, has_missing_issue
 
 
 def _missing_identity(item: dict[str, Any]) -> tuple[str, ...]:
@@ -1770,6 +1781,15 @@ def _unresolved_identity(item: dict[str, Any]) -> tuple[str, ...]:
         str(item.get("node_id") or ""),
         str(item.get("asset_id") or ""),
     )
+
+
+def _missing_dependency_blocker() -> dict[str, Any]:
+    """One bounded aggregate marker for a missing-only Asset Graph closure."""
+    return {
+        "ref": "<missing-dependencies>",
+        "discovered_from": "closure",
+        "reason": "ASSET_DEPENDENCY_MISSING",
+    }
 
 
 def _normalize_unresolved(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2131,9 +2151,13 @@ def compute_dependency_closure(
     }
     missing_items = [
         node for node in nodes.values() if node["status"] == _STATUS_MISSING]
-    asset_missing, asset_unresolved = _asset_issue_propagation(
-        asset_graph, local_ref_by_id, {node["ref"] for node in missing_items})
+    asset_missing, asset_unresolved, has_missing_asset_issue = (
+        _asset_issue_propagation(
+            asset_graph, local_ref_by_id, {node["ref"] for node in missing_items}))
     missing_items = _normalize_missing(list(missing_items) + asset_missing)
+    if (has_missing_asset_issue and missing_items
+            and not unresolved and not asset_unresolved):
+        unresolved.append(_missing_dependency_blocker())
     unresolved.extend(asset_unresolved)
     unresolved = _normalize_unresolved(unresolved)
     return {

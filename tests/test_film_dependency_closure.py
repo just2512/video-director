@@ -965,12 +965,17 @@ def test_asset_graph_unreadable_catalog_and_payload_are_explicit(tmp_path, monke
     nodes = {node["id"]: node for node in graph["nodes"]}
     assert graph["catalog"]["status"] == "UNREADABLE"
     assert graph["catalog"]["reason"] == "CATALOG_CORRUPT"
+    # Project-local manifest verification is independent of Catalog health.
     node = nodes["asset:local-asset"]
-    assert node["status"] == "UNREADABLE"
-    assert node["reason"] == "CATALOG_CORRUPT"
+    assert node["status"] == "PRESENT"
+    assert node["reason"] is None
+    assert node["sha256"] == _sha(b"a-bytes")
     assert any(
         issue["node_id"] == "catalog" and issue["status"] == "UNREADABLE"
         for issue in graph["issues"]
+    )
+    assert not any(
+        issue.get("asset_id") == "local-asset" for issue in graph["issues"]
     )
     # A catalog payload that fails to open is UNREADABLE, not MISSING.
     library_data = b"library-bytes"
@@ -1457,15 +1462,27 @@ def test_missing_local_manifest_file_is_missing_not_present(tmp_path, monkeypatc
     assert asset["reason"] == "PROJECT_FILE_MISSING"
     assert asset["sha256"] is None
     assert any(item["ref"] == "media/a.mp4" for item in report["missing"])
+    blockers = [item for item in report["unresolved"]
+                if item.get("ref") == "<missing-dependencies>"]
+    assert blockers == [{
+        "ref": "<missing-dependencies>",
+        "discovered_from": "closure",
+        "reason": "ASSET_DEPENDENCY_MISSING",
+    }]
     assert report["node_count"] == len(report["nodes"])
     assert all(not str(node["ref"]).startswith("asset:") for node in report["nodes"])
     assert project_history._closure_status(report) == "MISSING_ASSETS"
     outcome = migration_batch._closure_outcome("p-local-gone", [])
     assert outcome["status"] == "MISSING_ASSET"
+    assert outcome["closure_status"] == "MISSING_ASSETS"
+    assert outcome["missing_count"] == 1
+    assert outcome["unresolved_count"] >= 1
     census = auditor._inspect_asset_dependency_closure(
         storage, "p-local-gone", _sha(film))
-    assert census["missing_count"] >= 1
-    assert census["unresolved_count"] == 0
+    assert census["missing_count"] == 1
+    assert census["unresolved_count"] >= 1
+    assert census["state"] == "UNRESOLVED"
+    assert census["state"] != "VALID"
 
 
 @pytest.mark.parametrize("failure", ["changed", "unreadable"])
@@ -1542,9 +1559,19 @@ def test_shared_missing_catalog_entry_propagates_to_missing_summary(
     outcome = migration_batch._closure_outcome("p-shared-missing", [])
     assert outcome["status"] == "MISSING_ASSET"
     assert outcome["closure_status"] == "MISSING_ASSETS"
+    assert outcome["missing_count"] == 1
+    assert [item for item in report["unresolved"]
+            if item.get("ref") == "<missing-dependencies>"] == [{
+        "ref": "<missing-dependencies>",
+        "discovered_from": "closure",
+        "reason": "ASSET_DEPENDENCY_MISSING",
+    }]
     census = auditor._inspect_asset_dependency_closure(
         storage, "p-shared-missing", _sha(film))
-    assert census["missing_count"] >= 1
+    assert census["missing_count"] == 1
+    assert census["unresolved_count"] >= 1
+    assert census["state"] == "UNRESOLVED"
+    assert census["state"] != "VALID"
 
 
 def test_shared_content_mismatch_propagates_to_unresolved_summary(
@@ -1681,3 +1708,276 @@ def test_closure_malformed_importmap_is_unresolved_not_silent(tmp_path, monkeypa
     census = auditor._inspect_asset_dependency_closure(
         storage, "p-bad-map", _sha(film))
     assert census["state"] == "UNRESOLVED"
+
+
+# ------------------- FIX2: local verification vs global catalog health
+
+
+def _break_catalog(storage: Path, mode: str) -> None:
+    catalog = storage / "assets" / "catalog.json"
+    if mode == "corrupt":
+        _write(storage, "assets/catalog.json", b"{broken")
+        return
+    if mode == "unsafe":
+        catalog.parent.mkdir(parents=True, exist_ok=True)
+        if catalog.exists() or catalog.is_symlink():
+            catalog.unlink()
+        catalog.mkdir()
+        return
+    raise AssertionError(mode)
+
+
+@pytest.mark.parametrize(("mode", "catalog_state"), [
+    ("corrupt", "UNREADABLE"),
+    ("unsafe", "UNSAFE_PATH"),
+])
+def test_local_manifest_match_survives_corrupt_or_unsafe_catalog(
+        tmp_path, monkeypatch, mode, catalog_state):
+    storage, root, film, _entry = _local_manifest_project(
+        tmp_path, monkeypatch, f"p-local-catalog-{mode}", asset_type="video",
+        rel="media/a.mp4", data=b"local-media")
+    _break_catalog(storage, mode)
+    auditor, _migration_batch, _project_history = _consumer_modules()
+
+    report = compute_dependency_closure(f"p-local-catalog-{mode}")
+    graph = report["asset_graph"]
+    asset = next(node for node in graph["nodes"]
+                 if node.get("node_type") == "asset"
+                 and node.get("asset_id") == "local-asset")
+
+    assert graph["catalog"]["status"] == catalog_state
+    assert asset["status"] == "PRESENT"
+    assert asset["reason"] is None
+    assert asset["sha256"] == _sha(b"local-media")
+    assert asset["size_bytes"] == len(b"local-media")
+    assert asset["storage_scope"] == "project"
+    assert not any(issue.get("asset_id") == "local-asset"
+                   for issue in graph["issues"])
+    # The global Catalog failure is still truthful at Catalog scope, but it
+    # must not mislabel the verified project-local file.
+    assert any(issue.get("node_id") == "catalog"
+               and issue.get("status") == catalog_state
+               for issue in graph["issues"])
+    assert str(root).lower() not in json.dumps(report, ensure_ascii=False).lower()
+    census = auditor._inspect_asset_dependency_closure(
+        storage, f"p-local-catalog-{mode}", _sha(film))
+    assert census["unresolved_count"] >= 1
+
+
+@pytest.mark.parametrize("mode", ["corrupt", "unsafe"])
+def test_local_manifest_mismatch_survives_corrupt_or_unsafe_catalog(
+        tmp_path, monkeypatch, mode):
+    storage, root, film, _entry = _local_manifest_project(
+        tmp_path, monkeypatch, f"p-local-mismatch-{mode}", asset_type="video",
+        rel="media/a.mp4", data=b"local-original")
+    _write(root, "media/a.mp4", b"local-tampered")
+    _break_catalog(storage, mode)
+    auditor, migration_batch, project_history = _consumer_modules()
+
+    report = compute_dependency_closure(f"p-local-mismatch-{mode}")
+    graph = report["asset_graph"]
+    asset = next(node for node in graph["nodes"]
+                 if node.get("node_type") == "asset"
+                 and node.get("asset_id") == "local-asset")
+
+    assert asset["status"] == "MANIFEST_CONTENT_MISMATCH"
+    assert asset["reason"] == "MANIFEST_CONTENT_MISMATCH"
+    assert asset["sha256"] == _sha(b"local-tampered")
+    assert asset["storage_scope"] == "project"
+    assert any(
+        item["ref"] == "media/a.mp4"
+        and item["reason"] == "MANIFEST_CONTENT_MISMATCH"
+        for item in report["unresolved"]
+    )
+    assert project_history._closure_status(report) != "COMPLETE"
+    outcome = migration_batch._closure_outcome(f"p-local-mismatch-{mode}", [])
+    assert outcome["status"] != "MIGRATED"
+    census = auditor._inspect_asset_dependency_closure(
+        storage, f"p-local-mismatch-{mode}", _sha(film))
+    assert census["state"] != "VALID"
+
+
+@pytest.mark.parametrize("failure", ["missing", "changed", "unreadable"])
+def test_local_manifest_file_states_survive_corrupt_catalog(
+        tmp_path, monkeypatch, failure):
+    storage, root, _film, _entry = _local_manifest_project(
+        tmp_path, monkeypatch, f"p-local-state-{failure}",
+        asset_type="video", rel="media/a.mp4", data=b"local-media")
+    _break_catalog(storage, "corrupt")
+    _auditor, migration_batch, project_history = _consumer_modules()
+    if failure == "missing":
+        (root / "media" / "a.mp4").unlink()
+    elif failure == "changed":
+        from video_director import film_dependency_closure as closure
+
+        real_snapshot = closure._snapshot
+        target = (root / "media" / "a.mp4").resolve()
+
+        def drifting_snapshot(path):
+            snapshot = real_snapshot(path)
+            if Path(path) == target:
+                snapshot["stable"] = False
+            return snapshot
+
+        monkeypatch.setattr(closure, "_snapshot", drifting_snapshot)
+    else:
+        from video_director import film_dependency_closure as closure
+
+        real_snapshot = closure._snapshot
+        target = (root / "media" / "a.mp4").resolve()
+
+        def unreadable_snapshot(path):
+            if Path(path) == target:
+                raise OSError("simulated local read failure")
+            return real_snapshot(path)
+
+        monkeypatch.setattr(closure, "_snapshot", unreadable_snapshot)
+
+    report = compute_dependency_closure(f"p-local-state-{failure}")
+    asset = next(node for node in report["asset_graph"]["nodes"]
+                 if node.get("node_type") == "asset"
+                 and node.get("asset_id") == "local-asset")
+
+    expected = {
+        "missing": ("MISSING", "PROJECT_FILE_MISSING", "MISSING_ASSETS", "MISSING_ASSET"),
+        "changed": ("CHANGED_DURING_READ", "CHANGED_DURING_READ", "UNKNOWN_ASSETS", "BLOCKED"),
+        "unreadable": ("UNREADABLE", "READ_FAILED", "UNKNOWN_ASSETS", "BLOCKED"),
+    }[failure]
+    assert asset["status"] == expected[0]
+    assert asset["reason"] == expected[1]
+    assert asset["storage_scope"] == "project"
+    assert asset["sha256"] is None
+    assert project_history._closure_status(report) == expected[2]
+    assert project_history._closure_status(report) != "COMPLETE"
+    outcome = migration_batch._closure_outcome(f"p-local-state-{failure}", [])
+    assert outcome["status"] == expected[3]
+    assert outcome["status"] != "MIGRATED"
+    assert str(root).lower() not in json.dumps(report, ensure_ascii=False).lower()
+
+
+def test_local_manifest_unsafe_path_still_fails_closed_with_corrupt_catalog(
+        tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-local-unsafe-corrupt"
+    root.mkdir(parents=True)
+    film = _simple_film()
+    _write(root, "film.html", film.encode("utf-8"))
+    _write(root, "media/a.mp4", b"clip-bytes")
+    _manifest(root, [{"id": "escape-asset", "file": "../../escape.mp4"}])
+    _break_catalog(storage, "corrupt")
+    auditor, migration_batch, project_history = _consumer_modules()
+
+    report = compute_dependency_closure("p-local-unsafe-corrupt")
+    asset = next(node for node in report["asset_graph"]["nodes"]
+                 if node.get("node_type") == "asset"
+                 and node.get("asset_id") == "escape-asset")
+
+    assert asset["status"] == "UNSAFE_PATH"
+    assert asset["reason"] == "UNSAFE_PATH_TRAVERSAL"
+    assert any(
+        item["ref"] == "../../escape.mp4"
+        and item["reason"] == "MANIFEST_PATH_ESCAPES_PROJECT"
+        for item in report["unresolved"]
+    )
+    assert project_history._closure_status(report) != "COMPLETE"
+    assert migration_batch._closure_outcome(
+        "p-local-unsafe-corrupt", [])["status"] != "MIGRATED"
+    census = auditor._inspect_asset_dependency_closure(
+        storage, "p-local-unsafe-corrupt", _sha(film.encode("utf-8")))
+    assert census["state"] == "UNRESOLVED"
+    assert census["state"] != "VALID"
+
+
+@pytest.mark.parametrize("mode", ["corrupt", "unsafe"])
+def test_shared_library_asset_still_fails_closed_on_catalog_issue(
+        tmp_path, monkeypatch, mode):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / f"p-shared-catalog-{mode}"
+    root.mkdir(parents=True)
+    film = _simple_film("lib-asset").encode("utf-8")
+    _write(root, "film.html", film)
+    _write(root, "media/a.mp4", b"clip-bytes")
+    _break_catalog(storage, mode)
+    auditor, migration_batch, project_history = _consumer_modules()
+
+    report = compute_dependency_closure(f"p-shared-catalog-{mode}")
+    graph = report["asset_graph"]
+    asset = next(node for node in graph["nodes"]
+                 if node.get("node_type") == "asset"
+                 and node.get("asset_id") == "lib-asset")
+    catalog_state = "UNREADABLE" if mode == "corrupt" else "UNSAFE_PATH"
+
+    assert asset["status"] == catalog_state
+    assert asset["reason"] in {"CATALOG_CORRUPT", "CATALOG_PATH_UNSAFE"}
+    assert asset["storage_scope"] != "project"
+    assert any(
+        issue.get("asset_id") == "lib-asset"
+        and issue.get("status") == catalog_state
+        for issue in graph["issues"]
+    )
+    assert project_history._closure_status(report) == "UNRESOLVED_ASSETS"
+    outcome = migration_batch._closure_outcome(f"p-shared-catalog-{mode}", [])
+    assert outcome["status"] == "BLOCKED"
+    assert outcome["status"] != "MIGRATED"
+    census = auditor._inspect_asset_dependency_closure(
+        storage, f"p-shared-catalog-{mode}", _sha(film))
+    assert census["state"] == "UNRESOLVED"
+    assert census["state"] != "VALID"
+
+
+def test_missing_only_asset_graph_blocker_is_single_deterministic_and_preserves_details(
+        tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-multi-missing"
+    root.mkdir(parents=True)
+    film = _simple_film("shared-missing").encode("utf-8")
+    _write(root, "film.html", film)
+    _write(root, "media/a.mp4", b"clip-bytes")
+    _manifest(root, [{
+        "id": "local-missing", "type": "video", "file": "media/missing.mp4",
+        "sha256": _sha(b"missing-bytes"),
+    }])
+    auditor, migration_batch, project_history = _consumer_modules()
+
+    first = compute_dependency_closure("p-multi-missing")
+    second = compute_dependency_closure("p-multi-missing")
+
+    assert json.dumps(first, sort_keys=True, ensure_ascii=False) == (
+        json.dumps(second, sort_keys=True, ensure_ascii=False))
+    blockers = [item for item in first["unresolved"]
+                if item.get("ref") == "<missing-dependencies>"]
+    assert blockers == [{
+        "ref": "<missing-dependencies>",
+        "discovered_from": "closure",
+        "reason": "ASSET_DEPENDENCY_MISSING",
+    }]
+    assert [item["ref"] for item in first["unresolved"]] == [
+        "<missing-dependencies>"]
+    missing_refs = [item["ref"] for item in first["missing"]]
+    assert "media/missing.mp4" in missing_refs
+    assert "asset:shared-missing" in missing_refs
+    assert len(missing_refs) == len(set(missing_refs)) == 2
+    issues = first["asset_graph"]["issues"]
+    assert first["issues"] == issues
+    assert {
+        (issue.get("asset_id"), issue.get("status"), issue.get("reason"))
+        for issue in issues
+    } >= {
+        ("shared-missing", "CATALOG_ENTRY_MISSING", "CATALOG_ENTRY_MISSING"),
+        ("local-missing", "MISSING", "PROJECT_FILE_MISSING"),
+    }
+    assert project_history._closure_status(first) == "MISSING_ASSETS"
+    outcome = migration_batch._closure_outcome("p-multi-missing", [])
+    assert outcome["status"] == "MISSING_ASSET"
+    assert outcome["closure_status"] == "MISSING_ASSETS"
+    assert outcome["missing_count"] == 2
+    assert outcome["unresolved_count"] == 1
+    census = auditor._inspect_asset_dependency_closure(
+        storage, "p-multi-missing", _sha(film))
+    assert census["missing_count"] == 2
+    assert census["unresolved_count"] == 1
+    assert census["state"] == "UNRESOLVED"
+    assert census["state"] != "VALID"
