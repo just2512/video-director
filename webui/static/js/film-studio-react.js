@@ -24442,6 +24442,23 @@
     if (!chosenIds.length || mode === "move" && !chosenIds.includes(clipId)) {
       return { ok: false, error: { code: "NO_VALID_MEMBERS" } };
     }
+    if (mode === "move") {
+      for (const memberId of [...chosenIds]) {
+        const found = gestureStartFindClip(tracks, memberId);
+        const link = found ? gestureStartString(
+          gestureStartRecord(found.clip.attrs)?.["data-link"]
+        ) : "";
+        if (!found || !link) continue;
+        for (const track of tracks) {
+          for (const clip of track.clips) {
+            if (chosenIds.includes(clip.id)) continue;
+            if (gestureStartString(gestureStartRecord(clip.record.attrs)?.["data-link"]) === link) {
+              chosenIds.push(clip.id);
+            }
+          }
+        }
+      }
+    }
     const trackOrder = tracks.map((track) => track.id);
     const members = [];
     for (const memberId of chosenIds) {

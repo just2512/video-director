@@ -645,6 +645,26 @@ export const createTimelineGestureStart = (
   if(!chosenIds.length||(mode==="move"&&!chosenIds.includes(clipId))) {
     return {ok:false,error:{code:"NO_VALID_MEMBERS"}};
   }
+  if(mode==="move") {
+    // Linked-group expansion (OpenFilm linkedIds semantics): any selected
+    // member's data-link pulls in the whole group. Rejected members keep the
+    // original MOVE_MEMBER_BLOCKED handling below, so a locked group member
+    // rejects the entire move instead of moving a partial group.
+    for(const memberId of [...chosenIds]) {
+      const found=gestureStartFindClip(tracks,memberId);
+      const link=found ? gestureStartString(
+        gestureStartRecord(found.clip.attrs)?.["data-link"]) : "";
+      if(!found||!link) continue;
+      for(const track of tracks) {
+        for(const clip of track.clips) {
+          if(chosenIds.includes(clip.id)) continue;
+          if(gestureStartString(gestureStartRecord(clip.record.attrs)?.["data-link"])===link) {
+            chosenIds.push(clip.id);
+          }
+        }
+      }
+    }
+  }
   const trackOrder=tracks.map(track=>track.id);
   const members:Array<{id:string;originalAt:number;originalEnd:number;trackId:string;trackIndex:number}>=[];
   for(const memberId of chosenIds) {
