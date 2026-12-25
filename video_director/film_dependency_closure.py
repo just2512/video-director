@@ -27,6 +27,7 @@ import os
 import re
 import stat
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -71,6 +72,7 @@ _STATUS_INVALID = "INVALID"
 # Explicit Asset Graph statuses (kept distinct from legacy file node statuses).
 _ASSET_CATALOG_MISSING = "CATALOG_ENTRY_MISSING"
 _ASSET_MANIFEST_MISMATCH = "MANIFEST_CATALOG_MISMATCH"
+_ASSET_MANIFEST_CONTENT_MISMATCH = "MANIFEST_CONTENT_MISMATCH"
 _ASSET_UNSAFE_PATH = "UNSAFE_PATH"
 _ASSET_CHANGED_DURING_READ = "CHANGED_DURING_READ"
 _ASSET_UNREADABLE = "UNREADABLE"
@@ -352,6 +354,16 @@ def _manifest_declared_references(
             "content_hash": (
                 entry_content_hash if isinstance(entry_content_hash, str) else None
             ),
+            # Preserve whether a hash was declared at all, including malformed
+            # or non-string values, so local verification fails closed instead
+            # of silently treating the record as hash-free.
+            "hash_declared": bool(
+                (isinstance(entry_sha, str) and entry_sha.strip())
+                or (entry_sha is not None and not isinstance(entry_sha, str))
+                or (isinstance(entry_content_hash, str) and entry_content_hash.strip())
+                or (entry_content_hash is not None
+                    and not isinstance(entry_content_hash, str))
+            ),
         }
         value = entry.get("file")
         if not isinstance(value, str) or not value.strip():
@@ -519,6 +531,43 @@ def _resolve_local(value: str, page_src: str, project_id: str) -> str | None:
     )
 
 
+@dataclass(frozen=True)
+class _DiscoveredReference:
+    ref: str
+    relation: str
+    reason: str | None = None
+    kind: str | None = None
+    location: str | None = None
+    specifier: str | None = None
+
+
+def _diagnostic_ref(kind: str) -> str:
+    """Bounded synthetic marker for a diagnostic; never a project path/node."""
+    if kind == "importmap":
+        return "<importmap>"
+    if kind == "js_computed_import":
+        return "<computed-import>"
+    if kind == "js_computed_url":
+        return "<computed-url>"
+    if kind == "js_bare_import":
+        return "<bare-import>"
+    return "<discovery-diagnostic>"
+
+
+def _safe_specifier(value: str | None) -> str | None:
+    """Bounded bare-specifier text safe to expose in a diagnostic entry."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > 200:
+        return None
+    if "\\" in text or text.startswith(("/", "//")) or _SCHEME_RE.match(text):
+        return None
+    if any(part == ".." for part in text.split("/")):
+        return None
+    return text
+
+
 def _discover(
     ref: str,
     suffix: str,
@@ -526,26 +575,32 @@ def _discover(
     project_id: str,
     root: Path,
     storage: Path,
-) -> list[tuple[str, str, str | None]]:
+) -> list[_DiscoveredReference]:
     """Discover references with the shared grammar, then apply closure policy.
 
-    Returns ``(target, bucket, reason)`` where bucket is ``references``,
-    ``imports``, ``external``, ``unresolved`` or ``unsafe``.  ``imports`` is
-    used for CSS ``@import`` and JS module imports; every other local reference
-    is ``references``.  A page declaring ``<base href>`` changes resolution for
+    Returns items whose ``relation`` is ``references``, ``imports``,
+    ``external``, ``unresolved`` or ``unsafe``.  ``imports`` is used for CSS
+    ``@import`` and JS/import-map module imports; every other local reference
+    is ``references``.  Grammar diagnostics for computed JS forms and malformed
+    import maps become explicit ``unresolved`` entries carrying source location
+    information.  A page declaring ``<base href>`` changes resolution for
     every relative reference on that page, so the closure fails closed with
     ``UNSUPPORTED_BASE`` and follows no child from that page.
     """
     if suffix not in _DISCOVER_SUFFIXES:
         return []
+    diagnostics: list = []
     if suffix in {".html", ".htm"}:
         discovery = resource_references.discover_html(text, ref)
         if discovery.base_href is not None:
-            return [(discovery.base_href, "unresolved", "UNSUPPORTED_BASE")]
+            return [_DiscoveredReference(
+                discovery.base_href, "unresolved", "UNSUPPORTED_BASE")]
         references: Iterable = discovery.references
+        diagnostics = list(discovery.diagnostics)
     else:
-        references = resource_references.discover_references(ref, text)
-    found: list[tuple[str, str, str | None]] = []
+        references, diagnostics = (
+            resource_references.discover_references_with_diagnostics(ref, text))
+    found: list[_DiscoveredReference] = []
     for reference in references:
         classification = resource_references.classify_reference(
             reference.value, project_id, reference.page_src, _CLOSURE_ROUTE,
@@ -557,14 +612,15 @@ def _discover(
         if bucket == "local":
             relation = (
                 "imports"
-                if reference.kind in {"css_import", "js_import"}
+                if reference.kind in {
+                    "css_import", "js_import", "importmap_import", "importmap_scope"}
                 else "references"
             )
-            found.append((target, relation, None))
+            found.append(_DiscoveredReference(target, relation))
         elif bucket == "external":
-            found.append((target, "external", None))
+            found.append(_DiscoveredReference(target, "external"))
         elif bucket == "unsafe":
-            found.append((target, "unsafe", None))
+            found.append(_DiscoveredReference(target, "unsafe"))
         elif (
             bucket == "unresolved"
             and ref == fd.FILM_NAME
@@ -581,11 +637,20 @@ def _discover(
             try:
                 _readonly_media_path(project_id, reference.value, root, storage)
             except (fd.FilmError, OSError):
-                found.append((target, "unresolved", None))
+                found.append(_DiscoveredReference(target, "unresolved"))
             else:
-                found.append((target, "external", None))
+                found.append(_DiscoveredReference(target, "external"))
         else:
-            found.append((target, "unresolved", None))
+            found.append(_DiscoveredReference(target, "unresolved"))
+    for diagnostic in diagnostics:
+        found.append(_DiscoveredReference(
+            ref=_diagnostic_ref(diagnostic.kind),
+            relation="unresolved",
+            reason=diagnostic.reason,
+            kind=diagnostic.kind,
+            location=diagnostic.location or None,
+            specifier=_safe_specifier(getattr(diagnostic, "specifier", "")),
+        ))
     return found
 
 
@@ -1024,6 +1089,47 @@ def _manifest_unresolved_reason(record: dict[str, Any]) -> str:
     return "UNSAFE_PATH_OR_REDIRECT"
 
 
+def _local_manifest_asset_status(
+    manifest_record: dict[str, Any],
+    file_node: dict[str, Any],
+) -> tuple[str, str | None]:
+    """Verify a project-local manifest asset against its stable file snapshot."""
+    file_status = file_node.get("status")
+    file_reason = str(file_node.get("reason") or "")
+    if file_status == _STATUS_PRESENT:
+        actual_sha = file_node.get("sha256")
+        constraints = _hash_constraints(manifest_record)
+        if not constraints and manifest_record.get("hash_declared"):
+            return _ASSET_MANIFEST_CONTENT_MISMATCH, "MANIFEST_HASH_INVALID"
+        if constraints and (
+            not isinstance(actual_sha, str)
+            or _actual_hash_mismatch(constraints, actual_sha)
+        ):
+            return _ASSET_MANIFEST_CONTENT_MISMATCH, "MANIFEST_CONTENT_MISMATCH"
+        # No declared hash is backward-compatible: verify presence only and do
+        # not invent an expected digest.
+        return _STATUS_PRESENT, None
+    if file_status == _STATUS_MISSING:
+        return _STATUS_MISSING, "PROJECT_FILE_MISSING"
+    if file_status in {_ASSET_CHANGED_DURING_READ, "CHANGED_DURING_READ"} or (
+        file_status == _STATUS_UNKNOWN and "CHANGED_DURING_READ" in file_reason
+    ):
+        return _ASSET_CHANGED_DURING_READ, "CHANGED_DURING_READ"
+    if file_status in {_ASSET_UNREADABLE, "UNREADABLE"} or (
+        file_status == _STATUS_UNKNOWN and "READ_FAILED" in file_reason
+    ):
+        return _ASSET_UNREADABLE, "READ_FAILED"
+    if file_status == _STATUS_UNKNOWN:
+        return _STATUS_UNKNOWN, "UNKNOWN"
+    if file_status in {_STATUS_INVALID, _ASSET_UNSAFE_PATH}:
+        return _ASSET_UNSAFE_PATH, "UNSAFE_PATH_NOT_REGULAR"
+    if file_status == _STATUS_UNRESOLVED:
+        return _ASSET_UNSAFE_PATH, "UNSAFE_PATH_OR_REDIRECT"
+    if file_status == _STATUS_EXCLUDED:
+        return _STATUS_EXCLUDED, file_reason or "EXCLUDED"
+    return _STATUS_UNKNOWN, file_reason or "UNKNOWN"
+
+
 def _resolve_asset_node(
     asset_id: str,
     manifest_record: dict[str, Any] | None,
@@ -1093,6 +1199,35 @@ def _resolve_asset_node(
         )
 
     if catalog_entry is None:
+        # Project-local manifest records are verified against the stable-read
+        # file snapshot, not against Catalog membership.  A matching local file
+        # must not become a false CATALOG_ENTRY_MISSING merely because the
+        # Asset Catalog has no row with the same business id.
+        if (manifest_record is not None
+                and manifest_record.get("bucket") == "local"
+                and file_node is not None):
+            status, reason = _local_manifest_asset_status(
+                manifest_record, file_node)
+            return _asset_node(
+                asset_id,
+                status=status,
+                reason=reason,
+                sha256=sha256,
+                size_bytes=size_bytes,
+                asset_type=asset_type,
+                storage_scope="project",
+            )
+        if (manifest_record is not None
+                and manifest_record.get("bucket") == "missing"):
+            return _asset_node(
+                asset_id,
+                status=_STATUS_MISSING,
+                reason="MANIFEST_FILE_MISSING",
+                sha256=sha256,
+                size_bytes=size_bytes,
+                asset_type=asset_type,
+                storage_scope=storage_scope,
+            )
         status = _ASSET_CATALOG_MISSING
         reason = "CATALOG_ENTRY_MISSING"
         if file_node is not None:
@@ -1524,6 +1659,134 @@ def _build_asset_graph(
     }
 
 
+_MISSING_LIKE_ASSET_STATUSES = frozenset({_STATUS_MISSING, _ASSET_CATALOG_MISSING})
+
+
+def _asset_issue_propagation(
+    asset_graph: dict[str, Any],
+    local_ref_by_id: dict[str, str],
+    missing_refs: set[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Copy Asset Graph issues into the legacy closure summary buckets.
+
+    Existing consumers read ``missing``/``unresolved`` rather than
+    ``asset_graph.issues`` or custom node statuses.  Missing-like shared issues
+    go to ``missing``; integrity failures go to ``unresolved``.  External-scope
+    Asset ID records already belong to the declared ``external`` list, so their
+    Catalog-missing node stays visible in ``asset_graph.issues`` without
+    turning an explicitly external reference into a broken local dependency.
+    """
+    nodes = asset_graph.get("nodes")
+    scopes: dict[str, str] = {}
+    if isinstance(nodes, list):
+        for node in nodes:
+            if (isinstance(node, dict) and node.get("node_type") == "asset"
+                    and isinstance(node.get("id"), str)):
+                scopes[node["id"]] = str(node.get("storage_scope") or "")
+    missing_entries: list[dict[str, Any]] = []
+    unresolved_entries: list[dict[str, Any]] = []
+    issues = asset_graph.get("issues")
+    if not isinstance(issues, list):
+        return missing_entries, unresolved_entries
+    for issue in issues:
+        if not isinstance(issue, dict):
+            continue
+        node_id = issue.get("node_id")
+        asset_id = issue.get("asset_id")
+        if isinstance(node_id, str) and scopes.get(node_id) == "external":
+            continue
+        status = issue.get("status")
+        reason = issue.get("reason") or status or "ASSET_GRAPH_ISSUE"
+        entry = dict(issue)
+        entry["reason"] = reason
+        local_ref = (
+            local_ref_by_id.get(asset_id) if isinstance(asset_id, str) else None)
+        if status in _MISSING_LIKE_ASSET_STATUSES:
+            if local_ref:
+                # A project-local missing file already appears in legacy
+                # ``missing`` from its file node; do not duplicate it.
+                if local_ref in missing_refs:
+                    continue
+                entry["ref"] = local_ref
+                entry["discovered_from"] = MANIFEST_REF
+            else:
+                entry["ref"] = (
+                    (node_id if isinstance(node_id, str) and node_id else None)
+                    or (f"asset:{asset_id}" if asset_id else None)
+                    or "asset_graph"
+                )
+                entry["discovered_from"] = "asset_graph"
+            missing_entries.append(entry)
+            continue
+        if local_ref:
+            entry["ref"] = local_ref
+            entry["discovered_from"] = MANIFEST_REF
+        else:
+            entry["ref"] = (
+                issue.get("ref")
+                or (node_id if isinstance(node_id, str) and node_id else None)
+                or (f"asset:{asset_id}" if asset_id else None)
+                or "asset_graph"
+            )
+            entry["discovered_from"] = "asset_graph"
+        unresolved_entries.append(entry)
+    return missing_entries, unresolved_entries
+
+
+def _missing_identity(item: dict[str, Any]) -> tuple[str, ...]:
+    return (
+        str(item.get("ref") or ""),
+        str(item.get("status") or ""),
+        str(item.get("reason") or ""),
+        str(item.get("sha256") or ""),
+        str(item.get("discovered_from") or ""),
+        str(item.get("asset_id") or ""),
+    )
+
+
+def _normalize_missing(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[str, ...]] = set()
+    unique: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        key = _missing_identity(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    unique.sort(key=_missing_identity)
+    return unique
+
+
+def _unresolved_identity(item: dict[str, Any]) -> tuple[str, ...]:
+    return (
+        str(item.get("ref") or ""),
+        str(item.get("discovered_from") or ""),
+        str(item.get("reason") or ""),
+        str(item.get("status") or ""),
+        str(item.get("location") or ""),
+        str(item.get("kind") or ""),
+        str(item.get("node_id") or ""),
+        str(item.get("asset_id") or ""),
+    )
+
+
+def _normalize_unresolved(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[str, ...]] = set()
+    unique: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        key = _unresolved_identity(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    unique.sort(key=_unresolved_identity)
+    return unique
+
+
 def compute_dependency_closure(
     project_id: str,
     *,
@@ -1809,17 +2072,26 @@ def compute_dependency_closure(
             except UnicodeDecodeError:
                 nodes[key]["reason"] = "NON_UTF8_DISCOVERY_SKIPPED"
                 continue
-            for child, child_relation, child_reason in _discover(
-                    key, suffix, text, pid, root, storage):
+            for discovered in _discover(key, suffix, text, pid, root, storage):
+                child_relation = discovered.relation
+                child = discovered.ref
+                child_reason = discovered.reason
                 if child_relation == "external":
                     externals.append({"ref": child, "discovered_from": key})
                     continue
                 if child_relation == "unresolved":
-                    unresolved.append({
+                    entry = {
                         "ref": child,
                         "discovered_from": key,
                         "reason": child_reason or "UNRESOLVABLE_REFERENCE",
-                    })
+                    }
+                    if discovered.kind:
+                        entry["kind"] = discovered.kind
+                    if discovered.location:
+                        entry["location"] = f"{key}:{discovered.location}"
+                    if discovered.specifier:
+                        entry["specifier"] = discovered.specifier
+                    unresolved.append(entry)
                     continue
                 if child_relation == "unsafe":
                     unresolved.append({
@@ -1850,6 +2122,20 @@ def compute_dependency_closure(
         catalog_status=catalog_status,
         plugin_seed_keys=plugin_seed_keys,
     )
+    local_ref_by_id = {
+        record["id"]: record["ref"]
+        for record in manifest_records
+        if (record.get("bucket") == "local"
+            and isinstance(record.get("id"), str) and record.get("id")
+            and isinstance(record.get("ref"), str) and record.get("ref"))
+    }
+    missing_items = [
+        node for node in nodes.values() if node["status"] == _STATUS_MISSING]
+    asset_missing, asset_unresolved = _asset_issue_propagation(
+        asset_graph, local_ref_by_id, {node["ref"] for node in missing_items})
+    missing_items = _normalize_missing(list(missing_items) + asset_missing)
+    unresolved.extend(asset_unresolved)
+    unresolved = _normalize_unresolved(unresolved)
     return {
         "schema_version": 1,
         "project_id": pid,
@@ -1865,11 +2151,9 @@ def compute_dependency_closure(
         "total_bytes": sum(int(n["size_bytes"] or 0) for n in present),
         "nodes": [nodes[key] for key in sorted(nodes)],
         "edges": sorted(edges, key=lambda e: (e["from"], e["relation"], e["to"])),
-        "missing": sorted(
-            [n for n in nodes.values() if n["status"] == _STATUS_MISSING],
-            key=lambda n: n["ref"],
-        ),
-        "unresolved": sorted(unresolved, key=lambda n: n["ref"]),
+        "missing": missing_items,
+        "unresolved": unresolved,
+        "issues": asset_graph["issues"],
         "external": sorted(externals, key=lambda n: (n["discovered_from"], n["ref"])),
         "duplicate_content": {
             digest: sorted(refs) for digest, refs in sorted(duplicate_bytes.items()) if len(refs) > 1

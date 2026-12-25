@@ -691,16 +691,23 @@ def test_asset_graph_nodes_edges_identity_and_safety(tmp_path, monkeypatch):
     assert library["storage_scope"] == "asset_library"
 
     lut_node = nodes["asset:lut-1"]
-    assert lut_node["status"] == "CATALOG_ENTRY_MISSING"
-    assert lut_node["reason"] == "CATALOG_ENTRY_MISSING"
+    # A project-local manifest record whose declared SHA matches the stable
+    # file snapshot is verified locally, independent of Catalog membership.
+    assert lut_node["status"] == "PRESENT"
+    assert lut_node["reason"] is None
     assert lut_node["sha256"] == _sha((_root / "assets/luts/look.cube").read_bytes())
     assert lut_node["asset_type"] == "lut"
     assert lut_node["storage_scope"] == "project"
 
     local_node = nodes["asset:local-asset"]
-    assert local_node["status"] == "CATALOG_ENTRY_MISSING"
+    assert local_node["status"] == "PRESENT"
+    assert local_node["reason"] is None
     assert local_node["sha256"] == _sha(b"pic-bytes")
     assert local_node["storage_scope"] == "project"
+    assert not [
+        issue for issue in graph["issues"]
+        if issue.get("asset_id") in {"lut-1", "local-asset"}
+    ]
     assert graph["duplicate_content"][_sha(b"pic-bytes")] == [
         "asset:local-asset", "file:img/pic.png",
     ]
@@ -741,7 +748,7 @@ def test_asset_graph_missing_catalog_entry_from_clip_and_manifest(tmp_path, monk
     _write(root, "film.html", film.encode("utf-8"))
     _write(root, "media/a.mp4", b"a-bytes")
     _manifest(root, [{
-        "id": "ghost-asset", "type": "video", "file": "media/a.mp4",
+        "id": "local-asset", "type": "video", "file": "media/a.mp4",
         "sha256": _sha(b"a-bytes"),
     }])
 
@@ -750,19 +757,40 @@ def test_asset_graph_missing_catalog_entry_from_clip_and_manifest(tmp_path, monk
     nodes = {node["id"]: node for node in graph["nodes"]}
     edges = {(edge["from"], edge["relation"], edge["to"]) for edge in graph["edges"]}
 
+    # A clip-only Asset ID with no manifest record and no Catalog row remains
+    # an explicit missing Catalog entry.
     node = nodes["asset:ghost-asset"]
     assert node["status"] == "CATALOG_ENTRY_MISSING"
     assert node["reason"] == "CATALOG_ENTRY_MISSING"
-    assert node["sha256"] == _sha(b"a-bytes")
-    assert node["size_bytes"] == len(b"a-bytes")
-    assert node["asset_type"] == "video"
-    assert node["storage_scope"] == "project"
+    assert node["sha256"] is None
+    assert node["storage_scope"] == "unknown"
     assert ("clip:c1", "references", "asset:ghost-asset") in edges
-    assert ("file:assets/manifest.json", "version-pins", "asset:ghost-asset") in edges
+
+    # The local manifest record with a matching SHA is locally verified and is
+    # not a false Catalog miss.
+    local_node = nodes["asset:local-asset"]
+    assert local_node["status"] == "PRESENT"
+    assert local_node["reason"] is None
+    assert local_node["sha256"] == _sha(b"a-bytes")
+    assert local_node["size_bytes"] == len(b"a-bytes")
+    assert local_node["asset_type"] == "video"
+    assert local_node["storage_scope"] == "project"
+    assert ("file:assets/manifest.json", "version-pins", "asset:local-asset") in edges
+    assert ("asset:local-asset", "references", "file:media/a.mp4") in edges
     assert any(
         issue["asset_id"] == "ghost-asset"
         and issue["status"] == "CATALOG_ENTRY_MISSING"
         for issue in graph["issues"]
+    )
+    assert not any(
+        issue.get("asset_id") == "local-asset" for issue in graph["issues"]
+    )
+    # The non-PRESENT Asset Graph issue also degrades the top-level closure:
+    # a missing Catalog entry is a missing top-level dependency.
+    assert any(
+        item["ref"] == "asset:ghost-asset"
+        and item["status"] == "CATALOG_ENTRY_MISSING"
+        for item in report["missing"]
     )
     assert graph["catalog"]["status"] == "ABSENT"
 
@@ -1259,3 +1287,397 @@ def test_three_consumers_share_one_local_reference_set(tmp_path, monkeypatch):
     }
     assert false_positives.isdisjoint(closure_local)
     assert all("cdn.example.com" not in item for item in closure_local)
+
+
+# ------------------------------- B1 closure truthfulness: local SHA, issues
+
+
+def _consumer_modules():
+    from tools import audit_film_project_migrations as auditor
+    from video_director import film_migration_batch as migration_batch
+    from video_director import project_history
+    return auditor, migration_batch, project_history
+
+
+def _local_manifest_project(
+    tmp_path, monkeypatch, pid: str, *, asset_type: str, rel: str,
+    data: bytes, declared: str | None = "sha256",
+):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / pid
+    root.mkdir(parents=True)
+    film = (
+        _simple_film("local-asset") if asset_type == "video"
+        else "<html><body><section>scene</section></body></html>").encode("utf-8")
+    _write(root, "film.html", film)
+    _write(root, rel, data)
+    entry = {"id": "local-asset", "type": asset_type, "file": rel}
+    if declared == "sha256":
+        entry["sha256"] = _sha(data)
+    elif declared == "content_hash":
+        entry["content_hash"] = _sha(data)[:24]
+    _manifest(root, [entry])
+    # An empty Catalog is still a real Catalog file: the same ID is absent.
+    _catalog(storage, {})
+    return storage, root, film, entry
+
+
+@pytest.mark.parametrize(("asset_type", "rel", "data"), [
+    ("video", "media/a.mp4", b"local-media-bytes"),
+    ("lut", "assets/luts/look.cube", b"LUT_1D_SIZE 2\n0 0 0\n1 1 1\n"),
+])
+@pytest.mark.parametrize("declared", ["sha256", "content_hash", None])
+def test_local_manifest_sha_match_is_present_without_catalog_entry(
+        tmp_path, monkeypatch, asset_type, rel, data, declared):
+    storage, _root, film, _entry = _local_manifest_project(
+        tmp_path, monkeypatch, "p-local-match", asset_type=asset_type,
+        rel=rel, data=data, declared=declared)
+    auditor, migration_batch, project_history = _consumer_modules()
+
+    report = compute_dependency_closure("p-local-match")
+    graph = report["asset_graph"]
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    asset = nodes["asset:local-asset"]
+
+    assert asset["status"] == "PRESENT"
+    assert asset["reason"] is None
+    assert asset["sha256"] == _sha(data)
+    assert asset["size_bytes"] == len(data)
+    assert asset["storage_scope"] == "project"
+    assert graph["catalog"]["status"] == "PRESENT"
+    assert graph["issues"] == []
+    assert report["issues"] == []
+    assert report["missing"] == []
+    assert report["unresolved"] == []
+    assert report["node_count"] == len(report["nodes"])
+    assert all(not str(node["ref"]).startswith("asset:") for node in report["nodes"])
+
+    assert project_history._closure_status(report) == "COMPLETE"
+    assert migration_batch._closure_outcome("p-local-match", [])["status"] == "MIGRATED"
+    census = auditor._inspect_asset_dependency_closure(
+        storage, "p-local-match", _sha(film))
+    assert census["state"] == "VALID"
+    assert census["missing_count"] == 0
+    assert census["unresolved_count"] == 0
+
+
+@pytest.mark.parametrize(("asset_type", "rel", "initial"), [
+    ("video", "media/a.mp4", b"local-media-original"),
+    ("lut", "assets/luts/look.cube", b"LUT_1D_SIZE 2\n0 0 0\n1 1 1\n"),
+])
+@pytest.mark.parametrize("declared", ["sha256", "content_hash"])
+def test_tampered_local_manifest_asset_surfaces_content_mismatch(
+        tmp_path, monkeypatch, asset_type, rel, initial, declared):
+    storage, root, film, _entry = _local_manifest_project(
+        tmp_path, monkeypatch, "p-local-tamper", asset_type=asset_type,
+        rel=rel, data=initial, declared=declared)
+    auditor, migration_batch, project_history = _consumer_modules()
+    tampered = initial + b"-tampered"
+    _write(root, rel, tampered)
+    catalog_path = storage / "assets" / "catalog.json"
+    manifest_path = root / "assets" / "manifest.json"
+    before_tree = _tree_state(storage)
+    before_catalog = catalog_path.read_bytes()
+    before_manifest = manifest_path.read_bytes()
+
+    first = compute_dependency_closure("p-local-tamper")
+    second = compute_dependency_closure("p-local-tamper")
+
+    assert _tree_state(storage) == before_tree
+    assert catalog_path.read_bytes() == before_catalog
+    assert manifest_path.read_bytes() == before_manifest
+    assert json.dumps(first, sort_keys=True, ensure_ascii=False) == (
+        json.dumps(second, sort_keys=True, ensure_ascii=False))
+
+    graph = first["asset_graph"]
+    asset = next(node for node in graph["nodes"]
+                 if node.get("node_type") == "asset"
+                 and node.get("asset_id") == "local-asset")
+    assert asset["status"] == "MANIFEST_CONTENT_MISMATCH"
+    assert asset["reason"] == "MANIFEST_CONTENT_MISMATCH"
+    assert asset["sha256"] == _sha(tampered)
+    assert asset["storage_scope"] == "project"
+    assert first["issues"] == graph["issues"]
+    assert any(
+        issue["node_id"] == "asset:local-asset"
+        and issue["status"] == "MANIFEST_CONTENT_MISMATCH"
+        and issue["reason"] == "MANIFEST_CONTENT_MISMATCH"
+        for issue in graph["issues"]
+    )
+    # Existing history consumers ignore project-scope Asset nodes, so the
+    # project-relative unresolved entry is what makes the closure incomplete.
+    assert any(
+        item["ref"] == rel
+        and item["reason"] == "MANIFEST_CONTENT_MISMATCH"
+        and item["status"] == "MANIFEST_CONTENT_MISMATCH"
+        and item["asset_id"] == "local-asset"
+        and item["node_id"] == "asset:local-asset"
+        and item["discovered_from"] == "assets/manifest.json"
+        for item in first["unresolved"]
+    )
+    assert first["node_count"] == len(first["nodes"])
+    assert all(not str(node["ref"]).startswith("asset:") for node in first["nodes"])
+    assert project_history._closure_status(first) == "UNRESOLVED_ASSETS"
+    assert project_history._closure_status(first) != "COMPLETE"
+
+    outcome = migration_batch._closure_outcome("p-local-tamper", [])
+    assert outcome["status"] == "BLOCKED"
+    assert outcome["status"] != "MIGRATED"
+    assert outcome["reason_code"] == "ASSET_DEPENDENCY_UNRESOLVED"
+    assert outcome["closure_status"] == "UNRESOLVED_ASSETS"
+
+    census = auditor._inspect_asset_dependency_closure(
+        storage, "p-local-tamper", _sha(film))
+    assert census["state"] == "UNRESOLVED"
+    assert census["state"] != "VALID"
+    assert census["unresolved_count"] >= 1
+    assert census["missing_count"] == 0
+    # Consumer reads stayed read-only as well.
+    assert _tree_state(storage) == before_tree
+    assert catalog_path.read_bytes() == before_catalog
+    assert manifest_path.read_bytes() == before_manifest
+
+
+def test_missing_local_manifest_file_is_missing_not_present(tmp_path, monkeypatch):
+    storage, root, film, _entry = _local_manifest_project(
+        tmp_path, monkeypatch, "p-local-gone", asset_type="video",
+        rel="media/a.mp4", data=b"gone-media")
+    auditor, migration_batch, project_history = _consumer_modules()
+    (root / "media" / "a.mp4").unlink()
+
+    report = compute_dependency_closure("p-local-gone")
+    legacy = _nodes(report)["media/a.mp4"]
+    asset = next(node for node in report["asset_graph"]["nodes"]
+                 if node.get("node_type") == "asset"
+                 and node.get("asset_id") == "local-asset")
+
+    assert legacy["status"] == "MISSING"
+    assert asset["status"] == "MISSING"
+    assert asset["reason"] == "PROJECT_FILE_MISSING"
+    assert asset["sha256"] is None
+    assert any(item["ref"] == "media/a.mp4" for item in report["missing"])
+    assert report["node_count"] == len(report["nodes"])
+    assert all(not str(node["ref"]).startswith("asset:") for node in report["nodes"])
+    assert project_history._closure_status(report) == "MISSING_ASSETS"
+    outcome = migration_batch._closure_outcome("p-local-gone", [])
+    assert outcome["status"] == "MISSING_ASSET"
+    census = auditor._inspect_asset_dependency_closure(
+        storage, "p-local-gone", _sha(film))
+    assert census["missing_count"] >= 1
+    assert census["unresolved_count"] == 0
+
+
+@pytest.mark.parametrize("failure", ["changed", "unreadable"])
+def test_local_manifest_asset_changed_or_unreadable_is_unknown(
+        tmp_path, monkeypatch, failure):
+    _storage, root, _film, _entry = _local_manifest_project(
+        tmp_path, monkeypatch, f"p-local-{failure}", asset_type="video",
+        rel="media/a.mp4", data=b"local-media")
+    _auditor, migration_batch, project_history = _consumer_modules()
+    target = (root / "media" / "a.mp4").resolve()
+    from video_director import film_dependency_closure as closure
+
+    real_snapshot = closure._snapshot
+
+    def failing_snapshot(path):
+        if Path(path) == target:
+            if failure == "unreadable":
+                raise OSError("simulated local read failure")
+            snapshot = real_snapshot(path)
+            snapshot["stable"] = False
+            return snapshot
+        return real_snapshot(path)
+
+    monkeypatch.setattr(closure, "_snapshot", failing_snapshot)
+    report = compute_dependency_closure(f"p-local-{failure}")
+    legacy = _nodes(report)["media/a.mp4"]
+    asset = next(node for node in report["asset_graph"]["nodes"]
+                 if node.get("node_type") == "asset"
+                 and node.get("asset_id") == "local-asset")
+
+    assert legacy["status"] == "UNKNOWN"
+    assert asset["status"] in {"CHANGED_DURING_READ", "UNREADABLE"}
+    assert asset["sha256"] is None
+    assert project_history._closure_status(report) == "UNKNOWN_ASSETS"
+    assert project_history._closure_status(report) != "COMPLETE"
+    assert any(item["ref"] == "media/a.mp4"
+               for item in report["unresolved"])
+    outcome = migration_batch._closure_outcome(f"p-local-{failure}", [])
+    assert outcome["status"] != "MIGRATED"
+    assert outcome["closure_status"] == "UNKNOWN_ASSETS"
+    assert str(target) not in json.dumps(report, ensure_ascii=False)
+
+
+def test_shared_missing_catalog_entry_propagates_to_missing_summary(
+        tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-shared-missing"
+    root.mkdir(parents=True)
+    film = _simple_film("lib-missing").encode("utf-8")
+    _write(root, "film.html", film)
+    _write(root, "media/a.mp4", b"clip-bytes")
+    auditor, migration_batch, project_history = _consumer_modules()
+
+    report = compute_dependency_closure("p-shared-missing")
+    graph = report["asset_graph"]
+    asset = next(node for node in graph["nodes"]
+                 if node.get("node_type") == "asset"
+                 and node.get("asset_id") == "lib-missing")
+    assert asset["status"] == "CATALOG_ENTRY_MISSING"
+    assert asset["storage_scope"] == "unknown"
+    assert any(
+        issue["asset_id"] == "lib-missing"
+        and issue["status"] == "CATALOG_ENTRY_MISSING"
+        for issue in graph["issues"]
+    )
+    entry = next(item for item in report["missing"]
+                 if item["ref"] == "asset:lib-missing")
+    assert entry["status"] == "CATALOG_ENTRY_MISSING"
+    assert entry["reason"] == "CATALOG_ENTRY_MISSING"
+    assert entry["node_id"] == "asset:lib-missing"
+    assert entry["asset_id"] == "lib-missing"
+    assert project_history._closure_status(report) == "MISSING_ASSETS"
+    outcome = migration_batch._closure_outcome("p-shared-missing", [])
+    assert outcome["status"] == "MISSING_ASSET"
+    assert outcome["closure_status"] == "MISSING_ASSETS"
+    census = auditor._inspect_asset_dependency_closure(
+        storage, "p-shared-missing", _sha(film))
+    assert census["missing_count"] >= 1
+
+
+def test_shared_content_mismatch_propagates_to_unresolved_summary(
+        tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-shared-mismatch"
+    root.mkdir(parents=True)
+    film = _simple_film("lib-asset").encode("utf-8")
+    _write(root, "film.html", film)
+    _write(root, "media/a.mp4", b"clip-bytes")
+    library_data = b"library-v1"
+    entry = _library_asset(storage, "lib-asset", library_data)
+    library_file = Path(entry["file"])
+    _catalog(storage, {"lib-asset": entry})
+    library_file.write_bytes(b"library-v2-tampered")
+    auditor, migration_batch, project_history = _consumer_modules()
+
+    report = compute_dependency_closure("p-shared-mismatch")
+    graph = report["asset_graph"]
+    asset = next(node for node in graph["nodes"]
+                 if node.get("node_type") == "asset"
+                 and node.get("asset_id") == "lib-asset")
+    assert asset["status"] == "CONTENT_MISMATCH"
+    assert asset["reason"] == "CATALOG_CONTENT_HASH_MISMATCH"
+    assert asset["storage_scope"] == "asset_library"
+    issue_entry = next(item for item in report["unresolved"]
+                       if item["ref"] == "asset:lib-asset")
+    assert issue_entry["status"] == "CONTENT_MISMATCH"
+    assert issue_entry["reason"] == "CATALOG_CONTENT_HASH_MISMATCH"
+    assert issue_entry["asset_id"] == "lib-asset"
+    assert project_history._closure_status(report) == "UNRESOLVED_ASSETS"
+    outcome = migration_batch._closure_outcome("p-shared-mismatch", [])
+    assert outcome["status"] == "BLOCKED"
+    assert outcome["reason_code"] == "ASSET_DEPENDENCY_UNRESOLVED"
+    assert outcome["status"] != "MIGRATED"
+    census = auditor._inspect_asset_dependency_closure(
+        storage, "p-shared-mismatch", _sha(film))
+    assert census["state"] == "UNRESOLVED"
+    assert census["unresolved_count"] >= 1
+    assert str(library_file) not in json.dumps(report, ensure_ascii=False)
+
+
+def test_closure_inline_module_importmap_and_diagnostics_are_truthful(
+        tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-inline-closure"
+    root.mkdir(parents=True)
+    film = _simple_film().replace(
+        "</body>", '<iframe src="scenes/a.html"></iframe></body>').encode("utf-8")
+    _write(root, "film.html", film)
+    _write(root, "media/a.mp4", b"clip-bytes")
+    _write(root, "scenes/a.html", (
+        b'<html><head><script type="importmap">'
+        b'{"imports": {"lib": "./mods/lib.js", "@app/": "./mods/"}, '
+        b'"scopes": {"./app/": {"@app/": "./scoped/"}}}</script></head>'
+        b'<body><script type="module">'
+        b'import "lib"; import "@app/main.js"; import "./mods/extra.js";'
+        b'import("unmapped-pkg");'
+        b'const d = await import(modulePath);'
+        b'</script></body></html>'))
+    _write(root, "scenes/mods/lib.js", b"export const lib = 1;")
+    _write(root, "scenes/mods/main.js", b"export const main = 1;")
+    _write(root, "scenes/mods/extra.js", b"export const extra = 1;")
+    auditor, migration_batch, project_history = _consumer_modules()
+
+    first = compute_dependency_closure("p-inline-closure")
+    second = compute_dependency_closure("p-inline-closure")
+    assert json.dumps(first, sort_keys=True, ensure_ascii=False) == (
+        json.dumps(second, sort_keys=True, ensure_ascii=False))
+
+    nodes = _nodes(first)
+    for expected in (
+        "film.html", "media/a.mp4", "scenes/a.html",
+        "scenes/mods/lib.js", "scenes/mods/main.js", "scenes/mods/extra.js",
+    ):
+        assert nodes[expected]["status"] == "PRESENT", expected
+    # Prefix map targets and bare specifiers are never fake local file nodes.
+    assert "scenes/mods/" not in nodes
+    assert "scenes/mods" not in nodes
+    assert "scenes/unmapped-pkg" not in nodes
+    assert all(not ref.endswith("/") for ref in nodes)
+
+    bare = next(item for item in first["unresolved"]
+                if item.get("kind") == "js_bare_import")
+    assert bare["ref"] == "<bare-import>"
+    assert bare["reason"] == "BARE_IMPORT_SPECIFIER"
+    assert bare["specifier"] == "unmapped-pkg"
+    assert bare["discovered_from"] == "scenes/a.html"
+    assert bare["location"].startswith("scenes/a.html:script.module:")
+    computed = next(item for item in first["unresolved"]
+                    if item.get("kind") == "js_computed_import")
+    assert computed["ref"] == "<computed-import>"
+    assert computed["reason"] == "DYNAMIC_IMPORT_COMPUTED"
+    assert computed["location"].startswith("scenes/a.html:script.module:")
+    assert "modulePath" not in computed["location"]
+
+    assert project_history._closure_status(first) == "UNRESOLVED_ASSETS"
+    outcome = migration_batch._closure_outcome("p-inline-closure", [])
+    assert outcome["status"] == "BLOCKED"
+    assert outcome["status"] != "MIGRATED"
+    census = auditor._inspect_asset_dependency_closure(
+        storage, "p-inline-closure", _sha(film))
+    assert census["state"] == "UNRESOLVED"
+    assert census["unresolved_count"] >= 2
+
+
+def test_closure_malformed_importmap_is_unresolved_not_silent(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-bad-map"
+    root.mkdir(parents=True)
+    film = _simple_film().replace(
+        "</body>", '<iframe src="scenes/a.html"></iframe></body>').encode("utf-8")
+    _write(root, "film.html", film)
+    _write(root, "media/a.mp4", b"clip-bytes")
+    _write(root, "scenes/a.html", (
+        b'<html><head><script type="importmap">{not-json}</script></head>'
+        b'<body>scene</body></html>'))
+    auditor, migration_batch, project_history = _consumer_modules()
+
+    report = compute_dependency_closure("p-bad-map")
+    entry = next(item for item in report["unresolved"]
+                 if item.get("kind") == "importmap")
+    assert entry["ref"] == "<importmap>"
+    assert entry["reason"] == "IMPORTMAP_JSON_INVALID"
+    assert entry["discovered_from"] == "scenes/a.html"
+    assert entry["location"].startswith("scenes/a.html:script.importmap:")
+    assert all(not str(node["ref"]).startswith("asset:")
+               for node in report["nodes"])
+    assert project_history._closure_status(report) != "COMPLETE"
+    assert migration_batch._closure_outcome("p-bad-map", [])["status"] != "MIGRATED"
+    census = auditor._inspect_asset_dependency_closure(
+        storage, "p-bad-map", _sha(film))
+    assert census["state"] == "UNRESOLVED"
