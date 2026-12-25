@@ -99,3 +99,12 @@ def test_cleanup_and_run_temp_tool_fixtures(tmp_path):
     assert "legacy_worktree_root_reported" in result.stdout, combined
     assert "worktree_inventory_size_measured" in result.stdout, combined
     assert "worktree_inventory_fields_reported" in result.stdout, combined
+    assert "size_incomplete_worktree_physically_removed" in result.stdout, combined
+    assert "size_incomplete_inventory_reported" in result.stdout, combined
+    assert "size_incomplete_excluded_from_reclaimed" in result.stdout, combined
+    assert "active_query_valid_active_agent_retained" in result.stdout, combined
+    assert "active_query_cli_missing_fail_closed" in result.stdout, combined
+    assert "active_query_nonzero_exit_empty_stdout_fail_closed" in result.stdout, combined
+    assert "active_query_malformed_json_fail_closed" in result.stdout, combined
+    assert "active_query_invalid_schema_fail_closed" in result.stdout, combined
+    assert "active_query_valid_empty_result_removes_worktree" in result.stdout, combined

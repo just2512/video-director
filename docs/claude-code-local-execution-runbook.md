@@ -38,10 +38,12 @@ git branch --merged refs/remotes/origin/main
 - 如果当前分支已经合入 main 且 worktree clean，清理脚本可安全切换到 main 并删除该本地分支。
 - 如果当前分支尚未合入，必须保留；不能为了让列表为空而强制删除。
 - 如果当前分支已合入但仍有未提交修改，必须保留并报告，先保存/提交用户有价值的改动，再清理。
-- 清理范围仅限已注册且归属本仓库的托管根目录 worktree（默认 `<repo-root>\.claude\worktrees`，以及显式 `VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT` 指定的遗留根）。脚本输出 `WorktreeRoots`、`WorktreeInventory`（路径、owner、HEAD、status、ignored 分类、lock、active session、实际 `SizeBytes`、merged proof、result、reason）、`ReclaimedSizeBytes`、`RemovedWorktrees`、`RetainedWorktrees`、`UnregisteredManagedDirectories`/`UnregisteredManagedDirectoryInventory` 与 `MissingOperations`；大小在删除前实际遍历测量（跳过 reparse point），失败项不计入 reclaimed。
+- 清理范围仅限已注册且归属本仓库的托管根目录 worktree（默认 `<repo-root>\.claude\worktrees`，以及显式 `VIDEO_DIRECTOR_LEGACY_WORKTREE_ROOT` 指定的遗留根）。脚本输出 `WorktreeRoots`、`WorktreeInventory`（路径、owner、HEAD、status、ignored 分类、lock、active session、实际 `SizeBytes`/`SizeKnown`/`SizeReason`/`SizeErrors`、merged proof、result、reason）、`ReclaimedSizeBytes`、`ReclaimedSizeComplete`、`ReclaimedUnknownSizeWorktrees`、`RemovedWorktrees`、`RetainedWorktrees`、`UnregisteredManagedDirectories`/`UnregisteredManagedDirectoryInventory` 与 `MissingOperations`。
 - 对安全且已证明合并的 worktree，脚本先执行非 force 的 `git worktree remove <path>` 物理删除 checkout，验证目录消失且不再注册，再删除对应已合并分支；detached worktree 必须凭精确 HEAD 的合并证明才可删除。
 - 未合入但 clean、非活跃、归属明确的托管 worktree，可只删除 checkout 并明确保留分支 ref（`REMOVED_CHECKOUT_BRANCH_RETAINED`），不得删除分支或提交。
 - dirty、locked、活跃 Claude 会话使用中、非托管/未知归属、或含未知 ignored 内容的 worktree 必须保留并说明原因；只允许把明确可重建的缓存路径（`__pycache__`、`.pytest_cache`、`.ruff_cache`、`.mypy_cache`、`node_modules`、`*.pyc`）视为可丢弃，其余 ignored 内容按用户数据处理。
+- 活动会话查询必须 fail-closed：`claude` CLI 缺失、启动失败、非零退出（即使 stdout 为空）、空输出、JSON 解析失败或 schema 无效都视为查询失败，保留所有候选 worktree 并记录 `active_session_query_failed:<reason>`（`Available=false` 或 `Failed=true` 均阻断删除）；只有退出码为 0 且返回合法 JSON 数组时才可判定无活动会话。
+- 大小测量在删除前实际遍历文件（跳过 reparse point），每条 inventory 记录 `SizeBytes`、`SizeKnown`、`SizeReason`、`SizeErrors`；任何枚举/元数据读取失败都令 `SizeKnown=false` 且不进入 `ReclaimedSizeBytes`。磁盘删除成功但测量不完整的 worktree 单独记录在 `ReclaimedUnknownSizeWorktrees` 并置 `ReclaimedSizeComplete=false`；不得把不完整测量声称为完整 GiB 回收量。
 - 物理删除失败、目录仍存在或 admin 元数据/分支状态不一致时，必须报告 `MISSING` 并保留分支与目录证据；`git worktree prune` 只清理 admin 元数据，不等于删除 worktree。
 
 ## 3. Claude Code 首轮提示词

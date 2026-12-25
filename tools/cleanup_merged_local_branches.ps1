@@ -169,35 +169,130 @@ function Get-ActiveClaudeSessionPaths {
     $claude = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
     if ($null -eq $claude) {
-        return @{ Available = $false; Failed = $false; Paths = @(); Error = "" }
+        return @{
+            Available = $false
+            Failed = $true
+            Paths = @()
+            Error = "CLAUDE_CLI_UNAVAILABLE"
+        }
     }
+    $exitCode = 1
     try {
         $previousEncoding = [Console]::OutputEncoding
         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         try {
             $raw = (& $claude.Source agents --json --all 2>$null | Out-String)
+            $exitCode = $LASTEXITCODE
         } finally {
             [Console]::OutputEncoding = $previousEncoding
         }
-        if ([string]::IsNullOrWhiteSpace($raw)) {
-            return @{ Available = $true; Failed = $false; Paths = @(); Error = "" }
-        }
-        $items = $raw | ConvertFrom-Json
     } catch {
-        return @{ Available = $true; Failed = $true; Paths = @(); Error = $_.Exception.Message }
+        return @{
+            Available = $true
+            Failed = $true
+            Paths = @()
+            Error = ("CLAUDE_AGENTS_LAUNCH_FAILED: " + $_.Exception.Message)
+        }
+    }
+    if ($exitCode -ne 0) {
+        return @{
+            Available = $true
+            Failed = $true
+            Paths = @()
+            Error = "CLAUDE_AGENTS_NONZERO_EXIT_$exitCode"
+        }
+    }
+    $trimmed = $raw.Trim()
+    if (-not $trimmed) {
+        return @{
+            Available = $true
+            Failed = $true
+            Paths = @()
+            Error = "CLAUDE_AGENTS_EMPTY_OUTPUT"
+        }
+    }
+    if (-not ($trimmed.StartsWith("[") -and $trimmed.EndsWith("]"))) {
+        return @{
+            Available = $true
+            Failed = $true
+            Paths = @()
+            Error = "CLAUDE_AGENTS_INVALID_SCHEMA_TOP_LEVEL"
+        }
+    }
+    try {
+        $parsed = ConvertFrom-Json -InputObject $trimmed -ErrorAction Stop
+    } catch {
+        return @{
+            Available = $true
+            Failed = $true
+            Paths = @()
+            Error = ("CLAUDE_AGENTS_INVALID_JSON: " + $_.Exception.Message)
+        }
+    }
+    if ($null -eq $parsed) {
+        if ($trimmed -match '^\[\s*\]$') {
+            $items = @()
+        } else {
+            return @{
+                Available = $true
+                Failed = $true
+                Paths = @()
+                Error = "CLAUDE_AGENTS_INVALID_SCHEMA_NULL"
+            }
+        }
+    } else {
+        $items = @($parsed)
     }
     $paths = New-Object System.Collections.Generic.List[string]
-    foreach ($item in @($items)) {
-        if ($null -eq $item) { continue }
-        $cwd = [string]$item.cwd
-        if (-not $cwd) { continue }
-        $state = ([string]$item.state).ToLowerInvariant()
+    foreach ($item in $items) {
+        if ($null -eq $item -or $item -is [string] -or $item -is [ValueType] -or
+            $item -isnot [System.Management.Automation.PSCustomObject]) {
+            return @{
+                Available = $true
+                Failed = $true
+                Paths = @()
+                Error = "CLAUDE_AGENTS_INVALID_SCHEMA_ITEM"
+            }
+        }
+        $cwdProp = $item.PSObject.Properties["cwd"]
+        if ($null -eq $cwdProp -or -not ($cwdProp.Value -is [string]) -or
+            [string]::IsNullOrWhiteSpace([string]$cwdProp.Value)) {
+            return @{
+                Available = $true
+                Failed = $true
+                Paths = @()
+                Error = "CLAUDE_AGENTS_INVALID_SCHEMA_CWD"
+            }
+        }
+        $state = ""
+        $stateProp = $item.PSObject.Properties["state"]
+        if ($null -ne $stateProp -and $null -ne $stateProp.Value) {
+            if (-not ($stateProp.Value -is [string])) {
+                return @{
+                    Available = $true
+                    Failed = $true
+                    Paths = @()
+                    Error = "CLAUDE_AGENTS_INVALID_SCHEMA_STATE"
+                }
+            }
+            $state = ([string]$stateProp.Value).ToLowerInvariant()
+        }
         $hasPid = $false
-        try {
-            if ($null -ne $item.pid -and [int]$item.pid -gt 0) { $hasPid = $true }
-        } catch { }
+        $pidProp = $item.PSObject.Properties["pid"]
+        if ($null -ne $pidProp -and $null -ne $pidProp.Value) {
+            try {
+                if ([int]$pidProp.Value -gt 0) { $hasPid = $true }
+            } catch {
+                return @{
+                    Available = $true
+                    Failed = $true
+                    Paths = @()
+                    Error = "CLAUDE_AGENTS_INVALID_SCHEMA_PID"
+                }
+            }
+        }
         if ($hasPid -or ($state -and $state -notin @("done", "exited", "completed", "stopped", "failed"))) {
-            $normalized = ConvertTo-NormalizedPath $cwd
+            $normalized = ConvertTo-NormalizedPath ([string]$cwdProp.Value)
             if ($normalized -and -not $paths.Contains($normalized)) { $paths.Add($normalized) }
         }
     }
@@ -211,28 +306,50 @@ function Get-ActiveClaudeSessionPaths {
 
 function Get-PathSizeBytes {
     param([string]$Path)
+    $errors = New-Object System.Collections.Generic.List[string]
     $full = ConvertTo-NormalizedPath $Path
-    if (-not $full -or -not (Test-Path -LiteralPath $full -PathType Container)) { return [int64]0 }
+    if (-not $full -or -not (Test-Path -LiteralPath $full -PathType Container)) {
+        $errors.Add("SIZE_PATH_MISSING_OR_NOT_DIRECTORY")
+        return @{ Bytes = [int64]0; Complete = $false; Errors = @($errors.ToArray()) }
+    }
     $total = [int64]0
+    $complete = $true
     $stack = New-Object 'System.Collections.Generic.Stack[string]'
     $stack.Push($full)
     while ($stack.Count -gt 0) {
         $dir = $stack.Pop()
+        $entries = @()
         try {
-            foreach ($entry in ([System.IO.DirectoryInfo]::new($dir)).EnumerateFileSystemInfos()) {
-                try {
-                    $attributes = $entry.Attributes
-                    if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-                    if (($attributes -band [System.IO.FileAttributes]::Directory) -ne 0) {
-                        $stack.Push($entry.FullName)
-                    } else {
-                        $total += [int64]$entry.Length
-                    }
-                } catch { }
+            $entries = @(([System.IO.DirectoryInfo]::new($dir)).EnumerateFileSystemInfos())
+        } catch {
+            $complete = $false
+            if ($errors.Count -lt 20) {
+                $errors.Add("ENUM_FAILED $dir :: $($_.Exception.GetType().Name)")
             }
-        } catch { }
+            continue
+        }
+        foreach ($entry in $entries) {
+            try {
+                $attributes = $entry.Attributes
+                if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                if (($attributes -band [System.IO.FileAttributes]::Directory) -ne 0) {
+                    $stack.Push($entry.FullName)
+                } else {
+                    $total += [int64]$entry.Length
+                }
+            } catch {
+                $complete = $false
+                if ($errors.Count -lt 20) {
+                    $errors.Add("ENTRY_FAILED $($entry.FullName) :: $($_.Exception.GetType().Name)")
+                }
+            }
+        }
     }
-    return $total
+    return @{
+        Bytes = [int64]$total
+        Complete = [bool]$complete
+        Errors = @($errors.ToArray())
+    }
 }
 
 function Get-ManagedWorktreeEvaluation {
@@ -264,7 +381,21 @@ function Get-ManagedWorktreeEvaluation {
         }
     }
     $exists = Test-Path -LiteralPath $pathFull -PathType Container
-    $sizeBytes = if ($exists) { Get-PathSizeBytes -Path $pathFull } else { [int64]0 }
+    $sizeMeasurement = if ($exists) {
+        Get-PathSizeBytes -Path $pathFull
+    } else {
+        @{ Bytes = [int64]0; Complete = $true; Errors = @() }
+    }
+    $sizeBytes = [int64]$sizeMeasurement.Bytes
+    $sizeKnown = [bool]$sizeMeasurement.Complete
+    $sizeReason = if (-not $exists) {
+        "path_missing"
+    } elseif ($sizeKnown) {
+        "measured"
+    } else {
+        "incomplete_measurement"
+    }
+    $sizeErrors = @($sizeMeasurement.Errors)
     $ownership = @{ Owned = $false; Reason = "path_missing"; GitDir = "" }
     if ($exists) { $ownership = Get-WorktreeOwnership -WorktreePath $pathFull -CommonGitDir $CommonGitDir }
     $dirtyLines = @()
@@ -304,13 +435,24 @@ function Get-ManagedWorktreeEvaluation {
         if (-not $ignored.Ok) { $blockingReasons.Add("ignored_check_failed") }
         elseif (@($ignored.Unknown).Count -gt 0) { $blockingReasons.Add("unknown_ignored_data") }
     }
-    if ($ActiveSessionInfo.Failed) { $blockingReasons.Add("active_session_query_failed") }
-    elseif ($active) { $blockingReasons.Add("active_claude_session") }
+    if (-not [bool]$ActiveSessionInfo.Available -or [bool]$ActiveSessionInfo.Failed) {
+        $queryError = [string]$ActiveSessionInfo.Error
+        if ($queryError) {
+            $blockingReasons.Add("active_session_query_failed:" + $queryError)
+        } else {
+            $blockingReasons.Add("active_session_query_failed")
+        }
+    } elseif ($active) {
+        $blockingReasons.Add("active_claude_session")
+    }
     return @{
         Path = $pathFull
         Branch = $Branch
         Head = $HeadSha
         SizeBytes = [int64]$sizeBytes
+        SizeKnown = $sizeKnown
+        SizeReason = $sizeReason
+        SizeErrors = @($sizeErrors)
         InManagedRoot = $inManaged
         ManagedRoot = $managedRoot
         Exists = $exists
@@ -1031,6 +1173,9 @@ foreach ($worktree in $worktrees) {
             Branch = $eval.Branch
             Head = $eval.Head
             SizeBytes = [int64]$eval.SizeBytes
+            SizeKnown = [bool]$eval.SizeKnown
+            SizeReason = [string]$eval.SizeReason
+            SizeErrors = @($eval.SizeErrors)
             Exists = $eval.Exists
             Locked = $eval.Locked
             LockReason = $eval.LockReason
@@ -1129,7 +1274,7 @@ foreach ($name in $localBranches) {
         try {
             Invoke-Git -GitArgs @("branch", "-D", "--", $name) | Out-Null
             $cleaned.Add("$name [$proof]")
-            $removedWorktrees.Add("$attachedPath branch=$name head=$branchSha size_bytes=$($eval.SizeBytes) reason=registered_worktree_path_already_absent")
+            $removedWorktrees.Add("$attachedPath branch=$name head=$branchSha size_bytes=$($eval.SizeBytes) size_known=$($eval.SizeKnown) reason=registered_worktree_path_already_absent")
             if ($inventoryByPath.ContainsKey($attachedPath)) {
                 $inventoryByPath[$attachedPath].Result = "REMOVED_ALREADY_ABSENT"
                 $inventoryByPath[$attachedPath].Reason = "path_already_absent"
@@ -1146,7 +1291,7 @@ foreach ($name in $localBranches) {
             @($eval.BlockingReasons) -join ","
         } else { "not_safe_to_remove" }
         $retained.Add("$name :: worktree safe-cleanup refused ($reasonText) [$proof]")
-        $retainedWorktrees.Add("$attachedPath branch=$name head=$branchSha size_bytes=$($eval.SizeBytes) reason=$reasonText")
+        $retainedWorktrees.Add("$attachedPath branch=$name head=$branchSha size_bytes=$($eval.SizeBytes) size_known=$($eval.SizeKnown) reason=$reasonText")
         if ($inventoryByPath.ContainsKey($attachedPath)) {
             $inventoryByPath[$attachedPath].Result = "RETAINED"
             $inventoryByPath[$attachedPath].Reason = $reasonText
@@ -1158,7 +1303,7 @@ foreach ($name in $localBranches) {
     if (-not $removal.Success) {
         $failures.Add("worktree_remove_failed path=$attachedPath branch=$name error=$($removal.Error)")
         $retained.Add("$name :: worktree physical removal failed; branch retained [$proof]")
-        $retainedWorktrees.Add("$attachedPath branch=$name head=$branchSha size_bytes=$($eval.SizeBytes) reason=$($removal.Error)")
+        $retainedWorktrees.Add("$attachedPath branch=$name head=$branchSha size_bytes=$($eval.SizeBytes) size_known=$($eval.SizeKnown) reason=$($removal.Error)")
         if ($inventoryByPath.ContainsKey($attachedPath)) {
             $inventoryByPath[$attachedPath].Result = "MISSING"
             $inventoryByPath[$attachedPath].Reason = [string]$removal.Error
@@ -1166,7 +1311,7 @@ foreach ($name in $localBranches) {
         }
         continue
     }
-    $removedWorktrees.Add("$attachedPath branch=$name head=$branchSha size_bytes=$($eval.SizeBytes) reason=merged_worktree_removed proof=$proof")
+    $removedWorktrees.Add("$attachedPath branch=$name head=$branchSha size_bytes=$($eval.SizeBytes) size_known=$($eval.SizeKnown) reason=merged_worktree_removed proof=$proof")
     try {
         Invoke-Git -GitArgs @("branch", "-D", "--", $name) | Out-Null
         $cleaned.Add("$name [$proof]")
@@ -1195,7 +1340,7 @@ foreach ($eval in $worktreeEvaluations) {
     if ($eval.Path.Equals($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
         $entry.Result = "RETAINED"
         $entry.Reason = "current_worktree"
-        $retainedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) size_bytes=$($eval.SizeBytes) reason=current_worktree")
+        $retainedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) size_bytes=$($eval.SizeBytes) size_known=$($eval.SizeKnown) reason=current_worktree")
         continue
     }
     if (-not $Apply) {
@@ -1207,14 +1352,14 @@ foreach ($eval in $worktreeEvaluations) {
         Invoke-Git -GitArgs @("worktree", "prune") | Out-Null
         $entry.Result = "REMOVED_ALREADY_ABSENT"
         $entry.Reason = "registered_worktree_path_missing"
-        $removedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) size_bytes=$($eval.SizeBytes) reason=registered_worktree_path_already_absent")
+        $removedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) size_bytes=$($eval.SizeBytes) size_known=$($eval.SizeKnown) reason=registered_worktree_path_already_absent")
         continue
     }
     if (@($eval.BlockingReasons).Count -gt 0) {
         $reasonText = @($eval.BlockingReasons) -join ","
         $entry.Result = "RETAINED"
         $entry.Reason = $reasonText
-        $retainedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) size_bytes=$($eval.SizeBytes) reason=$reasonText")
+        $retainedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) size_bytes=$($eval.SizeBytes) size_known=$($eval.SizeKnown) reason=$reasonText")
         continue
     }
     if ($eval.Branch) {
@@ -1222,7 +1367,7 @@ foreach ($eval in $worktreeEvaluations) {
         if ($branchProof) {
             $entry.Result = "RETAINED"
             $entry.Reason = "merged_branch_worktree_not_handled"
-            $retainedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) size_bytes=$($eval.SizeBytes) reason=merged_branch_worktree_not_handled proof=$branchProof")
+            $retainedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) size_bytes=$($eval.SizeBytes) size_known=$($eval.SizeKnown) reason=merged_branch_worktree_not_handled proof=$branchProof")
             continue
         }
         $removal = Invoke-PhysicalWorktreeRemoval -Path $eval.Path -RepositoryRoot $repoRoot
@@ -1230,7 +1375,7 @@ foreach ($eval in $worktreeEvaluations) {
             $failures.Add("worktree_remove_failed path=$($eval.Path) branch=$($eval.Branch) error=$($removal.Error)")
             $entry.Result = "MISSING"
             $entry.Reason = [string]$removal.Error
-            $retainedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) size_bytes=$($eval.SizeBytes) reason=$($removal.Error)")
+            $retainedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) size_bytes=$($eval.SizeBytes) size_known=$($eval.SizeKnown) reason=$($removal.Error)")
             continue
         }
         try {
@@ -1238,7 +1383,7 @@ foreach ($eval in $worktreeEvaluations) {
         } catch {
             $failures.Add("unmerged_branch_ref_lost branch=$($eval.Branch) path=$($eval.Path)")
         }
-        $removedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) size_bytes=$($eval.SizeBytes) reason=unmerged_checkout_removed_branch_retained")
+        $removedWorktrees.Add("$($eval.Path) branch=$($eval.Branch) head=$($eval.Head) size_bytes=$($eval.SizeBytes) size_known=$($eval.SizeKnown) reason=unmerged_checkout_removed_branch_retained")
         $entry.Result = "REMOVED_CHECKOUT_BRANCH_RETAINED"
         $entry.Reason = "inactive_clean_unmerged_checkout"
         continue
@@ -1252,7 +1397,7 @@ foreach ($eval in $worktreeEvaluations) {
     if (-not $proof) {
         $entry.Result = "RETAINED"
         $entry.Reason = "detached_head_not_provably_merged"
-        $retainedWorktrees.Add("$($eval.Path) branch=(detached) head=$headSha size_bytes=$($eval.SizeBytes) reason=detached_head_not_provably_merged")
+        $retainedWorktrees.Add("$($eval.Path) branch=(detached) head=$headSha size_bytes=$($eval.SizeBytes) size_known=$($eval.SizeKnown) reason=detached_head_not_provably_merged")
         continue
     }
     $entry.MergeProof = [string]$proof
@@ -1261,10 +1406,10 @@ foreach ($eval in $worktreeEvaluations) {
         $failures.Add("worktree_remove_failed path=$($eval.Path) branch=(detached) error=$($removal.Error)")
         $entry.Result = "MISSING"
         $entry.Reason = [string]$removal.Error
-        $retainedWorktrees.Add("$($eval.Path) branch=(detached) head=$headSha size_bytes=$($eval.SizeBytes) reason=$($removal.Error)")
+        $retainedWorktrees.Add("$($eval.Path) branch=(detached) head=$headSha size_bytes=$($eval.SizeBytes) size_known=$($eval.SizeKnown) reason=$($removal.Error)")
         continue
     }
-    $removedWorktrees.Add("$($eval.Path) branch=(detached) head=$headSha size_bytes=$($eval.SizeBytes) reason=detached_merged_worktree_removed proof=$proof")
+    $removedWorktrees.Add("$($eval.Path) branch=(detached) head=$headSha size_bytes=$($eval.SizeBytes) size_known=$($eval.SizeKnown) reason=detached_merged_worktree_removed proof=$proof")
     $entry.Result = "REMOVED"
     $entry.Reason = "detached_merged_worktree_removed"
 }
@@ -1273,14 +1418,18 @@ foreach ($entry in $inventoryEntries) {
     if ($entry.Result -eq "UNKNOWN") {
         $entry.Result = "RETAINED"
         $entry.Reason = "unclassified_worktree_retained"
-        $retainedWorktrees.Add("$($entry.Path) branch=$($entry.Branch) head=$($entry.Head) size_bytes=$($entry.SizeBytes) reason=unclassified_worktree_retained")
+        $retainedWorktrees.Add("$($entry.Path) branch=$($entry.Branch) head=$($entry.Head) size_bytes=$($entry.SizeBytes) size_known=$($entry.SizeKnown) reason=unclassified_worktree_retained")
     }
 }
 
 $reclaimedSizeBytes = [int64]0
+$reclaimedUnknownSizeWorktrees = New-Object System.Collections.Generic.List[string]
 foreach ($entry in $inventoryEntries) {
-    if ([string]$entry.Result -like "REMOVED*") {
+    if ([string]$entry.Result -notlike "REMOVED*") { continue }
+    if ([bool]$entry.SizeKnown) {
         $reclaimedSizeBytes += [int64]$entry.SizeBytes
+    } else {
+        $reclaimedUnknownSizeWorktrees.Add("$($entry.Path) branch=$($entry.Branch) head=$($entry.Head) result=$($entry.Result) size_bytes=$($entry.SizeBytes) size_reason=$($entry.SizeReason) size_errors=$(@($entry.SizeErrors) -join ';')")
     }
 }
 
@@ -1299,9 +1448,13 @@ foreach ($root in $managedRootsArray) {
         }
         if (-not $registered) {
             $unregisteredManagedDirectories.Add($dirFull)
+            $dirSize = Get-PathSizeBytes -Path $dirFull
             $unregisteredManagedDirectoryInventory.Add([ordered]@{
                 Path = $dirFull
-                SizeBytes = [int64](Get-PathSizeBytes -Path $dirFull)
+                SizeBytes = [int64]$dirSize.Bytes
+                SizeKnown = [bool]$dirSize.Complete
+                SizeReason = if ([bool]$dirSize.Complete) { "measured" } else { "incomplete_measurement" }
+                SizeErrors = @($dirSize.Errors)
                 Reason = "unregistered_directory_retained"
             })
         }
@@ -1345,6 +1498,8 @@ $result = [pscustomobject]@{
     WorktreeLocks = @($worktreeLocks)
     WorktreeInventory = @($inventoryEntries.ToArray())
     ReclaimedSizeBytes = [int64]$reclaimedSizeBytes
+    ReclaimedSizeComplete = (@($reclaimedUnknownSizeWorktrees).Count -eq 0)
+    ReclaimedUnknownSizeWorktrees = @($reclaimedUnknownSizeWorktrees.ToArray())
     RemovedWorktrees = @($removedWorktrees.ToArray())
     RetainedWorktrees = @($retainedWorktrees.ToArray())
     UnregisteredManagedDirectories = @($unregisteredManagedDirectories.ToArray())
