@@ -2396,6 +2396,7 @@ def _insert_ripple(
     if not clip_id or any(clip_id == clip["id"] for track in doc["tracks"] for clip in track["clips"]):
         raise FilmError("DUPLICATE_CLIP_ID", "插入素材必须使用影片中未占用的片段 ID", 422)
     attrs = copy.deepcopy(raw_clip["attrs"])
+    _reject_client_data_link(attrs, "insert_ripple")
     attrs["id"] = clip_id
     attrs["src"] = _validate_src_syntax(attrs.get("src"))
     at = _number(at_value, "insert at", 0)
@@ -2509,9 +2510,6 @@ def _insert_ripple(
             shifted_ids.append(right_id)
         track["clips"] = rewritten
     target["clips"].append(new_clip)
-    inserted_link = attrs.get("data-link")
-    if affected_links is not None and inserted_link:
-        affected_links.add(str(inserted_link))
     return {"track_id": target["id"], "at": _fmt(at), "duration": _fmt(duration), "clip": new_clip,
             "split_ids": split_ids, "shifted_ids": shifted_ids, "affected_tracks": [t["id"] for t in affected]}
 
@@ -2768,6 +2766,16 @@ def _link_clip_targets(
     for track, clip in picked:
         _ensure_unlocked(track, clip)
     return picked
+
+
+def _reject_client_data_link(attrs: dict, operation: str) -> None:
+    """Require all link-group membership changes to go through the link operation."""
+    if "data-link" in attrs:
+        raise FilmError(
+            "LINK_ID_ASSIGNMENT_REQUIRES_LINK_OPERATION",
+            f"{operation} 不允许直接指定 data-link；请使用独立的 link 操作管理链接组",
+            422,
+        )
 
 
 _LINK_ID_MAX_LENGTH = 128
@@ -3121,8 +3129,9 @@ def apply_ops(
             target_id = str(op.get("clip") or "")
             track, target = _find_clip(out, target_id)
             _ensure_unlocked(track, target)
-            if (target.get("attrs") or {}).get("data-link"):
-                affected_links.add(str(target["attrs"]["data-link"]))
+            target_link = (target.get("attrs") or {}).get("data-link")
+            if target_link:
+                affected_links.add(str(target_link))
             if target.get("tag") != "unmatched":
                 raise FilmError("UNMATCHED_REPLACEMENT_TARGET_INVALID", "replacement target must be an unmatched slot", 422)
             target_issues = unmatched_slot_issues(target)
@@ -3135,6 +3144,7 @@ def apply_ops(
             if not asset_id:
                 raise FilmError("ASSET_ID_REQUIRED", "replacement requires a real asset ID", 400)
             attrs = copy.deepcopy(replacement["attrs"])
+            _reject_client_data_link(attrs, "replace_unmatched")
             if str(attrs.get("data-asset-id") or "").strip() != asset_id:
                 raise FilmError("UNMATCHED_REPLACEMENT_ASSET_ID_MISMATCH", "replacement asset ID does not match its validated asset reference", 422)
             if any(key in attrs for key in ("data-unmatched-duration", "data-unmatched-requirement", "data-unmatched-reason")):
@@ -3158,11 +3168,13 @@ def apply_ops(
             if replacement["tag"] == "img" and abs(source_in) > 0.001:
                 raise FilmError("UNMATCHED_REPLACEMENT_SOURCE_RANGE_INVALID", "image replacement source range must start at zero", 422)
             attrs["id"] = target_id
+            if target_link:
+                attrs["data-link"] = str(target_link)
+            else:
+                attrs.pop("data-link", None)
             replacement_clip["attrs"] = attrs
             target_index = track["clips"].index(target)
             track["clips"][target_index] = replacement_clip
-            if attrs.get("data-link"):
-                affected_links.add(str(attrs["data-link"]))
             normalized.append({
                 "op": "replace_unmatched", "clip": target_id, "asset_id": asset_id,
                 "tag": replacement["tag"], "at": _fmt(target_at),
@@ -3199,6 +3211,7 @@ def apply_ops(
             if not isinstance(src, dict) or src.get("tag") not in CLIP_TAGS or not isinstance(src.get("attrs"), dict):
                 raise FilmError("INVALID_INSERT", "insert 需要带 tag、id 和 attrs 的 clip 对象")
             clip = {"id": str(src.get("id") or ""), "tag": src["tag"], "attrs": copy.deepcopy(src["attrs"])}
+            _reject_client_data_link(clip["attrs"], "insert")
             if not clip["id"] or any(clip["id"] == c["id"] for t in out["tracks"] for c in t["clips"]):
                 raise FilmError("DUPLICATE_CLIP_ID", "新片段必须有未使用的稳定 ID")
             clip["attrs"]["id"] = clip["id"]
@@ -3209,8 +3222,6 @@ def apply_ops(
             if clip["tag"] in {"img", "iframe"} and abs(src_in) > 0.001:
                 raise FilmError("INVALID_SOURCE_RANGE", f"{clip['tag']} 必须使用 #t=0,length 指定片段时长")
             _number(clip["attrs"].get("at", 0), "at", 0)
-            if clip["attrs"].get("data-link"):
-                affected_links.add(str(clip["attrs"]["data-link"]))
             track["clips"].append(clip)
             normalized.append({"op": "insert", "track_id": track["id"], "clip": clip})
         elif kind == "split":
@@ -4524,6 +4535,7 @@ def _prepare_unmatched_replacement_ops(
     if not isinstance(resolved_attrs, dict):
         raise FilmError("UNMATCHED_REPLACEMENT_ASSET_INVALID", "asset resolver returned invalid clip attributes", 422)
     resolved_attrs = copy.deepcopy(resolved_attrs)
+    _reject_client_data_link(resolved_attrs, "replace_unmatched")
     if str(resolved_attrs.get("data-asset-id") or "").strip() != asset_id:
         raise FilmError("UNMATCHED_REPLACEMENT_ASSET_ID_MISMATCH", "asset resolver returned a different asset ID", 422)
     src = _validate_src_syntax(resolved_attrs.get("src"))

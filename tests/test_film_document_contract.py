@@ -5167,3 +5167,322 @@ def test_clip_link_split_relink_rejects_locked_right_half_atomically():
         ])
     assert info.value.code == "CLIP_LOCKED"
     assert linked == snapshot
+
+
+LINK_UNMATCHED_GROUPS_SAMPLE = '''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=1920,height=1080"></head>
+<body>
+<section id="video-main" data-label="Main">
+<video id="clip-a" src="../assets/a.mp4#t=0,4" at="0" data-link="group-old"></video>
+<unmatched id="u1" at="4" data-unmatched-duration="3.5" data-unmatched-requirement="Cavalry arrival" data-unmatched-reason="NO_CANDIDATE" data-link="group-old"></unmatched>
+<video id="clip-b" src="../assets/b.mp4#t=0,3.5" at="7.5" data-link="group-other"></video>
+</section>
+</body></html>'''
+
+
+def _link_entrypoint_project(tmp_path, monkeypatch, film_text):
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(tmp_path / "composer"))
+    project_id = "film-link-entrypoints"
+    root = tmp_path / "composer" / project_id
+    root.mkdir(parents=True)
+    film_path = root / fd.FILM_NAME
+    film_path.write_text(film_text, encoding="utf-8")
+    state = fd.read_project_film(project_id)
+    assert state["exists"]
+    return project_id, film_path, state
+
+
+def _patch_link_entrypoint_video_asset(monkeypatch, *, data_link=None):
+    from types import SimpleNamespace
+
+    from video_director import prober
+
+    def asset_clip(project_id, asset_id, at, still_duration=5.0):
+        attrs = {
+            "id": "generated-library-clip",
+            "src": "../assets/replacement.mp4#t=0,20",
+            "at": f"{at:g}",
+            "title": "Selected library asset",
+            "data-asset-id": asset_id,
+        }
+        if data_link is not None:
+            attrs["data-link"] = data_link
+        return {
+            "id": "generated-library-clip",
+            "tag": "video",
+            "attrs": attrs,
+            "asset_id": asset_id,
+            "duration": 20.0,
+        }
+
+    monkeypatch.setattr(fd, "library_asset_clip", asset_clip)
+    monkeypatch.setattr(fd, "media_path_for_src", lambda project_id, src: "resolved-video.mp4")
+    monkeypatch.setattr(
+        prober,
+        "probe_media",
+        lambda path: SimpleNamespace(
+            has_video_stream=True,
+            has_audio_stream=False,
+            duration=20.0,
+        ),
+    )
+
+
+def test_link_entrypoint_insert_rejects_client_data_link_and_allows_same_transaction_link(
+    tmp_path, monkeypatch,
+):
+    project_id, film_path, state = _link_entrypoint_project(tmp_path, monkeypatch, SAMPLE)
+    linked = fd.edit_project_film(
+        project_id,
+        state["rev"],
+        [{"op": "link", "clips": ["clip-a", "audio-1"]}],
+        require_base=True,
+        source="clip_link_test",
+    )
+    before_bytes = film_path.read_bytes()
+    before_state = fd.read_project_film(project_id)
+    before_links = _link_attrs(before_state["doc"])
+
+    insert_with_link = {
+        "op": "insert",
+        "track_id": "video-main",
+        "clip": {
+            "id": "clip-c",
+            "tag": "video",
+            "attrs": {"src": "../assets/c.mp4#t=0,2", "at": "10", "data-link": "clip-a"},
+        },
+    }
+    with pytest.raises(fd.FilmError) as info:
+        fd.edit_project_film(
+            project_id, linked["rev"], [insert_with_link],
+            require_base=True, source="clip_link_test",
+        )
+    assert info.value.code == "LINK_ID_ASSIGNMENT_REQUIRES_LINK_OPERATION"
+    assert info.value.status == 422
+    assert film_path.read_bytes() == before_bytes
+    after_reject = fd.read_project_film(project_id)
+    assert after_reject["rev"] == before_state["rev"]
+    assert _link_attrs(after_reject["doc"]) == before_links
+
+    result = fd.edit_project_film(
+        project_id,
+        linked["rev"],
+        [
+            {
+                "op": "insert",
+                "track_id": "video-main",
+                "clip": {
+                    "id": "clip-c",
+                    "tag": "video",
+                    "attrs": {"src": "../assets/c.mp4#t=0,2", "at": "10"},
+                },
+            },
+            {"op": "link", "clips": ["clip-a", "clip-c"]},
+        ],
+        require_base=True,
+        source="clip_link_test",
+    )
+    assert _link_attrs(result["document"]) == {
+        "clip-a": "clip-a", "clip-b": None, "audio-1": "clip-a", "clip-c": "clip-a",
+    }
+
+
+def test_link_entrypoint_insert_ripple_rejects_client_data_link(tmp_path, monkeypatch):
+    project_id, film_path, state = _link_entrypoint_project(tmp_path, monkeypatch, SAMPLE)
+    linked = fd.edit_project_film(
+        project_id,
+        state["rev"],
+        [{"op": "link", "clips": ["clip-a", "audio-1"]}],
+        require_base=True,
+        source="clip_link_test",
+    )
+    before_bytes = film_path.read_bytes()
+    before_state = fd.read_project_film(project_id)
+    before_links = _link_attrs(before_state["doc"])
+    for data_link in ("clip-a", "brand-new-group"):
+        op = {
+            "op": "insert_ripple",
+            "track_id": "video-main",
+            "at": 4,
+            "clip": {
+                "id": "ripple-inserted",
+                "tag": "video",
+                "attrs": {
+                    "src": "../assets/new.mp4#t=0,1",
+                    "at": "4",
+                    "data-link": data_link,
+                },
+            },
+        }
+        with pytest.raises(fd.FilmError) as info:
+            fd.edit_project_film(
+                project_id, linked["rev"], [op],
+                require_base=True, source="clip_link_test",
+            )
+        assert info.value.code == "LINK_ID_ASSIGNMENT_REQUIRES_LINK_OPERATION"
+        assert info.value.status == 422
+        assert film_path.read_bytes() == before_bytes
+        after_reject = fd.read_project_film(project_id)
+        assert after_reject["rev"] == before_state["rev"]
+        assert _link_attrs(after_reject["doc"]) == before_links
+
+
+def test_link_entrypoint_replace_unmatched_rejects_link_override_and_preserves_group(
+    tmp_path, monkeypatch,
+):
+    project_id, film_path, state = _link_entrypoint_project(
+        tmp_path, monkeypatch, LINK_UNMATCHED_GROUPS_SAMPLE,
+    )
+    before_bytes = film_path.read_bytes()
+    before_links = _link_attrs(state["doc"])
+    assert _link_partition(state["doc"]) == [("clip-a", "u1"), ("clip-b",)]
+
+    for data_link in ("group-other", "group-old"):
+        _patch_link_entrypoint_video_asset(monkeypatch, data_link=data_link)
+        with pytest.raises(fd.FilmError) as info:
+            fd.edit_project_film(
+                project_id,
+                state["rev"],
+                [{
+                    "op": "replace_unmatched",
+                    "clip": "u1",
+                    "asset_id": "asset-video-1",
+                    "source_in": 0,
+                }],
+                require_base=True,
+                source="studio",
+            )
+        assert info.value.code == "LINK_ID_ASSIGNMENT_REQUIRES_LINK_OPERATION"
+        assert info.value.status == 422
+        assert film_path.read_bytes() == before_bytes
+        after_reject = fd.read_project_film(project_id)
+        assert after_reject["rev"] == state["rev"]
+        assert _link_attrs(after_reject["doc"]) == before_links
+
+    _patch_link_entrypoint_video_asset(monkeypatch)
+    result = fd.edit_project_film(
+        project_id,
+        state["rev"],
+        [{
+            "op": "replace_unmatched",
+            "clip": "u1",
+            "asset_id": "asset-video-1",
+            "source_in": 0,
+        }],
+        require_base=True,
+        source="studio",
+    )
+    resolved = next(
+        clip for track in result["document"]["tracks"] for clip in track["clips"]
+        if clip["id"] == "u1"
+    )
+    assert resolved["tag"] == "video"
+    assert resolved["attrs"]["data-link"] == "group-old"
+    assert _link_attrs(result["document"]) == {
+        "clip-a": "group-old", "u1": "group-old", "clip-b": "group-other",
+    }
+    persisted = fd.read_project_film(project_id)
+    assert _link_partition(persisted["doc"]) == [("clip-a", "u1"), ("clip-b",)]
+
+    undone = fd.undo_redo_project_film(project_id, result["rev"], "undo")
+    restored = next(
+        clip for track in undone["document"]["tracks"] for clip in track["clips"]
+        if clip["id"] == "u1"
+    )
+    assert restored["tag"] == "unmatched"
+    assert restored["attrs"]["data-link"] == "group-old"
+    redone = fd.undo_redo_project_film(project_id, undone["rev"], "redo")
+    redone_u1 = next(
+        clip for track in redone["document"]["tracks"] for clip in track["clips"]
+        if clip["id"] == "u1"
+    )
+    assert redone_u1["tag"] == "video"
+    assert redone_u1["attrs"]["data-link"] == "group-old"
+
+
+def test_link_entrypoint_replace_unlinked_unmatched_remains_unlinked(tmp_path, monkeypatch):
+    unlinked_html = LINK_UNMATCHED_GROUPS_SAMPLE.replace(' data-link="group-old"', "").replace(
+        ' data-link="group-other"', ""
+    )
+    project_id, film_path, state = _link_entrypoint_project(tmp_path, monkeypatch, unlinked_html)
+    _patch_link_entrypoint_video_asset(monkeypatch)
+    result = fd.edit_project_film(
+        project_id,
+        state["rev"],
+        [{
+            "op": "replace_unmatched",
+            "clip": "u1",
+            "asset_id": "asset-video-1",
+            "source_in": 0,
+        }],
+        require_base=True,
+        source="studio",
+    )
+    resolved = next(
+        clip for track in result["document"]["tracks"] for clip in track["clips"]
+        if clip["id"] == "u1"
+    )
+    assert resolved["tag"] == "video"
+    assert "data-link" not in resolved["attrs"]
+    assert _link_attrs(result["document"]) == {
+        "clip-a": None, "u1": None, "clip-b": None,
+    }
+    assert b"data-link" not in film_path.read_bytes()
+
+
+def test_link_entrypoint_replace_unmatched_apply_ops_rejects_replacement_link_atomically():
+    doc = fd.parse_film(LINK_UNMATCHED_GROUPS_SAMPLE)
+    snapshot = fd.copy.deepcopy(doc)
+    operation = {
+        "op": "replace_unmatched",
+        "clip": "u1",
+        "asset_id": "asset-video-1",
+        "_validated_asset": True,
+        "source_in": 0,
+        "replacement": {
+            "id": "u1",
+            "tag": "video",
+            "attrs": {
+                "id": "u1",
+                "src": "../assets/replacement.mp4#t=0,3.5",
+                "at": "4",
+                "data-asset-id": "asset-video-1",
+                "data-link": "group-other",
+            },
+        },
+    }
+    with pytest.raises(fd.FilmError) as info:
+        fd.apply_ops(doc, [operation])
+    assert info.value.code == "LINK_ID_ASSIGNMENT_REQUIRES_LINK_OPERATION"
+    assert info.value.status == 422
+    assert doc == snapshot
+    assert _link_partition(doc) == [("clip-a", "u1"), ("clip-b",)]
+
+
+def test_link_entrypoint_formal_link_merge_rejects_locked_unselected_member_via_api(
+    tmp_path, monkeypatch,
+):
+    base = fd.parse_film(LINK_GROUPS_SAMPLE)
+    locked_doc, _ = fd.apply_ops(base, [
+        {"op": "link", "clips": ["v-a", "a-a", "v-c"]},
+        {"op": "link", "clips": ["v-b", "a-b"]},
+        {"op": "clip_lock", "clip": "v-c", "locked": True},
+    ])
+    project_id, film_path, state = _link_entrypoint_project(
+        tmp_path, monkeypatch, fd.serialize_film(locked_doc),
+    )
+    before_bytes = film_path.read_bytes()
+    before_links = _link_attrs(state["doc"])
+    with pytest.raises(fd.FilmError) as info:
+        fd.edit_project_film(
+            project_id,
+            state["rev"],
+            [{"op": "link", "clips": ["v-b", "a-a"]}],
+            require_base=True,
+            source="clip_link_test",
+        )
+    assert info.value.code == "CLIP_LOCKED"
+    assert film_path.read_bytes() == before_bytes
+    after_reject = fd.read_project_film(project_id)
+    assert after_reject["rev"] == state["rev"]
+    assert _link_attrs(after_reject["doc"]) == before_links
