@@ -743,3 +743,253 @@ def test_resource_snapshot_discover_errors_do_not_echo_unsafe_targets(tmp_path):
             assert "C:\\" not in text
             assert "\\\\server" not in text
             assert "file://" not in text
+
+
+# --------------------------------------- Inline modules and import maps
+
+
+def test_html_inline_module_discovers_static_dynamic_and_literal_url():
+    source = (
+        '<html><head></head><body>'
+        '<script type="module">\n'
+        'import def from "./mods/static.js";\n'
+        'export { x } from "./mods/reexport.js";\n'
+        'const a = await import("./mods/dynamic.js");\n'
+        'const b = await import("./mods/data.json", { with: { type: "json" } });\n'
+        'const asset = new URL("./img/asset.png", import.meta.url);\n'
+        '</script></body></html>')
+    discovery = refs.discover_html(source, "scenes/a.html")
+    assert [(reference.value, reference.kind) for reference in discovery.references] == [
+        ("./mods/static.js", "js_import"),
+        ("./mods/reexport.js", "js_import"),
+        ("./mods/dynamic.js", "js_import"),
+        ("./mods/data.json", "js_import"),
+        ("./img/asset.png", "js_import"),
+    ]
+    assert all(reference.page_src == "scenes/a.html"
+               for reference in discovery.references)
+    assert discovery.diagnostics == ()
+    # Inline module references resolve relative to the HTML page location.
+    assert refs.resolve_local_reference(
+        discovery.references[0].value, "p1", "scenes/a.html", "/media"
+    ) == "scenes/mods/static.js"
+
+
+def test_html_inline_module_computed_forms_diagnose_without_static_refs():
+    source = (
+        '<script type="module">\n'
+        'const a = await import(modulePath);\n'
+        'const b = await import(`./mods/${name}.js`);\n'
+        'const c = await import("./mods/" + name + ".js");\n'
+        'const d = new URL(path, import.meta.url);\n'
+        'const e = new URL("./mods/" + name, import.meta.url);\n'
+        'const f = new URL(`./mods/${name}.js`, import.meta.url);\n'
+        '</script>')
+    discovery = refs.discover_html(source, "scenes/a.html")
+    assert discovery.references == ()
+    reasons = {diagnostic.reason for diagnostic in discovery.diagnostics}
+    assert reasons == {
+        "DYNAMIC_IMPORT_COMPUTED",
+        "DYNAMIC_IMPORT_TEMPLATE",
+        "DYNAMIC_IMPORT_CONCATENATION",
+        "COMPUTED_URL",
+        "COMPUTED_URL_CONCATENATION",
+        "COMPUTED_URL_TEMPLATE",
+    }
+    for diagnostic in discovery.diagnostics:
+        assert diagnostic.page_src == "scenes/a.html"
+        assert diagnostic.kind in {"js_computed_import", "js_computed_url"}
+        assert diagnostic.location.startswith("script.module:")
+        assert "modulePath" not in diagnostic.location
+        assert "name" not in diagnostic.location
+        assert len(diagnostic.location) < 80
+
+
+def test_html_script_text_false_positives_are_not_dependencies():
+    source = (
+        '<script>import "./classic.js"; var x = "../classic-img.png";</script>'
+        '<script type="module">\n'
+        '// import "./line-comment.js";\n'
+        '/* import "./block-comment.js"; */\n'
+        'const s = "import \'./string.js\'";\n'
+        'const t = `import "./template-text.js"; ${name}`;\n'
+        'const re = /import "fake-regex.js"/;\n'
+        'import "./real.js";\n'
+        '</script>'
+        '<script type="module">'
+        'const html = "<img src=\'../fake-html.png\'>";'
+        '</script>')
+    discovery = refs.discover_html(source, "scenes/a.html")
+    assert [reference.value for reference in discovery.references] == ["./real.js"]
+    assert discovery.diagnostics == ()
+    # rewrite_html leaves script text untouched (no JS rewriting claim).
+    rewritten = refs.rewrite_html(source, "p1", "scenes/a.html", "/media")
+    assert rewritten == source
+
+
+def test_html_importmap_discovers_mapping_values_not_keys_or_prefix_targets():
+    source = (
+        '<script type="importmap">'
+        '{"imports": {'
+        '"lib": "./vendor/lib.js", "/root": "/root/mod.js", "@app/": "./js/"},'
+        '"scopes": {'
+        '"./app/": {"lib": "./vendor/scoped-lib.js", "@app/": "./scoped/"},'
+        '"https://cdn.example/": {"dep": "./dep.js"}},'
+        '"integrity": {"lib": "sha256-abc"}}'
+        '</script>')
+    discovery = refs.discover_html(source, "scenes/a.html")
+    assert [(reference.value, reference.kind, reference.attribute)
+            for reference in discovery.references] == [
+        ("./vendor/lib.js", "importmap_import", "imports"),
+        ("/root/mod.js", "importmap_import", "imports"),
+        ("./vendor/scoped-lib.js", "importmap_scope", "scopes"),
+        ("./dep.js", "importmap_scope", "scopes"),
+    ]
+    values = {reference.value for reference in discovery.references}
+    assert "lib" not in values and "@app/" not in values and "/root" not in values
+    assert "./js/" not in values and "./scoped/" not in values
+    assert all(reference.page_src == "scenes/a.html"
+               for reference in discovery.references)
+    assert discovery.diagnostics == ()
+    # Root-relative targets resolve from the project root.
+    assert refs.classify_reference(
+        "/root/mod.js", "p1", "scenes/a.html", "/media") == ("local", "root/mod.js")
+
+
+def test_html_importmap_resolves_bare_specifiers_when_mapping_available():
+    source = (
+        '<script type="importmap">'
+        '{"imports": {"lib": "./vendor/lib.js", "@app/": "./js/"}}'
+        '</script>'
+        '<script type="module">'
+        'import "lib"; import "@app/main.js"; import "unmapped";'
+        '</script>')
+    discovery = refs.discover_html(source, "scenes/a.html")
+    values = [reference.value for reference in discovery.references]
+    assert values == ["./vendor/lib.js", "./js/main.js"]
+    assert "lib" not in values and "@app/main.js" not in values
+    assert [diagnostic.reason for diagnostic in discovery.diagnostics] == [
+        "BARE_IMPORT_SPECIFIER"]
+    assert discovery.diagnostics[0].specifier == "unmapped"
+    assert discovery.diagnostics[0].kind == "js_bare_import"
+
+
+@pytest.mark.parametrize(("payload", "reason"), [
+    ("{not-json", "IMPORTMAP_JSON_INVALID"),
+    ("[]", "IMPORTMAP_STRUCTURE_INVALID"),
+    ('{"imports": []}', "IMPORTMAP_IMPORTS_INVALID"),
+    ('{"imports": {"lib": 1}}', "IMPORTMAP_TARGET_INVALID"),
+    ('{"imports": {"lib": ""}}', "IMPORTMAP_TARGET_INVALID"),
+    ('{"scopes": []}', "IMPORTMAP_SCOPES_INVALID"),
+    ('{"scopes": {"./app/": []}}', "IMPORTMAP_SCOPE_INVALID"),
+    ('{"scopes": {"": {"lib": "./x.js"}}}', "IMPORTMAP_SCOPE_PREFIX_INVALID"),
+    ('{"unknown": {}}', "IMPORTMAP_UNSUPPORTED_KEY"),
+    ('{"imports": {"@app/": "./js/main.js"}}', "IMPORTMAP_PREFIX_TARGET_INVALID"),
+    ('{"imports": {"lib": "./js/"}}', "IMPORTMAP_PREFIX_TARGET_INVALID"),
+    ('{"imports": {}, "integrity": []}', "IMPORTMAP_INTEGRITY_INVALID"),
+])
+def test_html_importmap_malformed_structures_emit_diagnostics(payload, reason):
+    source = f'<script type="importmap">{payload}</script>'
+    discovery = refs.discover_html(source, "scenes/a.html")
+    assert [diagnostic.reason for diagnostic in discovery.diagnostics] == [reason]
+    assert discovery.references == ()
+    diagnostic = discovery.diagnostics[0]
+    assert diagnostic.kind == "importmap"
+    assert diagnostic.location.startswith("script.importmap:")
+    assert len(diagnostic.location) < 120
+
+
+def test_html_importmap_with_src_is_diagnosed_not_silently_skipped():
+    source = '<script type="importmap" src="../maps/imports.json"></script>'
+    discovery = refs.discover_html(source, "scenes/a.html")
+    assert [reference.value for reference in discovery.references] == [
+        "../maps/imports.json"]
+    assert [diagnostic.reason for diagnostic in discovery.diagnostics] == [
+        "IMPORTMAP_EXTERNAL_SRC_UNSUPPORTED"]
+
+
+def test_js_literal_computed_and_bare_boundaries():
+    source = (
+        'import "./static.js";\n'
+        'import("./dynamic.js");\n'
+        'import("./attrs.json", { with: { type: "json" } });\n'
+        'import(modulePath);\n'
+        'import(`./mods/${name}.js`);\n'
+        'import("./mods/" + name + ".js");\n'
+        'import("react");\n'
+        'export { x } from "./reexport.js";\n'
+        'new URL("./asset.png", import.meta.url);\n'
+        'new URL("./mods/" + name, import.meta.url);\n'
+        'new URL(`./mods/${name}.png`, import.meta.url);\n'
+        'new URL(path, import.meta.url);\n'
+        '// import("./line.js");\n'
+        '/* import "./block.js"; */\n'
+        'const s = "import \'./string.js\'";\n'
+        'const t = `import "./template-fake.js"`;\n'
+    )
+    details = refs.discover_js_details(source, "js/app.js")
+    assert [reference.value for reference in details.references] == [
+        "./static.js", "./dynamic.js", "./attrs.json", "./reexport.js",
+        "./asset.png",
+    ]
+    assert [diagnostic.reason for diagnostic in details.diagnostics] == [
+        "DYNAMIC_IMPORT_COMPUTED",
+        "DYNAMIC_IMPORT_TEMPLATE",
+        "DYNAMIC_IMPORT_CONCATENATION",
+        "BARE_IMPORT_SPECIFIER",
+        "COMPUTED_URL_CONCATENATION",
+        "COMPUTED_URL_TEMPLATE",
+        "COMPUTED_URL",
+    ]
+    assert details.diagnostics[3].specifier == "react"
+    assert all(diagnostic.location and len(diagnostic.location) < 80
+               for diagnostic in details.diagnostics)
+    assert all("modulePath" not in diagnostic.location
+               for diagnostic in details.diagnostics)
+
+
+def test_resource_snapshot_discovers_inline_module_and_importmap_dependencies(
+        tmp_path, monkeypatch):
+    from video_director.film_resource_snapshot import SceneResourceSnapshot
+
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-inline"
+    root.mkdir(parents=True)
+
+    film = (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=160,height=90"></head><body>'
+        '<section id="scene" data-label="scene">'
+        '<iframe id="scene-frame" src="scenes/a.html#t=0,1" at="0"></iframe>'
+        '</section></body></html>')
+    scene = (
+        '<html><head>'
+        '<script type="importmap">'
+        '{"imports": {"lib": "./mods/lib.js", "@app/": "./mods/"}}'
+        '</script></head><body>'
+        '<script type="module">'
+        'import "lib"; import "@app/main.js"; import "./mods/extra.js";'
+        '</script></body></html>')
+    files = {
+        "film.html": film.encode(),
+        "scenes/a.html": scene.encode(),
+        "scenes/mods/lib.js": b"export const lib = 1;",
+        "scenes/mods/main.js": b"import './helper.js';",
+        "scenes/mods/helper.js": b"export const helper = 1;",
+        "scenes/mods/extra.js": b"export const extra = 1;",
+    }
+    for rel, data in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    snapshot = SceneResourceSnapshot("p-inline", tmp_path / "live-snapshot").build(
+        ["film.html"])
+    assert {
+        "film.html", "scenes/a.html", "scenes/mods/lib.js",
+        "scenes/mods/main.js", "scenes/mods/helper.js", "scenes/mods/extra.js",
+    } <= set(snapshot.entries)
+    # No fake node for the directory-prefix mapping target or bare specifiers.
+    assert not any(entry.endswith("/") for entry in snapshot.entries)
+    assert "scenes/lib" not in snapshot.entries

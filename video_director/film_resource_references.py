@@ -42,26 +42,43 @@ function arguments are tracked.  CSS escape sequences are preserved verbatim
 
 JS discovery is a lightweight lexical scan, not a complete JavaScript parser.
 A tokenizer skips ``//`` line comments, ``/* ... */`` block comments,
-single/double-quoted string literals, and template literals (``${...}``
-interpolation expressions are treated as opaque template content).  Regex
-literals are skipped with a previous-token heuristic.  Only these token
-patterns produce references:
+single/double-quoted string literals, and template literals.  Regex literals
+are skipped with a previous-token heuristic.  Only these token patterns
+produce references:
 
 * static imports: ``import "m"`` and ``import ... from "m"``;
 * re-exports: ``export { ... } from "m"``, ``export * from "m"`` and
   ``export * as ns from "m"``;
-* dynamic imports: ``import("m")``;
-* ``new URL("m", ...)`` (the first string argument).
+* dynamic imports with a complete literal argument, including
+  ``import("m", { with: { type: "json" } })``;
+* literal ``new URL("m", ...)`` (the first argument, when it is a complete
+  literal rather than part of a larger expression).
 
-Unsupported by design: computed/concatenated specifiers, ``require()``,
-``import()`` with template literals, imports inside template interpolation
-expressions, string-named import/export bindings, and regex/division
-ambiguities the heuristic guesses wrong.  There is no JS rewriter; discovery
-never modifies source bytes.
+Computed dynamic specifiers are never partially scanned into a fake target.
+``import(modulePath)``, ``import(`./m/${name}.js`)``,
+``import("./m/" + name + ".js")`` and computed ``new URL(...)`` forms emit
+explicit :class:`DiscoveryDiagnostic` records with a bounded reason and
+location instead.  Imports inside template interpolation expressions,
+``require()``, and string-named import/export bindings remain unsupported.
+There is no JS rewriter; discovery never modifies source bytes.
+
+HTML discovery also covers two JavaScript-bearing script elements:
+
+* inline ``<script type="module">`` text is scanned with the JS grammar and
+  resolved against the HTML page location;
+* ``<script type="importmap">`` JSON ``imports`` and ``scopes`` mapping values
+  (never specifier keys) become references, while malformed or unsupported
+  import-map structures emit explicit diagnostics instead of being skipped.
+
+``<script src>`` references are discovered only as attributes, unchanged, and
+script text is never treated as HTML markup.  Diagnostics are carried beside
+references so consumers can surface unresolved truthfulness without inventing
+static dependencies.
 """
 from __future__ import annotations
 
 import html
+import json
 import posixpath
 import re
 from dataclasses import dataclass
@@ -126,6 +143,33 @@ class HtmlDiscovery:
 
     references: tuple[Reference, ...]
     base_href: str | None = None
+    diagnostics: tuple[DiscoveryDiagnostic, ...] = ()
+
+
+@dataclass(frozen=True)
+class DiscoveryDiagnostic:
+    """An explicitly unresolved JavaScript/import-map dependency location.
+
+    ``location`` is bounded, human-readable and never contains a raw absolute
+    path or the computed expression text: only script/line/column and mapping
+    slot indices are emitted.  ``specifier`` is populated only for an
+    unresolvable bare module specifier so inline HTML can consult a static
+    import map; consumers must never turn it into a path/node blindly.
+    """
+
+    page_src: str
+    kind: str
+    reason: str
+    location: str = ""
+    specifier: str = ""
+
+
+@dataclass(frozen=True)
+class JsDiscovery:
+    """References and unresolved computed-form diagnostics for one JS text."""
+
+    references: tuple[Reference, ...]
+    diagnostics: tuple[DiscoveryDiagnostic, ...]
 
 
 # ----------------------------------------------------------- path resolution
@@ -603,14 +647,19 @@ def rewrite_image_set(value: str, project_id: str, page_src: str, route: str) ->
 
 
 class _HtmlDiscoveryParser(HTMLParser):
-    """Tag-aware collector; excludes navigation, script text and comments."""
+    """Tag-aware collector; excludes navigation, ordinary script text and comments."""
 
     def __init__(self, page_src: str):
         super().__init__(convert_charrefs=False)
         self.page_src = page_src
         self.references: list[Reference] = []
+        self.diagnostics: list[DiscoveryDiagnostic] = []
         self.base_href: str | None = None
         self._style_chunks: list[str] | None = None
+        self._script_type: str | None = None
+        self._script_chunks: list[str] | None = None
+        self._script_pos: tuple[int, int] | None = None
+        self._import_mappings: dict[str, dict[str, str]] = {"exact": {}, "prefix": {}}
         self._suppressed = 0
 
     def _add_tag(self, tag: str, attrs) -> None:
@@ -644,17 +693,105 @@ class _HtmlDiscoveryParser(HTMLParser):
         if style is not None:
             self.references.extend(discover_css(style, self.page_src))
 
+    def _script_location(self, pos: tuple[int, int] | None) -> str:
+        line, column = pos if pos else (1, 0)
+        return f"script.importmap:{line}:{column}"
+
+    def _resolve_bare_specifier(self, specifier: str) -> str | None:
+        if not specifier:
+            return None
+        exact = self._import_mappings["exact"].get(specifier)
+        if exact:
+            return exact
+        best_prefix = ""
+        best_target: str | None = None
+        for prefix, target in self._import_mappings["prefix"].items():
+            if not specifier.startswith(prefix) or len(prefix) <= len(best_prefix):
+                continue
+            remainder = specifier[len(prefix):]
+            if (not remainder or remainder.startswith("/")
+                    or "\\" in remainder
+                    or any(part == ".." for part in remainder.split("/"))):
+                continue
+            best_prefix, best_target = prefix, target + remainder
+        return best_target
+
+    def _start_script(self, attrs, *, has_content: bool) -> None:
+        attributes = {name.lower(): value for name, value in attrs
+                      if value is not None}
+        raw_type = attributes.get("type")
+        script_type = raw_type.strip().lower() if isinstance(raw_type, str) else ""
+        if script_type not in {"module", "importmap"}:
+            return
+        has_src = attributes.get("src") is not None
+        if script_type == "importmap" and has_src:
+            self.diagnostics.append(DiscoveryDiagnostic(
+                page_src=self.page_src,
+                kind="importmap",
+                reason="IMPORTMAP_EXTERNAL_SRC_UNSUPPORTED",
+                location=self._script_location(self.getpos()),
+            ))
+            return
+        if has_src or not has_content:
+            # A src script executes its external file; inline text is ignored.
+            return
+        self._script_type = script_type
+        self._script_chunks = []
+        self._script_pos = self.getpos()
+
+    def _finish_script(self) -> None:
+        script_type = self._script_type
+        chunks = self._script_chunks
+        position = self._script_pos
+        self._script_type = None
+        self._script_chunks = None
+        self._script_pos = None
+        if script_type is None or chunks is None:
+            return
+        text = "".join(chunks)
+        if script_type == "module":
+            discovered = discover_js_details(text, self.page_src)
+            self.references.extend(discovered.references)
+            for diagnostic in discovered.diagnostics:
+                location = (
+                    "script.module:" + diagnostic.location
+                    if diagnostic.location else "script.module")
+                if diagnostic.kind == "js_bare_import":
+                    resolved = self._resolve_bare_specifier(diagnostic.specifier)
+                    if resolved and not _importmap_target_is_prefix(resolved):
+                        if not any(item.value == resolved for item in self.references):
+                            self.references.append(Reference(
+                                value=resolved, kind="importmap_import",
+                                page_src=self.page_src, attribute="imports"))
+                        continue
+                self.diagnostics.append(DiscoveryDiagnostic(
+                    page_src=self.page_src, kind=diagnostic.kind,
+                    reason=diagnostic.reason, location=location,
+                    specifier=diagnostic.specifier))
+            return
+        base_location = self._script_location(position)
+        references, diagnostics, mappings = _discover_importmap(
+            text, self.page_src, base_location)
+        self.references.extend(references)
+        self.diagnostics.extend(diagnostics)
+        for key in ("exact", "prefix"):
+            self._import_mappings[key].update(mappings[key])
+
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
         if tag in _RCDATA_TAGS:
             self._suppressed += 1
             return
         if self._suppressed:
-            # Raw-text content is not markup: a <style> lookalike inside
-            # textarea/title/xmp must not open a stylesheet collector.
+            # Raw-text content is not markup: a <style> or <script> lookalike
+            # inside textarea/title/xmp must not open a collector.
             return
         if tag == "style":
             self._style_chunks = []
+            return
+        if tag == "script":
+            self._add_tag(tag, attrs)
+            self._start_script(attrs, has_content=True)
             return
         self._add_tag(tag, attrs)
 
@@ -665,6 +802,10 @@ class _HtmlDiscoveryParser(HTMLParser):
         if tag == "style":
             self._style_chunks = None
             return
+        if tag == "script":
+            self._add_tag(tag, attrs)
+            self._start_script(attrs, has_content=False)
+            return
         self._add_tag(tag, attrs)
 
     def handle_endtag(self, tag):
@@ -672,6 +813,9 @@ class _HtmlDiscoveryParser(HTMLParser):
         if tag in _RCDATA_TAGS:
             if self._suppressed:
                 self._suppressed -= 1
+            return
+        if tag == "script":
+            self._finish_script()
             return
         if tag != "style" or self._style_chunks is None:
             return
@@ -683,15 +827,21 @@ class _HtmlDiscoveryParser(HTMLParser):
                 discover_css(html.unescape("".join(chunks)), self.page_src))
 
     def handle_data(self, data):
-        if self._style_chunks is not None:
+        if self._script_chunks is not None:
+            self._script_chunks.append(data)
+        elif self._style_chunks is not None:
             self._style_chunks.append(data)
 
     def handle_entityref(self, name):
-        if self._style_chunks is not None:
+        if self._script_chunks is not None:
+            self._script_chunks.append(f"&{name};")
+        elif self._style_chunks is not None:
             self._style_chunks.append(f"&{name};")
 
     def handle_charref(self, name):
-        if self._style_chunks is not None:
+        if self._script_chunks is not None:
+            self._script_chunks.append(f"&#{name};")
+        elif self._style_chunks is not None:
             self._style_chunks.append(f"&#{name};")
 
 
@@ -700,7 +850,9 @@ def discover_html(text: str, page_src: str) -> HtmlDiscovery:
     parser = _HtmlDiscoveryParser(page_src)
     parser.feed(text)
     parser.close()
-    return HtmlDiscovery(tuple(parser.references), parser.base_href)
+    parser._finish_script()
+    return HtmlDiscovery(
+        tuple(parser.references), parser.base_href, tuple(parser.diagnostics))
 
 
 @dataclass(frozen=True)
@@ -810,6 +962,152 @@ def discover_css(text: str, page_src: str) -> list[Reference]:
             found.append(Reference(
                 value=match.value, kind=match.kind, page_src=page_src))
     return found
+
+
+# --- Import map discovery ------------------------------------------------
+# Mapping values are URL-like resource targets; specifier keys and scope
+# prefixes are keys, never dependencies.  Unsupported or malformed structures
+# produce diagnostics rather than being silently ignored.
+
+_IMPORTMAP_TOP_LEVEL_KEYS = frozenset({"imports", "scopes", "integrity"})
+_IMPORTMAP_KINDS = {"imports": "importmap_import", "scopes": "importmap_scope"}
+
+
+def _importmap_diagnostic(page_src: str, reason: str, location: str) -> DiscoveryDiagnostic:
+    return DiscoveryDiagnostic(
+        page_src=page_src, kind="importmap", reason=reason, location=location)
+
+
+def _importmap_target_is_prefix(value: str) -> bool:
+    """True for a trailing-slash prefix mapping target (directory, not a file)."""
+    path = value.split("?", 1)[0].split("#", 1)[0]
+    return path.endswith("/")
+
+
+def _discover_importmap(
+    text: str, page_src: str, base_location: str,
+) -> tuple[list[Reference], list[DiscoveryDiagnostic], dict[str, dict[str, str]]]:
+    mappings: dict[str, dict[str, str]] = {"exact": {}, "prefix": {}}
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        return [], [_importmap_diagnostic(
+            page_src, "IMPORTMAP_JSON_INVALID", base_location)], mappings
+    if not isinstance(payload, dict):
+        return [], [_importmap_diagnostic(
+            page_src, "IMPORTMAP_STRUCTURE_INVALID", base_location)], mappings
+
+    references: list[Reference] = []
+    diagnostics: list[DiscoveryDiagnostic] = []
+    seen_targets: set[str] = set()
+
+    def add_target(target, kind: str, location: str) -> None:
+        if not isinstance(target, str) or not target.strip():
+            diagnostics.append(_importmap_diagnostic(
+                page_src, "IMPORTMAP_TARGET_INVALID", location))
+            return
+        value = target.strip()
+        if _importmap_target_is_prefix(value):
+            # A trailing-slash target is a directory prefix, not a file
+            # dependency.  Prefix specifiers resolve to concrete files only
+            # when a module actually imports one.
+            return
+        if value in seen_targets:
+            return
+        seen_targets.add(value)
+        references.append(Reference(
+            value=value, kind=kind, page_src=page_src,
+            attribute="imports" if kind == _IMPORTMAP_KINDS["imports"] else "scopes"))
+
+    for key_index, (key, value) in enumerate(payload.items()):
+        if key not in _IMPORTMAP_TOP_LEVEL_KEYS:
+            diagnostics.append(_importmap_diagnostic(
+                page_src, "IMPORTMAP_UNSUPPORTED_KEY",
+                f"{base_location}:top[{key_index}]"))
+            continue
+        if key == "imports":
+            if not isinstance(value, dict):
+                diagnostics.append(_importmap_diagnostic(
+                    page_src, "IMPORTMAP_IMPORTS_INVALID",
+                    f"{base_location}:imports"))
+                continue
+            for entry_index, (specifier, target) in enumerate(value.items()):
+                location = f"{base_location}:imports[{entry_index}]"
+                if not isinstance(specifier, str) or not specifier.strip():
+                    diagnostics.append(_importmap_diagnostic(
+                        page_src, "IMPORTMAP_SPECIFIER_INVALID", location))
+                    continue
+                if not isinstance(target, str) or not target.strip():
+                    diagnostics.append(_importmap_diagnostic(
+                        page_src, "IMPORTMAP_TARGET_INVALID", location))
+                    continue
+                target_value = target.strip()
+                if specifier.endswith("/"):
+                    if not _importmap_target_is_prefix(target_value):
+                        diagnostics.append(_importmap_diagnostic(
+                            page_src, "IMPORTMAP_PREFIX_TARGET_INVALID", location))
+                        continue
+                    mappings["prefix"][specifier] = target_value
+                    continue
+                if _importmap_target_is_prefix(target_value):
+                    diagnostics.append(_importmap_diagnostic(
+                        page_src, "IMPORTMAP_PREFIX_TARGET_INVALID", location))
+                    continue
+                mappings["exact"][specifier] = target_value
+                add_target(target_value, _IMPORTMAP_KINDS["imports"], location)
+        elif key == "scopes":
+            if not isinstance(value, dict):
+                diagnostics.append(_importmap_diagnostic(
+                    page_src, "IMPORTMAP_SCOPES_INVALID",
+                    f"{base_location}:scopes"))
+                continue
+            for scope_index, (scope_key, mapping) in enumerate(value.items()):
+                scope_location = f"{base_location}:scopes[{scope_index}]"
+                if not isinstance(scope_key, str) or not scope_key.strip():
+                    diagnostics.append(_importmap_diagnostic(
+                        page_src, "IMPORTMAP_SCOPE_PREFIX_INVALID",
+                        scope_location))
+                    continue
+                if not isinstance(mapping, dict):
+                    diagnostics.append(_importmap_diagnostic(
+                        page_src, "IMPORTMAP_SCOPE_INVALID", scope_location))
+                    continue
+                for entry_index, (specifier, target) in enumerate(mapping.items()):
+                    location = f"{scope_location}[{entry_index}]"
+                    if not isinstance(specifier, str) or not specifier.strip():
+                        diagnostics.append(_importmap_diagnostic(
+                            page_src, "IMPORTMAP_SPECIFIER_INVALID", location))
+                        continue
+                    if not isinstance(target, str) or not target.strip():
+                        diagnostics.append(_importmap_diagnostic(
+                            page_src, "IMPORTMAP_TARGET_INVALID", location))
+                        continue
+                    target_value = target.strip()
+                    if specifier.endswith("/"):
+                        if not _importmap_target_is_prefix(target_value):
+                            diagnostics.append(_importmap_diagnostic(
+                                page_src, "IMPORTMAP_PREFIX_TARGET_INVALID", location))
+                        continue
+                    if _importmap_target_is_prefix(target_value):
+                        diagnostics.append(_importmap_diagnostic(
+                            page_src, "IMPORTMAP_PREFIX_TARGET_INVALID", location))
+                        continue
+                    add_target(target_value, _IMPORTMAP_KINDS["scopes"], location)
+        else:  # integrity: hash metadata, not a resource mapping
+            if not isinstance(value, dict):
+                diagnostics.append(_importmap_diagnostic(
+                    page_src, "IMPORTMAP_INTEGRITY_INVALID",
+                    f"{base_location}:integrity"))
+            else:
+                for entry_index, (specifier, hashes) in enumerate(value.items()):
+                    if (not isinstance(specifier, str)
+                            or not specifier.strip()
+                            or not isinstance(hashes, str)
+                            or not hashes.strip()):
+                        diagnostics.append(_importmap_diagnostic(
+                            page_src, "IMPORTMAP_INTEGRITY_INVALID",
+                            f"{base_location}:integrity[{entry_index}]"))
+    return references, diagnostics, mappings
 
 
 # --- JavaScript discovery -------------------------------------------------
@@ -1057,10 +1355,224 @@ def _js_from_clause_target(tokens: list[_JsToken], index: int) -> str | None:
     return None
 
 
-def discover_js(text: str, page_src: str) -> list[Reference]:
-    """Discover static/dynamic imports, re-exports and ``new URL`` targets."""
+def _js_line_column(text: str, index: int) -> tuple[int, int]:
+    position = max(0, min(index, len(text)))
+    line = text.count("\n", 0, position) + 1
+    last_newline = text.rfind("\n", 0, position)
+    column = position - last_newline
+    return line, column
+
+
+def _js_diagnostic(
+    page_src: str, kind: str, reason: str, text: str, index: int,
+) -> DiscoveryDiagnostic:
+    line, column = _js_line_column(text, index)
+    return DiscoveryDiagnostic(
+        page_src=page_src, kind=kind, reason=reason, location=f"{line}:{column}")
+
+
+def _js_argument_complete(tokens: list[_JsToken], argument_index: int) -> bool:
+    if argument_index + 1 >= len(tokens):
+        return False
+    following = tokens[argument_index + 1]
+    return following.kind == "punct" and following.value in {",", ")"}
+
+
+def _js_next_is_plus(tokens: list[_JsToken], argument_index: int) -> bool:
+    return (
+        argument_index + 1 < len(tokens)
+        and tokens[argument_index + 1].kind == "punct"
+        and tokens[argument_index + 1].value == "+"
+    )
+
+
+def _js_template_has_expression(raw: str) -> bool:
+    index = 1
+    while index < len(raw):
+        char = raw[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "$" and index + 1 < len(raw) and raw[index + 1] == "{":
+            return True
+        index += 1
+    return False
+
+
+def _js_template_literal_value(token: _JsToken) -> str | None:
+    """Return the literal body of a complete template without ``${...}``."""
+    raw = token.value
+    if len(raw) < 2 or not raw.startswith("`"):
+        return None
+    index = 1
+    while index < len(raw):
+        char = raw[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "`":
+            if index != len(raw) - 1:
+                return None
+            if _js_template_has_expression(raw):
+                return None
+            return raw[1:index]
+        index += 1
+    return None
+
+
+def _is_bare_module_specifier(value: str) -> bool:
+    """Module specifiers without a relative/root/scheme prefix need a map."""
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    if raw.startswith(("./", "../", "/", "//", "#")):
+        return False
+    return not ("\\" in raw or _DRIVE_PREFIX.match(raw) or _SCHEME.match(raw))
+
+
+def _js_bare_diagnostic(
+    page_src: str, specifier: str, text: str, index: int,
+) -> DiscoveryDiagnostic:
+    line, column = _js_line_column(text, index)
+    return DiscoveryDiagnostic(
+        page_src=page_src,
+        kind="js_bare_import",
+        reason="BARE_IMPORT_SPECIFIER",
+        location=f"{line}:{column}",
+        specifier=str(specifier or "")[:200],
+    )
+
+
+def _discover_dynamic_import(
+    tokens: list[_JsToken],
+    index: int,
+    text: str,
+    page_src: str,
+    found: list[Reference],
+    diagnostics: list[DiscoveryDiagnostic],
+) -> None:
+    keyword = tokens[index]
+    argument_index = index + 2
+    if argument_index >= len(tokens) or (
+        tokens[argument_index].kind == "punct"
+        and tokens[argument_index].value == ")"
+    ):
+        diagnostics.append(_js_diagnostic(
+            page_src, "js_computed_import", "DYNAMIC_IMPORT_EMPTY",
+            text, keyword.start))
+        return
+    argument = tokens[argument_index]
+    if argument.kind == "string":
+        if _js_argument_complete(tokens, argument_index):
+            if argument.value:
+                if _is_bare_module_specifier(argument.value):
+                    diagnostics.append(_js_bare_diagnostic(
+                        page_src, argument.value, text, keyword.start))
+                else:
+                    found.append(Reference(
+                        value=argument.value, kind="js_import", page_src=page_src))
+            else:
+                diagnostics.append(_js_diagnostic(
+                    page_src, "js_computed_import", "DYNAMIC_IMPORT_EMPTY",
+                    text, keyword.start))
+            return
+        reason = (
+            "DYNAMIC_IMPORT_CONCATENATION"
+            if _js_next_is_plus(tokens, argument_index)
+            else "DYNAMIC_IMPORT_COMPUTED")
+        diagnostics.append(_js_diagnostic(
+            page_src, "js_computed_import", reason, text, keyword.start))
+        return
+    if argument.kind == "template":
+        template_value = _js_template_literal_value(argument)
+        if template_value is not None and _js_argument_complete(tokens, argument_index):
+            if template_value:
+                if _is_bare_module_specifier(template_value):
+                    diagnostics.append(_js_bare_diagnostic(
+                        page_src, template_value, text, keyword.start))
+                else:
+                    found.append(Reference(
+                        value=template_value, kind="js_import", page_src=page_src))
+            else:
+                diagnostics.append(_js_diagnostic(
+                    page_src, "js_computed_import", "DYNAMIC_IMPORT_EMPTY",
+                    text, keyword.start))
+            return
+        if _js_template_has_expression(argument.value):
+            reason = "DYNAMIC_IMPORT_TEMPLATE"
+        elif _js_next_is_plus(tokens, argument_index):
+            reason = "DYNAMIC_IMPORT_CONCATENATION"
+        else:
+            reason = "DYNAMIC_IMPORT_COMPUTED"
+        diagnostics.append(_js_diagnostic(
+            page_src, "js_computed_import", reason, text, keyword.start))
+        return
+    diagnostics.append(_js_diagnostic(
+        page_src, "js_computed_import", "DYNAMIC_IMPORT_COMPUTED",
+        text, keyword.start))
+
+
+def _discover_new_url(
+    tokens: list[_JsToken],
+    index: int,
+    text: str,
+    page_src: str,
+    found: list[Reference],
+    diagnostics: list[DiscoveryDiagnostic],
+) -> None:
+    keyword = tokens[index]
+    argument_index = index + 3
+    if argument_index >= len(tokens):
+        diagnostics.append(_js_diagnostic(
+            page_src, "js_computed_url", "COMPUTED_URL", text, keyword.start))
+        return
+    argument = tokens[argument_index]
+    if argument.kind == "string":
+        if _js_argument_complete(tokens, argument_index):
+            if argument.value:
+                found.append(Reference(
+                    value=argument.value, kind="js_import", page_src=page_src))
+            else:
+                diagnostics.append(_js_diagnostic(
+                    page_src, "js_computed_url", "COMPUTED_URL",
+                    text, keyword.start))
+            return
+        reason = (
+            "COMPUTED_URL_CONCATENATION"
+            if _js_next_is_plus(tokens, argument_index)
+            else "COMPUTED_URL")
+        diagnostics.append(_js_diagnostic(
+            page_src, "js_computed_url", reason, text, keyword.start))
+        return
+    if argument.kind == "template":
+        template_value = _js_template_literal_value(argument)
+        if template_value is not None and _js_argument_complete(tokens, argument_index):
+            if template_value:
+                found.append(Reference(
+                    value=template_value, kind="js_import", page_src=page_src))
+            else:
+                diagnostics.append(_js_diagnostic(
+                    page_src, "js_computed_url", "COMPUTED_URL",
+                    text, keyword.start))
+            return
+        if _js_template_has_expression(argument.value):
+            reason = "COMPUTED_URL_TEMPLATE"
+        elif _js_next_is_plus(tokens, argument_index):
+            reason = "COMPUTED_URL_CONCATENATION"
+        else:
+            reason = "COMPUTED_URL"
+        diagnostics.append(_js_diagnostic(
+            page_src, "js_computed_url", reason, text, keyword.start))
+        return
+    diagnostics.append(_js_diagnostic(
+        page_src, "js_computed_url", "COMPUTED_URL", text, keyword.start))
+
+
+def discover_js_details(text: str, page_src: str) -> JsDiscovery:
+    """Discover JS imports/re-exports/``new URL`` plus unresolved diagnostics."""
     tokens = _js_tokens(text)
     found: list[Reference] = []
+    diagnostics: list[DiscoveryDiagnostic] = []
     for index, token in enumerate(tokens):
         if token.kind != "ident" or _js_after_dot(tokens, index):
             continue
@@ -1069,18 +1581,19 @@ def discover_js(text: str, page_src: str) -> list[Reference]:
                 continue
             next_token = tokens[index + 1]
             if next_token.kind == "punct" and next_token.value == "(":
-                if index + 2 < len(tokens):
-                    target = _js_target(tokens[index + 2])
-                    if target is not None:
-                        found.append(Reference(
-                            value=target, kind="js_import", page_src=page_src))
+                _discover_dynamic_import(
+                    tokens, index, text, page_src, found, diagnostics)
                 continue
             target = _js_target(next_token)
             if target is None:
                 target = _js_from_clause_target(tokens, index + 1)
             if target is not None:
-                found.append(Reference(
-                    value=target, kind="js_import", page_src=page_src))
+                if _is_bare_module_specifier(target):
+                    diagnostics.append(_js_bare_diagnostic(
+                        page_src, target, text, token.start))
+                else:
+                    found.append(Reference(
+                        value=target, kind="js_import", page_src=page_src))
         elif token.value == "export":
             if index + 1 < len(tokens) and (
                 (tokens[index + 1].kind == "punct"
@@ -1092,18 +1605,25 @@ def discover_js(text: str, page_src: str) -> list[Reference]:
             else:
                 target = None
             if target is not None:
-                found.append(Reference(
-                    value=target, kind="js_import", page_src=page_src))
+                if _is_bare_module_specifier(target):
+                    diagnostics.append(_js_bare_diagnostic(
+                        page_src, target, text, token.start))
+                else:
+                    found.append(Reference(
+                        value=target, kind="js_import", page_src=page_src))
         elif (token.value == "new" and index + 3 < len(tokens)
               and tokens[index + 1].kind == "ident"
               and tokens[index + 1].value == "URL"
               and tokens[index + 2].kind == "punct"
               and tokens[index + 2].value == "("):
-            target = _js_target(tokens[index + 3])
-            if target is not None:
-                found.append(Reference(
-                    value=target, kind="js_import", page_src=page_src))
-    return found
+            _discover_new_url(
+                tokens, index, text, page_src, found, diagnostics)
+    return JsDiscovery(tuple(found), tuple(diagnostics))
+
+
+def discover_js(text: str, page_src: str) -> list[Reference]:
+    """Discover static/dynamic imports, re-exports and ``new URL`` targets."""
+    return list(discover_js_details(text, page_src).references)
 
 
 def discover_json(text: str, page_src: str) -> list[Reference]:
@@ -1113,18 +1633,28 @@ def discover_json(text: str, page_src: str) -> list[Reference]:
     ]
 
 
-def discover_references(ref: str, text: str) -> list[Reference]:
-    """Suffix-dispatched discovery; ``Reference.page_src`` is ``ref``."""
+def discover_references_with_diagnostics(
+    ref: str, text: str,
+) -> tuple[list[Reference], list[DiscoveryDiagnostic]]:
+    """Suffix-dispatched discovery returning references plus diagnostics."""
     suffix = posixpath.splitext(ref)[1].lower()
     if suffix in {".html", ".htm"}:
-        return list(discover_html(text, ref).references)
+        discovery = discover_html(text, ref)
+        return list(discovery.references), list(discovery.diagnostics)
     if suffix == ".css":
-        return discover_css(text, ref)
+        return discover_css(text, ref), []
     if suffix in {".js", ".mjs"}:
-        return discover_js(text, ref)
+        discovery = discover_js_details(text, ref)
+        return list(discovery.references), list(discovery.diagnostics)
     if suffix == ".json":
-        return discover_json(text, ref)
-    return []
+        return discover_json(text, ref), []
+    return [], []
+
+
+def discover_references(ref: str, text: str) -> list[Reference]:
+    """Suffix-dispatched discovery; ``Reference.page_src`` is ``ref``."""
+    references, _diagnostics = discover_references_with_diagnostics(ref, text)
+    return references
 
 
 # ------------------------------------------------------------------ rewriting
