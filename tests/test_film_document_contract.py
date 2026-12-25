@@ -4809,3 +4809,361 @@ def test_clip_link_validation_locks_atomic_rollback_and_undo_redo(tmp_path, monk
     redone = fd.undo_redo_project_film(project_id, undone["rev"], "redo")
     assert redone["rev"] == unlinked_result["rev"]
     assert film_path.read_bytes() == original_bytes
+
+
+LINK_GROUPS_SAMPLE = '''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=1920,height=1080"></head>
+<body>
+<section id="video-main">
+<video id="v-a" src="../assets/a.mp4#t=0,2" at="0"></video>
+<video id="v-b" src="../assets/b.mp4#t=0,2" at="4"></video>
+<video id="v-c" src="../assets/c.mp4#t=0,2" at="8"></video>
+</section>
+<section id="audio-main">
+<audio id="a-a" src="../assets/a.wav#t=0,2" at="0"></audio>
+<audio id="a-b" src="../assets/b.wav#t=0,2" at="4"></audio>
+</section>
+</body></html>'''
+
+
+LINK_JOIN_SAMPLE = '''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=1920,height=1080"></head>
+<body>
+<section id="video-main">
+<video id="left" src="../assets/a.mp4#t=0,2" at="0"></video>
+<video id="right" src="../assets/a.mp4#t=2,4" at="2"></video>
+<video id="other" src="../assets/b.mp4#t=0,1" at="6"></video>
+<video id="other2" src="../assets/c.mp4#t=0,1" at="8"></video>
+</section>
+</body></html>'''
+
+
+LINK_JOIN_GROUPS_SAMPLE = '''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=1920,height=1080"></head>
+<body>
+<section id="video-main">
+<video id="left" src="../assets/a.mp4#t=0,2" at="0" data-link="g1"></video>
+<video id="right" src="../assets/a.mp4#t=2,4" at="2" data-link="g2"></video>
+<video id="other" src="../assets/b.mp4#t=0,1" at="6" data-link="g1"></video>
+<video id="other2" src="../assets/c.mp4#t=0,1" at="8" data-link="g2"></video>
+</section>
+</body></html>'''
+
+
+LINK_RIPPLE_TWICE_SAMPLE = '''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=1920,height=1080"></head>
+<body>
+<section id="video-main">
+<video id="v-long" src="../assets/a.mp4#t=0,10" at="0" data-link="g1"></video>
+</section>
+<section id="audio-bed">
+<audio id="a-long" src="../assets/a.wav#t=0,10" at="0" data-link="g1"></audio>
+</section>
+<section id="cut-track">
+<video id="cut1" src="../assets/b.mp4#t=0,1" at="2"></video>
+<video id="cut2" src="../assets/c.mp4#t=0,1" at="6"></video>
+</section>
+</body></html>'''
+
+
+LINK_INSERT_TWICE_SAMPLE = '''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=1920,height=1080"></head>
+<body>
+<section id="video-main">
+<video id="v-long" src="../assets/a.mp4#t=0,10" at="0" data-link="g1"></video>
+</section>
+<section id="audio-bed" sync-lock>
+<audio id="a-long" src="../assets/a.wav#t=0,10" at="0" data-link="g1"></audio>
+</section>
+</body></html>'''
+
+
+LINK_LOCKED_ORPHAN_SAMPLE = '''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=1920,height=1080"></head>
+<body>
+<section id="video-main">
+<video id="solo" src="../assets/a.mp4#t=0,2" at="0" data-link="ghost" data-clip-locked></video>
+<video id="other" src="../assets/b.mp4#t=0,2" at="4"></video>
+</section>
+</body></html>'''
+
+
+def _link_partition(doc):
+    groups = {}
+    for clip_id, link in _link_attrs(doc).items():
+        if link is not None:
+            groups.setdefault(link, []).append(clip_id)
+    return sorted(tuple(sorted(ids)) for ids in groups.values())
+
+
+def test_clip_link_merge_expands_full_existing_groups_deterministically():
+    base = fd.parse_film(LINK_GROUPS_SAMPLE)
+    grouped, _ = fd.apply_ops(base, [
+        {"op": "link", "clips": ["v-a", "a-a"]},
+        {"op": "link", "clips": ["v-b", "a-b"]},
+    ])
+    assert _link_partition(grouped) == [("a-a", "v-a"), ("a-b", "v-b")]
+
+    first, first_ops = fd.apply_ops(grouped, [{"op": "link", "clips": ["v-b", "a-a"]}])
+    second, second_ops = fd.apply_ops(grouped, [{"op": "link", "clips": ["a-a", "v-b"]}])
+    assert _link_attrs(first) == {
+        "v-a": "v-a", "v-b": "v-a", "v-c": None, "a-a": "v-a", "a-b": "v-a",
+    }
+    assert _link_attrs(second) == _link_attrs(first)
+    assert _link_partition(first) == [("a-a", "a-b", "v-a", "v-b")]
+    assert first_ops == second_ops
+    assert first_ops[0]["link"] == "v-a"
+    assert set(first_ops[0]["clips"]) == {"v-a", "v-b", "a-a", "a-b"}
+    assert _link_attrs(fd.parse_film(fd.serialize_film(first))) == _link_attrs(first)
+
+
+def test_clip_link_merge_rejects_locked_unselected_group_member_atomically():
+    base = fd.parse_film(LINK_GROUPS_SAMPLE)
+    grouped, _ = fd.apply_ops(base, [
+        {"op": "link", "clips": ["v-a", "a-a", "v-c"]},
+        {"op": "link", "clips": ["v-b", "a-b"]},
+    ])
+    assert _link_partition(grouped) == [("a-a", "v-a", "v-c"), ("a-b", "v-b")]
+
+    locked_clip = fd.copy.deepcopy(grouped)
+    next(c for t in locked_clip["tracks"] for c in t["clips"] if c["id"] == "v-c")["attrs"]["data-clip-locked"] = ""
+    clip_snapshot = fd.copy.deepcopy(locked_clip)
+    with pytest.raises(fd.FilmError) as info:
+        fd.apply_ops(locked_clip, [{"op": "link", "clips": ["v-b", "a-a"]}])
+    assert info.value.code == "CLIP_LOCKED"
+    assert locked_clip == clip_snapshot
+
+    locked_track = fd.copy.deepcopy(grouped)
+    next(t for t in locked_track["tracks"] if t["id"] == "audio-main")["attrs"]["locked"] = ""
+    track_snapshot = fd.copy.deepcopy(locked_track)
+    with pytest.raises(fd.FilmError) as info:
+        fd.apply_ops(locked_track, [{"op": "link", "clips": ["v-a", "v-b"]}])
+    assert info.value.code == "TRACK_LOCKED"
+    assert locked_track == track_snapshot
+
+
+def test_clip_link_multiple_split_events_match_stepwise_transactions():
+    linked, _ = fd.apply_ops(fd.parse_film(SAMPLE), [{"op": "link", "clips": ["clip-a", "audio-1"]}])
+    operations = [
+        {"op": "split", "clip": "clip-a", "at": 2, "new_id": "clip-a-r1"},
+        {"op": "split", "clip": "audio-1", "at": 2, "new_id": "audio-1-r1"},
+        {"op": "split", "clip": "clip-a-r1", "at": 4, "new_id": "clip-a-r2"},
+        {"op": "split", "clip": "audio-1-r1", "at": 4, "new_id": "audio-1-r2"},
+    ]
+    batch, _ = fd.apply_ops(linked, operations)
+    first_transaction, _ = fd.apply_ops(linked, operations[:2])
+    stepwise, _ = fd.apply_ops(first_transaction, operations[2:])
+    assert _link_attrs(batch) == _link_attrs(stepwise)
+    assert _link_partition(batch) == [
+        ("audio-1", "clip-a"),
+        ("audio-1-r1", "clip-a-r1"),
+        ("audio-1-r2", "clip-a-r2"),
+    ]
+    assert len({_link_attrs(batch)[clip_id] for clip_id in (
+        "clip-a", "clip-a-r1", "clip-a-r2",
+    )}) == 3
+
+
+def test_clip_link_split_different_cut_times_do_not_cross_group():
+    linked, _ = fd.apply_ops(fd.parse_film(SAMPLE), [{"op": "link", "clips": ["clip-a", "audio-1"]}])
+    split, _ = fd.apply_ops(linked, [
+        {"op": "split", "clip": "clip-a", "at": 1, "new_id": "clip-a-r"},
+        {"op": "split", "clip": "audio-1", "at": 3, "new_id": "audio-1-r"},
+    ])
+    attrs = _link_attrs(split)
+    assert attrs == {
+        "clip-a": "clip-a", "clip-b": None, "audio-1": "clip-a",
+        "clip-a-r": None, "audio-1-r": None,
+    }
+
+
+def test_clip_link_ripple_delete_events_keep_time_segments_separate():
+    doc = fd.parse_film(LINK_RIPPLE_TWICE_SAMPLE)
+    op1 = {
+        "op": "ripple_delete", "clip": "cut1", "scope": "all",
+        "split_ids": {"v-long": "v-r1", "a-long": "a-r1"},
+    }
+    op2 = {
+        "op": "ripple_delete", "clip": "cut2", "scope": "all",
+        "split_ids": {"v-r1": "v-r2", "a-r1": "a-r2"},
+    }
+    batch, _ = fd.apply_ops(doc, [op1, op2])
+    first_transaction, _ = fd.apply_ops(doc, [op1])
+    stepwise, _ = fd.apply_ops(first_transaction, [op2])
+    assert _link_attrs(batch) == _link_attrs(stepwise)
+    assert _link_partition(batch) == [
+        ("a-long", "v-long"),
+        ("a-r1", "v-r1"),
+        ("a-r2", "v-r2"),
+    ]
+
+
+def test_clip_link_insert_ripple_events_keep_time_segments_separate():
+    doc = fd.parse_film(LINK_INSERT_TWICE_SAMPLE)
+    op1 = {
+        "op": "insert_ripple", "track_id": "video-main", "at": 2,
+        "clip": {"id": "ins1", "tag": "video",
+                 "attrs": {"src": "../assets/new.mp4#t=0,1", "at": "2"}},
+    }
+    op2 = {
+        "op": "insert_ripple", "track_id": "video-main", "at": 5,
+        "clip": {"id": "ins2", "tag": "video",
+                 "attrs": {"src": "../assets/new2.mp4#t=0,1", "at": "5"}},
+    }
+    batch, _ = fd.apply_ops(doc, [op1, op2])
+    first_transaction, _ = fd.apply_ops(doc, [op1])
+    stepwise, _ = fd.apply_ops(first_transaction, [op2])
+    assert _link_attrs(batch) == _link_attrs(stepwise)
+    assert _link_partition(batch) == [
+        ("a-long", "v-long"),
+        ("a-long-insert-b2b154", "v-long-insert-b2b154"),
+        ("a-long-insert-b2b154-insert-cc6884", "v-long-insert-b2b154-insert-cc6884"),
+    ]
+
+
+def test_clip_link_split_128_character_link_id_generates_valid_unique_group():
+    long_link = "L" * 128
+    colliding_candidate = "L" * 126 + "-b"
+    doc = fd.parse_film(f'''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=1920,height=1080"></head>
+<body>
+<section id="video-main">
+<video id="v" src="../assets/a.mp4#t=0,10" at="0" data-link="{long_link}"></video>
+<video id="existing" src="../assets/b.mp4#t=0,1" at="12" data-link="{colliding_candidate}"></video>
+</section>
+<section id="audio-bed">
+<audio id="au" src="../assets/a.wav#t=0,10" at="0" data-link="{long_link}"></audio>
+</section>
+</body></html>''')
+    split, _ = fd.apply_ops(doc, [
+        {"op": "split", "clip": "v", "at": 2, "new_id": "v-right"},
+        {"op": "split", "clip": "au", "at": 2, "new_id": "au-right"},
+    ])
+    attrs = _link_attrs(split)
+    new_link = attrs["v-right"]
+    assert attrs["au-right"] == new_link
+    assert new_link is not None
+    assert new_link != long_link
+    assert new_link != colliding_candidate
+    assert len(new_link) <= 128
+    assert re.fullmatch(r"[A-Za-z0-9_-]{1,128}", new_link)
+    assert attrs["v"] == long_link and attrs["au"] == long_link
+    assert attrs["existing"] == colliding_candidate
+    assert fd.validate_film(fd.serialize_film(split)) == []
+    assert _link_attrs(fd.parse_film(fd.serialize_film(split))) == attrs
+
+
+def test_clip_link_locked_singleton_orphan_does_not_block_unrelated_edit():
+    doc = fd.parse_film(LINK_LOCKED_ORPHAN_SAMPLE)
+    edited, operations = fd.apply_ops(doc, [{"op": "set", "clip": "other", "field": "at", "value": 6}])
+    assert operations == [{"op": "set", "clip": "other", "field": "at", "value": "6"}]
+    assert _link_attrs(edited)["solo"] == "ghost"
+    assert "data-clip-locked" in next(
+        c for t in edited["tracks"] for c in t["clips"] if c["id"] == "solo"
+    )["attrs"]
+    assert float(next(
+        c for t in edited["tracks"] for c in t["clips"] if c["id"] == "other"
+    )["attrs"]["at"]) == 6
+    assert fd.validate_film(fd.serialize_film(edited)) == []
+
+
+def test_clip_link_unrelated_edit_leaves_preexisting_singleton_link_untouched():
+    doc = fd.parse_film(LINK_LOCKED_ORPHAN_SAMPLE)
+    next(c for t in doc["tracks"] for c in t["clips"] if c["id"] == "solo")["attrs"].pop(
+        "data-clip-locked", None
+    )
+    edited, _ = fd.apply_ops(doc, [{"op": "set", "clip": "other", "field": "at", "value": 6}])
+    assert _link_attrs(edited) == {"solo": "ghost", "other": None}
+
+
+def test_clip_link_locked_singleton_link_state_changes_still_reject_atomically():
+    doc = fd.parse_film(LINK_LOCKED_ORPHAN_SAMPLE)
+    cases = [
+        ({"op": "unlink", "clips": ["solo"]}, "CLIP_LOCKED"),
+        ({"op": "link", "clips": ["solo", "other"]}, "CLIP_LOCKED"),
+        ({"op": "split", "clip": "solo", "at": 1, "new_id": "solo-r"}, "CLIP_LOCKED"),
+        ({"op": "remove", "clip": "solo"}, "CLIP_LOCKED"),
+    ]
+    snapshot = fd.copy.deepcopy(doc)
+    for operation, code in cases:
+        with pytest.raises(fd.FilmError) as info:
+            fd.apply_ops(doc, [operation])
+        assert info.value.code == code
+        assert doc == snapshot
+
+    transaction = [
+        {"op": "set", "clip": "other", "field": "at", "value": 6},
+        {"op": "unlink", "clips": ["solo"]},
+    ]
+    with pytest.raises(fd.FilmError) as info:
+        fd.apply_ops(doc, transaction)
+    assert info.value.code == "CLIP_LOCKED"
+    assert doc == snapshot
+
+
+def test_clip_link_join_combinations_and_atomic_lock_rejection():
+    base = fd.parse_film(LINK_JOIN_SAMPLE)
+
+    unlinked_join, operations = fd.apply_ops(base, [{"op": "join", "clip": "left", "other_clip": "right"}])
+    assert operations == [{"op": "join", "clip": "left", "other_clip": "right"}]
+    clips = {c["id"]: c for t in unlinked_join["tracks"] for c in t["clips"]}
+    assert "right" not in clips
+    assert clips["left"]["attrs"]["src"].endswith("#t=0,4")
+
+    grouped, _ = fd.apply_ops(base, [{"op": "link", "clips": ["left", "right", "other"]}])
+    same_group_join, _ = fd.apply_ops(grouped, [{"op": "join", "clip": "left", "other_clip": "right"}])
+    same_attrs = _link_attrs(same_group_join)
+    assert "right" not in same_attrs
+    assert same_attrs["left"] == "left" and same_attrs["other"] == "left"
+
+    two_only, _ = fd.apply_ops(grouped, [{"op": "unlink", "clips": ["other"]}])
+    two_join, _ = fd.apply_ops(two_only, [{"op": "join", "clip": "left", "other_clip": "right"}])
+    assert _link_attrs(two_join) == {"left": None, "other": None, "other2": None}
+
+    one_linked, _ = fd.apply_ops(base, [{"op": "link", "clips": ["left", "other"]}])
+    one_snapshot = fd.copy.deepcopy(one_linked)
+    with pytest.raises(fd.FilmError) as info:
+        fd.apply_ops(one_linked, [
+            {"op": "set", "clip": "other2", "field": "at", "value": 9},
+            {"op": "join", "clip": "left", "other_clip": "right"},
+        ])
+    assert info.value.code == "JOIN_ATTRIBUTE_MISMATCH"
+    assert one_linked == one_snapshot
+
+    different_groups = fd.parse_film(LINK_JOIN_GROUPS_SAMPLE)
+    groups_snapshot = fd.copy.deepcopy(different_groups)
+    with pytest.raises(fd.FilmError) as info:
+        fd.apply_ops(different_groups, [{"op": "join", "clip": "left", "other_clip": "right"}])
+    assert info.value.code == "JOIN_ATTRIBUTE_MISMATCH"
+    assert different_groups == groups_snapshot
+    assert _link_partition(different_groups) == [("left", "other"), ("other2", "right")]
+
+    for mutate, code in [
+        (lambda d: next(c for t in d["tracks"] for c in t["clips"] if c["id"] == "left")["attrs"].update(
+            {"data-clip-locked": ""}), "CLIP_LOCKED"),
+        (lambda d: next(c for t in d["tracks"] for c in t["clips"] if c["id"] == "right")["attrs"].update(
+            {"data-clip-locked": ""}), "CLIP_LOCKED"),
+        (lambda d: d["tracks"][0]["attrs"].update({"locked": ""}), "TRACK_LOCKED"),
+    ]:
+        locked = fd.copy.deepcopy(base)
+        mutate(locked)
+        locked_snapshot = fd.copy.deepcopy(locked)
+        with pytest.raises(fd.FilmError) as info:
+            fd.apply_ops(locked, [
+                {"op": "set", "clip": "other", "field": "at", "value": 7},
+                {"op": "join", "clip": "left", "other_clip": "right"},
+            ])
+        assert info.value.code == code
+        assert locked == locked_snapshot
+
+
+def test_clip_link_split_relink_rejects_locked_right_half_atomically():
+    linked, _ = fd.apply_ops(fd.parse_film(SAMPLE), [{"op": "link", "clips": ["clip-a", "audio-1"]}])
+    snapshot = fd.copy.deepcopy(linked)
+    with pytest.raises(fd.FilmError) as info:
+        fd.apply_ops(linked, [
+            {"op": "split", "clip": "clip-a", "at": 2, "new_id": "clip-a-right"},
+            {"op": "clip_lock", "clip": "clip-a-right", "locked": True},
+        ])
+    assert info.value.code == "CLIP_LOCKED"
+    assert linked == snapshot
