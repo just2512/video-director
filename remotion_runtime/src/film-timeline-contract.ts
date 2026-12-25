@@ -64,7 +64,9 @@ export type FilmOperation =
   | { op: "track_remove"; track_id: string }
   | { op: "track"; track_id: string; field: "locked" | "hidden" | "muted" | "sync-lock"; value: boolean }
   | { op: "element_set"; clip: string; selector: string; text?: string; style?: Record<string, string> }
-  | { op: "clip_lock"; clip: string; locked: boolean };
+  | { op: "clip_lock"; clip: string; locked: boolean }
+  | { op: "link"; clips: string[] }
+  | { op: "unlink"; clips: string[] };
 
 export interface FilmClipInsert {
   id: string;
