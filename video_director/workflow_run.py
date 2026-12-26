@@ -1157,6 +1157,20 @@ def _film_render_worker(
                 encoded_records = ""
             if records and len(encoded_records) <= 16000:
                 failure_result["frame_capture_telemetry"] = records
+        timeout_telemetry = getattr(exc, "media_frame_timeout_telemetry", None)
+        if isinstance(timeout_telemetry, dict):
+            try:
+                from video_director import film_render as film_render_module
+                request = timeout_telemetry.get("request")
+                frame_number = request.get("frameNumber") if isinstance(request, dict) else None
+                cleaned = film_render_module._sanitize_media_frame_timeout_telemetry(
+                    timeout_telemetry, frame_number)
+                if cleaned is not None:
+                    encoded_timeout = json.dumps(cleaned, ensure_ascii=False, allow_nan=False)
+                    if len(encoded_timeout) <= film_render_module._MEDIA_FRAME_TIMEOUT_TELEMETRY_MAX_OUTPUT_CHARS:
+                        failure_result["media_frame_timeout_telemetry"] = cleaned
+            except (TypeError, ValueError):
+                pass
         finish_run(run_id, FAILED, result=failure_result, error=str(exc)[:1200])
 
 

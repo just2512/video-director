@@ -686,11 +686,379 @@ class _FrameCaptureTelemetryBuffer:
         return [dict(record) for record in self._records]
 
 
+_MEDIA_FRAME_TIMEOUT_TELEMETRY_PREFIX = "MEDIA_FRAME_TIMEOUT_TELEMETRY="
+_MEDIA_FRAME_TIMEOUT_TELEMETRY_KIND = "MEDIA_FRAME_TIMEOUT_TELEMETRY"
+_MEDIA_FRAME_TIMEOUT_TELEMETRY_MAX_JSON_CHARS = 16_384
+_MEDIA_FRAME_TIMEOUT_TELEMETRY_MAX_OUTPUT_CHARS = 16_384
+_MEDIA_FRAME_TIMEOUT_TELEMETRY_MAX_RANGES = 8
+_MEDIA_FRAME_TIMEOUT_TELEMETRY_MAX_CALLBACKS = 12
+_MEDIA_FRAME_TIMEOUT_TELEMETRY_MAX_EVENTS = 24
+_MEDIA_FRAME_TIMEOUT_TELEMETRY_MAX_MARKERS = 12
+_MEDIA_TIMEOUT_MAX_SECONDS = 10_000_000.0
+_MEDIA_TIMEOUT_MAX_MS = 100_000_000.0
+_MEDIA_TIMEOUT_MAX_COUNT = 1_000_000_000
+_MEDIA_TIMEOUT_MAX_DIMENSION = 100_000
+_MEDIA_TIMEOUT_MAX_FPS = 1_000.0
+_MEDIA_TIMEOUT_MAX_PLAYBACK_RATE = 100.0
+_MEDIA_TIMEOUT_MAX_TOLERANCE = 10.0
+_MEDIA_TIMEOUT_MAX_PROCESSING = 100_000.0
+_MEDIA_TIMEOUT_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,120}")
+_MEDIA_TIMEOUT_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]{1,60}")
+_MEDIA_TIMEOUT_VISIBILITY_STATES = frozenset(
+    {"visible", "hidden", "prerender", "unknown"})
+
+
+def _timeout_number(value, low: float, high: float, *,
+                    integer: bool = False, nullable: bool = False):
+    if value is None and nullable:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError("telemetry number")
+    if not math.isfinite(value) or value < low or value > high:
+        raise ValueError("telemetry number range")
+    if integer:
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError("telemetry integer")
+        return int(value)
+    return value
+
+
+def _timeout_bool(value) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError("telemetry bool")
+    return value
+
+
+def _timeout_dict(value) -> dict:
+    if not isinstance(value, dict):
+        raise TypeError("telemetry object")
+    return value
+
+
+def _timeout_list(value) -> list:
+    if not isinstance(value, list):
+        raise TypeError("telemetry array")
+    return value
+
+
+def _timeout_token(value, *, pattern: re.Pattern = _MEDIA_TIMEOUT_TOKEN_RE):
+    if not isinstance(value, str):
+        raise TypeError("telemetry string")
+    if not pattern.fullmatch(value):
+        return None
+    return value
+
+
+def _sanitize_timeout_clip(section: object) -> dict:
+    source = _timeout_dict(section)
+    safe: dict = {}
+    if "id" in source:
+        clip_id = _timeout_token(source["id"], pattern=_MEDIA_TIMEOUT_ID_RE)
+        if clip_id is not None:
+            safe["id"] = clip_id
+    if "tag" in source:
+        tag = _timeout_token(source["tag"])
+        if tag is not None:
+            safe["tag"] = tag
+    for key, low, high in (
+        ("at", 0.0, _MEDIA_TIMEOUT_MAX_SECONDS),
+        ("end", 0.0, _MEDIA_TIMEOUT_MAX_SECONDS),
+        ("sourceFps", 0.0, _MEDIA_TIMEOUT_MAX_FPS),
+    ):
+        if key in source:
+            safe[key] = _timeout_number(source[key], low, high, nullable=True)
+    return safe
+
+
+def _sanitize_timeout_request(section: object) -> dict:
+    source = _timeout_dict(section)
+    if "frameNumber" not in source:
+        raise ValueError("telemetry frame number required")
+    safe: dict = {
+        "frameNumber": _timeout_number(
+            source["frameNumber"], 0, _MEDIA_TIMEOUT_MAX_COUNT, integer=True),
+    }
+    for key, low, high, integer in (
+        ("timelineTime", 0.0, _MEDIA_TIMEOUT_MAX_SECONDS, False),
+        ("desiredMediaTime", 0.0, _MEDIA_TIMEOUT_MAX_SECONDS, False),
+        ("timeTolerance", 0.0, _MEDIA_TIMEOUT_MAX_TOLERANCE, False),
+        ("baselinePresentedFrames", 0, _MEDIA_TIMEOUT_MAX_COUNT, True),
+        ("baselineMediaTime", 0.0, _MEDIA_TIMEOUT_MAX_SECONDS, False),
+    ):
+        if key in source:
+            safe[key] = _timeout_number(
+                source[key], low, high, integer=integer, nullable=True)
+    return safe
+
+
+def _sanitize_timeout_video(section: object) -> dict:
+    source = _timeout_dict(section)
+    safe: dict = {}
+    for key, low, high in (
+        ("currentTime", 0.0, _MEDIA_TIMEOUT_MAX_SECONDS),
+        ("duration", 0.0, _MEDIA_TIMEOUT_MAX_SECONDS),
+        ("playbackRate", 0.0, _MEDIA_TIMEOUT_MAX_PLAYBACK_RATE),
+    ):
+        if key in source:
+            safe[key] = _timeout_number(source[key], low, high, nullable=True)
+    for key, low, high in (
+        ("readyState", 0, 4),
+        ("networkState", 0, 3),
+        ("videoWidth", 0, _MEDIA_TIMEOUT_MAX_DIMENSION),
+        ("videoHeight", 0, _MEDIA_TIMEOUT_MAX_DIMENSION),
+    ):
+        if key in source:
+            safe[key] = _timeout_number(
+                source[key], low, high, integer=True, nullable=True)
+    for key in ("seeking", "paused", "ended", "muted"):
+        if key in source:
+            safe[key] = _timeout_bool(source[key])
+    if "mediaError" in source:
+        media_error = source["mediaError"]
+        if media_error is None:
+            safe["mediaError"] = None
+        else:
+            media_error = _timeout_dict(media_error)
+            if "code" in media_error:
+                code = _timeout_number(
+                    media_error["code"], 0, 5, integer=True, nullable=True)
+                safe["mediaError"] = {"code": code}
+            else:
+                safe["mediaError"] = {}
+    return safe
+
+
+def _sanitize_timeout_ranges(section: object) -> dict:
+    source = _timeout_dict(section)
+    safe: dict = {}
+    for name in ("buffered", "seekable", "played"):
+        if name not in source:
+            continue
+        items = _timeout_list(source[name])
+        entries: list[dict] = []
+        for item in items[:_MEDIA_FRAME_TIMEOUT_TELEMETRY_MAX_RANGES]:
+            item = _timeout_dict(item)
+            entry: dict = {}
+            for key in ("start", "end"):
+                if key in item:
+                    entry[key] = _timeout_number(
+                        item[key], 0.0, _MEDIA_TIMEOUT_MAX_SECONDS, nullable=True)
+            entries.append(entry)
+        safe[name] = entries
+    return safe
+
+
+def _sanitize_timeout_quality(section: object):
+    if section is None:
+        return None
+    source = _timeout_dict(section)
+    safe: dict = {}
+    for key in ("totalVideoFrames", "droppedVideoFrames", "corruptedVideoFrames"):
+        if key in source:
+            safe[key] = _timeout_number(
+                source[key], 0, _MEDIA_TIMEOUT_MAX_COUNT, integer=True, nullable=True)
+    return safe
+
+
+def _sanitize_timeout_page(section: object) -> dict:
+    source = _timeout_dict(section)
+    safe: dict = {}
+    if "visibilityState" in source:
+        state = source["visibilityState"]
+        if not isinstance(state, str):
+            raise TypeError("telemetry visibility state")
+        if state in _MEDIA_TIMEOUT_VISIBILITY_STATES:
+            safe["visibilityState"] = state
+    return safe
+
+
+def _sanitize_timeout_callbacks(items: list) -> list[dict]:
+    safe: list[dict] = []
+    for item in items[-_MEDIA_FRAME_TIMEOUT_TELEMETRY_MAX_CALLBACKS:]:
+        item = _timeout_dict(item)
+        entry: dict = {}
+        for key, low, high, integer in (
+            ("atMs", 0.0, _MEDIA_TIMEOUT_MAX_MS, False),
+            ("callbackNow", 0.0, _MEDIA_TIMEOUT_MAX_MS, False),
+            ("expectedDisplayTime", 0.0, _MEDIA_TIMEOUT_MAX_MS, False),
+            ("mediaTime", 0.0, _MEDIA_TIMEOUT_MAX_SECONDS, False),
+            ("presentedFrames", 0, _MEDIA_TIMEOUT_MAX_COUNT, True),
+            ("width", 0, _MEDIA_TIMEOUT_MAX_DIMENSION, True),
+            ("height", 0, _MEDIA_TIMEOUT_MAX_DIMENSION, True),
+            ("processingDuration", 0.0, _MEDIA_TIMEOUT_MAX_PROCESSING, False),
+        ):
+            if key in item:
+                entry[key] = _timeout_number(
+                    item[key], low, high, integer=integer, nullable=True)
+        safe.append(entry)
+    return safe
+
+
+def _sanitize_timeout_events(items: list) -> list[dict]:
+    safe: list[dict] = []
+    for item in items[-_MEDIA_FRAME_TIMEOUT_TELEMETRY_MAX_EVENTS:]:
+        item = _timeout_dict(item)
+        entry: dict = {}
+        if "type" in item:
+            event_type = _timeout_token(item["type"])
+            if event_type is None:
+                continue
+            entry["type"] = event_type
+        for key, low, high, integer in (
+            ("atMs", 0.0, _MEDIA_TIMEOUT_MAX_MS, False),
+            ("currentTime", 0.0, _MEDIA_TIMEOUT_MAX_SECONDS, False),
+            ("readyState", -1, 4, True),
+            ("networkState", -1, 3, True),
+            ("mediaErrorCode", 0, 5, True),
+        ):
+            if key in item:
+                entry[key] = _timeout_number(
+                    item[key], low, high, integer=integer, nullable=True)
+        if "seeking" in item:
+            entry["seeking"] = _timeout_bool(item["seeking"])
+        safe.append(entry)
+    return safe
+
+
+def _sanitize_timeout_markers(items: list) -> list[dict]:
+    safe: list[dict] = []
+    for item in items[-_MEDIA_FRAME_TIMEOUT_TELEMETRY_MAX_MARKERS:]:
+        item = _timeout_dict(item)
+        entry: dict = {}
+        if "name" in item:
+            name = _timeout_token(item["name"])
+            if name is None:
+                continue
+            entry["name"] = name
+        for key, low, high, integer in (
+            ("atMs", 0.0, _MEDIA_TIMEOUT_MAX_MS, False),
+            ("currentTime", 0.0, _MEDIA_TIMEOUT_MAX_SECONDS, False),
+            ("readyState", -1, 4, True),
+            ("networkState", -1, 3, True),
+        ):
+            if key in item:
+                entry[key] = _timeout_number(
+                    item[key], low, high, integer=integer, nullable=True)
+        if "seeking" in item:
+            entry["seeking"] = _timeout_bool(item["seeking"])
+        safe.append(entry)
+    return safe
+
+
+def _sanitize_timeout_wait(section: object) -> dict:
+    source = _timeout_dict(section)
+    safe: dict = {}
+    if "elapsedMs" in source:
+        safe["elapsedMs"] = _timeout_number(
+            source["elapsedMs"], 0.0, _MEDIA_TIMEOUT_MAX_MS, nullable=True)
+    if "callbackCount" in source:
+        safe["callbackCount"] = _timeout_number(
+            source["callbackCount"], 0, _MEDIA_TIMEOUT_MAX_COUNT,
+            integer=True, nullable=True)
+    if "callbackPending" in source:
+        safe["callbackPending"] = _timeout_bool(source["callbackPending"])
+    if "callbacks" in source:
+        safe["callbacks"] = _sanitize_timeout_callbacks(
+            _timeout_list(source["callbacks"]))
+    if "events" in source:
+        safe["events"] = _sanitize_timeout_events(
+            _timeout_list(source["events"]))
+    if "markers" in source:
+        safe["markers"] = _sanitize_timeout_markers(
+            _timeout_list(source["markers"]))
+    return safe
+
+
+def _sanitize_media_frame_timeout_telemetry(
+    payload: object, expected_frame: int,
+) -> dict | None:
+    """Return a bounded allowlisted timeout diagnostic or None when invalid."""
+    if not isinstance(payload, dict):
+        return None
+    if (isinstance(expected_frame, bool) or not isinstance(expected_frame, int)
+            or expected_frame < 0):
+        return None
+    if payload.get("kind") != _MEDIA_FRAME_TIMEOUT_TELEMETRY_KIND:
+        return None
+    try:
+        safe: dict = {"kind": _MEDIA_FRAME_TIMEOUT_TELEMETRY_KIND}
+        if "clip" in payload:
+            safe["clip"] = _sanitize_timeout_clip(payload["clip"])
+        safe["request"] = _sanitize_timeout_request(payload["request"])
+        if "video" in payload:
+            safe["video"] = _sanitize_timeout_video(payload["video"])
+        if "ranges" in payload:
+            safe["ranges"] = _sanitize_timeout_ranges(payload["ranges"])
+        if "playbackQuality" in payload:
+            safe["playbackQuality"] = _sanitize_timeout_quality(
+                payload["playbackQuality"])
+        if "page" in payload:
+            safe["page"] = _sanitize_timeout_page(payload["page"])
+        if "wait" in payload:
+            safe["wait"] = _sanitize_timeout_wait(payload["wait"])
+        if safe["request"].get("frameNumber") != expected_frame:
+            return None
+        encoded = json.dumps(
+            safe, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError, KeyError):
+        return None
+    if len(encoded) > _MEDIA_FRAME_TIMEOUT_TELEMETRY_MAX_OUTPUT_CHARS:
+        return None
+    return safe
+
+
+def _reject_media_timeout_json_constant(value: str):
+    raise ValueError(f"unsupported JSON constant: {value}")
+
+
+def _extract_media_frame_timeout_telemetry(
+    text: object, expected_frame: int,
+) -> tuple[object, dict | None]:
+    """Strip and sanitize a trailing timeout telemetry payload from frame_error."""
+    if not isinstance(text, str):
+        return text, None
+    start = len(text)
+    index = -1
+    while True:
+        candidate = text.rfind(
+            _MEDIA_FRAME_TIMEOUT_TELEMETRY_PREFIX, 0, start)
+        if candidate < 0:
+            return text, None
+        if candidate == 0 or not (
+                text[candidate - 1].isalnum() or text[candidate - 1] == "_"):
+            index = candidate
+            break
+        start = candidate
+    serialized = text[
+        index + len(_MEDIA_FRAME_TIMEOUT_TELEMETRY_PREFIX):].strip()
+    brief = text[:index].rstrip()
+    brief = re.sub(r"[；;,\s]+$", "", brief)
+    if not brief:
+        brief = "视频帧等待超时"
+    if not serialized or len(serialized) > _MEDIA_FRAME_TIMEOUT_TELEMETRY_MAX_JSON_CHARS:
+        return brief, None
+    try:
+        payload = json.loads(
+            serialized,
+            parse_constant=_reject_media_timeout_json_constant,
+        )
+    except (TypeError, ValueError):
+        return brief, None
+    safe = _sanitize_media_frame_timeout_telemetry(payload, expected_frame)
+    if safe is None:
+        return brief, None
+    return brief, safe
+
+
 def _frame_capture_error(
     code: str, message: str, status: int,
     telemetry: _FrameCaptureTelemetryBuffer, frame_number: int,
 ) -> FilmRenderError:
-    error = FilmRenderError(code, message, status)
+    brief_message, timeout_telemetry = _extract_media_frame_timeout_telemetry(
+        message, frame_number)
+    error = FilmRenderError(code, brief_message, status)
+    if timeout_telemetry is not None:
+        error.media_frame_timeout_telemetry = timeout_telemetry
     records = telemetry.for_frame(frame_number)
     if records:
         error.frame_capture_telemetry = records
