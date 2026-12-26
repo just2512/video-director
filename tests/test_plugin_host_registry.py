@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -174,3 +175,34 @@ def test_missing_project_and_unsafe_state_path_fail_closed(project):
     with pytest.raises(PluginStateError) as excinfo:
         PluginHost().list_plugins("p1")
     assert excinfo.value.code == "PLUGIN_STATE_UNSAFE"
+
+def test_relative_storage_root_is_supported_and_scoped(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    relative_storage = Path("relative-composer")
+    project = relative_storage / "p1"
+    project.mkdir(parents=True)
+    (project / "film.html").write_bytes(b"relative root film")
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(relative_storage))
+
+    host = PluginHost()
+    listed = host.list_plugins("p1")
+    assert listed["diagnostics"] == []
+    assert len(listed["plugins"]) == 4
+    assert (project / "film.html").read_bytes() == b"relative root film"
+
+    disabled = host.disable("p1", "video-director.screening")
+    states = {item["id"]: item["state"] for item in disabled["plugins"]}
+    assert states["video-director.screening"] == "disabled"
+
+    expected_root = (tmp_path / relative_storage).resolve()
+    state_path = expected_root / "p1" / PLUGIN_STATE_REF
+    assert state_path.is_file()
+    assert state_path.resolve().is_relative_to(expected_root)
+    assert not (tmp_path / ".video-director").exists()
+    assert not (tmp_path / "p1").exists()
+
+    enabled = host.enable("p1", "video-director.screening")
+    assert all(item["state"] == "enabled" for item in enabled["plugins"])
+    assert json.loads(state_path.read_text(encoding="utf-8"))["disabled"] == []
+    assert (project / "film.html").read_bytes() == b"relative root film"
+

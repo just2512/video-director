@@ -66,13 +66,24 @@ def _assert_real_directory(path: Path, root: Path) -> None:
 
 
 def _readonly_storage_root() -> Path:
-    """Mirror ``config.composer_storage_root`` without creating directories."""
+    """Resolve the configured storage root to an absolute path without creating it.
+
+    ``config.composer_storage_root`` accepts relative VIDEO_DIRECTOR_STORAGE_ROOT
+    values.  Normalize those against the process working directory before the
+    path-safety checks; do not use Path.resolve() here because it follows links.
+    The later resolved-vs-absolute comparison rejects symlink/reparse redirection.
+    """
     if config.composer_storage_root is not _ORIGINAL_COMPOSER_STORAGE_ROOT:
-        return Path(config.composer_storage_root())
-    configured = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT", "").strip()
-    if configured:
-        return Path(configured).expanduser()
-    return Path(config.__file__).resolve().parent.parent / "storage" / "composer"
+        configured_root = Path(config.composer_storage_root())
+    else:
+        configured = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT", "").strip()
+        if configured:
+            configured_root = Path(configured).expanduser()
+        else:
+            configured_root = (
+                Path(config.__file__).resolve().parent.parent / "storage" / "composer"
+            )
+    return Path(os.path.abspath(os.fspath(configured_root)))
 
 
 def _validated_project_root(project_id: str) -> Path:
