@@ -460,7 +460,12 @@ try {
     $heldPath = Join-Path $failWorktree "held.txt"
     $heldStream = [System.IO.File]::Open($heldPath, "Open", "ReadWrite", "ReadWrite")
     $oldNoGh = $env:VIDEO_DIRECTOR_CLEANUP_NO_GH
+    $failOldPath = $env:PATH
     $env:VIDEO_DIRECTOR_CLEANUP_NO_GH = "1"
+    # Keep the active-session gate deterministic on clean CI runners where no
+    # ambient claude CLI exists; the existing stub reports only the Part A
+    # fixture path, which is outside failRepo.
+    $env:PATH = $stubDir + [System.IO.Path]::PathSeparator + $failOldPath
     Push-Location $failRepo
     try {
         $failOutput = & pwsh -NoProfile -ExecutionPolicy Bypass -File $cleanupScript `
@@ -468,6 +473,7 @@ try {
         $failExit = $LASTEXITCODE
     } finally {
         Pop-Location
+        $env:PATH = $failOldPath
         if ($null -eq $oldNoGh) { Remove-Item Env:\VIDEO_DIRECTOR_CLEANUP_NO_GH -ErrorAction SilentlyContinue }
         else { $env:VIDEO_DIRECTOR_CLEANUP_NO_GH = $oldNoGh }
     }
