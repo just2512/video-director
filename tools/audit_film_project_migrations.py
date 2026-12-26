@@ -729,98 +729,121 @@ def _strict_history_refs(
 
 def _verify_migration_document_revision_history(
     storage_root: Path, project_root: Path, project_id: str, expected_revision: str
-) -> str:
+) -> tuple[str, list[str]]:
     """Prove a migration-time film revision from a complete, readable History graph.
 
-    This is deliberately read-only. Every reachable version manifest and every
-    historical film.html CAS object is validated, not only the candidate whose
-    claimed revision matches the migration marker. A damaged unrelated version
-    makes the graph incomplete and therefore cannot be ignored.
+    This remains read-only and fail-closed. The second return value contains only
+    stable, path-free diagnostic codes; it never includes project IDs, filenames,
+    absolute paths, manifest contents or media data.
     """
+    failures: set[str] = set()
     try:
         from video_director import config, history_git_store, history_manifest
         from video_director.project_version_store import ProjectVersionStore
 
         configured_root = Path(config.composer_storage_root(create=False)).resolve()
         if configured_root != Path(storage_root).resolve():
-            return "UNKNOWN"
+            return "UNKNOWN", ["STORAGE_ROOT_MISMATCH"]
 
         store = ProjectVersionStore(project_id)
-        git_dir = store.existing_git_dir()
-        refs = history_git_store.list_refs(git_dir, project_root)
+        try:
+            git_dir = store.existing_git_dir()
+        except Exception:  # noqa: BLE001 - do not reveal a private project path
+            return "UNKNOWN", ["HISTORY_STORE_UNAVAILABLE"]
+
+        try:
+            refs = history_git_store.list_refs(git_dir, project_root)
+        except Exception:  # noqa: BLE001 - incomplete ref inventory is not proof
+            refs = {}
+            failures.add("HISTORY_REF_ENUMERATION_FAILED")
+        if not isinstance(refs, dict):
+            refs = {}
+            failures.add("HISTORY_REF_ENUMERATION_INVALID")
+
         strict_ok, strict_refs = _strict_history_refs(
             git_dir, project_root, history_git_store)
+        if not strict_ok:
+            failures.add("HISTORY_REFS_UNREADABLE")
+        else:
+            for ref_name, ref_commit in refs.items():
+                if strict_refs.get(ref_name) != ref_commit:
+                    failures.add("HISTORY_REFS_INCONSISTENT")
 
         # ProjectVersionStore uses the custom HEAD_REF (refs/heads/main), plus
         # refs/heads/version/<commit> pins; native bare-repository HEAD is not
         # authoritative here. Every ref and the custom head must be readable.
         root_commits: set[str] = set()
-        scan_incomplete = not strict_ok
-        for ref_name, ref_commit in refs.items():
-            if strict_ok and strict_refs.get(ref_name) != ref_commit:
-                scan_incomplete = True
         for ref_commit in list(refs.values()) + list(strict_refs.values()):
             if isinstance(ref_commit, str) and re.fullmatch(r"[0-9a-f]{40}", ref_commit):
                 root_commits.add(ref_commit)
             else:
-                scan_incomplete = True
+                failures.add("HISTORY_REF_INVALID")
 
         head_commit, head_health = history_manifest.read_head_ref(project_id)
         if head_health == "corrupt":
-            scan_incomplete = True
+            failures.add("HISTORY_HEAD_CORRUPT")
         elif head_health == "ok":
             if isinstance(head_commit, str) and re.fullmatch(r"[0-9a-f]{40}", head_commit):
                 root_commits.add(head_commit)
             else:
-                scan_incomplete = True
+                failures.add("HISTORY_HEAD_INVALID")
         elif head_health == "missing":
             if root_commits:
-                scan_incomplete = True
+                failures.add("HISTORY_HEAD_MISSING")
         else:
-            scan_incomplete = True
+            failures.add("HISTORY_HEAD_UNAVAILABLE")
 
         if not root_commits:
-            return "UNKNOWN"
+            failures.add("HISTORY_ROOTS_MISSING")
 
         commit_ids: set[str] = set()
         for ref_commit in sorted(root_commits):
-            history = history_git_store.run_git(
-                git_dir, project_root, "log", "--format=%H", ref_commit,
-                check=False,
-            )
+            try:
+                history = history_git_store.run_git(
+                    git_dir, project_root, "log", "--format=%H", ref_commit,
+                    check=False,
+                )
+            except Exception:  # noqa: BLE001 - preserve a concrete read-only failure
+                failures.add("HISTORY_COMMIT_GRAPH_UNREADABLE")
+                continue
             if history.returncode != 0:
-                scan_incomplete = True
+                failures.add("HISTORY_COMMIT_GRAPH_UNREADABLE")
                 continue
             for commit_id in history.stdout.decode("ascii", "replace").split():
                 if re.fullmatch(r"[0-9a-f]{40}", commit_id):
                     commit_ids.add(commit_id)
                 else:
-                    scan_incomplete = True
+                    failures.add("HISTORY_COMMIT_ID_INVALID")
+        if root_commits and not commit_ids:
+            failures.add("HISTORY_COMMIT_GRAPH_EMPTY")
 
         verified_revision_found = False
         for commit_id in sorted(commit_ids):
             try:
                 manifest = store.load_existing(commit_id)
             except Exception:  # noqa: BLE001 - incomplete history cannot prove a result
-                scan_incomplete = True
+                failures.add("HISTORY_VERSION_MANIFEST_UNREADABLE")
+                continue
+            if not isinstance(manifest, dict):
+                failures.add("HISTORY_VERSION_MANIFEST_INVALID")
                 continue
 
             manifest_revision = manifest.get("film_revision")
             if (not isinstance(manifest_revision, str)
                     or not re.fullmatch(r"[0-9a-f]{16}", manifest_revision)):
-                scan_incomplete = True
+                failures.add("HISTORY_VERSION_REVISION_INVALID")
                 continue
 
             entries = manifest.get("entries")
             if not isinstance(entries, list):
-                scan_incomplete = True
+                failures.add("HISTORY_FILM_ENTRY_INVALID")
                 continue
             film_entries = [
                 item for item in entries
                 if isinstance(item, dict) and item.get("ref") == "film.html"
             ]
             if len(film_entries) != 1:
-                scan_incomplete = True
+                failures.add("HISTORY_FILM_ENTRY_INVALID")
                 continue
 
             entry = film_entries[0]
@@ -837,7 +860,7 @@ def _verify_migration_document_revision_history(
                     or not isinstance(size, int)
                     or isinstance(size, bool)
                     or size < 0):
-                scan_incomplete = True
+                failures.add("HISTORY_FILM_OBJECT_REFERENCE_INVALID")
                 continue
 
             object_rel = ".video-director/history/objects"
@@ -847,7 +870,7 @@ def _verify_migration_document_revision_history(
             if (snapshot.get("state") != "REGULAR"
                     or snapshot.get("sha256") != digest
                     or snapshot.get("size_bytes") != size):
-                scan_incomplete = True
+                failures.add("HISTORY_FILM_OBJECT_UNAVAILABLE")
                 continue
             try:
                 from video_director.film_document import parse_film, revision_of
@@ -856,27 +879,28 @@ def _verify_migration_document_revision_history(
                 parse_film(historical_text)
                 actual_revision = revision_of(historical_text)
             except Exception:  # noqa: BLE001 - unreadable history is not proof
-                scan_incomplete = True
+                failures.add("HISTORY_FILM_DOCUMENT_INVALID")
                 continue
 
             # A manifest whose claimed revision disagrees with its actual
             # film.html bytes makes the full history scan incomplete.
             if actual_revision != manifest_revision:
-                scan_incomplete = True
+                failures.add("HISTORY_FILM_REVISION_MISMATCH")
                 continue
             if actual_revision == expected_revision:
                 verified_revision_found = True
 
-        if scan_incomplete:
-            return "UNKNOWN"
+        if failures:
+            # The report is bounded and contains only stable reason codes.
+            return "UNKNOWN", sorted(failures)[:8]
         if verified_revision_found:
-            return "VERIFIED"
+            return "VERIFIED", []
         # No matching retained snapshot is absence of proof, not proof that
         # the migration marker is false. The caller keeps this UNKNOWN.
-        return "NOT_FOUND"
+        return "NOT_FOUND", ["HISTORY_REVISION_NOT_RETAINED"]
 
     except Exception:  # noqa: BLE001 - absent or unreadable History remains unverified
-        return "UNKNOWN"
+        return "UNKNOWN", ["HISTORY_SCAN_FAILED"]
 
 def _inspect_migration_record(
     project_root: Path,
@@ -914,18 +938,9 @@ def _inspect_migration_record(
     document_revision_matches_current = migration_document_revision == film_revision
     document_revision_history_verified = False
     if not document_revision_matches_current:
-        history_proof = _verify_migration_document_revision_history(
+        history_proof, history_reason_codes = _verify_migration_document_revision_history(
             storage_root, project_root, project_id, migration_document_revision
         )
-        if history_proof == "NOT_FOUND":
-            return {
-                "state": "UNKNOWN",
-                "code": "MIGRATION_DOCUMENT_REVISION_HISTORY_UNVERIFIED",
-                "warnings_count": len(warnings),
-                "source_snapshot_verified": False,
-                "document_revision_matches_current": False,
-                "document_revision_history_verified": False,
-            }
         if history_proof != "VERIFIED":
             return {
                 "state": "UNKNOWN",
@@ -934,6 +949,7 @@ def _inspect_migration_record(
                 "source_snapshot_verified": False,
                 "document_revision_matches_current": False,
                 "document_revision_history_verified": False,
+                "document_revision_history_reason_codes": history_reason_codes,
             }
         document_revision_history_verified = True
     snapshot_path = payload.get("source_snapshot_path")
@@ -1007,6 +1023,7 @@ def _inspect_migration_record(
         "selected_variant_present": payload.get("selected_variant_id") is not None,
         "document_revision_matches_current": document_revision_matches_current,
         "document_revision_history_verified": document_revision_history_verified,
+        "document_revision_history_reason_codes": [],
     }
 
 
@@ -1031,6 +1048,7 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
         "source_composition_bytes_match": False,
         "migration_document_revision_matches_current": None,
         "migration_document_revision_history_verified": False,
+        "migration_document_revision_history_reason_codes": [],
         "asset_reference_count": 0,
         "missing_asset_count": 0,
         "unresolved_asset_count": 0,
@@ -1189,6 +1207,9 @@ def _inspect_project(storage_root: Path, project_id: str, db_row: dict[str, Any]
         record["migration_document_revision_history_verified"] = bool(
             migration_result.get("document_revision_history_verified")
         )
+        record["migration_document_revision_history_reason_codes"] = list(
+            migration_result.get("document_revision_history_reason_codes") or []
+        )[:8]
         record["warning_count"] = int(migration_result.get("warnings_count") or 0)
     elif migration["state"] == "ABSENT":
         record["migration_record_state"] = "ABSENT"

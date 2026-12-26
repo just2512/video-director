@@ -395,10 +395,16 @@ def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
         assert result["state"] == "UNKNOWN"
         assert result["code"] == "MIGRATION_DOCUMENT_REVISION_HISTORY_UNVERIFIED"
         assert result["document_revision_history_verified"] is False
+        reasons = result["document_revision_history_reason_codes"]
+        if manifest_digest == "mismatched":
+            assert "HISTORY_FILM_OBJECT_REFERENCE_INVALID" in reasons
+        if history_shape == "broken_ref":
+            assert "HISTORY_REFS_UNREADABLE" in reasons
     else:
         assert result["state"] == "VALID"
         assert result["document_revision_matches_current"] is False
         assert result["document_revision_history_verified"] is True
+        assert result["document_revision_history_reason_codes"] == []
     # The audit may read historical bytes, but cannot rewrite project state.
     assert (project / "film.html").read_bytes() == current_film
     assert (project / "film-migration.json").read_text(encoding="utf-8") == marker_text
@@ -496,11 +502,17 @@ def test_migration_document_revision_requires_complete_real_pinned_history(
         assert result["state"] == "VALID"
         assert result["document_revision_matches_current"] is False
         assert result["document_revision_history_verified"] is True
+        assert result["document_revision_history_reason_codes"] == []
     else:
         assert result["state"] == "UNKNOWN"
         assert result["code"] == "MIGRATION_DOCUMENT_REVISION_HISTORY_UNVERIFIED"
         assert result["document_revision_matches_current"] is False
         assert result["document_revision_history_verified"] is False
+        reasons = result["document_revision_history_reason_codes"]
+        if history_case == "corrupt_later_snapshot":
+            assert "HISTORY_FILM_OBJECT_UNAVAILABLE" in reasons
+        if history_case == "revision_not_retained":
+            assert reasons == ["HISTORY_REVISION_NOT_RETAINED"]
     assert after_history == before_history
     assert (project / "film.html").read_bytes() == before_film
     assert (project / "film-migration.json").read_bytes() == before_marker
@@ -651,6 +663,9 @@ def test_migration_document_revision_without_history_proof_is_unknown(tmp_path):
     item = _project(payload, project_id)
     assert item["terminal_status"] == "UNKNOWN"
     assert item["reason_code"] == "MIGRATION_DOCUMENT_REVISION_HISTORY_UNVERIFIED"
+    assert item["migration_document_revision_history_reason_codes"] == [
+        "HISTORY_STORE_UNAVAILABLE"
+    ]
     assert payload["unknown_count"] == 1
     # A failed proof is read-only: it must not initialize a new History store.
     assert not (project / ".video-director").exists()
