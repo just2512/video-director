@@ -4053,3 +4053,96 @@ def test_interrupted_restore_recovers_shared_library_asset_before_head(
     assert (root / "film.html").read_text(encoding="utf-8") == _REAL_B1_FILM
     assert store.head() == saved["version_id"]
     assert journal.list_pending("p1") == []
+
+
+# ------------------------------------------------- plugin state in history
+
+_PLUGIN_STATE_REL = ".video-director/plugin-state/state.json"
+
+
+def _plugin_state_bytes(disabled: list[str]) -> bytes:
+    return json.dumps({
+        "schema": "video-director-plugin-state/1",
+        "disabled": disabled,
+    }, ensure_ascii=False).encode("utf-8")
+
+
+def test_save_and_restore_preserve_plugin_state_bytes(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-v1")
+    state_path = root / _PLUGIN_STATE_REL
+    state_path.parent.mkdir(parents=True)
+    state_v1 = _plugin_state_bytes(["video-director.screening"])
+    state_path.write_bytes(state_v1)
+    film_before = (root / "film.html").read_bytes()
+    revision_before = fd.read_project_film("p1")["rev"]
+
+    store = history.ProjectVersionStore("p1")
+    saved = store.save(label="with-plugin-state")
+    entry = _object_by_ref(saved, _PLUGIN_STATE_REL)
+    assert entry["sha256"] == hashlib.sha256(state_v1).hexdigest()
+    assert saved["closure_status"] == "COMPLETE"
+    assert store.load(saved["version_id"])["closure_status"] == "COMPLETE"
+
+    state_v2 = _plugin_state_bytes(
+        ["video-director.color", "video-director.screening"])
+    state_path.write_bytes(state_v2)
+    newer = store.save(label="with-plugin-state-v2")
+    assert _object_by_ref(newer, _PLUGIN_STATE_REL)["sha256"] == (
+        hashlib.sha256(state_v2).hexdigest())
+
+    result = history.restore_project_version("p1", saved["version_id"])
+    assert result["restore_status"] == "COMPLETE"
+    assert result["complete"] is True
+    assert state_path.read_bytes() == state_v1
+    assert (root / "film.html").read_bytes() == film_before
+    assert fd.read_project_film("p1")["rev"] == revision_before
+
+
+def test_save_without_plugin_state_does_not_create_plugin_state_directory(
+    tmp_path, monkeypatch,
+):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-v1")
+    store = history.ProjectVersionStore("p1")
+    saved = store.save()
+    assert not (root / ".video-director" / "plugin-state").exists()
+    refs = {entry["ref"] for entry in saved["entries"]}
+    assert _PLUGIN_STATE_REL not in refs
+    assert saved["closure_status"] == "COMPLETE"
+
+
+def test_invalid_plugin_state_bytes_are_preserved_as_opaque_content(
+    tmp_path, monkeypatch,
+):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-v1")
+    state_path = root / _PLUGIN_STATE_REL
+    state_path.parent.mkdir(parents=True)
+    raw = b"{not valid plugin state json"
+    state_path.write_bytes(raw)
+    store = history.ProjectVersionStore("p1")
+    saved = store.save()
+    entry = _object_by_ref(saved, _PLUGIN_STATE_REL)
+    assert entry["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert entry["size_bytes"] == len(raw)
+
+    state_path.write_bytes(_plugin_state_bytes(["video-director.history"]))
+    history.restore_project_version("p1", saved["version_id"])
+    assert state_path.read_bytes() == raw
+
+
+def test_unsafe_plugin_state_path_fails_closed_before_creating_a_version(
+    tmp_path, monkeypatch,
+):
+    storage = _storage(tmp_path, monkeypatch)
+    root = _project_with_media("p1", storage, b"clip-v1")
+    blocker = root / ".video-director" / "plugin-state"
+    blocker.parent.mkdir(parents=True)
+    blocker.write_bytes(b"not a directory")
+    store = history.ProjectVersionStore("p1")
+    with pytest.raises(history.HistoryError) as excinfo:
+        store.save()
+    assert "插件状态" in str(excinfo.value)
+    assert blocker.is_file() and blocker.read_bytes() == b"not a directory"
+    assert store.versions() == []
