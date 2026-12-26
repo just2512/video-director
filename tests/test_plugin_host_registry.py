@@ -206,4 +206,3 @@ def test_relative_storage_root_is_supported_and_scoped(tmp_path, monkeypatch):
     assert all(item["state"] == "enabled" for item in enabled["plugins"])
     assert json.loads(state_path.read_text(encoding="utf-8"))["disabled"] == []
     assert (project / "film.html").read_bytes() == b"relative root film"
-
