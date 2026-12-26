@@ -176,6 +176,7 @@ def test_missing_project_and_unsafe_state_path_fail_closed(project):
         PluginHost().list_plugins("p1")
     assert excinfo.value.code == "PLUGIN_STATE_UNSAFE"
 
+
 def test_relative_storage_root_is_supported_and_scoped(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     relative_storage = Path("relative-composer")
