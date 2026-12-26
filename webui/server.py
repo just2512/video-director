@@ -1337,14 +1337,15 @@ class Handler(BaseHTTPRequestHandler):
         """OpenFilm-inspired film.html API with explicit migration and revision-safe edits."""
         route = parsed.path
         get_routes = {"/api/editor/film", "/api/editor/film/media", "/api/editor/film/asset-info",
-                      "/api/editor/film/review-state", "/api/editor/film/history/versions"}
+                      "/api/editor/film/review-state", "/api/editor/film/history/versions",
+                      "/api/editor/film/plugins"}
         post_routes = {"/api/editor/film/initialize", "/api/editor/film/insert-asset", "/api/editor/film/edit",
                        "/api/editor/film/undo", "/api/editor/film/redo",
                        "/api/editor/film/command", "/api/editor/film/command/cancel",
                        "/api/editor/film/apply-proposal", "/api/editor/film/render",
                        "/api/editor/film/look", "/api/editor/film/scopes",
                        "/api/editor/film/review-state", "/api/editor/film/review-item",
-                       "/api/editor/film/history/compare"}
+                       "/api/editor/film/history/compare", "/api/editor/film/plugins"}
         if method in {"GET", "HEAD"} and route not in get_routes:
             return False
         if method == "HEAD" and route != "/api/editor/film/media":
@@ -1400,6 +1401,33 @@ class Handler(BaseHTTPRequestHandler):
                         "project_id": pid,
                         "status": result["status"],
                         "versions": result["versions"],
+                    })
+                    return True
+                if route == "/api/editor/film/plugins":
+                    # Built-in workbench registry (B6 phase 1): manifests and
+                    # per-project enable/disable metadata only. No plugin code
+                    # is loaded and film.html is never written here.
+                    from video_director.plugin_host import (
+                        PluginHost, PluginHostError, PluginStateError,
+                    )
+                    try:
+                        result = PluginHost().list_plugins(pid)
+                    except PluginStateError as exc:
+                        status = 409 if exc.code in {
+                            "PLUGIN_STATE_UNSAFE", "PLUGIN_PATH_UNSAFE"} else 422
+                        self._send_json({
+                            "ok": False, "code": exc.code, "error": str(exc),
+                        }, status)
+                        return True
+                    except PluginHostError as exc:
+                        self._send_json({
+                            "ok": False, "code": exc.code, "error": str(exc),
+                        }, 422)
+                        return True
+                    self._send_json({
+                        "ok": True, "project_id": pid,
+                        "plugins": result["plugins"],
+                        "diagnostics": result["diagnostics"],
                     })
                     return True
                 if route == "/api/editor/film/asset-info":
@@ -1600,6 +1628,44 @@ class Handler(BaseHTTPRequestHandler):
             return True
         try:
             pid = fd.validate_project_id(pid)
+            if route == "/api/editor/film/plugins":
+                from video_director.plugin_host import (
+                    PluginHost, PluginHostError, PluginStateError,
+                )
+                plugin_id = payload.get("plugin_id")
+                action = payload.get("action")
+                if (not isinstance(plugin_id, str) or not plugin_id.strip()
+                        or action not in {"enable", "disable"}):
+                    self._send_json({
+                        "ok": False, "code": "INVALID_PLUGIN_REQUEST",
+                        "error": "需要 plugin_id 和 action（enable/disable）",
+                    }, 400)
+                    return True
+                try:
+                    host = PluginHost()
+                    if action == "enable":
+                        result = host.enable(pid, plugin_id.strip())
+                    else:
+                        result = host.disable(pid, plugin_id.strip())
+                except PluginHostError as exc:
+                    status = 404 if exc.code == "UNKNOWN_PLUGIN" else 422
+                    self._send_json({
+                        "ok": False, "code": exc.code, "error": str(exc),
+                    }, status)
+                    return True
+                except PluginStateError as exc:
+                    status = 409 if exc.code in {
+                        "PLUGIN_STATE_UNSAFE", "PLUGIN_PATH_UNSAFE"} else 422
+                    self._send_json({
+                        "ok": False, "code": exc.code, "error": str(exc),
+                    }, status)
+                    return True
+                self._send_json({
+                    "ok": True, "project_id": pid,
+                    "plugins": result["plugins"],
+                    "diagnostics": result["diagnostics"],
+                })
+                return True
             if route == "/api/editor/film/review-state":
                 from video_director import project_review_state as review_state
                 expected_revision = str(payload.get("expected_revision") or "").strip()
