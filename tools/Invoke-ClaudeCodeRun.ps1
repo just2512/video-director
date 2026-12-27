@@ -34,19 +34,20 @@ if (-not $repoRoot) { throw "Run this script from inside the video-director Git 
 $repoRoot = [System.IO.Path]::GetFullPath($repoRoot.Trim())
 
 function Assert-SafeRepoTempRoot {
-    param([string]$RepositoryRoot, [string]$CandidatePath)
+    param([string]$RepositoryRoot, [string]$CandidatePath, [string]$Label = "TEMP")
+    $prefix = if ($Label -eq "TEMP") { "UNSAFE_TEMP" } else { "UNSAFE_" + $Label }
     $repoFull = [System.IO.Path]::GetFullPath($RepositoryRoot).TrimEnd('\','/')
     $candidateFull = [System.IO.Path]::GetFullPath($CandidatePath).TrimEnd('\','/')
     $repoDrive = [System.IO.Path]::GetPathRoot($repoFull)
     $candidateDrive = [System.IO.Path]::GetPathRoot($candidateFull)
     if (-not $repoDrive -or -not $candidateDrive -or
         -not $repoDrive.Equals($candidateDrive, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "UNSAFE_TEMP_ROOT_DRIVE_MISMATCH: $candidateFull"
+        throw "${prefix}_ROOT_DRIVE_MISMATCH: $candidateFull"
     }
     $separator = [System.IO.Path]::DirectorySeparatorChar
     if (-not ($candidateFull.Equals($repoFull, [System.StringComparison]::OrdinalIgnoreCase) -or
             $candidateFull.StartsWith($repoFull + $separator, [System.StringComparison]::OrdinalIgnoreCase))) {
-        throw "UNSAFE_TEMP_ROOT_OUTSIDE_REPO: $candidateFull"
+        throw "${prefix}_ROOT_OUTSIDE_REPO: $candidateFull"
     }
     $relative = $candidateFull.Substring($repoFull.Length).TrimStart('\','/')
     $current = $repoFull
@@ -56,10 +57,10 @@ function Assert-SafeRepoTempRoot {
         if (Test-Path -LiteralPath $current) {
             $attributes = [System.IO.File]::GetAttributes($current)
             if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw "UNSAFE_TEMP_REPARSE_POINT: $current"
+                throw "${prefix}_REPARSE_POINT: $current"
             }
             if (($attributes -band [System.IO.FileAttributes]::Directory) -eq 0) {
-                throw "UNSAFE_TEMP_NOT_DIRECTORY: $current"
+                throw "${prefix}_NOT_DIRECTORY: $current"
             }
         }
     }
@@ -72,10 +73,12 @@ $jobName = "Local\VideoDirectorClaudeRun_" + $runId
 $tempRoot = Join-Path (Join-Path $repoRoot ".claude") "tmp"
 $tempBase = Join-Path $tempRoot "video-director-claude-runs"
 $runTemp = Join-Path $tempBase $runId
+$claudeConfigRoot = Join-Path (Join-Path $repoRoot ".claude") "config"
 
 Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $tempRoot
 Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $tempBase
 Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $runTemp
+Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $claudeConfigRoot -Label "CLAUDE_CONFIG"
 
 # --- Point temp at the D-drive project root before loading helpers or writing. ---
 $oldTemp = $env:TEMP
@@ -85,6 +88,7 @@ $oldRunTemp = $env:VIDEO_DIRECTOR_RUN_TEMP
 $oldRunId = $env:VIDEO_DIRECTOR_RUN_ID
 $oldPipeline = $env:VIDEO_DIRECTOR_RUN_PIPELINE
 $oldWorktreeRoot = $env:VIDEO_DIRECTOR_WORKTREE_ROOT
+$oldClaudeConfigDir = $env:CLAUDE_CONFIG_DIR
 
 $env:TEMP = $tempRoot
 $env:TMP = $tempRoot
@@ -93,7 +97,9 @@ $env:TMPDIR = $tempRoot
 [void][System.IO.Directory]::CreateDirectory($tempRoot)
 [void][System.IO.Directory]::CreateDirectory($tempBase)
 [void][System.IO.Directory]::CreateDirectory($runTemp)
+[void][System.IO.Directory]::CreateDirectory($claudeConfigRoot)
 Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $runTemp
+Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $claudeConfigRoot -Label "CLAUDE_CONFIG"
 
 . (Join-Path $PSScriptRoot "ClaudeRunTemp.ps1")
 
@@ -242,7 +248,16 @@ try {
         $application = $env:ComSpec
     }
 
-    $processInfo = [JobObjectNative]::StartSuspended($application, $commandLine, $repoRoot)
+    # CLAUDE_CONFIG_DIR is scoped to the Claude child creation only. The wrapper
+    # restores the caller's value immediately so post-run cleanup keeps querying
+    # active sessions against the user's original config, not the project copy.
+    $env:CLAUDE_CONFIG_DIR = $claudeConfigRoot
+    try {
+        $processInfo = [JobObjectNative]::StartSuspended($application, $commandLine, $repoRoot)
+    } finally {
+        if ($null -eq $oldClaudeConfigDir) { Remove-Item Env:\CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue }
+        else { $env:CLAUDE_CONFIG_DIR = $oldClaudeConfigDir }
+    }
     try {
         [JobObjectNative]::Assign($jobHandle, $processInfo.hProcess)
         if (-not [JobObjectNative]::Contains($jobHandle, $processInfo.hProcess)) {
@@ -370,6 +385,8 @@ try {
     else { $env:VIDEO_DIRECTOR_RUN_PIPELINE = $oldPipeline }
     if ($null -eq $oldWorktreeRoot) { Remove-Item Env:\VIDEO_DIRECTOR_WORKTREE_ROOT -ErrorAction SilentlyContinue }
     else { $env:VIDEO_DIRECTOR_WORKTREE_ROOT = $oldWorktreeRoot }
+    if ($null -eq $oldClaudeConfigDir) { Remove-Item Env:\CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue }
+    else { $env:CLAUDE_CONFIG_DIR = $oldClaudeConfigDir }
 }
 
 exit $claudeExit

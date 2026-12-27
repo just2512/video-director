@@ -17,7 +17,10 @@ git repositories and process fixtures and asserts:
   detects PID reuse, and retains malformed or file-locked directories;
 * the wrapper derives its temp root from repoRoot/.claude/tmp, redirects
   TEMP/TMP/TMPDIR before loading helpers, ignores a C-drive parent TEMP, and
-  removes the run directory afterwards.
+  removes the run directory afterwards;
+* the wrapper gives the Claude child a repo-local CLAUDE_CONFIG_DIR on the
+  project drive, restores the caller's config directory before branch cleanup,
+  creates the config directory, and leaves the original config data untouched.
 
 These checks need real Windows process and file-lock semantics, so the module is
 skipped on non-Windows hosts and when ``pwsh`` is unavailable.
@@ -44,6 +47,7 @@ def test_cleanup_and_run_temp_tool_fixtures(tmp_path):
     result = subprocess.run(
         [shutil.which("pwsh"), "-NoProfile", "-ExecutionPolicy", "Bypass",
          "-File", str(TOOL_TEST)],
+        check=False,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -80,6 +84,12 @@ def test_cleanup_and_run_temp_tool_fixtures(tmp_path):
     assert "killed_keeper_without_marker_retains" in result.stdout, combined
     assert "killed_keeper_after_member_exit_still_retains" in result.stdout, combined
     assert "temp_tmp_tmpdir_agree" in result.stdout, combined
+    assert "claude_child_saw_repo_claude_config_dir" in result.stdout, combined
+    assert "claude_config_dir_created_in_repo" in result.stdout, combined
+    assert "original_claude_config_dir_preserved" in result.stdout, combined
+    assert "wrapper_cleanup_keeps_original_claude_config_dir" in result.stdout, combined
+    assert "native_claude_saw_repo_claude_config_dir" in result.stdout, combined
+    assert "native_claude_config_dir_not_sentinel" in result.stdout, combined
     assert "merged_worktree_physically_removed" in result.stdout, combined
     assert "legacy_worktree_physically_removed" in result.stdout, combined
     assert "detached_merged_worktree_physically_removed" in result.stdout, combined
