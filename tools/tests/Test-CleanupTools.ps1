@@ -1038,7 +1038,7 @@ try {
     $cleanupLog = Join-Path $root "cleanup-calls.log"
     $cleanupStub = Join-Path $wrapperRoot "tools/cleanup_merged_local_branches.ps1"
     Set-Content -LiteralPath $cleanupStub -Value @(
-        '$line = "CLEANUP " + ($args -join " ")',
+        '$line = "CLEANUP " + ($args -join " ") + " CLAUDE_CONFIG_DIR=" + $env:CLAUDE_CONFIG_DIR',
         'Add-Content -LiteralPath $env:VD_CLEANUP_LOG -Value $line',
         'exit 0'
     )
@@ -1069,6 +1069,7 @@ try {
         "echo TMP=%TMP%>> `"%CLAUDE_PROBE%`"",
         "echo TMPDIR=%TMPDIR%>> `"%CLAUDE_PROBE%`"",
         "echo RUN_TEMP=%VIDEO_DIRECTOR_RUN_TEMP%>> `"%CLAUDE_PROBE%`"",
+        "echo CLAUDE_CONFIG_DIR=%CLAUDE_CONFIG_DIR%>> `"%CLAUDE_PROBE%`"",
         "exit /b 0"
     )
 
@@ -1095,6 +1096,13 @@ try {
     $oldMachineTemp = $env:TEMP
     $oldMachineTmp = $env:TMP
     $oldMachineTmpDir = $env:TMPDIR
+    $oldClaudeConfigDir = $env:CLAUDE_CONFIG_DIR
+    $sentinelConfigRoot = Join-Path $root "sentinel-claude-config"
+    New-Item -ItemType Directory -Path $sentinelConfigRoot -Force | Out-Null
+    $sentinelConfigFile = Join-Path $sentinelConfigRoot "settings.json"
+    Set-Content -LiteralPath $sentinelConfigFile -Value '{"sentinel":true}' -Encoding UTF8
+    $sentinelHashBefore = (Get-FileHash -LiteralPath $sentinelConfigFile -Algorithm SHA256).Hash
+    $env:CLAUDE_CONFIG_DIR = $sentinelConfigRoot
     $env:TEMP = $wrapperTemp
     $env:TMP = $wrapperTemp
     $env:TMPDIR = $wrapperTemp
@@ -1107,6 +1115,8 @@ try {
         $env:TEMP = $oldMachineTemp
         $env:TMP = $oldMachineTmp
         $env:TMPDIR = $oldMachineTmpDir
+        if ($null -eq $oldClaudeConfigDir) { Remove-Item Env:\CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue }
+        else { $env:CLAUDE_CONFIG_DIR = $oldClaudeConfigDir }
         $env:PATH = $oldPath
         Remove-Item Env:\VD_HELPER_ENV_PROBE -ErrorAction SilentlyContinue
     }
@@ -1144,8 +1154,26 @@ try {
     $repoTempBaseFull = [System.IO.Path]::GetFullPath($repoTempBase).TrimEnd('\','/')
     Check "child_temp_matches_run_temp_and_repo_temp_root" ($probeTempFull.Equals($probeRunTempFull, [System.StringComparison]::OrdinalIgnoreCase) -and $probeTempFull.StartsWith($repoTempBaseFull + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) "TEMP=$probeTemp RUN_TEMP=$probeRunTemp base=$repoTempBase"
 
+    $expectedClaudeConfigRoot = [System.IO.Path]::GetFullPath((Join-Path $wrapperRoot ".claude/config")).TrimEnd('\','/')
+    $probeConfigDir = (($probe | Where-Object { $_ -like "CLAUDE_CONFIG_DIR=*" }) -replace "^CLAUDE_CONFIG_DIR=", "").Trim()
+    $probeConfigFull = if ($probeConfigDir) { [System.IO.Path]::GetFullPath($probeConfigDir).TrimEnd('\','/') } else { "" }
+    Check "claude_child_saw_repo_claude_config_dir" ($probeConfigDir -and $probeConfigFull.Equals($expectedClaudeConfigRoot, [System.StringComparison]::OrdinalIgnoreCase)) "CLAUDE_CONFIG_DIR=$probeConfigDir expected=$expectedClaudeConfigRoot"
+    Check "claude_config_dir_created_in_repo" (Test-Path -LiteralPath $expectedClaudeConfigRoot -PathType Container)
+    Check "original_claude_config_dir_preserved" ((Test-Path -LiteralPath $sentinelConfigFile -PathType Leaf) -and ((Get-FileHash -LiteralPath $sentinelConfigFile -Algorithm SHA256).Hash -eq $sentinelHashBefore))
+
     $cleanupCalls = if (Test-Path -LiteralPath $cleanupLog) { @(Get-Content -LiteralPath $cleanupLog) } else { @() }
     Check "branch_cleanup_ran_twice" ($cleanupCalls.Count -eq 2) "count=$($cleanupCalls.Count)"
+    $sentinelFull = [System.IO.Path]::GetFullPath($sentinelConfigRoot).TrimEnd('\','/')
+    $cleanupConfigDirs = @($cleanupCalls | ForEach-Object {
+        if ($_ -match "CLAUDE_CONFIG_DIR=(.+)$") { $Matches[1].Trim() } else { "" }
+    })
+    $cleanupConfigsMatch = $cleanupConfigDirs.Count -eq 2
+    foreach ($dir in $cleanupConfigDirs) {
+        if (-not $dir -or -not ([System.IO.Path]::GetFullPath($dir).TrimEnd('\','/')).Equals($sentinelFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $cleanupConfigsMatch = $false
+        }
+    }
+    Check "wrapper_cleanup_keeps_original_claude_config_dir" $cleanupConfigsMatch "dirs=$($cleanupConfigDirs -join ',') sentinel=$sentinelFull"
 
     # A reparse-point temp root must fail closed before writing any run temp.
     $unsafeRoot = Join-Path $root "unsafe-wrapper"
@@ -1203,6 +1231,7 @@ public static class Program {
             "RUN_TEMP=" + Environment.GetEnvironmentVariable("VIDEO_DIRECTOR_RUN_TEMP"),
             "RUN_ID=" + Environment.GetEnvironmentVariable("VIDEO_DIRECTOR_RUN_ID"),
             "WORKTREE_ROOT=" + Environment.GetEnvironmentVariable("VIDEO_DIRECTOR_WORKTREE_ROOT"),
+            "CLAUDE_CONFIG_DIR=" + Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR"),
             "ARGS=" + string.Join("|", args)
         };
         if (!string.IsNullOrEmpty(probe)) File.WriteAllLines(probe, lines);
@@ -1236,11 +1265,13 @@ public static class Program {
     $nativeOldRunTemp = $env:VIDEO_DIRECTOR_RUN_TEMP
     $nativeOldRunId = $env:VIDEO_DIRECTOR_RUN_ID
     $nativeOldWorktreeRoot = $env:VIDEO_DIRECTOR_WORKTREE_ROOT
+    $nativeOldClaudeConfigDir = $env:CLAUDE_CONFIG_DIR
     $env:VD_CLEANUP_LOG = $cleanupLog
     $env:PATH = $nativeStubDir + [System.IO.Path]::PathSeparator + $nativeOldPath
     $env:TEMP = $wrapperTemp
     $env:TMP = $wrapperTemp
     $env:TMPDIR = $wrapperTemp
+    $env:CLAUDE_CONFIG_DIR = $sentinelConfigRoot
     Remove-Item Env:\VIDEO_DIRECTOR_RUN_TEMP -ErrorAction SilentlyContinue
     Remove-Item Env:\VIDEO_DIRECTOR_RUN_ID -ErrorAction SilentlyContinue
     Remove-Item Env:\VIDEO_DIRECTOR_WORKTREE_ROOT -ErrorAction SilentlyContinue
@@ -1286,6 +1317,11 @@ public static class Program {
         Check "native_wrapper_exit_zero" ($nativeOk.Exit -eq 0 -and $nativeOk.Text -like "*TEMP_CLEANUP=PASS*") "exit=$($nativeOk.Exit)"
         Check "native_claude_env_isolated" ($nativeOkTemp -and $nativeOkTemp -eq $nativeOkTmp -and $nativeOkTmp -eq $nativeOkTmpDir -and $nativeOkTemp -eq $nativeOkRunTemp -and $nativeOkRunTempFull.StartsWith($nativeRepoBaseFull + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) "TEMP=$nativeOkTemp RUN_TEMP=$nativeOkRunTemp base=$nativeRepoBaseFull"
         Check "native_claude_run_id_and_worktree_root" ($nativeOk.Map["RUN_ID"] -and $nativeOk.Map["RUN_ID"] -eq ($nativeOk.Text -replace "(?s).*RUN_ID=([^\r\n]+).*", '$1').Trim() -and $nativeActualWorktreeRoot -eq $nativeExpectedWorktreeRoot) "RUN_ID=$($nativeOk.Map['RUN_ID']) WORKTREE_ROOT=$nativeActualWorktreeRoot"
+        $nativeExpectedConfigRoot = [System.IO.Path]::GetFullPath((Join-Path $wrapperRoot ".claude/config")).TrimEnd('\', '/')
+        $nativeConfigDir = ([string]$nativeOk.Map["CLAUDE_CONFIG_DIR"]).Trim()
+        $nativeConfigFull = if ($nativeConfigDir) { [System.IO.Path]::GetFullPath($nativeConfigDir).TrimEnd('\', '/') } else { "" }
+        Check "native_claude_saw_repo_claude_config_dir" ($nativeConfigDir -and $nativeConfigFull.Equals($nativeExpectedConfigRoot, [System.StringComparison]::OrdinalIgnoreCase)) "CLAUDE_CONFIG_DIR=$nativeConfigDir expected=$nativeExpectedConfigRoot"
+        Check "native_claude_config_dir_not_sentinel" ($nativeConfigDir -and -not $nativeConfigFull.Equals($sentinelFull, [System.StringComparison]::OrdinalIgnoreCase)) "CLAUDE_CONFIG_DIR=$nativeConfigDir sentinel=$sentinelFull"
         Check "native_wrapper_run_temp_removed" ($nativeOkRunTemp -and -not (Test-Path -LiteralPath $nativeOkRunTemp) -and -not (Test-Path -LiteralPath (Join-Path $wrapperTemp "video-director-claude-runs")))
         Check "native_wrapper_cleanup_twice" ($nativeOk.CleanupDelta -eq 2) "delta=$($nativeOk.CleanupDelta)"
 
@@ -1319,6 +1355,7 @@ public static class Program {
         if ($null -eq $nativeOldRunTemp) { Remove-Item Env:\VIDEO_DIRECTOR_RUN_TEMP -ErrorAction SilentlyContinue } else { $env:VIDEO_DIRECTOR_RUN_TEMP = $nativeOldRunTemp }
         if ($null -eq $nativeOldRunId) { Remove-Item Env:\VIDEO_DIRECTOR_RUN_ID -ErrorAction SilentlyContinue } else { $env:VIDEO_DIRECTOR_RUN_ID = $nativeOldRunId }
         if ($null -eq $nativeOldWorktreeRoot) { Remove-Item Env:\VIDEO_DIRECTOR_WORKTREE_ROOT -ErrorAction SilentlyContinue } else { $env:VIDEO_DIRECTOR_WORKTREE_ROOT = $nativeOldWorktreeRoot }
+        if ($null -eq $nativeOldClaudeConfigDir) { Remove-Item Env:\CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue } else { $env:CLAUDE_CONFIG_DIR = $nativeOldClaudeConfigDir }
     }
 
     # =====================================================================
