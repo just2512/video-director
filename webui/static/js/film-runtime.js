@@ -2189,6 +2189,22 @@
       throw new Error('视频片段 '+clip.id+' 无法建立先前的呈现帧计数基线；拒绝确认可能过期的帧');
     }
     var promise=new Promise(function(resolve,reject){resolvePromise=resolve;rejectPromise=reject;});
+    var originalPlaybackRate=Number(el&&el.playbackRate);
+    if(!Number.isFinite(originalPlaybackRate)||originalPlaybackRate<=0)originalPlaybackRate=1;
+    var waitPlaybackRate=Math.min(originalPlaybackRate,1);
+    var playbackRateAdjusted=false;
+    function restorePlaybackRate(){
+      if(!playbackRateAdjusted)return;
+      playbackRateAdjusted=false;
+      try{el.playbackRate=originalPlaybackRate;}catch(_){}
+    }
+    function usePrecisePlaybackRate(){
+      if(done||waitPlaybackRate===originalPlaybackRate)return;
+      try{
+        el.playbackRate=waitPlaybackRate;
+        playbackRateAdjusted=true;
+      }catch(_){}
+    }
     function elapsed(){
       return Math.max(0,performance.now()-startedAt);
     }
@@ -2227,6 +2243,7 @@
     function finish(error,metadata){
       if(done)return;
       done=true;cleanup();
+      if(error||!metadata)restorePlaybackRate();
       // Keep a successfully presented frame alive until prepareFrameEntry copies it
       // into the offline capture canvas. Pausing inside RVFC can drop HAVE_CURRENT_DATA
       // on Chromium near the end of a short clip. Failed waits still stop playback.
@@ -2296,10 +2313,12 @@
       }
       finish(new Error('视频片段 '+clip.id+' 在源时间 '+desired.toFixed(6)+'s 等待新的呈现帧超时；拒绝导出可能过期的画面；MEDIA_FRAME_TIMEOUT_TELEMETRY='+telemetry));
     },12000);
+    usePrecisePlaybackRate();
     requestNext();
     return {
       promise:promise,
       mark:function(name){recordMarker(name);},
+      restorePlaybackRate:restorePlaybackRate,
       startPlayback:function(){
         // A paused seek can submit an earlier frame, then stop producing compositor frames.
         // Advance only until the existing exact RVFC predicate confirms the requested PTS.
@@ -2410,8 +2429,12 @@
       }
       // Copy the exact RVFC-confirmed frame synchronously before pausing. Waiting
       // for sibling clips can otherwise let this video advance or discard its frame.
-      syncRenderCaptureCanvas(entry,frameNumber);
-      try{el.pause();}catch(_){}
+      try{
+        syncRenderCaptureCanvas(entry,frameNumber);
+      }finally{
+        try{el.pause();}catch(_){}
+        if(frameWait)frameWait.restorePlaybackRate();
+      }
     }else if(tag==='img'){
       if(!el.complete)await waitForEvent(el,'load',12000);
       if(!el.complete||!el.naturalWidth||!el.naturalHeight){
