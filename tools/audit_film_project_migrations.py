@@ -31,7 +31,11 @@ if str(REPO_ROOT) not in sys.path:
 MAX_SOURCE_BYTES = 64 * 1024 * 1024
 PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 RESERVED_ROOT_NAMES = {
-    "assets", "audio_library", "composer.db", "composer.db-shm",
+    "assets", "audio_library",
+    # Shared app storage directories under composer root, not projects.
+    "media_library", "registries", "stock_cache", "style-samples",
+    "template-samples", "voice_previews",
+    "composer.db", "composer.db-shm",
     "composer.db-wal", "composer.db.init.lock", "studio.db",
     "studio.db-shm", "studio.db-wal", ".git",
 }

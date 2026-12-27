@@ -313,6 +313,9 @@ def main(argv=None):
                     emit({"ok": False, "code": "FILM_NOT_INITIALIZED",
                           "error": "当前项目尚未初始化 film.html。"}, 2)
                 doc = state["doc"]
+                from video_director.film_source_range_validation import (
+                    collect_source_range_issues,
+                )
                 from video_director.film_unmatched_qc import build_unmatched_qc_issues
 
                 # Reuse the shared #223 rules. Parser-only diagnostics are merged
@@ -345,6 +348,7 @@ def main(argv=None):
                 source_snapshot_checked, snapshot_issues = _validate_migration_source_snapshot(pid)
                 issues.extend(snapshot_issues)
                 checked_assets = 0
+                resolved_media = {}
                 for track in doc["tracks"]:
                     for clip in track["clips"]:
                         # UNMATCHED is an explicit no-source timeline slot. It
@@ -356,12 +360,17 @@ def main(argv=None):
                         try:
                             asset_path = fd.media_path_for_src(pid, src)
                             checked_assets += 1
+                            resolved_media[clip["id"]] = asset_path
                             if not asset_path.is_file():
                                 issues.append({"code": "MISSING_ASSET", "clip": clip["id"],
                                                "src": src, "message": "素材文件不存在"})
                         except Exception as exc:
                             issues.append({"code": getattr(exc, "code", "INVALID_MEDIA_PATH"),
                                            "clip": clip["id"], "src": src, "message": str(exc)})
+                source_range_issues, media_probed_count = collect_source_range_issues(
+                    pid, doc, resolved_media,
+                )
+                issues.extend(source_range_issues)
                 clips = [clip for track in doc["tracks"] for clip in track["clips"]]
                 duration = max((fd.clip_end(clip) or 0.0 for clip in clips), default=0.0)
                 payload = {
@@ -369,9 +378,10 @@ def main(argv=None):
                     "stage": doc["stage"], "track_count": len(doc["tracks"]),
                     "clip_count": len(clips), "duration": round(duration, 6),
                     "assets_checked": checked_assets,
+                    "media_probed_count": media_probed_count,
                     "source_snapshot_checked": source_snapshot_checked,
                     "issues": issues,
-                    "note": "素材存在性和迁移来源快照摘要会在此检查；frame(t) 页面能力与实际逐帧确定性仍由 film look / film render 的真实浏览器验收。",
+                    "note": "素材存在性、video/audio 源区间（真实媒体时长）和迁移来源快照摘要会在此检查；frame(t) 页面能力与实际逐帧确定性仍由 film look / film render 的真实浏览器验收。",
                 }
                 emit(payload, 0 if not issues else 1)
 

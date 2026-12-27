@@ -2,12 +2,24 @@
 from __future__ import annotations
 
 import json
+import struct
 import pytest
 
 from video_director import config, editor, film_document as fd, film_mcp_server, tool_executor
 from video_director.agent_gateway import capability_gateway
 from video_director.agent_gateway import mcp_server
 from video_director.models import CompositionIR
+
+
+def _wav_bytes(seconds: float = 11.0, rate: int = 8000) -> bytes:
+    samples = int(seconds * rate)
+    data = b"\x80" * samples
+    header = (
+        b"RIFF" + struct.pack("<I", 36 + samples) + b"WAVEfmt "
+        + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate, 1, 8)
+        + b"data" + struct.pack("<I", samples)
+    )
+    return header + data
 
 
 def _payload(result: dict) -> dict:
@@ -202,12 +214,12 @@ def test_film_authority_blocks_legacy_agent_paths_but_preserves_asset_preparatio
     film_path = project_root / fd.FILM_NAME
     film_path.write_text("""<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=640,height=360"></head>
-<body><section id="v1" data-label="主画面"><video id="clip-a" src="assets/a.mp4#t=0,10" at="0"></video></section></body></html>
+<body><section id="v1" data-label="主画面"><video id="clip-a" src="assets/a.wav#t=0,10" at="0"></video></section></body></html>
 """, encoding="utf-8")
     original = film_path.read_bytes()
     assets_dir = project_root / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
-    (assets_dir / "a.mp4").write_bytes(b"test media placeholder")
+    (assets_dir / "a.wav").write_bytes(_wav_bytes())
 
     for tool, payload, target_id in (
         ("timeline.move", {"clipId": "clip-a", "trackId": "video-main", "at": 2}, None),

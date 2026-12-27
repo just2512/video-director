@@ -1,9 +1,22 @@
 from __future__ import annotations
 
 import json
+import struct
 
-from video_director import config, film_document as fd
+from video_director import config
+from video_director import film_document as fd
 from video_director import film_mcp_server as mcp
+
+
+def _wav_bytes(seconds: float = 6.0, rate: int = 8000) -> bytes:
+    samples = int(seconds * rate)
+    data = b"\x80" * samples
+    header = (
+        b"RIFF" + struct.pack("<I", 36 + samples) + b"WAVEfmt "
+        + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate, 1, 8)
+        + b"data" + struct.pack("<I", samples)
+    )
+    return header + data
 
 
 FILM = """<!doctype html>
@@ -11,10 +24,10 @@ FILM = """<!doctype html>
 <style>html,body{margin:0;width:100%;height:100%;overflow:hidden}</style></head>
 <body>
 <section id="video-main" data-label="Picture">
-<video id="footage" src="assets/footage.mp4#t=0,5" at="0"></video>
+<video id="footage" src="assets/footage.wav#t=0,5" at="0"></video>
 </section>
 <section id="audio-main" data-label="Narration">
-<audio id="narration" src="assets/narration.mp3#t=0,5" at="0"></audio>
+<audio id="narration" src="assets/narration.wav#t=0,5" at="0"></audio>
 </section>
 </body></html>"""
 
@@ -30,8 +43,8 @@ def _create_project(tmp_path, monkeypatch, project_id: str, *, with_unmatched: b
     project_root = config.project_dir(project_id)
     assets = project_root / "assets"
     assets.mkdir(parents=True)
-    (assets / "footage.mp4").write_bytes(b"test-placeholder")
-    (assets / "narration.mp3").write_bytes(b"test-placeholder")
+    (assets / "footage.wav").write_bytes(_wav_bytes())
+    (assets / "narration.wav").write_bytes(_wav_bytes())
 
     document = fd.parse_film(FILM)
     if with_unmatched:
