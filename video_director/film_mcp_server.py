@@ -177,7 +177,10 @@ def _run_cli(args: list[str], timeout: int) -> dict[str, Any]:
         return _text_result(stdout or "命令已完成，但 CLI 没有返回文本。")
     detail = stdout or stderr or f"CLI exit code {completed.returncode}"
     if stdout and stderr:
-        detail += "\n\nstderr:\n" + stderr
+        try:
+            json.loads(stdout)
+        except (TypeError, ValueError):
+            detail += "\n\nstderr:\n" + stderr
     return _text_result(detail, True)
 
 
