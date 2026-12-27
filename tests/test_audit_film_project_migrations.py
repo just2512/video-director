@@ -1395,6 +1395,22 @@ def test_reserved_directory_names_are_case_insensitive(tmp_path):
     assert payload["project_count"] == 0
 
 
+def test_shared_storage_directories_are_not_counted_as_projects(tmp_path):
+    root = tmp_path / "composer"
+    _create_db(root)
+    for name in (
+        "media_library", "registries", "stock_cache",
+        "style-samples", "template-samples", "voice_previews",
+    ):
+        (root / name / "plans").mkdir(parents=True)
+
+    result, payload = _run(root)
+
+    assert result.returncode == 0
+    assert payload["project_count"] == 0
+    assert payload["terminal_state_counts"]["BLOCKED"] == 0
+
+
 def test_hidden_signature_directory_is_not_silently_omitted(tmp_path):
     root = tmp_path / "composer"
     _create_db(root)

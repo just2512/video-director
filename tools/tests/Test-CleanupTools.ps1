@@ -460,7 +460,12 @@ try {
     $heldPath = Join-Path $failWorktree "held.txt"
     $heldStream = [System.IO.File]::Open($heldPath, "Open", "ReadWrite", "ReadWrite")
     $oldNoGh = $env:VIDEO_DIRECTOR_CLEANUP_NO_GH
+    $failOldPath = $env:PATH
     $env:VIDEO_DIRECTOR_CLEANUP_NO_GH = "1"
+    # Keep the active-session gate deterministic on clean CI runners where no
+    # ambient claude CLI exists; the existing stub reports only the Part A
+    # fixture path, which is outside failRepo.
+    $env:PATH = $stubDir + [System.IO.Path]::PathSeparator + $failOldPath
     Push-Location $failRepo
     try {
         $failOutput = & pwsh -NoProfile -ExecutionPolicy Bypass -File $cleanupScript `
@@ -468,6 +473,7 @@ try {
         $failExit = $LASTEXITCODE
     } finally {
         Pop-Location
+        $env:PATH = $failOldPath
         if ($null -eq $oldNoGh) { Remove-Item Env:\VIDEO_DIRECTOR_CLEANUP_NO_GH -ErrorAction SilentlyContinue }
         else { $env:VIDEO_DIRECTOR_CLEANUP_NO_GH = $oldNoGh }
     }
@@ -1172,6 +1178,147 @@ try {
         Check "unsafe_reparse_temp_root_fails_closed" ($unsafeExit -ne 0 -and $unsafeText -like "*UNSAFE_TEMP_REPARSE_POINT*") "exit=$unsafeExit"
         Check "unsafe_reparse_temp_root_not_written" (-not (Test-Path -LiteralPath (Join-Path $junctionTarget "video-director-claude-runs")))
         & cmd.exe /c rmdir $unsafeTmpLink *> $null
+    }
+
+    # Native claude.exe launcher path: the wrapper must propagate the run-temp
+    # environment to a real PE executable (not only the .cmd/ComSpec branch) and
+    # keep the fail-closed cleanup rules for normal, abnormal and child-retaining
+    # exits.  Claude Code itself resolves to claude.exe on Windows.
+    $nativeStubDir = Join-Path $root "native-stub"
+    New-Item -ItemType Directory -Path $nativeStubDir -Force | Out-Null
+    $nativeStubSource = Join-Path $root "NativeClaudeStub.cs"
+    $nativeStubExe = Join-Path $nativeStubDir "claude.exe"
+    Set-Content -LiteralPath $nativeStubSource -Encoding UTF8 -Value @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+public static class Program {
+    public static int Main(string[] args) {
+        string probe = Environment.GetEnvironmentVariable("CLAUDE_PROBE");
+        string[] lines = new string[] {
+            "TEMP=" + Environment.GetEnvironmentVariable("TEMP"),
+            "TMP=" + Environment.GetEnvironmentVariable("TMP"),
+            "TMPDIR=" + Environment.GetEnvironmentVariable("TMPDIR"),
+            "RUN_TEMP=" + Environment.GetEnvironmentVariable("VIDEO_DIRECTOR_RUN_TEMP"),
+            "RUN_ID=" + Environment.GetEnvironmentVariable("VIDEO_DIRECTOR_RUN_ID"),
+            "WORKTREE_ROOT=" + Environment.GetEnvironmentVariable("VIDEO_DIRECTOR_WORKTREE_ROOT"),
+            "ARGS=" + string.Join("|", args)
+        };
+        if (!string.IsNullOrEmpty(probe)) File.WriteAllLines(probe, lines);
+        string mode = Environment.GetEnvironmentVariable("CLAUDE_STUB_MODE") ?? "ok";
+        if (mode == "exit7") return 7;
+        if (mode == "spawn-child") {
+            var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -Command Start-Sleep -Seconds 3");
+            psi.UseShellExecute = false;
+            var child = Process.Start(psi);
+            if (child != null && !string.IsNullOrEmpty(probe)) {
+                File.AppendAllText(probe, "CHILD_PID=" + child.Id.ToString() + Environment.NewLine);
+            }
+            Thread.Sleep(150);
+            return 0;
+        }
+        return 0;
+    }
+}
+'@
+    $nativeCompile = & powershell.exe -NoProfile -Command "Add-Type -Path '$nativeStubSource' -OutputAssembly '$nativeStubExe' -OutputType ConsoleApplication" 2>&1
+    $nativeCompiled = (Test-Path -LiteralPath $nativeStubExe)
+    Check "native_claude_stub_compiled" ($nativeCompiled -and -not ($nativeCompile -match "error")) "output=$($nativeCompile -join ' ')"
+
+    $nativeOldPath = $env:PATH
+    $nativeOldTemp = $env:TEMP
+    $nativeOldTmp = $env:TMP
+    $nativeOldTmpDir = $env:TMPDIR
+    $nativeOldCleanupLog = $env:VD_CLEANUP_LOG
+    $nativeOldProbe = $env:CLAUDE_PROBE
+    $nativeOldMode = $env:CLAUDE_STUB_MODE
+    $nativeOldRunTemp = $env:VIDEO_DIRECTOR_RUN_TEMP
+    $nativeOldRunId = $env:VIDEO_DIRECTOR_RUN_ID
+    $nativeOldWorktreeRoot = $env:VIDEO_DIRECTOR_WORKTREE_ROOT
+    $env:VD_CLEANUP_LOG = $cleanupLog
+    $env:PATH = $nativeStubDir + [System.IO.Path]::PathSeparator + $nativeOldPath
+    $env:TEMP = $wrapperTemp
+    $env:TMP = $wrapperTemp
+    $env:TMPDIR = $wrapperTemp
+    Remove-Item Env:\VIDEO_DIRECTOR_RUN_TEMP -ErrorAction SilentlyContinue
+    Remove-Item Env:\VIDEO_DIRECTOR_RUN_ID -ErrorAction SilentlyContinue
+    Remove-Item Env:\VIDEO_DIRECTOR_WORKTREE_ROOT -ErrorAction SilentlyContinue
+
+    $invokeNativeWrapper = {
+        param([string]$Mode, [string]$Tag)
+        $nativeProbe = Join-Path $root ("native-probe-" + $Tag + ".txt")
+        $env:CLAUDE_PROBE = $nativeProbe
+        $env:CLAUDE_STUB_MODE = $Mode
+        $cleanupBefore = if (Test-Path -LiteralPath $cleanupLog) { @(Get-Content -LiteralPath $cleanupLog).Count } else { 0 }
+        Push-Location $wrapperRoot
+        try {
+            $nativeOutput = & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $wrapperRoot "tools/Invoke-ClaudeCodeRun.ps1") 2>&1
+            $nativeExit = $LASTEXITCODE
+        } finally {
+            Pop-Location
+        }
+        $cleanupAfter = if (Test-Path -LiteralPath $cleanupLog) { @(Get-Content -LiteralPath $cleanupLog).Count } else { 0 }
+        $nativeLines = if (Test-Path -LiteralPath $nativeProbe) { Get-Content -LiteralPath $nativeProbe } else { @() }
+        $nativeMap = @{}
+        foreach ($line in $nativeLines) {
+            $split = $line.IndexOf("=")
+            if ($split -gt 0) { $nativeMap[$line.Substring(0, $split)] = $line.Substring($split + 1) }
+        }
+        [pscustomobject]@{
+            Exit = $nativeExit
+            Text = ($nativeOutput | Out-String)
+            Map = $nativeMap
+            RunTemp = [string]$nativeMap["RUN_TEMP"]
+            CleanupDelta = $cleanupAfter - $cleanupBefore
+        }
+    }
+    try {
+        $nativeRepoBaseFull = [System.IO.Path]::GetFullPath($repoTempBase).TrimEnd('\', '/')
+        $nativeOk = & $invokeNativeWrapper "ok" "ok"
+        $nativeOkTemp = ([string]$nativeOk.Map["TEMP"]).Trim()
+        $nativeOkTmp = ([string]$nativeOk.Map["TMP"]).Trim()
+        $nativeOkTmpDir = ([string]$nativeOk.Map["TMPDIR"]).Trim()
+        $nativeOkRunTemp = $nativeOk.RunTemp.Trim()
+        $nativeOkRunTempFull = if ($nativeOkRunTemp) { [System.IO.Path]::GetFullPath($nativeOkRunTemp).TrimEnd('\', '/') } else { "" }
+        $nativeExpectedWorktreeRoot = [System.IO.Path]::GetFullPath((Join-Path $wrapperRoot ".claude/worktrees")).TrimEnd('\', '/')
+        $nativeActualWorktreeRoot = if ($nativeOk.Map["WORKTREE_ROOT"]) { [System.IO.Path]::GetFullPath([string]$nativeOk.Map["WORKTREE_ROOT"]).TrimEnd('\', '/') } else { "" }
+        Check "native_wrapper_exit_zero" ($nativeOk.Exit -eq 0 -and $nativeOk.Text -like "*TEMP_CLEANUP=PASS*") "exit=$($nativeOk.Exit)"
+        Check "native_claude_env_isolated" ($nativeOkTemp -and $nativeOkTemp -eq $nativeOkTmp -and $nativeOkTmp -eq $nativeOkTmpDir -and $nativeOkTemp -eq $nativeOkRunTemp -and $nativeOkRunTempFull.StartsWith($nativeRepoBaseFull + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) "TEMP=$nativeOkTemp RUN_TEMP=$nativeOkRunTemp base=$nativeRepoBaseFull"
+        Check "native_claude_run_id_and_worktree_root" ($nativeOk.Map["RUN_ID"] -and $nativeOk.Map["RUN_ID"] -eq ($nativeOk.Text -replace "(?s).*RUN_ID=([^\r\n]+).*", '$1').Trim() -and $nativeActualWorktreeRoot -eq $nativeExpectedWorktreeRoot) "RUN_ID=$($nativeOk.Map['RUN_ID']) WORKTREE_ROOT=$nativeActualWorktreeRoot"
+        Check "native_wrapper_run_temp_removed" ($nativeOkRunTemp -and -not (Test-Path -LiteralPath $nativeOkRunTemp) -and -not (Test-Path -LiteralPath (Join-Path $wrapperTemp "video-director-claude-runs")))
+        Check "native_wrapper_cleanup_twice" ($nativeOk.CleanupDelta -eq 2) "delta=$($nativeOk.CleanupDelta)"
+
+        $nativeAbnormal = & $invokeNativeWrapper "exit7" "exit7"
+        Check "native_wrapper_abnormal_exit_preserved" ($nativeAbnormal.Exit -eq 7) "exit=$($nativeAbnormal.Exit)"
+        Check "native_wrapper_abnormal_cleanup_pass" ($nativeAbnormal.Text -like "*TEMP_CLEANUP=PASS*" -and $nativeAbnormal.RunTemp -and -not (Test-Path -LiteralPath $nativeAbnormal.RunTemp) -and $nativeAbnormal.CleanupDelta -eq 2) "delta=$($nativeAbnormal.CleanupDelta)"
+
+        $nativeChild = & $invokeNativeWrapper "spawn-child" "child"
+        $nativeChildDir = $nativeChild.RunTemp.Trim()
+        $nativeChildMarker = if ($nativeChildDir) { Join-Path $nativeChildDir "job-empty.marker" } else { "" }
+        Check "native_wrapper_child_exit_retained" ($nativeChild.Exit -eq 3 -and $nativeChild.Text -like "*TEMP_CLEANUP=RETAINED*" -and $nativeChild.Text -like "*job_active:*" -and $nativeChildDir -and (Test-Path -LiteralPath $nativeChildDir) -and $nativeChild.CleanupDelta -eq 2) "exit=$($nativeChild.Exit) dir=$nativeChildDir"
+        $nativeChildTemp = ([string]$nativeChild.Map["TEMP"]).Trim()
+        Check "native_child_temp_still_isolated" ($nativeChildTemp -and $nativeChildTemp -eq $nativeChild.RunTemp.Trim()) "TEMP=$nativeChildTemp"
+        $nativeMarkerSeen = $false
+        $nativeDeadline = (Get-Date).AddSeconds(20)
+        while ((Get-Date) -lt $nativeDeadline) {
+            if ($nativeChildMarker -and (Test-Path -LiteralPath $nativeChildMarker)) { $nativeMarkerSeen = $true; break }
+            Start-Sleep -Milliseconds 300
+        }
+        Check "native_child_empty_marker_published" $nativeMarkerSeen
+        $nativeAfter = & $invokeNativeWrapper "ok" "after"
+        Check "native_orphan_swept_after_child_exit" ($nativeAfter.Exit -eq 0 -and $nativeAfter.Text -like "*ORPHAN_TEMP_REMOVED=*" -and $nativeChildDir -and -not (Test-Path -LiteralPath $nativeChildDir) -and $nativeAfter.RunTemp -and -not (Test-Path -LiteralPath $nativeAfter.RunTemp)) "exit=$($nativeAfter.Exit)"
+    } finally {
+        $env:PATH = $nativeOldPath
+        $env:TEMP = $nativeOldTemp
+        $env:TMP = $nativeOldTmp
+        $env:TMPDIR = $nativeOldTmpDir
+        if ($null -eq $nativeOldCleanupLog) { Remove-Item Env:\VD_CLEANUP_LOG -ErrorAction SilentlyContinue } else { $env:VD_CLEANUP_LOG = $nativeOldCleanupLog }
+        if ($null -eq $nativeOldProbe) { Remove-Item Env:\CLAUDE_PROBE -ErrorAction SilentlyContinue } else { $env:CLAUDE_PROBE = $nativeOldProbe }
+        if ($null -eq $nativeOldMode) { Remove-Item Env:\CLAUDE_STUB_MODE -ErrorAction SilentlyContinue } else { $env:CLAUDE_STUB_MODE = $nativeOldMode }
+        if ($null -eq $nativeOldRunTemp) { Remove-Item Env:\VIDEO_DIRECTOR_RUN_TEMP -ErrorAction SilentlyContinue } else { $env:VIDEO_DIRECTOR_RUN_TEMP = $nativeOldRunTemp }
+        if ($null -eq $nativeOldRunId) { Remove-Item Env:\VIDEO_DIRECTOR_RUN_ID -ErrorAction SilentlyContinue } else { $env:VIDEO_DIRECTOR_RUN_ID = $nativeOldRunId }
+        if ($null -eq $nativeOldWorktreeRoot) { Remove-Item Env:\VIDEO_DIRECTOR_WORKTREE_ROOT -ErrorAction SilentlyContinue } else { $env:VIDEO_DIRECTOR_WORKTREE_ROOT = $nativeOldWorktreeRoot }
     }
 
     # =====================================================================
