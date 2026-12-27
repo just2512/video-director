@@ -423,6 +423,32 @@ def _manifest_entry_record(ref: str, item: dict) -> dict:
     return record
 
 
+def _plugin_state_seed_sources(project_id: str) -> list[str]:
+    """Return the plugin-state closure seed only when that file really exists.
+
+    Missing plugin state is not a dependency and never creates directories.  A
+    linked, reparse-point or non-regular state path fails closed through the
+    plugin host's own path validation before any closure is computed.
+    """
+    from video_director.plugin_host import state as plugin_host_state
+
+    try:
+        state_path = plugin_host_state.plugin_state_path(
+            project_id, create=False)
+    except plugin_host_state.PluginStateError as exc:
+        raise HistoryError(f"插件状态路径不安全，拒绝保存工程版本：{exc}") from exc
+    if state_path is None:
+        return []
+    try:
+        metadata = state_path.lstat()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise HistoryError(f"插件状态不可验证，拒绝保存工程版本：{exc}") from exc
+    if _is_linked_entry(metadata) or not stat.S_ISREG(metadata.st_mode):
+        raise HistoryError("插件状态不是可信的普通文件，拒绝保存工程版本")
+    return [plugin_host_state.PLUGIN_STATE_REF]
+
 
 class ProjectVersionStore:
     """Immutable project versions backed by a private Git DAG."""
@@ -689,7 +715,12 @@ class ProjectVersionStore:
         film_revision = film_state["rev"]
         film_digest = _sha256_bytes(film_text.encode("utf-8"))
 
-        closure = compute_dependency_closure(self.project_id)
+        seed_sources = _plugin_state_seed_sources(self.project_id)
+        if seed_sources:
+            closure = compute_dependency_closure(
+                self.project_id, seed_sources=seed_sources)
+        else:
+            closure = compute_dependency_closure(self.project_id)
         film_record = closure.get("film") or {}
         closure_film_sha = film_record.get("sha256")
         if film_record.get("status") != "PRESENT":

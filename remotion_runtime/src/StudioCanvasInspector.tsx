@@ -32,6 +32,14 @@ import {createPortal, flushSync} from "react-dom";
 import {createRoot, type Root} from "react-dom/client";
 import {FilmScopesPanel} from "./FilmScopesPanel";
 import {HistoryStudioPanel} from "./HistoryStudioPanel";
+import {
+  WorkbenchGate,
+  WorkbenchGatesProvider,
+  WorkbenchHost,
+  deriveWorkbenchGates,
+  useWorkbenchGates,
+  useWorkbenchPlugins,
+} from "./WorkbenchHost";
 
 type Rect = {x?: number; y?: number; width?: number; height?: number};
 type FilmStudioGesturePointerInput = Pick<PointerEvent,"pointerId"|"clientX"|"clientY"|"preventDefault"> & {
@@ -2188,6 +2196,7 @@ const GradeCurveEditor: React.FC<{
 };
 
 const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: string; emptyMessage?: string}> = ({clip, projectId, emptyMessage}) => {
+  const workbenchGates = useWorkbenchGates();
   const [feedback, setFeedback] = useState("");
   const [copyFields,setCopyFields] = useState<FilmClipCopyField[]>(()=>[...FILM_CLIP_COPY_FIELDS]);
   const [copyFeedback,setCopyFeedback] = useState("");
@@ -2516,7 +2525,7 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
             onChange={(event) => update("title", event.currentTarget.value)} />
         </label>
       </div>
-      {clip.tag === "video" || clip.tag === "img" ? <section className="fs-inspector-section fs-grade-editor" data-film-grade-editor="true"
+      {clip.tag === "video" || clip.tag === "img" ? (workbenchGates.color ? <section className="fs-inspector-section fs-grade-editor" data-film-grade-editor="true"
         data-grade-version={gradeDraft.error ? "unsupported" : gradeDraft.sourceVersion} data-grade-supported={gradeDraft.error ? "false" : "true"}>
         <h4>调色 Grade</h4>
         <p className="fs-inspector-description">Color Workbench：Basic + Color Wheels + Curves + HSL + LUT。v1/v2 保持原有懒折叠行为；v3 区段全部中性时回退 v1/v2，任一区段非中性时写入完整 v3 文档。预览、Screening 与导出共用同一 Runtime 帧变换；中性值不写入文档。</p>
@@ -2654,7 +2663,10 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
             }}>应用到所选片段</button>
         </div>
         {gradeFeedback?<div className="fs-alert fs-visible fs-error" role="status">{gradeFeedback}</div>:null}
-      </section> : null}
+      </section> : <section className="fs-inspector-section fs-grade-editor" data-film-grade-editor="true" data-workbench-disabled="color">
+        <h4>调色 Grade</h4>
+        <p className="fs-inspector-description" data-grade-disabled-notice="true">调色工作台（Color）已在本项目禁用。已有 Grade 数据保持不变，不会修改 film.html；可在“工作台”面板重新启用。</p>
+      </section>) : null}
       {clip.tag!=="audio" && clip.tag!=="unmatched" && clip.tag!=="gap" ? <section className="fs-inspector-section fs-keyframe-editor" data-film-keyframe-editor="true">
         <h4>视觉关键帧</h4>
         <p className="fs-inspector-description">关键帧使用片段相对时间。拖动曲线节点调整时间和值；缓动由右侧节点决定。修改后点击“应用片段属性”。</p>
@@ -4520,6 +4532,8 @@ const StudioReactOwner: React.FC = () => {
   const timelineFilm = useFilmStoreField("film");
   const timelineProjectId = useFilmStoreField("projectId");
   const timelineRevision = useFilmStoreField("revision");
+  const workbenchPlugins = useWorkbenchPlugins(timelineProjectId);
+  const workbenchGates = deriveWorkbenchGates(workbenchPlugins.state);
   const timelineDuration = useFilmStoreField("duration");
   const timelinePixelsPerSecond = useFilmStoreField("pixelsPerSecond");
   const timelineSelectedIdsVersion = useFilmStoreField("selectedIdsVersion");
@@ -4539,7 +4553,7 @@ const StudioReactOwner: React.FC = () => {
   const canvasElement = useFilmStoreField("canvasElementSelection");
   const element = canvasElement;
   return (
-    <>
+    <WorkbenchGatesProvider value={workbenchGates}>
       <FilmStoreDiagnostics />
       {assetsModel ? studioPortal("fs-assets-list", <StudioAssets model={assetsModel} mode={assetMode} />) : null}
       {timelineSurface ? studioPortal("fs-timeline", <TimelineSurface model={timelineSurface} />) : null}
@@ -4552,13 +4566,24 @@ const StudioReactOwner: React.FC = () => {
         "fs-react-canvas-inspector",
         element ? <CanvasInspector key={element.clipId + "::" + element.selector} element={element} /> : null
       ) : null}
-      {studioPortal("fs-side-inspector", <FilmScopesPanel />)}
+      {studioPortal("fs-side-inspector", <WorkbenchGate workbench="color" label="Scopes"><FilmScopesPanel /></WorkbenchGate>)}
       {timelineProjectId ? studioPortal(
         "fs-react-history-panel",
-        <HistoryStudioPanel key={timelineProjectId} projectId={timelineProjectId} revision={timelineRevision} />
+        <WorkbenchGate workbench="history" label="项目历史 History">
+          <HistoryStudioPanel key={timelineProjectId} projectId={timelineProjectId} revision={timelineRevision} />
+        </WorkbenchGate>
       ) : null}
+      {studioPortal(
+        "fs-react-workbench-host",
+        <WorkbenchHost
+          state={workbenchPlugins.state}
+          busyPluginId={workbenchPlugins.busyPluginId}
+          onToggle={workbenchPlugins.toggle}
+          onRetry={workbenchPlugins.refresh}
+        />
+      )}
       {timelineContextMenu ? <StudioTimelineContextMenu model={timelineContextMenu} /> : null}
-    </>
+    </WorkbenchGatesProvider>
   );
 };
 

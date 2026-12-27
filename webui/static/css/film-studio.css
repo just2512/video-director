@@ -467,3 +467,16 @@ html.fs-studio-open,html.fs-studio-open body{overflow:hidden!important}
 .fs-review-entry-head{color:#8fd7e8;white-space:nowrap}
 .fs-review-entry-text{flex:1 1 160px;min-width:0;color:#e8eef2;overflow-wrap:anywhere}
 .fs-review-entry-meta{color:#8fa3b2;font-variant-numeric:tabular-nums;white-space:nowrap}
+/* B6 phase 2 built-in Workbench Host (plugin registry UI). */
+.fs-workbench-host{margin-bottom:6px}
+.fs-workbench-list{list-style:none;margin:6px 0 0;padding:0;display:flex;flex-direction:column;gap:4px}
+.fs-workbench-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 6px;border:1px solid #333;border-radius:4px;background:#161616}
+.fs-workbench-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
+.fs-workbench-label{font-size:11px;font-weight:600;color:#eee}
+.fs-workbench-id{font-size:10px;color:#9a9a9a;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fs-workbench-warning{font-size:10px;color:#e0a458;overflow-wrap:anywhere}
+.fs-workbench-core,.fs-workbench-unavailable{font-size:10px;color:#9a9a9a;white-space:nowrap}
+.fs-workbench-disabled{border-left:2px solid #b08b4b;padding-left:8px}
+.film-studio-panel[data-workbench-screening="disabled"] #fs-filmstrip,
+.film-studio-panel[data-workbench-screening="disabled"] #fs-review-toolbar,
+.film-studio-panel[data-workbench-screening="disabled"] #fs-review-overlay{display:none!important}
