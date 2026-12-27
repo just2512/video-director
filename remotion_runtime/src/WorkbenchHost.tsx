@@ -100,6 +100,14 @@ const EMPTY_HOST_STATE: WorkbenchHostState = {
   error: null,
 };
 
+const createLoadingHostState = (projectId: string): WorkbenchHostState => ({
+  projectId,
+  status: "loading",
+  plugins: [],
+  diagnostics: [],
+  error: null,
+});
+
 const WorkbenchGatesContext = React.createContext<WorkbenchGates>(
   DEFAULT_WORKBENCH_GATES,
 );
@@ -237,6 +245,10 @@ export const useWorkbenchPlugins = (projectId: string): WorkbenchPluginsControll
   const [busyPluginId, setBusyPluginId] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const generationRef = useRef(0);
+  const exposedState = useMemo(() => {
+    if (state.projectId === normalizedProjectId) return state;
+    return normalizedProjectId ? createLoadingHostState(normalizedProjectId) : EMPTY_HOST_STATE;
+  }, [state, normalizedProjectId]);
 
   useEffect(() => {
     generationRef.current += 1;
@@ -247,13 +259,7 @@ export const useWorkbenchPlugins = (projectId: string): WorkbenchPluginsControll
       return;
     }
     const controller = new AbortController();
-    setState({
-      projectId: normalizedProjectId,
-      status: "loading",
-      plugins: [],
-      diagnostics: [],
-      error: null,
-    });
+    setState(createLoadingHostState(normalizedProjectId));
     setBusyPluginId(null);
     const url = `/api/editor/film/plugins?project_id=${encodeURIComponent(normalizedProjectId)}`;
     fetch(url, {signal: controller.signal, cache: "no-store", credentials: "same-origin"})
@@ -352,7 +358,7 @@ export const useWorkbenchPlugins = (projectId: string): WorkbenchPluginsControll
     }
   }, [normalizedProjectId]);
 
-  return {state, busyPluginId, toggle, refresh};
+  return {state: exposedState, busyPluginId, toggle, refresh};
 };
 
 export interface WorkbenchHostProps {

@@ -26875,6 +26875,13 @@
     diagnostics: [],
     error: null
   };
+  var createLoadingHostState = (projectId) => ({
+    projectId,
+    status: "loading",
+    plugins: [],
+    diagnostics: [],
+    error: null
+  });
   var WorkbenchGatesContext = import_react5.default.createContext(
     DEFAULT_WORKBENCH_GATES
   );
@@ -26975,6 +26982,10 @@
     const [busyPluginId, setBusyPluginId] = (0, import_react5.useState)(null);
     const [reloadToken, setReloadToken] = (0, import_react5.useState)(0);
     const generationRef = (0, import_react5.useRef)(0);
+    const exposedState = (0, import_react5.useMemo)(() => {
+      if (state.projectId === normalizedProjectId) return state;
+      return normalizedProjectId ? createLoadingHostState(normalizedProjectId) : EMPTY_HOST_STATE;
+    }, [state, normalizedProjectId]);
     (0, import_react5.useEffect)(() => {
       generationRef.current += 1;
       const generation = generationRef.current;
@@ -26984,13 +26995,7 @@
         return;
       }
       const controller = new AbortController();
-      setState({
-        projectId: normalizedProjectId,
-        status: "loading",
-        plugins: [],
-        diagnostics: [],
-        error: null
-      });
+      setState(createLoadingHostState(normalizedProjectId));
       setBusyPluginId(null);
       const url = `/api/editor/film/plugins?project_id=${encodeURIComponent(normalizedProjectId)}`;
       fetch(url, { signal: controller.signal, cache: "no-store", credentials: "same-origin" }).then(async (response) => {
@@ -27083,7 +27088,7 @@
         if (generation === generationRef.current) setBusyPluginId(null);
       }
     }, [normalizedProjectId]);
-    return { state, busyPluginId, toggle, refresh };
+    return { state: exposedState, busyPluginId, toggle, refresh };
   };
   var WorkbenchHost = ({
     state,

@@ -374,6 +374,212 @@ def test_workbench_host_project_switch_reloads_state_and_ignores_stale_response(
         _stop_server(server, thread)
 
 
+def test_workbench_host_switch_after_ready_never_exposes_previous_project_state(
+    tmp_path, monkeypatch,
+):
+    storage = tmp_path / "composer"
+    storage.mkdir()
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    run_temp = tmp_path / "run-temp"
+    run_temp.mkdir()
+    monkeypatch.setenv("VIDEO_DIRECTOR_RUN_TEMP", str(run_temp))
+    project_a = "wb-ready-alpha"
+    project_b = "wb-ready-beta"
+    root_a = _make_project(storage, project_a)
+    root_b = _make_project(storage, project_b)
+    film_a_before = (root_a / "film.html").read_bytes()
+    film_b_before = (root_b / "film.html").read_bytes()
+    revision_a_before = fd.read_project_film(project_a)["rev"]
+    revision_b_before = fd.read_project_film(project_b)["rev"]
+    server, thread = _start_server(storage)
+
+    async def scenario() -> None:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            page = await browser.new_page(viewport={"width": 1440, "height": 1000})
+            errors: list[str] = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            release_b = asyncio.Event()
+            b_intercepted = asyncio.Event()
+
+            async def hold_beta_plugins(route):
+                request = route.request
+                if request.method == "GET" and f"project_id={project_b}" in request.url:
+                    b_intercepted.set()
+                    try:
+                        await asyncio.wait_for(release_b.wait(), timeout=20)
+                    except TimeoutError:
+                        # A timeout releases the delayed response on purpose.
+                        pass
+                try:
+                    await route.continue_()
+                except Exception:  # noqa: BLE001, S110 - aborted stale request is expected
+                    pass
+
+            try:
+                await _open_studio(page, server.server_port, project_a)
+                rows_a_initial = await _rows(page)
+                assert rows_a_initial["video-director.screening"]["state"] == "enabled"
+                await page.locator('[data-workbench-toggle="video-director.screening"]').click()
+                await page.wait_for_function(
+                    "() => document.querySelector('[data-workbench-id=\"video-director.screening\"]')"
+                    "?.getAttribute('data-workbench-state') === 'disabled'"
+                )
+                await page.wait_for_function(
+                    "() => document.querySelector('#film-studio-panel')"
+                    "?.getAttribute('data-workbench-screening') === 'disabled'"
+                )
+                rows_a_ready = await _rows(page)
+                assert rows_a_ready["video-director.screening"]["state"] == "disabled"
+                assert rows_a_ready["video-director.color"]["state"] == "enabled"
+
+                await page.route("**/api/editor/film/plugins*", hold_beta_plugins)
+                await page.evaluate("""() => {
+                  const snapshot = () => {
+                    const host=document.querySelector('#fs-react-workbench-host [data-workbench-host="true"]');
+                    const panel=document.querySelector('#film-studio-panel');
+                    const store=document.querySelector('#fs-react-film-store-state');
+                    const rows={};
+                    for (const row of document.querySelectorAll('#fs-workbench-host [data-workbench-id]')) {
+                      rows[row.getAttribute('data-workbench-id')] = {
+                        state: row.getAttribute('data-workbench-state'),
+                        entrypoint: row.getAttribute('data-workbench-entrypoint'),
+                      };
+                    }
+                    return {
+                      storeProject: store?.getAttribute('data-film-project-id') || null,
+                      hostProjectId: host?.getAttribute('data-workbench-project-id') || null,
+                      hostStatus: host?.getAttribute('data-workbench-status') || null,
+                      screeningAttr: panel?.getAttribute('data-workbench-screening') || null,
+                      rows,
+                    };
+                  };
+                  window.__wbSwitchSnapshots = [snapshot()];
+                  window.__wbSwitchTrace = {loadingCreates: []};
+                  const observer = new MutationObserver(() => {
+                    window.__wbSwitchSnapshots.push(snapshot());
+                  });
+                  for (const id of ['film-studio-panel','fs-react-film-store-state','fs-react-workbench-host']) {
+                    const node = document.getElementById(id);
+                    if (node) observer.observe(node, {attributes: true, childList: true, subtree: true});
+                  }
+                  window.__wbSwitchObserver = observer;
+                  const originalSetAttribute = Element.prototype.setAttribute;
+                  Element.prototype.setAttribute = function(name, value) {
+                    if (name === 'data-workbench-loading' && String(value) === 'true') {
+                      window.__wbSwitchTrace.loadingCreates.push({
+                        storeProject: document.querySelector('#fs-react-film-store-state')
+                          ?.getAttribute('data-film-project-id') || null,
+                        hostProjectId: document.querySelector(
+                          '#fs-react-workbench-host [data-workbench-host="true"]'
+                        )?.getAttribute('data-workbench-project-id') || null,
+                        hostStatus: document.querySelector(
+                          '#fs-react-workbench-host [data-workbench-host="true"]'
+                        )?.getAttribute('data-workbench-status') || null,
+                        rowIds: [...document.querySelectorAll('#fs-workbench-host [data-workbench-id]')]
+                          .map(row => row.getAttribute('data-workbench-id')),
+                      });
+                    }
+                    return originalSetAttribute.call(this, name, value);
+                  };
+                }""")
+
+                await _select_project(page, project_b)
+                await page.evaluate("window.editorLoad()")
+                await asyncio.wait_for(b_intercepted.wait(), timeout=20)
+                await page.wait_for_function(
+                    "(pid) => document.querySelector('#fs-react-film-store-state')"
+                    "?.getAttribute('data-film-project-id') === pid && "
+                    "document.querySelector('#fs-react-workbench-host [data-workbench-host=\"true\"]')"
+                    "?.getAttribute('data-workbench-project-id') === pid && "
+                    "document.querySelector('#fs-react-workbench-host [data-workbench-host=\"true\"]')"
+                    "?.getAttribute('data-workbench-status') === 'loading'",
+                    arg=project_b, timeout=20000,
+                )
+                await page.wait_for_function(
+                    "() => document.querySelector('#film-studio-panel')"
+                    "?.getAttribute('data-workbench-screening') === 'enabled'",
+                    timeout=20000,
+                )
+                during_b_loading = await page.evaluate("""() => {
+                  window.__wbSwitchObserver?.disconnect();
+                  const host=document.querySelector('#fs-react-workbench-host [data-workbench-host="true"]');
+                  const panel=document.querySelector('#film-studio-panel');
+                  return {
+                    snapshots: window.__wbSwitchSnapshots,
+                    trace: window.__wbSwitchTrace,
+                    hostProjectId: host?.getAttribute('data-workbench-project-id') || null,
+                    hostStatus: host?.getAttribute('data-workbench-status') || null,
+                    rowIds: [...document.querySelectorAll('#fs-workbench-host [data-workbench-id]')]
+                      .map(row => row.getAttribute('data-workbench-id')),
+                    screeningAttr: panel?.getAttribute('data-workbench-screening') || null,
+                    colorAttr: panel?.getAttribute('data-workbench-color') || null,
+                    historyAttr: panel?.getAttribute('data-workbench-history') || null,
+                    toolbarDisplay: getComputedStyle(document.querySelector('#fs-review-toolbar')).display,
+                    filmstripDisplay: getComputedStyle(document.querySelector('#fs-filmstrip')).display,
+                    timelineVisible: !!document.querySelector('#fs-timeline [data-react-timeline-surface="true"]'),
+                  };
+                }""")
+                b_snapshots = [
+                    item for item in during_b_loading["snapshots"]
+                    if item["storeProject"] == project_b
+                ]
+                assert b_snapshots, during_b_loading
+                for item in b_snapshots:
+                    assert item["hostProjectId"] == project_b, item
+                    assert item["hostStatus"] == "loading", item
+                    assert item["rows"] == {}, item
+                # The render-phase hook derives B's loading state in the same render
+                # that switches the project. If loading is only applied by a passive
+                # effect after the store already points at B, the first B render can
+                # still expose A's ready/disabled host state.
+                loading_creates = during_b_loading["trace"]["loadingCreates"]
+                assert loading_creates, during_b_loading["trace"]
+                for item in loading_creates:
+                    assert item["storeProject"] == project_a, item
+                assert during_b_loading["hostProjectId"] == project_b, during_b_loading
+                assert during_b_loading["hostStatus"] == "loading", during_b_loading
+                assert during_b_loading["rowIds"] == [], during_b_loading
+                assert during_b_loading["screeningAttr"] == "enabled", during_b_loading
+                assert during_b_loading["colorAttr"] == "enabled", during_b_loading
+                assert during_b_loading["historyAttr"] == "enabled", during_b_loading
+                assert during_b_loading["toolbarDisplay"] != "none", during_b_loading
+                assert during_b_loading["filmstripDisplay"] != "none", during_b_loading
+                assert during_b_loading["timelineVisible"], during_b_loading
+
+                release_b.set()
+                await _wait_host_ready(page, project_b)
+                rows_b_ready = await _rows(page)
+                assert rows_b_ready["video-director.screening"]["state"] == "enabled", rows_b_ready
+                assert rows_b_ready["video-director.color"]["state"] == "enabled", rows_b_ready
+                assert await _panel_attr(page, "data-workbench-screening") == "enabled"
+
+                await _select_project(page, project_a)
+                await page.evaluate("window.editorLoad()")
+                await page.wait_for_function(
+                    "(pid) => document.querySelector('#fs-react-film-store-state')"
+                    "?.getAttribute('data-film-project-id') === pid",
+                    arg=project_a, timeout=20000,
+                )
+                await _wait_host_ready(page, project_a)
+                rows_a_back = await _rows(page)
+                assert rows_a_back["video-director.screening"]["state"] == "disabled", rows_a_back
+                assert await _panel_attr(page, "data-workbench-screening") == "disabled"
+                assert (root_a / "film.html").read_bytes() == film_a_before
+                assert (root_b / "film.html").read_bytes() == film_b_before
+                assert fd.read_project_film(project_a)["rev"] == revision_a_before
+                assert fd.read_project_film(project_b)["rev"] == revision_b_before
+                assert not errors, errors
+            finally:
+                release_b.set()
+                await browser.close()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        _stop_server(server, thread)
+
+
 def test_workbench_host_reports_unknown_and_mismatched_entrypoints(tmp_path, monkeypatch):
     storage = tmp_path / "composer"
     storage.mkdir()
