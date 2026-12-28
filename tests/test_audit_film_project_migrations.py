@@ -310,7 +310,11 @@ def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
     assert old_revision != current_revision
 
     digest = hashlib.sha256(migration_film).hexdigest()
-    object_dir = project / ".video-director" / "history" / "objects"
+    history_root = project / ".video-director" / "history"
+    git_dir = history_root / "git"
+    git_dir.mkdir(parents=True)
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\\n", encoding="utf-8")
+    object_dir = history_root / "objects"
     object_dir.mkdir(parents=True)
     (object_dir / digest).write_bytes(migration_film)
     marker = {
@@ -739,10 +743,21 @@ def test_history_store_preflight_rejects_reparse_paths_without_following_them(
     outside = tmp_path / "outside"
     outside.mkdir()
     marker = project / ".video-director"
-    try:
-        marker.symlink_to(outside, target_is_directory=True)
-    except (OSError, NotImplementedError):
-        pytest.skip("directory symlinks are unavailable on this runner")
+    if os.name == "nt":
+        result = subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(marker), str(outside)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, (
+            f"NTFS directory junction creation failed: {result.stdout} {result.stderr}"
+        )
+    else:
+        try:
+            marker.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"directory symlinks are unavailable on this runner: {exc}")
 
     assert auditor._history_store_unavailable_reason(project) == (
         "HISTORY_STORE_PATH_UNSAFE"
@@ -758,55 +773,33 @@ def test_history_store_preflight_rejects_reparse_head_without_following_it(
     git_dir = project / ".video-director" / "history" / "git"
     git_dir.mkdir(parents=True)
     outside_head = tmp_path / "outside-head"
-    outside_head.write_text("ref: refs/heads/main", encoding="utf-8")
-    try:
-        (git_dir / "HEAD").symlink_to(outside_head)
-    except (OSError, NotImplementedError):
-        pytest.skip("file symlinks are unavailable on this runner")
+    if os.name == "nt":
+        outside_head.mkdir()
+        outside_marker = outside_head / "sentinel"
+        outside_marker.write_text("unchanged", encoding="utf-8")
+        result = subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(git_dir / "HEAD"), str(outside_head)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, (
+            f"NTFS HEAD junction creation failed: {result.stdout} {result.stderr}"
+        )
+    else:
+        outside_head.write_text("ref: refs/heads/main", encoding="utf-8")
+        try:
+            (git_dir / "HEAD").symlink_to(outside_head)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"file symlinks are unavailable on this runner: {exc}")
 
     assert auditor._history_store_unavailable_reason(project) == (
         "HISTORY_STORE_HEAD_UNSAFE"
     )
-    assert outside_head.read_text(encoding="utf-8") == "ref: refs/heads/main"
-
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS junction acceptance")
-def test_history_store_preflight_rejects_ntfs_junction_without_following_target(
-        tmp_path):
-    from tools import audit_film_project_migrations as auditor
-
-    project = tmp_path / "project"
-    project.mkdir()
-    outside = tmp_path / "outside-history"
-    outside.mkdir()
-    junction = project / ".video-director"
-    result = subprocess.run(
-        ["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, (
-        f"junction creation failed: {result.stdout} {result.stderr}"
-    )
-
-    outside_before = {
-        path.relative_to(outside).as_posix(): (
-            path.lstat().st_mode, path.lstat().st_size, path.lstat().st_mtime_ns
-        )
-        for path in outside.rglob("*")
-    }
-    assert auditor._history_store_unavailable_reason(project) == (
-        "HISTORY_STORE_PATH_UNSAFE"
-    )
-    outside_after = {
-        path.relative_to(outside).as_posix(): (
-            path.lstat().st_mode, path.lstat().st_size, path.lstat().st_mtime_ns
-        )
-        for path in outside.rglob("*")
-    }
-    assert outside_after == outside_before
+    if os.name == "nt":
+        assert outside_marker.read_text(encoding="utf-8") == "unchanged"
+    else:
+        assert outside_head.read_text(encoding="utf-8") == "ref: refs/heads/main"
 
 
 
