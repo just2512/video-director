@@ -758,7 +758,7 @@ def test_history_store_preflight_rejects_reparse_head_without_following_it(
     git_dir = project / ".video-director" / "history" / "git"
     git_dir.mkdir(parents=True)
     outside_head = tmp_path / "outside-head"
-    outside_head.write_text("ref: refs/heads/main\\n", encoding="utf-8")
+    outside_head.write_text("ref: refs/heads/main", encoding="utf-8")
     try:
         (git_dir / "HEAD").symlink_to(outside_head)
     except (OSError, NotImplementedError):
@@ -767,7 +767,7 @@ def test_history_store_preflight_rejects_reparse_head_without_following_it(
     assert auditor._history_store_unavailable_reason(project) == (
         "HISTORY_STORE_HEAD_UNSAFE"
     )
-    assert outside_head.read_text(encoding="utf-8") == "ref: refs/heads/main\\n"
+    assert outside_head.read_text(encoding="utf-8") == "ref: refs/heads/main"
 
 
 def test_migration_marker_with_stale_composition_revision_is_blocked(tmp_path):
