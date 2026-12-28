@@ -313,7 +313,7 @@ def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
     history_root = project / ".video-director" / "history"
     git_dir = history_root / "git"
     git_dir.mkdir(parents=True)
-    (git_dir / "HEAD").write_text("ref: refs/heads/main\\n", encoding="utf-8")
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
     object_dir = history_root / "objects"
     object_dir.mkdir(parents=True)
     (object_dir / digest).write_bytes(migration_film)
