@@ -128,6 +128,9 @@ def _post_settings_json(storage, monkeypatch, path, payload):
     monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
     monkeypatch.setattr(config, "composer_storage_root", lambda: storage)
     model_config._cache = None
+    from video_director import llm_provider
+    previous_runtime_config = llm_provider._runtime_config
+    previous_provider_cache = llm_provider._provider_cache
     import webui.server as web_server
     web_server = importlib.reload(web_server)
     monkeypatch.setattr(web_server, "COMPOSER_ROOT", storage)
@@ -148,6 +151,12 @@ def _post_settings_json(storage, monkeypatch, path, payload):
         server.server_close()
         thread.join(timeout=5)
         model_config._cache = None
+        # Saving the temporary config calls sync_llm_provider(), which writes the
+        # process-global llm_provider runtime state. Restore it so later tests in
+        # the same pytest process never inherit a real provider pointing at the
+        # temporary test endpoint.
+        llm_provider._runtime_config = previous_runtime_config
+        llm_provider._provider_cache = previous_provider_cache
 
 
 def test_model_config_endpoint_partial_save_preserves_unsubmitted_roles(tmp_path, monkeypatch):
@@ -172,6 +181,33 @@ def test_model_config_endpoint_partial_save_preserves_unsubmitted_roles(tmp_path
     assert saved["image"]["api_key"] == "local-image-secret"
     assert saved["video"]["api_key"] == "local-video-secret"
     assert "local-llm-secret" not in json.dumps(result)
+
+
+def test_model_config_endpoint_does_not_leak_llm_runtime_config(tmp_path, monkeypatch):
+    """Saving llm config over HTTP must restore the process-global LLM runtime state.
+
+    sync_llm_provider() writes llm_provider._runtime_config from the temporary
+    test config; a leak here makes later tests in the same pytest process issue
+    real LLM retries against the test endpoint (e.g. shotcraft graphic fallback).
+    """
+    from video_director import llm_provider
+
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    path = storage / "model_config.json"
+    path.write_text(json.dumps({
+        "llm": {"api_key": "local-llm-secret", "base_url": "https://llm.example/v9", "model": "llm"},
+    }), encoding="utf-8")
+    before_runtime = llm_provider._runtime_config
+    before_cache = llm_provider._provider_cache
+
+    result = _post_settings_json(storage, monkeypatch, "/api/model_config", {
+        "configs": {"llm": {"api_key": "__KEEP__", "model": "llm-v9"}},
+    })
+
+    assert result["ok"] is True
+    assert llm_provider._runtime_config == before_runtime
+    assert llm_provider._provider_cache is before_cache
 
 
 def test_settings_import_endpoint_preserves_unlisted_local_roles(tmp_path, monkeypatch):
@@ -217,6 +253,11 @@ def test_legacy_llm_config_migration_preserves_other_local_roles(tmp_path, monke
     }), encoding="utf-8")
     monkeypatch.setattr(config, "composer_storage_root", lambda: storage)
     model_config._cache = None
+    from video_director import llm_provider
+    # _load_llm_config() syncs the migrated llm role into the process-global
+    # llm_provider runtime state; restore both globals after this test.
+    monkeypatch.setattr(llm_provider, "_runtime_config", llm_provider._runtime_config)
+    monkeypatch.setattr(llm_provider, "_provider_cache", llm_provider._provider_cache)
 
     import webui.server as web_server
     web_server = importlib.reload(web_server)

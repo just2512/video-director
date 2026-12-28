@@ -310,6 +310,10 @@ class TestAIProviderDispatch:
         except ImportError:
             pytest.skip("playwright 不可用")
         import video_director.generation as gmod
+        from video_director import llm_provider
+        # Keep the deterministic graphic fallback hermetic: a leaked global
+        # llm_provider runtime config must not turn this into real LLM retries.
+        monkeypatch.setattr(llm_provider, "get_llm", lambda: None)
         orig = gmod._role_cfg
         gmod._role_cfg = lambda role: {"api_key": ""}
         try:

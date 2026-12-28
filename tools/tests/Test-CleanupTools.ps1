@@ -1038,7 +1038,7 @@ try {
     $cleanupLog = Join-Path $root "cleanup-calls.log"
     $cleanupStub = Join-Path $wrapperRoot "tools/cleanup_merged_local_branches.ps1"
     Set-Content -LiteralPath $cleanupStub -Value @(
-        '$line = "CLEANUP " + ($args -join " ") + " CLAUDE_CONFIG_DIR=" + $env:CLAUDE_CONFIG_DIR',
+        '$line = "CLEANUP " + ($args -join " ") + " |CLAUDE_CONFIG_DIR=" + $env:CLAUDE_CONFIG_DIR + " |LOCALAPPDATA=" + $env:LOCALAPPDATA',
         'Add-Content -LiteralPath $env:VD_CLEANUP_LOG -Value $line',
         'exit 0'
     )
@@ -1070,6 +1070,9 @@ try {
         "echo TMPDIR=%TMPDIR%>> `"%CLAUDE_PROBE%`"",
         "echo RUN_TEMP=%VIDEO_DIRECTOR_RUN_TEMP%>> `"%CLAUDE_PROBE%`"",
         "echo CLAUDE_CONFIG_DIR=%CLAUDE_CONFIG_DIR%>> `"%CLAUDE_PROBE%`"",
+        "echo LOCALAPPDATA=%LOCALAPPDATA%>> `"%CLAUDE_PROBE%`"",
+        "if not exist `"%LOCALAPPDATA%\claude-cli-nodejs\Cache`" mkdir `"%LOCALAPPDATA%\claude-cli-nodejs\Cache`" >nul 2>&1",
+        "echo probe> `"%LOCALAPPDATA%\claude-cli-nodejs\Cache\mcp-probe.log`"",
         "exit /b 0"
     )
 
@@ -1097,12 +1100,19 @@ try {
     $oldMachineTmp = $env:TMP
     $oldMachineTmpDir = $env:TMPDIR
     $oldClaudeConfigDir = $env:CLAUDE_CONFIG_DIR
+    $oldLocalAppDataEnv = $env:LOCALAPPDATA
     $sentinelConfigRoot = Join-Path $root "sentinel-claude-config"
     New-Item -ItemType Directory -Path $sentinelConfigRoot -Force | Out-Null
     $sentinelConfigFile = Join-Path $sentinelConfigRoot "settings.json"
     Set-Content -LiteralPath $sentinelConfigFile -Value '{"sentinel":true}' -Encoding UTF8
     $sentinelHashBefore = (Get-FileHash -LiteralPath $sentinelConfigFile -Algorithm SHA256).Hash
+    $sentinelLocalAppData = Join-Path $root "sentinel-localappdata"
+    New-Item -ItemType Directory -Path $sentinelLocalAppData -Force | Out-Null
+    $sentinelLocalAppDataFile = Join-Path $sentinelLocalAppData "marker.txt"
+    Set-Content -LiteralPath $sentinelLocalAppDataFile -Value "sentinel-localappdata" -Encoding UTF8
+    $sentinelLocalAppDataHashBefore = (Get-FileHash -LiteralPath $sentinelLocalAppDataFile -Algorithm SHA256).Hash
     $env:CLAUDE_CONFIG_DIR = $sentinelConfigRoot
+    $env:LOCALAPPDATA = $sentinelLocalAppData
     $env:TEMP = $wrapperTemp
     $env:TMP = $wrapperTemp
     $env:TMPDIR = $wrapperTemp
@@ -1117,6 +1127,8 @@ try {
         $env:TMPDIR = $oldMachineTmpDir
         if ($null -eq $oldClaudeConfigDir) { Remove-Item Env:\CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue }
         else { $env:CLAUDE_CONFIG_DIR = $oldClaudeConfigDir }
+        if ($null -eq $oldLocalAppDataEnv) { Remove-Item Env:\LOCALAPPDATA -ErrorAction SilentlyContinue }
+        else { $env:LOCALAPPDATA = $oldLocalAppDataEnv }
         $env:PATH = $oldPath
         Remove-Item Env:\VD_HELPER_ENV_PROBE -ErrorAction SilentlyContinue
     }
@@ -1161,12 +1173,29 @@ try {
     Check "claude_config_dir_created_in_repo" (Test-Path -LiteralPath $expectedClaudeConfigRoot -PathType Container)
     Check "original_claude_config_dir_preserved" ((Test-Path -LiteralPath $sentinelConfigFile -PathType Leaf) -and ((Get-FileHash -LiteralPath $sentinelConfigFile -Algorithm SHA256).Hash -eq $sentinelHashBefore))
 
+    $expectedLocalAppDataRoot = [System.IO.Path]::GetFullPath((Join-Path $wrapperRoot ".claude/localappdata")).TrimEnd('\','/')
+    $probeLocalAppData = (($probe | Where-Object { $_ -like "LOCALAPPDATA=*" }) -replace "^LOCALAPPDATA=", "").Trim()
+    $probeLocalAppDataFull = if ($probeLocalAppData) { [System.IO.Path]::GetFullPath($probeLocalAppData).TrimEnd('\','/') } else { "" }
+    Check "claude_child_saw_repo_localappdata" ($probeLocalAppData -and $probeLocalAppDataFull.Equals($expectedLocalAppDataRoot, [System.StringComparison]::OrdinalIgnoreCase)) "LOCALAPPDATA=$probeLocalAppData expected=$expectedLocalAppDataRoot"
+    Check "claude_localappdata_dir_created_in_repo" (Test-Path -LiteralPath $expectedLocalAppDataRoot -PathType Container)
+    Check "claude_localappdata_mcp_log_landed_in_repo" (Test-Path -LiteralPath (Join-Path $expectedLocalAppDataRoot "claude-cli-nodejs/Cache/mcp-probe.log") -PathType Leaf)
+    Check "original_localappdata_preserved" ((Test-Path -LiteralPath $sentinelLocalAppDataFile -PathType Leaf) -and ((Get-FileHash -LiteralPath $sentinelLocalAppDataFile -Algorithm SHA256).Hash -eq $sentinelLocalAppDataHashBefore))
+
     $cleanupCalls = if (Test-Path -LiteralPath $cleanupLog) { @(Get-Content -LiteralPath $cleanupLog) } else { @() }
     Check "branch_cleanup_ran_twice" ($cleanupCalls.Count -eq 2) "count=$($cleanupCalls.Count)"
     $sentinelFull = [System.IO.Path]::GetFullPath($sentinelConfigRoot).TrimEnd('\','/')
-    $cleanupConfigDirs = @($cleanupCalls | ForEach-Object {
-        if ($_ -match "CLAUDE_CONFIG_DIR=(.+)$") { $Matches[1].Trim() } else { "" }
-    })
+    $sentinelLocalAppDataFull = [System.IO.Path]::GetFullPath($sentinelLocalAppData).TrimEnd('\','/')
+    $cleanupConfigDirs = @()
+    $cleanupLocalAppDataDirs = @()
+    foreach ($callLine in $cleanupCalls) {
+        if ($callLine -match "\|CLAUDE_CONFIG_DIR=(.*?) \|LOCALAPPDATA=(.*)$") {
+            $cleanupConfigDirs += $Matches[1].Trim()
+            $cleanupLocalAppDataDirs += $Matches[2].Trim()
+        } else {
+            $cleanupConfigDirs += ""
+            $cleanupLocalAppDataDirs += ""
+        }
+    }
     $cleanupConfigsMatch = $cleanupConfigDirs.Count -eq 2
     foreach ($dir in $cleanupConfigDirs) {
         if (-not $dir -or -not ([System.IO.Path]::GetFullPath($dir).TrimEnd('\','/')).Equals($sentinelFull, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -1174,6 +1203,13 @@ try {
         }
     }
     Check "wrapper_cleanup_keeps_original_claude_config_dir" $cleanupConfigsMatch "dirs=$($cleanupConfigDirs -join ',') sentinel=$sentinelFull"
+    $cleanupLocalAppDataMatch = $cleanupLocalAppDataDirs.Count -eq 2
+    foreach ($dir in $cleanupLocalAppDataDirs) {
+        if (-not $dir -or -not ([System.IO.Path]::GetFullPath($dir).TrimEnd('\','/')).Equals($sentinelLocalAppDataFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $cleanupLocalAppDataMatch = $false
+        }
+    }
+    Check "wrapper_cleanup_keeps_original_localappdata" $cleanupLocalAppDataMatch "dirs=$($cleanupLocalAppDataDirs -join ',') sentinel=$sentinelLocalAppDataFull"
 
     # A reparse-point temp root must fail closed before writing any run temp.
     $unsafeRoot = Join-Path $root "unsafe-wrapper"
@@ -1232,13 +1268,16 @@ public static class Program {
             "RUN_ID=" + Environment.GetEnvironmentVariable("VIDEO_DIRECTOR_RUN_ID"),
             "WORKTREE_ROOT=" + Environment.GetEnvironmentVariable("VIDEO_DIRECTOR_WORKTREE_ROOT"),
             "CLAUDE_CONFIG_DIR=" + Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR"),
+            "LOCALAPPDATA=" + Environment.GetEnvironmentVariable("LOCALAPPDATA"),
             "ARGS=" + string.Join("|", args)
         };
         if (!string.IsNullOrEmpty(probe)) File.WriteAllLines(probe, lines);
         string mode = Environment.GetEnvironmentVariable("CLAUDE_STUB_MODE") ?? "ok";
         if (mode == "exit7") return 7;
         if (mode == "spawn-child") {
-            var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -Command Start-Sleep -Seconds 3");
+            string childScript = "@(('LOCALAPPDATA=' + $env:LOCALAPPDATA), ('CLAUDE_CONFIG_DIR=' + $env:CLAUDE_CONFIG_DIR), ('TEMP=' + $env:TEMP)) | Set-Content -LiteralPath $env:CLAUDE_CHILD_PROBE -Encoding UTF8; Start-Sleep -Seconds 3";
+            string encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(childScript));
+            var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -EncodedCommand " + encoded);
             psi.UseShellExecute = false;
             var child = Process.Start(psi);
             if (child != null && !string.IsNullOrEmpty(probe)) {
@@ -1266,12 +1305,15 @@ public static class Program {
     $nativeOldRunId = $env:VIDEO_DIRECTOR_RUN_ID
     $nativeOldWorktreeRoot = $env:VIDEO_DIRECTOR_WORKTREE_ROOT
     $nativeOldClaudeConfigDir = $env:CLAUDE_CONFIG_DIR
+    $nativeOldLocalAppData = $env:LOCALAPPDATA
+    $nativeOldChildProbe = $env:CLAUDE_CHILD_PROBE
     $env:VD_CLEANUP_LOG = $cleanupLog
     $env:PATH = $nativeStubDir + [System.IO.Path]::PathSeparator + $nativeOldPath
     $env:TEMP = $wrapperTemp
     $env:TMP = $wrapperTemp
     $env:TMPDIR = $wrapperTemp
     $env:CLAUDE_CONFIG_DIR = $sentinelConfigRoot
+    $env:LOCALAPPDATA = $sentinelLocalAppData
     Remove-Item Env:\VIDEO_DIRECTOR_RUN_TEMP -ErrorAction SilentlyContinue
     Remove-Item Env:\VIDEO_DIRECTOR_RUN_ID -ErrorAction SilentlyContinue
     Remove-Item Env:\VIDEO_DIRECTOR_WORKTREE_ROOT -ErrorAction SilentlyContinue
@@ -1279,7 +1321,9 @@ public static class Program {
     $invokeNativeWrapper = {
         param([string]$Mode, [string]$Tag)
         $nativeProbe = Join-Path $root ("native-probe-" + $Tag + ".txt")
+        $nativeChildProbe = Join-Path $root ("native-child-env-" + $Tag + ".txt")
         $env:CLAUDE_PROBE = $nativeProbe
+        $env:CLAUDE_CHILD_PROBE = $nativeChildProbe
         $env:CLAUDE_STUB_MODE = $Mode
         $cleanupBefore = if (Test-Path -LiteralPath $cleanupLog) { @(Get-Content -LiteralPath $cleanupLog).Count } else { 0 }
         Push-Location $wrapperRoot
@@ -1302,6 +1346,7 @@ public static class Program {
             Map = $nativeMap
             RunTemp = [string]$nativeMap["RUN_TEMP"]
             CleanupDelta = $cleanupAfter - $cleanupBefore
+            ChildProbe = $nativeChildProbe
         }
     }
     try {
@@ -1322,6 +1367,11 @@ public static class Program {
         $nativeConfigFull = if ($nativeConfigDir) { [System.IO.Path]::GetFullPath($nativeConfigDir).TrimEnd('\', '/') } else { "" }
         Check "native_claude_saw_repo_claude_config_dir" ($nativeConfigDir -and $nativeConfigFull.Equals($nativeExpectedConfigRoot, [System.StringComparison]::OrdinalIgnoreCase)) "CLAUDE_CONFIG_DIR=$nativeConfigDir expected=$nativeExpectedConfigRoot"
         Check "native_claude_config_dir_not_sentinel" ($nativeConfigDir -and -not $nativeConfigFull.Equals($sentinelFull, [System.StringComparison]::OrdinalIgnoreCase)) "CLAUDE_CONFIG_DIR=$nativeConfigDir sentinel=$sentinelFull"
+        $nativeExpectedLocalAppDataRoot = [System.IO.Path]::GetFullPath((Join-Path $wrapperRoot ".claude/localappdata")).TrimEnd('\', '/')
+        $nativeLocalAppData = ([string]$nativeOk.Map["LOCALAPPDATA"]).Trim()
+        $nativeLocalAppDataFull = if ($nativeLocalAppData) { [System.IO.Path]::GetFullPath($nativeLocalAppData).TrimEnd('\', '/') } else { "" }
+        Check "native_claude_saw_repo_localappdata" ($nativeLocalAppData -and $nativeLocalAppDataFull.Equals($nativeExpectedLocalAppDataRoot, [System.StringComparison]::OrdinalIgnoreCase)) "LOCALAPPDATA=$nativeLocalAppData expected=$nativeExpectedLocalAppDataRoot"
+        Check "native_claude_localappdata_not_sentinel" ($nativeLocalAppData -and -not $nativeLocalAppDataFull.Equals($sentinelLocalAppDataFull, [System.StringComparison]::OrdinalIgnoreCase)) "LOCALAPPDATA=$nativeLocalAppData sentinel=$sentinelLocalAppDataFull"
         Check "native_wrapper_run_temp_removed" ($nativeOkRunTemp -and -not (Test-Path -LiteralPath $nativeOkRunTemp) -and -not (Test-Path -LiteralPath (Join-Path $wrapperTemp "video-director-claude-runs")))
         Check "native_wrapper_cleanup_twice" ($nativeOk.CleanupDelta -eq 2) "delta=$($nativeOk.CleanupDelta)"
 
@@ -1335,6 +1385,25 @@ public static class Program {
         Check "native_wrapper_child_exit_retained" ($nativeChild.Exit -eq 3 -and $nativeChild.Text -like "*TEMP_CLEANUP=RETAINED*" -and $nativeChild.Text -like "*job_active:*" -and $nativeChildDir -and (Test-Path -LiteralPath $nativeChildDir) -and $nativeChild.CleanupDelta -eq 2) "exit=$($nativeChild.Exit) dir=$nativeChildDir"
         $nativeChildTemp = ([string]$nativeChild.Map["TEMP"]).Trim()
         Check "native_child_temp_still_isolated" ($nativeChildTemp -and $nativeChildTemp -eq $nativeChild.RunTemp.Trim()) "TEMP=$nativeChildTemp"
+        $nativeChildEnvMap = @{}
+        $nativeChildEnvDeadline = (Get-Date).AddSeconds(10)
+        while ((Get-Date) -lt $nativeChildEnvDeadline -and -not (Test-Path -LiteralPath $nativeChild.ChildProbe)) {
+            Start-Sleep -Milliseconds 100
+        }
+        if (Test-Path -LiteralPath $nativeChild.ChildProbe) {
+            foreach ($line in (Get-Content -LiteralPath $nativeChild.ChildProbe)) {
+                $split = $line.IndexOf("=")
+                if ($split -gt 0) { $nativeChildEnvMap[$line.Substring(0, $split)] = $line.Substring($split + 1) }
+            }
+        }
+        $nativeChildLocalAppData = ([string]$nativeChildEnvMap["LOCALAPPDATA"]).Trim()
+        $nativeChildLocalAppDataFull = if ($nativeChildLocalAppData) { [System.IO.Path]::GetFullPath($nativeChildLocalAppData).TrimEnd('\', '/') } else { "" }
+        $nativeChildConfigDir = ([string]$nativeChildEnvMap["CLAUDE_CONFIG_DIR"]).Trim()
+        $nativeChildConfigFull = if ($nativeChildConfigDir) { [System.IO.Path]::GetFullPath($nativeChildConfigDir).TrimEnd('\', '/') } else { "" }
+        $nativeChildTempEnv = ([string]$nativeChildEnvMap["TEMP"]).Trim()
+        Check "native_mcp_like_child_inherited_repo_localappdata" ($nativeChildLocalAppData -and $nativeChildLocalAppDataFull.Equals($nativeExpectedLocalAppDataRoot, [System.StringComparison]::OrdinalIgnoreCase)) "child_LOCALAPPDATA=$nativeChildLocalAppData expected=$nativeExpectedLocalAppDataRoot"
+        Check "native_mcp_like_child_inherited_repo_config_dir" ($nativeChildConfigDir -and $nativeChildConfigFull.Equals($nativeExpectedConfigRoot, [System.StringComparison]::OrdinalIgnoreCase)) "child_CLAUDE_CONFIG_DIR=$nativeChildConfigDir expected=$nativeExpectedConfigRoot"
+        Check "native_mcp_like_child_inherited_run_temp" ($nativeChildTempEnv -and $nativeChildTempEnv -eq $nativeChild.RunTemp.Trim()) "child_TEMP=$nativeChildTempEnv"
         $nativeMarkerSeen = $false
         $nativeDeadline = (Get-Date).AddSeconds(20)
         while ((Get-Date) -lt $nativeDeadline) {
@@ -1344,6 +1413,13 @@ public static class Program {
         Check "native_child_empty_marker_published" $nativeMarkerSeen
         $nativeAfter = & $invokeNativeWrapper "ok" "after"
         Check "native_orphan_swept_after_child_exit" ($nativeAfter.Exit -eq 0 -and $nativeAfter.Text -like "*ORPHAN_TEMP_REMOVED=*" -and $nativeChildDir -and -not (Test-Path -LiteralPath $nativeChildDir) -and $nativeAfter.RunTemp -and -not (Test-Path -LiteralPath $nativeAfter.RunTemp)) "exit=$($nativeAfter.Exit)"
+        Remove-Item Env:\LOCALAPPDATA -ErrorAction SilentlyContinue
+        $nativeNoLocalAppData = & $invokeNativeWrapper "ok" "nola"
+        $nativeNoLocalAppDataValue = ([string]$nativeNoLocalAppData.Map["LOCALAPPDATA"]).Trim()
+        $nativeNoLocalAppDataFull = if ($nativeNoLocalAppDataValue) { [System.IO.Path]::GetFullPath($nativeNoLocalAppDataValue).TrimEnd('\', '/') } else { "" }
+        Check "native_localappdata_absent_child_still_isolated" ($nativeNoLocalAppData.Exit -eq 0 -and $nativeNoLocalAppDataValue -and $nativeNoLocalAppDataFull.Equals($nativeExpectedLocalAppDataRoot, [System.StringComparison]::OrdinalIgnoreCase)) "exit=$($nativeNoLocalAppData.Exit) LOCALAPPDATA=$nativeNoLocalAppDataValue"
+        $nativeNoLocalAppDataCleanup = @(Get-Content -LiteralPath $cleanupLog)[-1]
+        Check "wrapper_cleanup_restores_absent_localappdata" ($nativeNoLocalAppDataCleanup -match "\|LOCALAPPDATA=$") "last_cleanup=$nativeNoLocalAppDataCleanup"
     } finally {
         $env:PATH = $nativeOldPath
         $env:TEMP = $nativeOldTemp
@@ -1356,6 +1432,71 @@ public static class Program {
         if ($null -eq $nativeOldRunId) { Remove-Item Env:\VIDEO_DIRECTOR_RUN_ID -ErrorAction SilentlyContinue } else { $env:VIDEO_DIRECTOR_RUN_ID = $nativeOldRunId }
         if ($null -eq $nativeOldWorktreeRoot) { Remove-Item Env:\VIDEO_DIRECTOR_WORKTREE_ROOT -ErrorAction SilentlyContinue } else { $env:VIDEO_DIRECTOR_WORKTREE_ROOT = $nativeOldWorktreeRoot }
         if ($null -eq $nativeOldClaudeConfigDir) { Remove-Item Env:\CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue } else { $env:CLAUDE_CONFIG_DIR = $nativeOldClaudeConfigDir }
+        if ($null -eq $nativeOldLocalAppData) { Remove-Item Env:\LOCALAPPDATA -ErrorAction SilentlyContinue } else { $env:LOCALAPPDATA = $nativeOldLocalAppData }
+        if ($null -eq $nativeOldChildProbe) { Remove-Item Env:\CLAUDE_CHILD_PROBE -ErrorAction SilentlyContinue } else { $env:CLAUDE_CHILD_PROBE = $nativeOldChildProbe }
+    }
+
+    # Wrapper launch failure: with no claude executable on PATH, the wrapper must
+    # fail after pre-cleanup, restore caller env for post-cleanup, remove its run
+    # temp, and never create a child probe file.
+    $launchFailOldPath = $env:PATH
+    $launchFailOldClaude = $env:CLAUDE_CONFIG_DIR
+    $launchFailOldLocalAppData = $env:LOCALAPPDATA
+    $launchFailOldProbe = $env:CLAUDE_PROBE
+    $launchFailOldMode = $env:CLAUDE_STUB_MODE
+    $launchFailOldCleanupLog = $env:VD_CLEANUP_LOG
+    $launchFailOldTemp = $env:TEMP
+    $launchFailOldTmp = $env:TMP
+    $launchFailOldTmpDir = $env:TMPDIR
+    try {
+        $filteredPathParts = @($launchFailOldPath -split [System.IO.Path]::PathSeparator | Where-Object {
+            $_ -and -not (Test-Path -LiteralPath (Join-Path $_ "claude.exe")) -and -not (Test-Path -LiteralPath (Join-Path $_ "claude.cmd"))
+        })
+        $env:PATH = $filteredPathParts -join [System.IO.Path]::PathSeparator
+        $env:CLAUDE_CONFIG_DIR = $sentinelConfigRoot
+        $env:LOCALAPPDATA = $sentinelLocalAppData
+        $env:VD_CLEANUP_LOG = $cleanupLog
+        $launchFailProbe = Join-Path $root "launch-fail-probe.txt"
+        $env:CLAUDE_PROBE = $launchFailProbe
+        $env:CLAUDE_STUB_MODE = "ok"
+        $env:TEMP = $wrapperTemp
+        $env:TMP = $wrapperTemp
+        $env:TMPDIR = $wrapperTemp
+        $launchFailCleanupBefore = if (Test-Path -LiteralPath $cleanupLog) { @(Get-Content -LiteralPath $cleanupLog).Count } else { 0 }
+        $pwshExe = (Get-Process -Id $PID).Path
+        Push-Location $wrapperRoot
+        try {
+            $launchFailOutput = & $pwshExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $wrapperRoot "tools/Invoke-ClaudeCodeRun.ps1") 2>&1
+            $launchFailExit = $LASTEXITCODE
+        } finally {
+            Pop-Location
+        }
+        $launchFailText = ($launchFailOutput | Out-String)
+        $launchFailCleanupCalls = if (Test-Path -LiteralPath $cleanupLog) { @(Get-Content -LiteralPath $cleanupLog) } else { @() }
+        $launchFailNewCleanup = @($launchFailCleanupCalls | Select-Object -Skip $launchFailCleanupBefore)
+        $launchFailEnvRestored = $launchFailNewCleanup.Count -eq 2
+        foreach ($callLine in $launchFailNewCleanup) {
+            if ($callLine -notmatch "\|CLAUDE_CONFIG_DIR=(.*?) \|LOCALAPPDATA=(.*)$") { $launchFailEnvRestored = $false; continue }
+            $callConfig = $Matches[1].Trim(); $callLocal = $Matches[2].Trim()
+            if (-not $callConfig -or -not ([System.IO.Path]::GetFullPath($callConfig).TrimEnd('\','/')).Equals($sentinelFull, [System.StringComparison]::OrdinalIgnoreCase)) { $launchFailEnvRestored = $false }
+            if (-not $callLocal -or -not ([System.IO.Path]::GetFullPath($callLocal).TrimEnd('\','/')).Equals($sentinelLocalAppDataFull, [System.StringComparison]::OrdinalIgnoreCase)) { $launchFailEnvRestored = $false }
+        }
+        $launchFailRunDirs = @(Get-ChildItem -LiteralPath $repoTempBase -Directory -ErrorAction SilentlyContinue)
+        Check "wrapper_launch_failure_exit_nonzero" ($launchFailExit -ne 0) "exit=$launchFailExit"
+        Check "claude_missing_fails_before_launch" ($launchFailText -like "*claude executable was not found on PATH*") "output=$launchFailText"
+        Check "wrapper_launch_failure_cleanup_restored_env" $launchFailEnvRestored "calls=$($launchFailNewCleanup -join ' || ')"
+        Check "wrapper_launch_failure_run_temp_removed" ($launchFailText -like "*TEMP_CLEANUP=PASS*" -and $launchFailRunDirs.Count -eq 0) "remaining=$($launchFailRunDirs.Name -join ',')"
+        Check "wrapper_launch_failure_no_probe" (-not (Test-Path -LiteralPath $launchFailProbe))
+    } finally {
+        $env:PATH = $launchFailOldPath
+        $env:TEMP = $launchFailOldTemp
+        $env:TMP = $launchFailOldTmp
+        $env:TMPDIR = $launchFailOldTmpDir
+        if ($null -eq $launchFailOldClaude) { Remove-Item Env:\CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue } else { $env:CLAUDE_CONFIG_DIR = $launchFailOldClaude }
+        if ($null -eq $launchFailOldLocalAppData) { Remove-Item Env:\LOCALAPPDATA -ErrorAction SilentlyContinue } else { $env:LOCALAPPDATA = $launchFailOldLocalAppData }
+        if ($null -eq $launchFailOldProbe) { Remove-Item Env:\CLAUDE_PROBE -ErrorAction SilentlyContinue } else { $env:CLAUDE_PROBE = $launchFailOldProbe }
+        if ($null -eq $launchFailOldMode) { Remove-Item Env:\CLAUDE_STUB_MODE -ErrorAction SilentlyContinue } else { $env:CLAUDE_STUB_MODE = $launchFailOldMode }
+        if ($null -eq $launchFailOldCleanupLog) { Remove-Item Env:\VD_CLEANUP_LOG -ErrorAction SilentlyContinue } else { $env:VD_CLEANUP_LOG = $launchFailOldCleanupLog }
     }
 
     # =====================================================================

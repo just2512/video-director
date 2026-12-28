@@ -20,7 +20,11 @@ git repositories and process fixtures and asserts:
   removes the run directory afterwards;
 * the wrapper gives the Claude child a repo-local CLAUDE_CONFIG_DIR on the
   project drive, restores the caller's config directory before branch cleanup,
-  creates the config directory, and leaves the original config data untouched.
+  creates the config directory, and leaves the original config data untouched;
+* the wrapper also scopes LOCALAPPDATA to repoRoot/.claude/localappdata for the
+  Claude child and inherited MCP-like grandchildren, keeps claude-cli-nodejs
+  MCP logs on the project drive, restores the caller's LOCALAPPDATA before
+  cleanup and when it was originally absent, and leaves sentinel data intact.
 
 These checks need real Windows process and file-lock semantics, so the module is
 skipped on non-Windows hosts and when ``pwsh`` is unavailable.
@@ -90,6 +94,23 @@ def test_cleanup_and_run_temp_tool_fixtures(tmp_path):
     assert "wrapper_cleanup_keeps_original_claude_config_dir" in result.stdout, combined
     assert "native_claude_saw_repo_claude_config_dir" in result.stdout, combined
     assert "native_claude_config_dir_not_sentinel" in result.stdout, combined
+    assert "claude_child_saw_repo_localappdata" in result.stdout, combined
+    assert "claude_localappdata_dir_created_in_repo" in result.stdout, combined
+    assert "claude_localappdata_mcp_log_landed_in_repo" in result.stdout, combined
+    assert "original_localappdata_preserved" in result.stdout, combined
+    assert "wrapper_cleanup_keeps_original_localappdata" in result.stdout, combined
+    assert "native_claude_saw_repo_localappdata" in result.stdout, combined
+    assert "native_claude_localappdata_not_sentinel" in result.stdout, combined
+    assert "native_mcp_like_child_inherited_repo_localappdata" in result.stdout, combined
+    assert "native_mcp_like_child_inherited_repo_config_dir" in result.stdout, combined
+    assert "native_mcp_like_child_inherited_run_temp" in result.stdout, combined
+    assert "native_localappdata_absent_child_still_isolated" in result.stdout, combined
+    assert "wrapper_cleanup_restores_absent_localappdata" in result.stdout, combined
+    assert "wrapper_launch_failure_exit_nonzero" in result.stdout, combined
+    assert "claude_missing_fails_before_launch" in result.stdout, combined
+    assert "wrapper_launch_failure_cleanup_restored_env" in result.stdout, combined
+    assert "wrapper_launch_failure_run_temp_removed" in result.stdout, combined
+    assert "wrapper_launch_failure_no_probe" in result.stdout, combined
     assert "merged_worktree_physically_removed" in result.stdout, combined
     assert "legacy_worktree_physically_removed" in result.stdout, combined
     assert "detached_merged_worktree_physically_removed" in result.stdout, combined
