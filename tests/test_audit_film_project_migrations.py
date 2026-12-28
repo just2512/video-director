@@ -770,6 +770,46 @@ def test_history_store_preflight_rejects_reparse_head_without_following_it(
     assert outside_head.read_text(encoding="utf-8") == "ref: refs/heads/main"
 
 
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS junction acceptance")
+def test_history_store_preflight_rejects_ntfs_junction_without_following_target(
+        tmp_path):
+    from tools import audit_film_project_migrations as auditor
+
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside-history"
+    outside.mkdir()
+    junction = project / ".video-director"
+    result = subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"junction creation failed: {result.stdout} {result.stderr}"
+    )
+
+    outside_before = {
+        path.relative_to(outside).as_posix(): (
+            path.lstat().st_mode, path.lstat().st_size, path.lstat().st_mtime_ns
+        )
+        for path in outside.rglob("*")
+    }
+    assert auditor._history_store_unavailable_reason(project) == (
+        "HISTORY_STORE_PATH_UNSAFE"
+    )
+    outside_after = {
+        path.relative_to(outside).as_posix(): (
+            path.lstat().st_mode, path.lstat().st_size, path.lstat().st_mtime_ns
+        )
+        for path in outside.rglob("*")
+    }
+    assert outside_after == outside_before
+
+
+
 def test_migration_marker_with_stale_composition_revision_is_blocked(tmp_path):
     root = tmp_path / "composer"
     _create_db(root, ("web-migrated-stale-version",))
