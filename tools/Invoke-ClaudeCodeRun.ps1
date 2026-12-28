@@ -74,11 +74,13 @@ $tempRoot = Join-Path (Join-Path $repoRoot ".claude") "tmp"
 $tempBase = Join-Path $tempRoot "video-director-claude-runs"
 $runTemp = Join-Path $tempBase $runId
 $claudeConfigRoot = Join-Path (Join-Path $repoRoot ".claude") "config"
+$claudeLocalAppDataRoot = Join-Path (Join-Path $repoRoot ".claude") "localappdata"
 
 Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $tempRoot
 Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $tempBase
 Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $runTemp
 Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $claudeConfigRoot -Label "CLAUDE_CONFIG"
+Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $claudeLocalAppDataRoot -Label "LOCALAPPDATA"
 
 # --- Point temp at the D-drive project root before loading helpers or writing. ---
 $oldTemp = $env:TEMP
@@ -89,6 +91,7 @@ $oldRunId = $env:VIDEO_DIRECTOR_RUN_ID
 $oldPipeline = $env:VIDEO_DIRECTOR_RUN_PIPELINE
 $oldWorktreeRoot = $env:VIDEO_DIRECTOR_WORKTREE_ROOT
 $oldClaudeConfigDir = $env:CLAUDE_CONFIG_DIR
+$oldLocalAppData = $env:LOCALAPPDATA
 
 $env:TEMP = $tempRoot
 $env:TMP = $tempRoot
@@ -98,8 +101,10 @@ $env:TMPDIR = $tempRoot
 [void][System.IO.Directory]::CreateDirectory($tempBase)
 [void][System.IO.Directory]::CreateDirectory($runTemp)
 [void][System.IO.Directory]::CreateDirectory($claudeConfigRoot)
+[void][System.IO.Directory]::CreateDirectory($claudeLocalAppDataRoot)
 Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $runTemp
 Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $claudeConfigRoot -Label "CLAUDE_CONFIG"
+Assert-SafeRepoTempRoot -RepositoryRoot $repoRoot -CandidatePath $claudeLocalAppDataRoot -Label "LOCALAPPDATA"
 
 . (Join-Path $PSScriptRoot "ClaudeRunTemp.ps1")
 
@@ -238,7 +243,7 @@ try {
     }
     Write-RunMetadata
 
-    $claudeCommand = Get-Command claude -CommandType Application -ErrorAction Stop |
+    $claudeCommand = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
     if ($null -eq $claudeCommand) { throw "claude executable was not found on PATH" }
     $application = $claudeCommand.Source
@@ -248,15 +253,20 @@ try {
         $application = $env:ComSpec
     }
 
-    # CLAUDE_CONFIG_DIR is scoped to the Claude child creation only. The wrapper
-    # restores the caller's value immediately so post-run cleanup keeps querying
-    # active sessions against the user's original config, not the project copy.
+    # CLAUDE_CONFIG_DIR and LOCALAPPDATA are scoped to the Claude child creation
+    # only. The wrapper restores the caller's values immediately so post-run
+    # cleanup keeps using the user's original config and environment. The child
+    # LOCALAPPDATA redirects Claude CLI's claude-cli-nodejs MCP logs/cache away
+    # from the default C-drive AppData for Claude and its inherited children.
     $env:CLAUDE_CONFIG_DIR = $claudeConfigRoot
+    $env:LOCALAPPDATA = $claudeLocalAppDataRoot
     try {
         $processInfo = [JobObjectNative]::StartSuspended($application, $commandLine, $repoRoot)
     } finally {
         if ($null -eq $oldClaudeConfigDir) { Remove-Item Env:\CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue }
         else { $env:CLAUDE_CONFIG_DIR = $oldClaudeConfigDir }
+        if ($null -eq $oldLocalAppData) { Remove-Item Env:\LOCALAPPDATA -ErrorAction SilentlyContinue }
+        else { $env:LOCALAPPDATA = $oldLocalAppData }
     }
     try {
         [JobObjectNative]::Assign($jobHandle, $processInfo.hProcess)
@@ -387,6 +397,8 @@ try {
     else { $env:VIDEO_DIRECTOR_WORKTREE_ROOT = $oldWorktreeRoot }
     if ($null -eq $oldClaudeConfigDir) { Remove-Item Env:\CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue }
     else { $env:CLAUDE_CONFIG_DIR = $oldClaudeConfigDir }
+    if ($null -eq $oldLocalAppData) { Remove-Item Env:\LOCALAPPDATA -ErrorAction SilentlyContinue }
+    else { $env:LOCALAPPDATA = $oldLocalAppData }
 }
 
 exit $claudeExit
