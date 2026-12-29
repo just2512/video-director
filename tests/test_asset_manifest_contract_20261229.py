@@ -31,6 +31,89 @@ def _make_junction(link: Path, target: Path) -> None:
         pytest.skip(f"Windows directory junction creation unavailable: {result.stderr}")
 
 
+def _make_junction_strict(link: Path, target: Path) -> None:
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        "Windows directory junction creation failed: "
+        f"{result.stdout}{result.stderr}"
+    )
+
+
+def _remove_junction_safely(link: Path) -> None:
+    # Removing the junction entry never recurses into or deletes target contents.
+    if getattr(link, "is_junction", lambda: False)():
+        os.rmdir(link)
+
+
+def _list_relative_entries(root: Path) -> list[str]:
+    entries: list[str] = []
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        for child in current.iterdir():
+            entries.append(child.relative_to(root).as_posix())
+            if (
+                child.is_dir()
+                and not child.is_symlink()
+                and not getattr(child, "is_junction", lambda: False)()
+            ):
+                stack.append(child)
+    return sorted(entries)
+
+
+@pytest.mark.skipif(
+    os.name != "nt", reason="Windows directory junction integration test"
+)
+def test_manifest_rejects_junction_storage_root_before_any_creation(
+    monkeypatch, tmp_path
+):
+    # Isolated D-drive fixture: the storage root itself is a real NTFS junction.
+    root = tmp_path / "composer-storage-junction"
+    external = tmp_path / "external-target"
+    external.mkdir()
+    target_before = _list_relative_entries(external)
+    _make_junction_strict(root, external)
+    try:
+        metadata = root.lstat()
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        assert int(getattr(metadata, "st_file_attributes", 0) or 0) & reparse_flag, (
+            "storage root fixture is not an NTFS reparse point junction"
+        )
+        monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(root))
+        project_id = "manifest-junction-storage-01"
+        assert not (external / project_id).exists()
+
+        with pytest.raises(project_manifest.ProjectManifestError):
+            project_manifest.read_project_manifest(project_id)
+        assert not (external / project_id).exists(), (
+            "read_project_manifest created a project directory through the "
+            "storage-root junction before rejecting it"
+        )
+
+        with pytest.raises(project_manifest.ProjectManifestError):
+            project_manifest.merge_project_manifest_entries(
+                project_id, [{"id": "x"}]
+            )
+
+        expected_unchanged = list(target_before)
+        assert not (external / project_id).exists()
+        assert not (external / "plans").exists()
+        assert not (external / "assets").exists()
+        assert not (external / "manifest.json").exists()
+        assert list(external.rglob(".manifest.json.*.tmp")) == []
+        assert not any(
+            item.name == "project.lock" for item in external.rglob("*")
+        )
+        assert _list_relative_entries(external) == expected_unchanged == []
+    finally:
+        _remove_junction_safely(root)
+
+
 @pytest.mark.skipif(
     os.name != "nt", reason="Windows directory junction integration test"
 )

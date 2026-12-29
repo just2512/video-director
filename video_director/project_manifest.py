@@ -1,11 +1,12 @@
 """Serialized, atomic updates to a project's shared assets/manifest.json."""
 from __future__ import annotations
 
-from contextlib import nullcontext
+import inspect
 import json
 import os
 import stat
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -37,15 +38,43 @@ def _is_reparse_redirect(path: Path) -> bool:
     return bool(is_junction and is_junction())
 
 
+def _storage_root_without_creating() -> Path:
+    """Resolve the storage root without creating it; support legacy test stubs."""
+    resolver = config.composer_storage_root
+    try:
+        parameters = inspect.signature(resolver).parameters
+    except (TypeError, ValueError):
+        try:
+            return Path(resolver(create=False))
+        except TypeError:
+            return Path(resolver())
+    accepts_create = "create" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    # Real config.composer_storage_root(create=False) never creates directories.
+    # Legacy monkeypatched ``lambda: root`` stubs predate the ``create`` keyword.
+    return Path(resolver(create=False) if accepts_create else resolver())
+
+
 def _validated_manifest_path(project_id: str, *, create_assets: bool = False) -> Path:
     """Resolve the manifest only inside a real project/assets directory.
 
-    Validate before acquiring project_lock: project_lock creates plans/ and its
-    lock file, so a project-root symlink/junction must be rejected before that
-    side effect. Revalidate after directory creation to close simple path-swap
-    windows.
+    Validate the storage root before config.project_dir(): project_dir creates
+    the storage root and project directory, so a storage-root junction would
+    otherwise mint directories inside its external target before rejection.
+    Then validate before acquiring project_lock: project_lock creates plans/ and
+    its lock file, so a project-root symlink/junction must be rejected before
+    that side effect. Revalidate after directory creation to close simple
+    path-swap windows.
     """
     pid = validate_project_id(project_id)
+    try:
+        storage_root = _storage_root_without_creating()
+    except (OSError, ValueError) as exc:
+        raise ProjectManifestError("项目目录不是可信的普通目录，已拒绝访问") from exc
+    if _is_reparse_redirect(storage_root):
+        raise ProjectManifestError("项目目录不是可信的普通目录，已拒绝访问")
     try:
         base = config.project_dir(pid)
     except (OSError, ValueError) as exc:
