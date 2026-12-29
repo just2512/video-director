@@ -191,13 +191,16 @@ def _readonly_media_path(project_id: str, src: str, root: Path, storage: Path) -
 
 
 def _review_state_readonly(
-    pid: str, root: Path,
+    pid: str, root: Path, *, data: bytes | None = None,
 ) -> tuple[bool, list[tuple[str, str]], list[str], list[tuple[str, str]], str | None]:
     """Read review state without locks or directory creation.
 
     Returns ``(exists, local_refs, externals, unresolved, error)``.  ``local_refs``
     holds ``(target, relation)`` pairs from screenshots and review-item
     ``resource_snapshot`` resources; orphaned/malformed records fail closed.
+    When ``data`` is supplied it is the exact snapshot bytes already hashed by
+    the caller; discovery then parses only those bytes so the recorded SHA-256
+    and the discovered references always describe the same content version.
     """
     if not root.is_dir():
         return False, [], [], [], None
@@ -216,15 +219,23 @@ def _review_state_readonly(
     try:
         info = state_path.lstat()
     except FileNotFoundError:
-        return False, [], [], [], None
+        if data is None:
+            return False, [], [], [], None
     except OSError:
         return True, [], [], [], "REVIEW_STATE_UNSAFE"
-    if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
-        return True, [], [], [], "REVIEW_STATE_UNSAFE"
-    try:
-        payload = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return True, [], [], [], "INVALID_REVIEW_STATE"
+    else:
+        if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
+            return True, [], [], [], "REVIEW_STATE_UNSAFE"
+    if data is None:
+        try:
+            payload = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return True, [], [], [], "INVALID_REVIEW_STATE"
+    else:
+        try:
+            payload = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return True, [], [], [], "INVALID_REVIEW_STATE"
     if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
         return True, [], [], [], "INVALID_REVIEW_STATE"
     local: list[tuple[str, str]] = []
@@ -2060,7 +2071,7 @@ def compute_dependency_closure(
             if not stable:
                 continue
             _exists, review_local, review_externals, review_unresolved, review_parse_error = (
-                _review_state_readonly(pid, root)
+                _review_state_readonly(pid, root, data=snapshot["data"])
             )
             if review_parse_error:
                 nodes[key]["status"] = _STATUS_INVALID
