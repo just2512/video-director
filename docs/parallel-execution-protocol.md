@@ -331,3 +331,20 @@ For every Claude Code repository session, the local owner must use `tools/Invoke
 - `git clean -fdx`, `git reset --hard`, force-removing worktrees (`git worktree remove --force`), and broad deletion under TEMP are forbidden.
 - A cleanup failure, a newly created machine-temp project directory, or a leftover run-temp directory must be reported as MISSING; do not claim the session was fully cleaned.
 - This rule applies to every task, not just the current OpenFilm enhancement plan.
+
+
+## 11. Mandatory parallel code-production rule (owner-directed, 2026-12-29)
+
+This section is an execution constraint for every new development batch. It does not authorize speculative product changes or weaken the stop conditions below.
+
+1. **One scheduler, multiple executing workers.** The existing local Coordinator is the only scheduler and integration owner. It assigns tasks, freezes the base SHA, owns dependencies, tracks CI and integrates results. It must dispatch independent workers concurrently in isolated managed worktrees; the user must not be asked to open or manage separate worker windows.
+2. **A development worker must land production code.** Every lane counted as a development pipeline must modify at least one owned production implementation file and produce a non-empty code commit. A report, audit, test-only commit, empty placeholder commit, branch creation, or PR shell does not count as a code-producing lane.
+3. **Tests and audits are supporting work, not development lanes.** Test-only, read-only audit, cleanup, and CI-monitor tasks may run concurrently as auxiliary work. They must not be counted toward the number of code-producing pipelines.
+4. **Evidence before parallelization.** Each production lane must start from a reproducible defect or a demonstrated gap against a documented product contract. Assign disjoint production files and explicit NO_TOUCH paths. Shared-contract changes have one writer and are serialized or assigned to one cohesive integration worker.
+5. **No fabricated second lane.** If fewer than two independent, evidence-backed production defects exist, the Coordinator must not invent code changes merely to satisfy a worker count. It must report the actual number of safe code lanes and continue all available implementation work. A test-coverage gap alone does not justify production code changes.
+6. **No idle waiting on CI.** Once a worker has pushed its complete candidate and CI is running, the Coordinator dispatches or continues another unblocked production lane. It does not wait for remote review after each small edit.
+7. **One delivery unit where appropriate.** Tightly coupled worker commits may be integrated into one task PR. Separate PRs are not required per worker. Every worker must still report its own owned paths, non-empty production diff, commit SHA, focused tests, and result.
+8. **Coordinator verifies actual output.** Before PR acceptance, inspect each worker's diff and commit tree; verify production files changed, no ownership collision occurred, focused tests ran on the exact SHA, and the final PR head contains each claimed worker commit. No synthetic or empty commits may be used to manipulate cleanup or branch classification.
+9. **Parallelism is measured by completed code, not worker count.** Report concurrently active code lanes, production files changed per lane, commit SHAs, time spent waiting on dependencies/CI, and merged/PR deliverables. Do not claim efficiency gains from agent count alone.
+
+All existing data-safety, local Windows acceptance, exact-SHA, CI, PR-review, cleanup, and explicit merge-authorization rules remain in force.
