@@ -1085,3 +1085,133 @@ def test_restore_shared_asset_rejects_reparse_catalog_under_regular_root(
     result = store.restore(saved["version_id"])
     assert result["restored_library_assets"] == ["lib-clip"]
     assert payload.read_bytes() == library_data
+
+
+# ------------------------------------------- history read/save performance guards
+
+
+def test_version_load_batches_pointer_blob_reads_into_one_git_process(
+        tmp_path, monkeypatch):
+    """CAS pointer blobs are read with one ``cat-file --batch``, not one per entry."""
+    _storage_path, _root, _store, saved = _saved_project(tmp_path, monkeypatch)
+    reopened = history.ProjectVersionStore("p1")
+    calls: list[tuple[str, ...]] = []
+    real_run_git = git_store.run_git
+
+    def counting_run_git(git_dir, work_tree, *args, **kwargs):
+        calls.append(tuple(str(arg) for arg in args))
+        return real_run_git(git_dir, work_tree, *args, **kwargs)
+
+    def forbidden_read_blob(*_args, **_kwargs):
+        raise AssertionError("per-pointer read_blob must not be used for load")
+
+    monkeypatch.setattr(git_store, "run_git", counting_run_git)
+    monkeypatch.setattr(git_store, "read_blob", forbidden_read_blob)
+
+    manifest = reopened.load_existing(saved["version_id"])
+    assert [entry["ref"] for entry in manifest["entries"]] == [
+        entry["ref"] for entry in saved["entries"]]
+    batch_calls = [args for args in calls if args[:2] == ("cat-file", "--batch")]
+    blob_calls = [args for args in calls if args[:2] == ("cat-file", "blob")]
+    assert len(batch_calls) == 1, calls
+    assert blob_calls == []
+    # log + rev-parse + ls-tree + one batch cat-file + rev-list
+    assert len(calls) <= 6, calls
+
+    calls.clear()
+    reopened.load(saved["version_id"])
+    assert len(calls) <= 6, calls
+    assert len([args for args in calls
+                if args[:2] == ("cat-file", "--batch")]) == 1
+    assert not [args for args in calls if args[:2] == ("cat-file", "blob")]
+
+    calls.clear()
+    rows = reopened.versions()
+    assert [row["version_id"] for row in rows] == [saved["version_id"]]
+    assert rows[0]["entry_count"] == len(saved["entries"])
+    assert len([args for args in calls
+                if args[:2] == ("cat-file", "--batch")]) == 1
+    assert not [args for args in calls if args[:2] == ("cat-file", "blob")]
+
+
+def test_version_load_missing_pointer_blob_fails_closed_with_batch_read(
+        tmp_path, monkeypatch):
+    """The batched reader preserves fail-closed typing for bad/missing objects."""
+    _storage_path, _root, _store, saved = _saved_project(tmp_path, monkeypatch)
+    git_dir = history._git_dir("p1")
+    work_tree = history._project_root("p1")
+    with pytest.raises(git_store.GitStoreError):
+        version_store._read_pointer_blobs(git_dir, work_tree, ["not-an-object-id"])
+    tree_id = manifest_codec._require_tree(git_dir, work_tree, saved["version_id"])
+    files = git_store.list_tree_files(git_dir, work_tree, tree_id)
+    blob_id = files["media/clip.mp4"]
+    loose = git_dir / "objects" / blob_id[:2] / blob_id[2:]
+    assert loose.is_file()
+    os.chmod(loose, 0o600)
+    loose.unlink()
+    with pytest.raises(git_store.GitStoreError):
+        history.ProjectVersionStore("p1").load_existing(saved["version_id"])
+
+
+def test_save_streams_large_media_without_buffering_it_in_memory(
+        tmp_path, monkeypatch):
+    """Large media is streamed into the CAS; the save-phase heap stays sub-media."""
+    import tracemalloc
+
+    storage = _storage(tmp_path, monkeypatch)
+    media = (b"0123456789abcdef" * 65536) * 4  # 4 MiB, above MEDIA_THRESHOLD_BYTES
+    _make_project(
+        "p1", storage, media,
+        b"<html><head></head><body>scene-v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+
+    def forbidden_read_stable(*_args, **_kwargs):
+        raise AssertionError("save must stream media instead of _read_stable")
+
+    monkeypatch.setattr(version_store, "_read_stable", forbidden_read_stable)
+    streamed: dict[str, int] = {}
+    real_stream = version_store._stream_stable_cas_object
+
+    def counting_stream(project_id, path, ref, **kwargs):
+        result = real_stream(project_id, path, ref, **kwargs)
+        streamed[ref] = result[2]
+        return result
+
+    monkeypatch.setattr(
+        version_store, "_stream_stable_cas_object", counting_stream)
+    real_closure = version_store.compute_dependency_closure
+
+    def closure_then_reset_peak(*args, **kwargs):
+        result = real_closure(*args, **kwargs)
+        tracemalloc.reset_peak()
+        return result
+
+    monkeypatch.setattr(
+        version_store, "compute_dependency_closure", closure_then_reset_peak)
+
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        saved = store.save(label="streamed")
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert streamed["media/clip.mp4"] == len(media)
+    assert "scenes/a.html" in streamed
+    assert peak < len(media), f"save-phase peak {peak} buffered the media"
+    entry = next(
+        item for item in saved["entries"] if item["ref"] == "media/clip.mp4")
+    expected_digest = hashlib.sha256(media).hexdigest()
+    assert entry["kind"] == "media"
+    assert entry["sha256"] == expected_digest
+    assert entry["cas"] == expected_digest
+    cas_path = history._object_path("p1", entry["kind"], entry["cas"])
+    assert cas_path.read_bytes() == media
+
+    # Re-save re-verifies the existing CAS object by streaming too.
+    second = store.save(label="streamed-again")
+    second_entry = next(
+        item for item in second["entries"] if item["ref"] == "media/clip.mp4")
+    assert second_entry["cas"] == expected_digest
+    assert cas_path.read_bytes() == media

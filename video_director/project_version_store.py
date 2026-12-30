@@ -1,6 +1,7 @@
 """ProjectVersionStore: private-Git-DAG project versions for one project."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -21,9 +22,11 @@ from video_director.project_history import (
     GIT_DIRNAME,
     HEAD_REF,
     HISTORY_DIRNAME,
+    MEDIA_THRESHOLD_BYTES,
     HistoryError,
     _closure_status,
     _git_dir,
+    _history_root,
     _is_linked_entry,
     _is_symlink,
     _object_path,
@@ -484,6 +487,169 @@ def _plugin_state_seed_sources(project_id: str) -> list[str]:
     return [plugin_host_state.PLUGIN_STATE_REF]
 
 
+_GIT_OBJECT_ID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_STREAM_CHUNK_BYTES = 1 << 20
+
+
+def _read_pointer_blobs(
+    git_dir: Path, work_tree: Path, object_ids: list[str],
+) -> list[bytes]:
+    """Read many Git blob objects with one ``git cat-file --batch`` process.
+
+    Version pointer blobs are tiny, so one ``git cat-file blob`` subprocess per
+    tree entry spent a Windows process launch (plus the private-layout scan in
+    ``history_git_store.run_git``) for every pointer.  The batch request still
+    goes through ``git_store.run_git``, keeping the same isolated environment,
+    working directory and layout validation before the single subprocess.
+    Every response is parsed strictly: the echoed object id, ``blob`` type,
+    announced byte length and trailing newline must all agree.  A missing or
+    malformed object fails closed with ``GitStoreError``, the same error type
+    the per-blob ``read_blob`` call raised.
+    """
+    if not object_ids:
+        return []
+    for object_id in object_ids:
+        if not isinstance(object_id, str) or not _GIT_OBJECT_ID_RE.fullmatch(object_id):
+            raise git_store.GitStoreError(
+                f"private history git failed: cat-file blob {object_id}: "
+                "invalid object id")
+    request = "".join(f"{object_id}\n" for object_id in object_ids).encode("ascii")
+    result = git_store.run_git(
+        git_dir, work_tree, "cat-file", "--batch", stdin=request)
+    output = result.stdout
+    offset = 0
+    blobs: list[bytes] = []
+    for object_id in object_ids:
+        newline = output.find(b"\n", offset)
+        if newline < 0:
+            raise git_store.GitStoreError(
+                "private history git failed: cat-file --batch: "
+                f"truncated output for {object_id}")
+        header = output[offset:newline].decode("ascii", "replace").split()
+        if (len(header) != 3 or header[0] != object_id
+                or header[1] != "blob" or not header[2].isdigit()):
+            raise git_store.GitStoreError(
+                f"private history git failed: cat-file blob {object_id}: "
+                + " ".join(header))
+        size = int(header[2])
+        start = newline + 1
+        end = start + size
+        if end > len(output) or output[end:end + 1] != b"\n":
+            raise git_store.GitStoreError(
+                "private history git failed: cat-file --batch: "
+                f"truncated object for {object_id}")
+        blobs.append(output[start:end])
+        offset = end + 1
+    if offset != len(output):
+        raise git_store.GitStoreError(
+            "private history git failed: cat-file --batch: "
+            "unexpected trailing output")
+    return blobs
+
+
+def _verify_cas_leaf_streaming(path: Path, expected_sha: str) -> None:
+    """Re-hash an existing CAS leaf by streaming without loading it fully.
+
+    Same checks and error messages as ``project_history._read_cas_object``:
+    the leaf must be a regular, non-linked file whose SHA-256 matches.
+    """
+    try:
+        metadata = path.lstat()
+    except OSError as exc:
+        raise HistoryError(
+            f"CAS object missing or unreadable: {path.name}: {exc}") from exc
+    if _is_linked_entry(metadata) or not stat.S_ISREG(metadata.st_mode):
+        raise HistoryError(
+            f"CAS object is a link or not a regular file: {path.name}")
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(_STREAM_CHUNK_BYTES), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        raise HistoryError(
+            f"CAS object unreadable: {path.name}: {exc}") from exc
+    if digest.hexdigest() != expected_sha:
+        raise HistoryError(f"content-addressed object corrupted: {path.name}")
+
+
+def _stream_stable_cas_object(
+    project_id: str,
+    path: Path,
+    ref: str,
+    *,
+    temp_dir: Path,
+    expected_sha256: str | None = None,
+    expected_size: int | None = None,
+    mismatch_message: str | None = None,
+) -> tuple[str, str, int]:
+    """Stream one source file into the CAS with ``_read_stable`` + ``_store_object``
+    contracts, without holding the whole file in memory.
+
+    The file is read once in 1 MiB chunks into a private temp file while being
+    hashed.  Descriptor identity is checked before and after the read and again
+    against the current path, exactly like ``project_history._read_stable``, so
+    a file that changes during the save still raises ``HistoryError`` with the
+    same message.  The expected digest (and size, when given) is verified before
+    anything is published.  An already-present CAS object is re-hashed by
+    streaming; a new object is flushed, fsynced and atomically replaced, as in
+    ``project_history._store_object``.  The temp file is always removed.
+    """
+    from video_director import project_history as history
+
+    digest = hashlib.sha256()
+    size = 0
+    descriptor, temp_name = tempfile.mkstemp(prefix=".stream-", dir=str(temp_dir))
+    temporary = Path(temp_name)
+    try:
+        try:
+            staged = os.fdopen(descriptor, "wb")
+        except OSError:
+            os.close(descriptor)
+            raise
+        try:
+            with path.open("rb") as source:
+                before = history._identity(os.fstat(source.fileno()))
+                for chunk in iter(lambda: source.read(_STREAM_CHUNK_BYTES), b""):
+                    digest.update(chunk)
+                    staged.write(chunk)
+                    size += len(chunk)
+                after = history._identity(os.fstat(source.fileno()))
+            current = history._identity(path.stat())
+            if (before != after or after != current
+                    or size != int(path.stat().st_size)):
+                raise HistoryError(f"素材在保存期间发生变化：{ref}")
+            sha256 = digest.hexdigest()
+            if expected_sha256 is not None and (
+                    sha256 != expected_sha256
+                    or (expected_size is not None and size != expected_size)):
+                raise HistoryError(
+                    mismatch_message
+                    or f"素材在闭包计算与保存之间发生变化：{ref}")
+            use_media = size >= MEDIA_THRESHOLD_BYTES
+            root = (history._media_root(project_id) if use_media
+                    else history._objects_root(project_id))
+            target = root / sha256
+            kind = "media" if use_media else "object"
+            if target.is_file() and not history._is_symlink(target):
+                staged.close()
+                _verify_cas_leaf_streaming(target, sha256)
+                return kind, sha256, size
+            staged.flush()
+            os.fsync(staged.fileno())
+            staged.close()
+            os.replace(temporary, target)
+            return kind, sha256, size
+        finally:
+            if not staged.closed:
+                staged.close()
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
 class ProjectVersionStore:
     """Immutable project versions backed by a private Git DAG."""
 
@@ -657,10 +823,12 @@ class ProjectVersionStore:
                 f"version manifest and git tree disagree: {version_id}"
             )
         entries = []
-        for ref, blob_id in sorted(tree_files.items()):
+        ordered_refs = sorted(tree_files)
+        pointer_blobs = _read_pointer_blobs(
+            git_dir, work_tree, [tree_files[ref] for ref in ordered_refs])
+        for ref, blob in zip(ordered_refs, pointer_blobs):
             entry = recorded[ref]
-            pointer = _parse_pointer(
-                git_store.read_blob(git_dir, work_tree, blob_id))
+            pointer = _parse_pointer(blob)
             if (pointer["kind"] != entry["kind"]
                     or pointer["sha256"] != entry["sha256"]
                     or pointer["size_bytes"] != entry["size_bytes"]):
@@ -786,32 +954,39 @@ class ProjectVersionStore:
         tree_entries: dict[str, str] = {}
         cas_index: dict[str, dict] = {}
         total = 0
+        stream_temp_dir = _history_root(self.project_id)
         for node in closure["nodes"]:
             if node["status"] != "PRESENT":
                 continue
             ref = node["ref"]
             if ref == fd.FILM_NAME:
                 data = film_text.encode("utf-8")
+                digest = _sha256_bytes(data)
+                expected_digest = node.get("sha256")
+                if expected_digest and digest != expected_digest:
+                    raise HistoryError(f"素材在闭包计算与保存之间发生变化：{ref}")
+                kind, cas_digest = _store_object(self.project_id, data)
+                size = len(data)
             else:
                 path = fd.media_path_for_src(self.project_id, ref)
-                data = _read_stable(path, ref)
-            digest = _sha256_bytes(data)
-            expected_digest = node.get("sha256")
-            if expected_digest and digest != expected_digest:
-                raise HistoryError(f"素材在闭包计算与保存之间发生变化：{ref}")
-            kind, cas_digest = _store_object(self.project_id, data)
+                kind, digest, size = _stream_stable_cas_object(
+                    self.project_id, path, ref,
+                    temp_dir=stream_temp_dir,
+                    expected_sha256=node.get("sha256") or None,
+                )
+                cas_digest = digest
             # The Git tree holds a pointer, never the bytes: media stays in the
             # CAS once, so a multi-MB asset cannot be duplicated into Git.
             blob_id = git_store.write_blob(
                 self.git_dir, self.work_tree,
-                _pointer_bytes(kind, cas_digest, len(data)),
+                _pointer_bytes(kind, cas_digest, size),
             )
             tree_entries[ref] = blob_id
             cas_index[ref] = {
                 "kind": kind, "sha256": digest,
-                "size_bytes": len(data), "cas": cas_digest,
+                "size_bytes": size, "cas": cas_digest,
             }
-            total += len(data)
+            total += size
 
         if fd.FILM_NAME not in tree_entries:
             data = film_text.encode("utf-8")
@@ -861,20 +1036,22 @@ class ProjectVersionStore:
                 ref = _asset_entry_ref(asset_id)
                 if ref in tree_entries or ref in cas_index:
                     raise HistoryError(f"共享素材引用与项目文件冲突：{asset_id}")
-                data = _read_stable(payload_path, ref)
-                digest = _sha256_bytes(data)
-                if digest != asset_sha or len(data) != asset_size:
-                    raise HistoryError(f"共享素材在闭包计算与保存之间发生变化：{asset_id}")
-                kind, cas_digest = _store_object(self.project_id, data)
+                kind, digest, size = _stream_stable_cas_object(
+                    self.project_id, payload_path, ref,
+                    temp_dir=stream_temp_dir,
+                    expected_sha256=asset_sha, expected_size=asset_size,
+                    mismatch_message=f"共享素材在闭包计算与保存之间发生变化：{asset_id}",
+                )
+                cas_digest = digest
                 blob_id = git_store.write_blob(
                     self.git_dir, self.work_tree,
-                    _pointer_bytes(kind, cas_digest, len(data)),
+                    _pointer_bytes(kind, cas_digest, size),
                 )
                 tree_entries[ref] = blob_id
                 cas_index[ref] = {
                     "kind": kind,
                     "sha256": digest,
-                    "size_bytes": len(data),
+                    "size_bytes": size,
                     "cas": cas_digest,
                     "entry_type": manifest_codec.ENTRY_TYPE_ASSET_ID,
                     "asset_id": asset_id,
@@ -882,7 +1059,7 @@ class ProjectVersionStore:
                     "storage_scope": _ASSET_SCOPE_LIBRARY,
                     "asset_metadata": asset_metadata,
                 }
-                total += len(data)
+                total += size
 
         # The new commit's parent is the current head itself, so the DAG grows
         # even when the head is a restored (non-linear) version.
