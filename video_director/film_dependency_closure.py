@@ -508,19 +508,26 @@ def _manifest_declared_references(
 def _snapshot(path: Path) -> dict[str, Any]:
     """Read a file exactly once and hash that same byte stream.
 
-    Returns digest, size and the UTF-8 text of the *same* bytes so a caller can
-    never attribute the hash of one content version to references discovered in
-    another.  ``stable`` is False when the path/descriptor identity or size
-    changed inside the read window, or the trailing stat did not match.
+    Returns digest, size and, for text files whose bytes are parsed for
+    dependency discovery (``_DISCOVER_SUFFIXES``; includes ``film.html``,
+    ``assets/manifest.json`` and ``review-state.json``), the exact source
+    bytes of the *same* stream so a caller can never attribute the hash of one
+    content version to references discovered in another.  Large binary/media
+    payloads are only hashed and stability-checked, so no copy of their bytes
+    is retained (``data`` is None).  ``stable`` is False when the path/
+    descriptor identity or size changed inside the read window, or the
+    trailing stat did not match.
     """
+    retain_data = path.suffix.lower() in _DISCOVER_SUFFIXES
     digest = hashlib.sha256()
-    chunks: list[bytes] = []
+    buffer = bytearray() if retain_data else None
     size = 0
     with path.open("rb") as stream:
         before = os.fstat(stream.fileno())
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
-            chunks.append(chunk)
+            if buffer is not None:
+                buffer.extend(chunk)
             size += len(chunk)
         after = os.fstat(stream.fileno())
     current = path.stat()
@@ -530,8 +537,7 @@ def _snapshot(path: Path) -> dict[str, Any]:
         == (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
         and size == int(after.st_size)
     )
-    data = b"".join(chunks)
-    del chunks
+    data = bytes(buffer) if buffer is not None else None
     return {"sha256": digest.hexdigest(), "size": size, "stable": stable, "data": data}
 
 
