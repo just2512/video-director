@@ -11,12 +11,22 @@ storage 隔离：monkeypatch config.composer_storage_root → tmp_path。
 """
 
 import json
+import os
+import stat
+import subprocess
+from pathlib import Path
 
 import pytest
 
+from video_director import config as vd_config
 from video_director import project_manager as pm
 from video_director import store
 from video_director.project_manager import ProjectActionError
+
+# The autouse fixture below replaces config.composer_storage_root with a
+# zero-arg stub. Real-storage-path regressions restore the real function so
+# the runtime guard (including create=False path resolution) is exercised.
+_REAL_COMPOSER_STORAGE_ROOT = vd_config.composer_storage_root
 
 
 @pytest.fixture(autouse=True)
@@ -344,3 +354,75 @@ class TestServerProjectActionRoute:
         assert pm.clone("web-srv-01")["ok"] is True
         assert pm.delete("web-srv-01")["ok"] is True
         assert pm.legacy_convert("gfx-srv-leg")["ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# Windows NTFS junction / reparse point storage-root & project-dir guards
+# ---------------------------------------------------------------------------
+
+def _make_ntfs_junction(link: Path, target: Path) -> None:
+    """Create a real NTFS junction with mklink /J; fail (never skip) on error."""
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, (
+        f"mklink /J failed rc={result.returncode}: {result.stdout} {result.stderr}"
+    )
+    assert link.is_junction(), f"{link} is not a junction"
+    attrs = link.lstat().st_file_attributes
+    assert attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _tree_snapshot(root: Path) -> list:
+    rows = []
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink() or path.is_junction():
+            rows.append((rel, "redirect"))
+        elif path.is_dir():
+            rows.append((rel, "dir"))
+        else:
+            rows.append((rel, "file", path.read_bytes()))
+    return rows
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS junction requires Windows")
+def test_project_dir_rejects_storage_root_junction_before_creating_project(
+        tmp_path, monkeypatch):
+    """A1: storage root is a real NTFS junction -> reject before creating child."""
+    monkeypatch.setattr(vd_config, "composer_storage_root",
+                        _REAL_COMPOSER_STORAGE_ROOT)
+    external = tmp_path / "external-target"
+    external.mkdir()
+    (external / "keep.txt").write_text("keep", encoding="utf-8")
+    junction_root = tmp_path / "junction-root"
+    _make_ntfs_junction(junction_root, external)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(junction_root))
+
+    before = _tree_snapshot(external)
+    with pytest.raises(ValueError, match="存储根目录"):
+        vd_config.project_dir("junction-root-red")
+    assert not (external / "junction-root-red").exists()
+    assert _tree_snapshot(external) == before
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS junction requires Windows")
+def test_project_dir_rejects_project_id_junction(tmp_path, monkeypatch):
+    """A2: storage/<project_id> is a real NTFS junction -> reject, do not redirect."""
+    monkeypatch.setattr(vd_config, "composer_storage_root",
+                        _REAL_COMPOSER_STORAGE_ROOT)
+    storage = tmp_path / "storage-root"
+    storage.mkdir()
+    external_project = tmp_path / "external-project"
+    external_project.mkdir()
+    (external_project / "sentinel.txt").write_text("sentinel", encoding="utf-8")
+    junction_project = storage / "junction-project"
+    _make_ntfs_junction(junction_project, external_project)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+
+    before = _tree_snapshot(external_project)
+    with pytest.raises(ValueError, match="项目目录"):
+        vd_config.project_dir("junction-project")
+    assert junction_project.is_junction()
+    assert _tree_snapshot(external_project) == before
