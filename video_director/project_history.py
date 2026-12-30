@@ -71,8 +71,29 @@ class HistoryError(RuntimeError):
     """A version could not be saved, verified or restored."""
 
 
+def _raw_storage_root(*, create: bool) -> Path:
+    """Return the configured storage root path without resolving links.
+
+    Legacy zero-arg test doubles accept no ``create`` keyword; the path they
+    return is still inspected and validated by :func:`_project_root`, so the
+    fallback never bypasses the storage-root safety guard.
+    """
+    try:
+        return config.composer_storage_root(create=create)
+    except TypeError:
+        root = config.composer_storage_root()
+        if create:
+            root.mkdir(parents=True, exist_ok=True)
+        return root
+
+
 def _project_root(project_id: str, *, create: bool = True) -> Path:
     """Return this project's directory without ever following a linked root.
+
+    The raw storage root itself is inspected with ``lstat`` *before* any
+    ``resolve()`` or creation, so a symlink, Windows reparse point/junction or
+    non-directory storage root fails closed instead of redirecting every
+    History read, write, restore and journal operation outside.
 
     ``create=False`` is threaded to :func:`config.composer_storage_root` so a
     read-only caller never creates the storage root (it still proves the
@@ -92,7 +113,39 @@ def _project_root(project_id: str, *, create: bool = True) -> Path:
     """
     pid = fd.validate_project_id(project_id)
     try:
-        storage = config.composer_storage_root(create=create).resolve()
+        raw_storage = _raw_storage_root(create=False)
+    except OSError as exc:
+        raise HistoryError(
+            f"cannot resolve project storage root: {exc}") from exc
+    try:
+        storage_metadata = raw_storage.lstat()
+    except FileNotFoundError:
+        if not create:
+            raise HistoryError("project storage root is missing") from None
+        try:
+            raw_storage = _raw_storage_root(create=True)
+        except OSError as exc:
+            raise HistoryError(
+                f"cannot create project storage root: {exc}") from exc
+        try:
+            storage_metadata = raw_storage.lstat()
+        except OSError as exc:
+            raise HistoryError(
+                f"project storage root is missing or unreadable: {exc}") from exc
+    except OSError as exc:
+        raise HistoryError(
+            f"project storage root is unreadable: {exc}") from exc
+    try:
+        linked_storage = _is_linked_entry(storage_metadata) or bool(
+            getattr(raw_storage, "is_junction", lambda: False)())
+    except OSError as exc:
+        raise HistoryError(
+            f"project storage root is unreadable: {exc}") from exc
+    if linked_storage or not stat.S_ISDIR(storage_metadata.st_mode):
+        raise HistoryError(
+            "项目存储根目录是符号链接、重解析点、联接或不是目录，已拒绝使用")
+    try:
+        storage = raw_storage.resolve()
     except OSError as exc:
         raise HistoryError(
             f"cannot resolve project storage root: {exc}") from exc

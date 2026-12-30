@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -2730,6 +2731,155 @@ def _assert_reparse_point(path: Path) -> None:
     if sys.platform == "win32":
         attributes = int(getattr(path.lstat(), "st_file_attributes", 0))
         assert attributes & 0x400, "the junction must be a reparse point"
+
+
+def _tree_state(root: Path) -> dict[str, tuple[str, int, str]]:
+    """Paths, entry types and content digests without following links."""
+    state: dict[str, tuple[str, int, str]] = {}
+
+    def visit(path: Path, rel: str) -> None:
+        metadata = path.lstat()
+        attributes = int(getattr(metadata, "st_file_attributes", 0) or 0)
+        if stat.S_ISLNK(metadata.st_mode) or attributes & 0x400:
+            state[rel] = ("link", 0, "")
+            return
+        if stat.S_ISDIR(metadata.st_mode):
+            state[rel] = ("dir", 0, "")
+            for child in sorted(path.iterdir(), key=lambda item: item.name):
+                visit(child, f"{rel}/{child.name}" if rel else child.name)
+        elif stat.S_ISREG(metadata.st_mode):
+            data = path.read_bytes()
+            state[rel] = ("file", len(data), hashlib.sha256(data).hexdigest())
+        else:
+            state[rel] = ("other", 0, "")
+
+    visit(root, "")
+    return state
+
+
+def _junction_storage_root(tmp_path: Path) -> tuple[Path, Path]:
+    """External storage target with project p1 plus a real NTFS junction root."""
+    external = tmp_path / "external-storage-target"
+    external.mkdir()
+    _make_project("p1", external, b"clip-v1",
+                  b"<html><head></head><body>scene</body></html>")
+    junction = tmp_path / "storage"
+    completed = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junction), str(external)],
+        capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    return external, junction
+
+
+_HISTORY_SIDE_EFFECTS = (
+    ".video-director",
+    ".video-director/history",
+    ".video-director/history/git",
+    ".video-director/history/objects",
+    ".video-director/history/objects/media",
+    ".video-director/history/transactions",
+    ".video-director/history/backups",
+    ".video-director/history/tmp",
+)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires real Windows NTFS junctions")
+def test_storage_root_junction_is_rejected_without_side_effects(
+        tmp_path, monkeypatch):
+    """A junction storage root must fail closed before resolve or any write."""
+    external, junction = _junction_storage_root(tmp_path)
+    try:
+        metadata = junction.lstat()
+        attributes = int(getattr(metadata, "st_file_attributes", 0) or 0)
+        assert attributes & 0x400, "storage root junction must be a reparse point"
+        assert not stat.S_ISLNK(metadata.st_mode)
+        assert not junction.is_symlink()
+        assert junction.is_junction()
+        monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(junction))
+        before = _tree_state(external)
+
+        with pytest.raises(history.HistoryError):
+            history._project_root("p1")
+        with pytest.raises(history.HistoryError):
+            history._project_root("p1", create=False)
+        with pytest.raises(history.HistoryError):
+            history.project_versions("p1")
+
+        assert _tree_state(external) == before
+        for rel in _HISTORY_SIDE_EFFECTS:
+            assert not (external / "p1" / rel).exists(), (
+                f"History wrote through the storage-root junction: {rel}")
+    finally:
+        _unlink_directory_link(junction)
+
+
+def test_storage_root_symlink_is_rejected_without_side_effects(
+        tmp_path, monkeypatch):
+    """A symlinked storage root fails closed; OS privilege denial skips only."""
+    external = tmp_path / "external-symlink-target"
+    external.mkdir()
+    _make_project("p1", external, b"clip-v1",
+                  b"<html><head></head><body>scene</body></html>")
+    link = tmp_path / "storage-symlink"
+    try:
+        os.symlink(external, link, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314 or exc.errno in (
+                errno.EPERM, errno.EACCES):
+            pytest.skip(f"OS denies directory symlink creation: {exc}")
+        raise
+    try:
+        assert stat.S_ISLNK(link.lstat().st_mode)
+        monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(link))
+        before = _tree_state(external)
+
+        with pytest.raises(history.HistoryError):
+            history._project_root("p1")
+        with pytest.raises(history.HistoryError):
+            history._project_root("p1", create=False)
+        with pytest.raises(history.HistoryError):
+            history.project_versions("p1")
+
+        assert _tree_state(external) == before
+        for rel in _HISTORY_SIDE_EFFECTS:
+            assert not (external / "p1" / rel).exists(), (
+                f"History wrote through the storage-root symlink: {rel}")
+    finally:
+        _unlink_directory_link(link)
+
+
+def test_storage_root_file_or_missing_directory_fails_closed(
+        tmp_path, monkeypatch):
+    storage_file = tmp_path / "storage-file"
+    storage_file.write_bytes(b"not-a-directory")
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage_file))
+    with pytest.raises(history.HistoryError):
+        history._project_root("p1")
+    with pytest.raises(history.HistoryError):
+        history._project_root("p1", create=False)
+    assert storage_file.read_bytes() == b"not-a-directory"
+
+    missing = tmp_path / "missing-storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(missing))
+    with pytest.raises(history.HistoryError):
+        history._project_root("p1", create=False)
+    assert not missing.exists()
+    with pytest.raises(history.HistoryError):
+        history._project_root("p1", create=True)
+    assert missing.is_dir()
+    assert not (missing / "p1").exists()
+
+
+def test_zero_arg_storage_root_stub_remains_supported_and_validated(
+        tmp_path, monkeypatch):
+    root = tmp_path / "stub-storage"
+    _make_project("p1", root, b"clip-v1",
+                  b"<html><head></head><body>scene</body></html>")
+    monkeypatch.setattr(history.config, "composer_storage_root", lambda: root)
+    assert history._project_root("p1") == root.resolve() / "p1"
+    assert history._project_root("p1", create=False) == root.resolve() / "p1"
+    with pytest.raises(history.HistoryError):
+        history._project_root("p2", create=False)
 
 
 @pytest.mark.parametrize("component", [
