@@ -1,10 +1,12 @@
 """Serialized, atomic updates to a project's shared assets/manifest.json."""
 from __future__ import annotations
 
-from contextlib import nullcontext
+import inspect
 import json
 import os
+import stat
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -17,28 +19,80 @@ class ProjectManifestError(RuntimeError):
     """The project's asset manifest cannot be safely read or updated."""
 
 
+def _is_reparse_redirect(path: Path) -> bool:
+    """Detect symlinks and Windows junctions/reparse points without following them."""
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ProjectManifestError(
+            f"项目素材清单路径无法安全核验：{path}：{exc}"
+        ) from exc
+    if stat.S_ISLNK(metadata.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if int(getattr(metadata, "st_file_attributes", 0) or 0) & reparse_flag:
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction and is_junction())
+
+
+def _storage_root_without_creating() -> Path:
+    """Resolve the storage root without creating it; support legacy test stubs."""
+    resolver = config.composer_storage_root
+    try:
+        parameters = inspect.signature(resolver).parameters
+    except (TypeError, ValueError):
+        try:
+            return Path(resolver(create=False))
+        except TypeError:
+            return Path(resolver())
+    accepts_create = "create" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    # Real config.composer_storage_root(create=False) never creates directories.
+    # Legacy monkeypatched ``lambda: root`` stubs predate the ``create`` keyword.
+    return Path(resolver(create=False) if accepts_create else resolver())
+
+
 def _validated_manifest_path(project_id: str, *, create_assets: bool = False) -> Path:
     """Resolve the manifest only inside a real project/assets directory.
 
-    Validate before acquiring project_lock: project_lock creates plans/ and its
-    lock file, so a project-root symlink must be rejected before that side effect.
-    Revalidate after directory creation to close simple path-swap windows.
+    Validate the storage root before config.project_dir(): project_dir creates
+    the storage root and project directory, so a storage-root junction would
+    otherwise mint directories inside its external target before rejection.
+    Then validate before acquiring project_lock: project_lock creates plans/ and
+    its lock file, so a project-root symlink/junction must be rejected before
+    that side effect. Revalidate after directory creation to close simple
+    path-swap windows.
     """
     pid = validate_project_id(project_id)
+    try:
+        storage_root = _storage_root_without_creating()
+    except (OSError, ValueError) as exc:
+        raise ProjectManifestError("项目目录不是可信的普通目录，已拒绝访问") from exc
+    if _is_reparse_redirect(storage_root):
+        raise ProjectManifestError("项目目录不是可信的普通目录，已拒绝访问")
     try:
         base = config.project_dir(pid)
     except (OSError, ValueError) as exc:
         raise ProjectManifestError("项目目录不是可信的普通目录，已拒绝访问") from exc
-    if base.is_symlink() or not base.is_dir():
+    if (
+        _is_reparse_redirect(base.parent)
+        or _is_reparse_redirect(base)
+        or not base.is_dir()
+    ):
         raise ProjectManifestError("项目目录不是可信的普通目录，已拒绝访问")
     assets = base / "assets"
-    if assets.is_symlink():
-        raise ProjectManifestError("项目 assets 目录是符号链接，已拒绝访问")
+    if _is_reparse_redirect(assets):
+        raise ProjectManifestError("项目 assets 目录是符号链接或重解析点，已拒绝访问")
     if assets.exists() and not assets.is_dir():
         raise ProjectManifestError("项目 assets 路径不是目录，已拒绝访问")
     if create_assets:
         assets.mkdir(parents=False, exist_ok=True)
-        if assets.is_symlink() or not assets.is_dir():
+        if _is_reparse_redirect(assets) or not assets.is_dir():
             raise ProjectManifestError("项目 assets 目录发生路径变化，已拒绝写入")
     return assets / "manifest.json"
 
@@ -50,8 +104,8 @@ def manifest_path(project_id: str) -> Path:
 def _read_unlocked(project_id: str) -> list[dict]:
     path = _validated_manifest_path(project_id)
     # A symlink or non-regular manifest is not a trustworthy reference record.
-    if path.is_symlink():
-        raise ProjectManifestError("项目素材清单是符号链接，已拒绝读取")
+    if _is_reparse_redirect(path):
+        raise ProjectManifestError("项目素材清单是符号链接或重解析点，已拒绝读取")
     if path.exists() and not path.is_file():
         raise ProjectManifestError("项目素材清单不是普通文件，已拒绝读取")
     try:
@@ -98,7 +152,7 @@ def _write_atomic(path: Path, entries: list[dict]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         # Check again immediately before replacing the destination.
-        if path.parent.is_symlink() or path.is_symlink():
+        if _is_reparse_redirect(path.parent) or _is_reparse_redirect(path):
             raise ProjectManifestError("项目素材清单路径不安全，已拒绝替换")
         if not atomic_replace(temp, path):
             raise ProjectManifestError("项目素材清单已原子替换，但目录持久化未确认；请安全重试")
