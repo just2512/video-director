@@ -422,3 +422,16 @@ These are logical work areas, not six permanent branches. Map implementation to 
 - Wrapper run temp lives under `<repo-root>\.claude\tmp\video-director-claude-runs\<run_id>`; `TEMP`/`TMP`/`TMPDIR` are redirected into the repository temp root before any helper or write, and unsafe cross-drive/out-of-repo/reparse paths fail closed. Machine temp/orphan directories are not used as a fallback.
 - Session cleanup must physically remove safe merged managed worktrees with non-force `git worktree remove` before deleting the branch; clean inactive unmerged branch worktrees may lose only the checkout while retaining the branch ref. Dirty, locked, active-session, unowned/unknown-scope, and unknown-ignored-data worktrees are retained; only explicitly known rebuildable caches are disposable. `git worktree prune` is administrative metadata cleanup, not physical reclamation.
 - Cleanup reports before/after inventory with actual measured sizes and per-worktree proof/result/reason; failures are `MISSING` and are never reported as reclaimed space. Active-session queries fail closed on missing CLI/launch failure/non-zero exit/invalid JSON/schema, and incomplete size scans are marked `SizeKnown=false`, excluded from `ReclaimedSizeBytes`, and reported separately in `ReclaimedUnknownSizeWorktrees`. This convention applies to all local tasks in this workstream plan without rewriting historical records above.
+
+
+## 2026-12-29 owner-directed parallel code delivery constraint
+
+The authoritative worker rule is now defined in [parallel-execution-protocol.md](parallel-execution-protocol.md) §11. Apply it to all future batches:
+
+- A development pipeline counts only when its isolated worker changes an owned production implementation file and creates a non-empty code commit.
+- Read-only audits, test-only acceptance extensions, cleanup and CI monitoring are auxiliary tasks; never report them as code-producing pipelines.
+- The Coordinator must dispatch all independent evidence-backed production lanes concurrently and keep progressing other lanes while CI runs.
+- Do not create speculative code edits, empty placeholder commits, or extra workers just to claim parallelism. If only one safe production defect is established, run one code lane and report the actual concurrency ceiling.
+- The batch report must list each code lane's exact base/head SHA, production paths, commit, focused tests and PR/integration result.
+
+The existing product-scope stop condition remains effective unless a reproducible documented-contract failure or explicit owner-directed external acceptance input reopens work. This requirement changes execution discipline; it does not itself authorize new product features.

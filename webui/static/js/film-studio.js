@@ -4828,14 +4828,18 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
   };
   window.filmStudioSplit=async function(){var clip=findClip(S.selectedId);if(!clip){showStatus('请先选择需要切分的片段。','error');return;}await filmStudioCommitExactRevision([{op:'split',clip:clip.id,at:S.playhead}]);};
   window.filmStudioRemove=async function(){var ids=(S.selectedIds||[]).filter(function(id){return !!findClip(id);});if(!ids.length&&S.selectedId)ids=[S.selectedId];if(!ids.length){showStatus('请先选择片段。','error');return;}if(!window.confirm('删除选中的 '+ids.length+' 个片段并保留时间线空隙？此操作可撤销。'))return;var committed=await filmStudioCommitExactRevision(ids.map(function(id){return {op:'remove',clip:id};}));if(!committed)return;S.selectedId='';S.selectedIds=[];S.selectionAnchor='';render();};
-window.filmStudioCopyClips=function(){
+  // In-memory link-group metadata for the current clipboard. FilmStore strips
+  // unknown clipboard fields, so this stays beside the sanitized clipboard and
+  // is only trusted while it still refers to that exact clipboard snapshot.
+  var clipClipboardMeta=null;
+  window.filmStudioCopyClips=function(){
     if(!S.data||!S.data.exists||!S.projectId){showStatus('请先打开一个有效的 film.html 项目。','error');return false;}
     var ids=(S.selectedIds||[]).filter(function(id,index,all){return !!findClip(id)&&all.indexOf(id)===index;});
     if(!ids.length&&S.selectedId&&findClip(S.selectedId))ids=[S.selectedId];
     if(!ids.length){showStatus('请先选择需要复制的时间线片段。','error');return false;}
     var selected=ids.map(function(id){return findClip(id);});
     var baseAt=Math.min.apply(null,selected.map(function(clip){return Number(clip.at);}));
-    var items=[];
+    var items=[],sourceLinks=Object.create(null);
     for(var i=0;i<selected.length;i++){
       var clip=selected[i],duration=Number(clip.duration);
       if(!Number.isFinite(duration)||duration<=0){
@@ -4844,13 +4848,18 @@ window.filmStudioCopyClips=function(){
       if(!clip.track_id||!clip.attrs||!clip.attrs.src){
         showStatus('片段 '+clip.id+' 缺少轨道或素材信息，已拒绝复制。','error');return false;
       }
+      var attrs=Object.assign({},clip.attrs);
+      var sourceLink=typeof attrs['data-link']==='string'&&attrs['data-link']?attrs['data-link']:'';
+      delete attrs['data-link'];
+      if(sourceLink)sourceLinks[clip.id]=sourceLink;
       items.push({
         sourceId:clip.id,trackId:clip.track_id,tag:clip.tag,duration:duration,
-        offset:Math.max(0,Number(clip.at)-baseAt),attrs:Object.assign({},clip.attrs)
+        offset:Math.max(0,Number(clip.at)-baseAt),attrs:attrs
       });
     }
     items.sort(function(a,b){return a.offset-b.offset||a.trackId.localeCompare(b.trackId)||a.sourceId.localeCompare(b.sourceId);});
     S.clipClipboard={projectId:S.projectId,items:items,duration:Math.max.apply(null,items.map(function(item){return item.offset+item.duration;}))};
+    clipClipboardMeta=S.clipClipboard?{clipboard:S.clipClipboard,sourceLinks:sourceLinks}:null;
     showStatus('已复制 '+items.length+' 个片段。使用 Ctrl/⌘+V 粘贴到播放头；只在当前项目内有效。','success');
     return true;
   };
@@ -4894,6 +4903,7 @@ window.filmStudioCopyClips=function(){
       else candidate=nextCandidate;
     }
     if(!placementFound){showStatus('无法在现有轨道中找到不重叠的粘贴区间；未写入任何修改。','error');return false;}
+    var sourceLinks=clipClipboardMeta&&clipClipboardMeta.clipboard===clipboard?clipClipboardMeta.sourceLinks:Object.create(null);
     var ops=[],newIds=Object.create(null),created=[];
     function createId(){
       var id='';
@@ -4901,11 +4911,28 @@ window.filmStudioCopyClips=function(){
       while(existingIds[id]||newIds[id]);
       newIds[id]=true;return id;
     }
-    clipboard.items.forEach(function(item){
-      var id=createId(),attrs=Object.assign({},item.attrs);
+    // Allocate every new stable ID before constructing any operation.
+    var createdIds=clipboard.items.map(function(){return createId();});
+    clipboard.items.forEach(function(item,index){
+      var id=createdIds[index],attrs=Object.assign({},item.attrs);
+      delete attrs['data-link'];
       attrs.id=id;attrs.at=String(Math.round((candidate+item.offset)*1000)/1000);
       ops.push({op:'insert',track_id:item.trackId,clip:{id:id,tag:item.tag,attrs:attrs}});
       created.push(id);
+    });
+    // Copied subsets from the same source group get one new independent link
+    // group; single copies and unlinked clips stay unlinked. The link operation
+    // references only newly generated IDs and never the original group ID.
+    var linkGroups=Object.create(null),linkOrder=[];
+    clipboard.items.forEach(function(item,index){
+      var sourceLink=sourceLinks[item.sourceId];
+      if(!sourceLink)return;
+      if(!linkGroups[sourceLink]){linkGroups[sourceLink]=[];linkOrder.push(sourceLink);}
+      linkGroups[sourceLink].push(createdIds[index]);
+    });
+    linkOrder.forEach(function(sourceLink){
+      var ids=linkGroups[sourceLink];
+      if(ids.length>=2)ops.push({op:'link',clips:ids.slice()});
     });
     var committed=await filmStudioCommitExactRevision(ops);
     if(!committed)return false;
