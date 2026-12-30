@@ -31,6 +31,7 @@ from video_director import history_git_store as git_store
 from video_director import history_manifest as manifest_codec
 from video_director import history_transaction as journal
 from video_director import project_history as history
+from video_director import project_version_store as version_store
 
 _REPARSE_POINT_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
@@ -821,3 +822,396 @@ def test_fresh_and_existing_history_still_open(tmp_path, monkeypatch):
     assert [row["version_id"] for row in reopened.versions()] == [
         saved["version_id"]]
     reopened.restore(saved["version_id"])
+
+
+# -------------------------------------- shared Library storage-root junction
+
+_SHARED_FILM = """<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=160,height=90"></head>
+<body><section id="clip-track" data-label="clip">
+<video id="v1" src="media/clip.mp4#t=0,2" at="0" data-asset-id="lib-clip"
+ style="left:0px;top:0px;width:160px;height:90px"></video>
+</section></body></html>"""
+
+
+def _shared_library_project(
+    root: Path,
+    asset_id: str = "lib-clip",
+    library_data: bytes = b"library-video-v1",
+) -> Path:
+    project = root / "p1"
+    (project / "media").mkdir(parents=True, exist_ok=True)
+    (project / "film.html").write_text(_SHARED_FILM, encoding="utf-8")
+    (project / "media" / "clip.mp4").write_bytes(b"clip-bytes")
+    library = root / "assets" / "local"
+    library.mkdir(parents=True, exist_ok=True)
+    payload = library / f"{asset_id}.mp4"
+    payload.write_bytes(library_data)
+    digest = hashlib.sha256(library_data).hexdigest()
+    catalog = {
+        asset_id: {
+            "asset_id": asset_id,
+            "type": "video",
+            "source": "user",
+            "file": str(payload),
+            "content_hash": digest,
+            "tags": [],
+            "description": "",
+            "created_at": 1,
+        }
+    }
+    (root / "assets" / "catalog.json").write_text(
+        json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+    return payload
+
+
+def _tree_snapshot(root: Path) -> dict[str, bytes | None]:
+    state: dict[str, bytes | None] = {}
+    for path in sorted(root.rglob("*")):
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode):
+            state[path.relative_to(root).as_posix()] = path.read_bytes()
+        elif stat.S_ISDIR(info.st_mode):
+            state[path.relative_to(root).as_posix()] = None
+    return state
+
+
+def _shared_asset_entry(manifest: dict) -> dict:
+    return next(
+        entry for entry in manifest["entries"]
+        if entry.get("entry_type") == "asset_id"
+    )
+
+
+def _require_junction_attributes(link: Path) -> None:
+    info = link.lstat()
+    assert link.is_junction()
+    assert link.is_symlink() is False
+    assert int(getattr(info, "st_file_attributes", 0)) & _REPARSE_POINT_ATTRIBUTE
+
+
+def _junction(link: Path, target: Path) -> None:
+    """Create a real Windows NTFS junction; never skip on creation failure."""
+    completed = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True, text=True, check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    _require_junction_attributes(link)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS junction test")
+def test_shared_asset_storage_root_junction_blocks_save_before_resolve(
+        tmp_path, monkeypatch):
+    """A storage-root junction must fail closed before Catalog/Library access."""
+    external = tmp_path / "external"
+    _shared_library_project(external)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(external))
+    store = history.ProjectVersionStore("p1")
+    first = store.save(label="v1")
+    assert _shared_asset_entry(first)["asset_id"] == "lib-clip"
+
+    storage = tmp_path / "storage"
+    _junction(storage, external)
+    try:
+        monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+        before = _tree_snapshot(external)
+        # The raw configured root must be rejected before any resolve().
+        with pytest.raises(history.HistoryError):
+            version_store._readonly_storage_root()
+        with pytest.raises(history.HistoryError):
+            store.save(label="v2")
+        assert _tree_snapshot(external) == before
+        assert store.head() == first["version_id"]
+    finally:
+        _unlink_directory_link(storage)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS junction test")
+def test_shared_asset_storage_root_junction_rejects_restore_preflight_and_write(
+        tmp_path, monkeypatch):
+    """Restore preflight and write paths reject the junction before mutation."""
+    external = tmp_path / "external"
+    payload = _shared_library_project(external)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(external))
+    store = history.ProjectVersionStore("p1")
+    saved = store.save(label="v1")
+    manifest = store.load(saved["version_id"])
+    entry = _shared_asset_entry(manifest)
+    data = store._read_cas_entry_bytes(entry)
+
+    film_path = external / "p1" / "film.html"
+    film_path.write_text(
+        _SHARED_FILM.replace(' data-asset-id="lib-clip"', ""), encoding="utf-8")
+    no_asset = store.save(label="v2-no-asset")
+    assert not any(
+        item.get("entry_type") == "asset_id" for item in no_asset["entries"])
+
+    # External target lacks the payload and its catalog row, so a restore
+    # write path would recreate them through the junction if it got that far.
+    payload.unlink()
+    catalog_path = external / "assets" / "catalog.json"
+    catalog_path.write_text("{}", encoding="utf-8")
+
+    storage = tmp_path / "storage"
+    _junction(storage, external)
+    try:
+        monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+        before = _tree_snapshot(external)
+        with pytest.raises(history.HistoryError):
+            store._prepare_shared_asset_restores([(entry, data)], manifest)
+        with pytest.raises(history.HistoryError):
+            store.restore(saved["version_id"])
+        with pytest.raises(history.HistoryError):
+            store.restore(no_asset["version_id"])
+        assert _tree_snapshot(external) == before
+        assert not payload.exists()
+        assert catalog_path.read_text(encoding="utf-8") == "{}"
+        assert store.pending_transactions() == []
+        assert store.head() == no_asset["version_id"]
+    finally:
+        _unlink_directory_link(storage)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS junction test")
+def test_shared_asset_storage_root_junction_rejected_for_monkeypatched_root(
+        tmp_path, monkeypatch):
+    """The legacy monkeypatched composer_storage_root is validated too."""
+    from video_director import config as config_module
+
+    external = tmp_path / "external"
+    _shared_library_project(external)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(external))
+    store = history.ProjectVersionStore("p1")
+    store.save(label="v1")
+
+    storage = tmp_path / "storage"
+    _junction(storage, external)
+    try:
+        monkeypatch.setattr(
+            config_module, "composer_storage_root", lambda **_kwargs: storage)
+        before = _tree_snapshot(external)
+        with pytest.raises(history.HistoryError):
+            store.save(label="v2")
+        assert _tree_snapshot(external) == before
+    finally:
+        _unlink_directory_link(storage)
+
+
+@pytest.mark.parametrize("mode", [
+    "existing_catalog_missing_payload", "missing_catalog", "corrupt_catalog",
+])
+def test_restore_shared_asset_catalog_scenarios_in_regular_storage_root(
+        tmp_path, monkeypatch, mode):
+    """Existing/missing/corrupt catalog behavior is unchanged for a real root."""
+    storage = tmp_path / "storage"
+    payload = _shared_library_project(storage)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    store = history.ProjectVersionStore("p1")
+    saved = store.save(label="v1")
+    assert _shared_asset_entry(saved)["asset_id"] == "lib-clip"
+    library_data = payload.read_bytes()
+    catalog_path = storage / "assets" / "catalog.json"
+    catalog_before = catalog_path.read_bytes()
+
+    payload.unlink()
+    film_path = storage / "p1" / "film.html"
+    film_path.write_text(
+        _SHARED_FILM.replace(' data-asset-id="lib-clip"', ""), encoding="utf-8")
+    if mode == "missing_catalog":
+        catalog_path.unlink()
+    elif mode == "corrupt_catalog":
+        catalog_path.write_text("{not-json", encoding="utf-8")
+
+    if mode == "corrupt_catalog":
+        corrupt_before = catalog_path.read_bytes()
+        with pytest.raises(history.HistoryError):
+            store.restore(saved["version_id"])
+        assert not payload.exists()
+        assert catalog_path.read_bytes() == corrupt_before
+        assert store.pending_transactions() == []
+        return
+
+    result = store.restore(saved["version_id"])
+    assert result["restored_library_assets"] == ["lib-clip"]
+    assert payload.read_bytes() == library_data
+    restored = json.loads(catalog_path.read_text(encoding="utf-8"))
+    assert restored["lib-clip"]["asset_id"] == "lib-clip"
+    if mode == "existing_catalog_missing_payload":
+        assert catalog_path.read_bytes() == catalog_before
+    else:
+        digest = hashlib.sha256(library_data).hexdigest()
+        assert restored["lib-clip"]["content_hash"] in (digest, digest[:24])
+    assert store.pending_transactions() == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS junction test")
+def test_restore_shared_asset_rejects_reparse_catalog_under_regular_root(
+        tmp_path, monkeypatch):
+    """A junction at catalog.json is refused and never read/written through."""
+    storage = tmp_path / "storage"
+    payload = _shared_library_project(storage)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    store = history.ProjectVersionStore("p1")
+    saved = store.save(label="v1")
+    library_data = payload.read_bytes()
+    catalog_path = storage / "assets" / "catalog.json"
+    catalog_text = catalog_path.read_text(encoding="utf-8")
+
+    outside = tmp_path / "outside-catalog"
+    outside.mkdir()
+    keep = outside / "keep.txt"
+    keep.write_bytes(b"outside-must-survive")
+    (outside / "catalog.json").write_text(catalog_text, encoding="utf-8")
+    catalog_path.unlink()
+    _junction(catalog_path, outside)
+    try:
+        payload.unlink()
+        film_path = storage / "p1" / "film.html"
+        film_path.write_text(
+            _SHARED_FILM.replace(' data-asset-id="lib-clip"', ""),
+            encoding="utf-8")
+        with pytest.raises(history.HistoryError):
+            store.restore(saved["version_id"])
+        assert not payload.exists()
+        assert sorted(item.name for item in outside.iterdir()) == [
+            "catalog.json", "keep.txt"]
+        assert keep.read_bytes() == b"outside-must-survive"
+        assert store.pending_transactions() == []
+    finally:
+        _unlink_directory_link(catalog_path)
+
+    catalog_path.write_text(catalog_text, encoding="utf-8")
+    result = store.restore(saved["version_id"])
+    assert result["restored_library_assets"] == ["lib-clip"]
+    assert payload.read_bytes() == library_data
+
+
+# ------------------------------------------- history read/save performance guards
+
+
+def test_version_load_batches_pointer_blob_reads_into_one_git_process(
+        tmp_path, monkeypatch):
+    """CAS pointer blobs are read with one ``cat-file --batch``, not one per entry."""
+    _storage_path, _root, _store, saved = _saved_project(tmp_path, monkeypatch)
+    reopened = history.ProjectVersionStore("p1")
+    calls: list[tuple[str, ...]] = []
+    real_run_git = git_store.run_git
+
+    def counting_run_git(git_dir, work_tree, *args, **kwargs):
+        calls.append(tuple(str(arg) for arg in args))
+        return real_run_git(git_dir, work_tree, *args, **kwargs)
+
+    def forbidden_read_blob(*_args, **_kwargs):
+        raise AssertionError("per-pointer read_blob must not be used for load")
+
+    monkeypatch.setattr(git_store, "run_git", counting_run_git)
+    monkeypatch.setattr(git_store, "read_blob", forbidden_read_blob)
+
+    manifest = reopened.load_existing(saved["version_id"])
+    assert [entry["ref"] for entry in manifest["entries"]] == [
+        entry["ref"] for entry in saved["entries"]]
+    batch_calls = [args for args in calls if args[:2] == ("cat-file", "--batch")]
+    blob_calls = [args for args in calls if args[:2] == ("cat-file", "blob")]
+    assert len(batch_calls) == 1, calls
+    assert blob_calls == []
+    # log + rev-parse + ls-tree + one batch cat-file + rev-list
+    assert len(calls) <= 6, calls
+
+    calls.clear()
+    reopened.load(saved["version_id"])
+    assert len(calls) <= 6, calls
+    assert len([args for args in calls
+                if args[:2] == ("cat-file", "--batch")]) == 1
+    assert not [args for args in calls if args[:2] == ("cat-file", "blob")]
+
+    calls.clear()
+    rows = reopened.versions()
+    assert [row["version_id"] for row in rows] == [saved["version_id"]]
+    assert rows[0]["entry_count"] == len(saved["entries"])
+    assert len([args for args in calls
+                if args[:2] == ("cat-file", "--batch")]) == 1
+    assert not [args for args in calls if args[:2] == ("cat-file", "blob")]
+
+
+def test_version_load_missing_pointer_blob_fails_closed_with_batch_read(
+        tmp_path, monkeypatch):
+    """The batched reader preserves fail-closed typing for bad/missing objects."""
+    _storage_path, _root, _store, saved = _saved_project(tmp_path, monkeypatch)
+    git_dir = history._git_dir("p1")
+    work_tree = history._project_root("p1")
+    with pytest.raises(git_store.GitStoreError):
+        version_store._read_pointer_blobs(git_dir, work_tree, ["not-an-object-id"])
+    tree_id = manifest_codec._require_tree(git_dir, work_tree, saved["version_id"])
+    files = git_store.list_tree_files(git_dir, work_tree, tree_id)
+    blob_id = files["media/clip.mp4"]
+    loose = git_dir / "objects" / blob_id[:2] / blob_id[2:]
+    assert loose.is_file()
+    os.chmod(loose, 0o600)
+    loose.unlink()
+    with pytest.raises(git_store.GitStoreError):
+        history.ProjectVersionStore("p1").load_existing(saved["version_id"])
+
+
+def test_save_streams_large_media_without_buffering_it_in_memory(
+        tmp_path, monkeypatch):
+    """Large media is streamed into the CAS; the save-phase heap stays sub-media."""
+    import tracemalloc
+
+    storage = _storage(tmp_path, monkeypatch)
+    media = (b"0123456789abcdef" * 65536) * 4  # 4 MiB, above MEDIA_THRESHOLD_BYTES
+    _make_project(
+        "p1", storage, media,
+        b"<html><head></head><body>scene-v1</body></html>")
+    store = history.ProjectVersionStore("p1")
+
+    def forbidden_read_stable(*_args, **_kwargs):
+        raise AssertionError("save must stream media instead of _read_stable")
+
+    monkeypatch.setattr(version_store, "_read_stable", forbidden_read_stable)
+    streamed: dict[str, int] = {}
+    real_stream = version_store._stream_stable_cas_object
+
+    def counting_stream(project_id, path, ref, **kwargs):
+        result = real_stream(project_id, path, ref, **kwargs)
+        streamed[ref] = result[2]
+        return result
+
+    monkeypatch.setattr(
+        version_store, "_stream_stable_cas_object", counting_stream)
+    real_closure = version_store.compute_dependency_closure
+
+    def closure_then_reset_peak(*args, **kwargs):
+        result = real_closure(*args, **kwargs)
+        tracemalloc.reset_peak()
+        return result
+
+    monkeypatch.setattr(
+        version_store, "compute_dependency_closure", closure_then_reset_peak)
+
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        saved = store.save(label="streamed")
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert streamed["media/clip.mp4"] == len(media)
+    assert "scenes/a.html" in streamed
+    assert peak < len(media), f"save-phase peak {peak} buffered the media"
+    entry = next(
+        item for item in saved["entries"] if item["ref"] == "media/clip.mp4")
+    expected_digest = hashlib.sha256(media).hexdigest()
+    assert entry["kind"] == "media"
+    assert entry["sha256"] == expected_digest
+    assert entry["cas"] == expected_digest
+    cas_path = history._object_path("p1", entry["kind"], entry["cas"])
+    assert cas_path.read_bytes() == media
+
+    # Re-save re-verifies the existing CAS object by streaming too.
+    second = store.save(label="streamed-again")
+    second_entry = next(
+        item for item in second["entries"] if item["ref"] == "media/clip.mp4")
+    assert second_entry["cas"] == expected_digest
+    assert cas_path.read_bytes() == media
