@@ -2,12 +2,32 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import threading
 from pathlib import Path
 
 import pytest
 
 from video_director import config, project_manifest
+from video_director.project_lock import project_lock
+
+
+def _make_windows_junction(link: Path, target: Path) -> None:
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"mklink /J failed: {result.stdout} {result.stderr}"
+    assert link.is_junction(), "fixture must be a real NTFS junction"
+
+
+def _relative_tree(root: Path) -> list[str]:
+    return sorted(
+        p.relative_to(root).as_posix() + ("/" if p.is_dir() else "")
+        for p in root.rglob("*")
+    )
 
 
 def _project(monkeypatch, tmp_path: Path, project_id: str) -> Path:
@@ -116,3 +136,57 @@ def test_project_root_symlink_is_rejected_before_project_lock_side_effect(monkey
     with pytest.raises(project_manifest.ProjectManifestError, match="项目目录不是可信的普通目录"):
         project_manifest.read_project_manifest("manifest-root-link")
     assert not (target / "plans").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS junction regression")
+def test_project_lock_rejects_plans_junction_without_touching_target(monkeypatch, tmp_path):
+    project_id = "manifest-plans-junction-01"
+    base = _project(monkeypatch, tmp_path, project_id)
+    outside = tmp_path / "outside-junction-target"
+    outside.mkdir()
+    plans = base / "plans"
+    _make_windows_junction(plans, outside)
+    try:
+        before = _relative_tree(outside)
+        with pytest.raises(ValueError, match="plans 目录不能是符号链接|plans 路径不是可信的普通目录"):
+            with project_lock(project_id):
+                pass
+        assert _relative_tree(outside) == before
+        assert not (outside / "project.lock").exists()
+    finally:
+        # Junction removal only: rmdir unlinks the reparse point, never target contents.
+        os.rmdir(plans)
+    assert not plans.exists()
+    assert outside.is_dir()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS junction regression")
+def test_project_lock_rejects_lock_file_junction_without_touching_target(monkeypatch, tmp_path):
+    project_id = "manifest-lock-junction-01"
+    base = _project(monkeypatch, tmp_path, project_id)
+    plans = base / "plans"
+    plans.mkdir()
+    outside = tmp_path / "outside-lock-target"
+    outside.mkdir()
+    lock_path = plans / "project.lock"
+    _make_windows_junction(lock_path, outside)
+    try:
+        before = _relative_tree(outside)
+        with pytest.raises(ValueError, match="锁文件不能是符号链接|锁文件不是可信的普通文件"):
+            with project_lock(project_id):
+                pass
+        assert _relative_tree(outside) == before
+    finally:
+        os.rmdir(lock_path)
+    assert outside.is_dir()
+
+
+def test_project_lock_rejects_non_regular_lock_file_path(monkeypatch, tmp_path):
+    project_id = "manifest-lock-dir-01"
+    base = _project(monkeypatch, tmp_path, project_id)
+    plans = base / "plans"
+    plans.mkdir()
+    (plans / "project.lock").mkdir()
+    with pytest.raises(ValueError, match="锁文件不是可信的普通文件"):
+        with project_lock(project_id):
+            pass
