@@ -473,10 +473,12 @@ def _recover_render_publication(project_root: Path, workdir: Path, revision: str
     output = project_root / "render" / output_name
     report = project_root / "qc" / report_name
     for parent in (output.parent, report.parent):
-        if parent.is_symlink() or not parent.is_dir():
+        if not _cleanup_is_real_entry(parent, directory=True):
             raise RuntimeError(f"render artifact directory is missing or unsafe: {parent.name}")
-    if output.is_symlink() or report.is_symlink():
-        raise RuntimeError("render artifact target is a symlink")
+    for artifact in (output, report):
+        if (_cleanup_entry_stat(artifact) is not None
+                and not _cleanup_is_real_entry(artifact, directory=False)):
+            raise RuntimeError("render artifact target is a symlink")
 
     if phase == "prepared":
         # Validate every required backup before changing either published artifact.
@@ -502,9 +504,25 @@ def _recover_render_publication(project_root: Path, workdir: Path, revision: str
 
     if qc_temp_name is not None:
         qc_temp = project_root / "qc" / qc_temp_name
-        if qc_temp.is_symlink():
+        if (_cleanup_entry_stat(qc_temp) is not None
+                and not _cleanup_is_real_entry(qc_temp, directory=False)):
             raise RuntimeError("render QC temporary path is a symlink")
         qc_temp.unlink(missing_ok=True)
+
+
+def _cleanup_entry_stat(path: Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except OSError:
+        return None
+
+
+def _cleanup_is_real_entry(path: Path, *, directory: bool) -> bool:
+    """Accept only a real local dir/file; reject symlinks, junctions and reparse points."""
+    info = _cleanup_entry_stat(path)
+    if info is None or _is_reparse_stat(info):
+        return False
+    return stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
 
 
 def cleanup_orphaned_render_artifacts(storage_root: Path | None = None) -> dict:
@@ -520,11 +538,11 @@ def cleanup_orphaned_render_artifacts(storage_root: Path | None = None) -> dict:
         "qc_temps_removed": 0,
         "errors": [],
     }
-    if root.is_symlink() or not root.is_dir():
+    if not _cleanup_is_real_entry(root, directory=True):
         return summary
 
     for project_root in sorted(root.iterdir(), key=lambda item: item.name):
-        if project_root.is_symlink() or not project_root.is_dir():
+        if not _cleanup_is_real_entry(project_root, directory=True):
             continue
         try:
             fd.validate_project_id(project_root.name)
@@ -534,10 +552,10 @@ def cleanup_orphaned_render_artifacts(storage_root: Path | None = None) -> dict:
         try:
             with fd.project_lock(project_root.name):
                 render_dir = project_root / "render"
-                if render_dir.is_dir() and not render_dir.is_symlink():
+                if _cleanup_is_real_entry(render_dir, directory=True):
                     for workdir in sorted(render_dir.iterdir(), key=lambda item: item.name):
                         match = _RENDER_WORKDIR_RE.fullmatch(workdir.name)
-                        if not match or workdir.is_symlink() or not workdir.is_dir():
+                        if not match or not _cleanup_is_real_entry(workdir, directory=True):
                             continue
                         revision, raw_pid, _created_ns = match.groups()
                         pid = int(raw_pid)
@@ -545,7 +563,10 @@ def cleanup_orphaned_render_artifacts(storage_root: Path | None = None) -> dict:
                             continue
                         try:
                             journal = workdir / "publish-transaction.json"
-                            if journal.exists() or journal.is_symlink():
+                            journal_info = _cleanup_entry_stat(journal)
+                            if journal_info is not None:
+                                if _is_reparse_stat(journal_info) or not stat.S_ISREG(journal_info.st_mode):
+                                    raise RuntimeError("render publication journal is missing or unsafe")
                                 _recover_render_publication(project_root, workdir, revision, pid)
                                 state = json.loads(journal.read_text(encoding="utf-8"))
                                 if state.get("phase") == "prepared":
@@ -558,10 +579,10 @@ def cleanup_orphaned_render_artifacts(storage_root: Path | None = None) -> dict:
                             )
 
                 qc_dir = project_root / "qc"
-                if qc_dir.is_dir() and not qc_dir.is_symlink():
+                if _cleanup_is_real_entry(qc_dir, directory=True):
                     for temporary in sorted(qc_dir.iterdir(), key=lambda item: item.name):
                         match = _QC_TEMP_RE.fullmatch(temporary.name)
-                        if not match or temporary.is_symlink() or not temporary.is_file():
+                        if not match or not _cleanup_is_real_entry(temporary, directory=False):
                             continue
                         if _render_process_is_alive(int(match.group("pid"))):
                             continue
@@ -574,11 +595,11 @@ def cleanup_orphaned_render_artifacts(storage_root: Path | None = None) -> dict:
                             )
 
                 for cleanup_dir in (render_dir, qc_dir):
-                    if not cleanup_dir.is_dir() or cleanup_dir.is_symlink():
+                    if not _cleanup_is_real_entry(cleanup_dir, directory=True):
                         continue
                     for tombstone in sorted(cleanup_dir.iterdir(), key=lambda item: item.name):
                         tombstone_match = _DELETE_TEMP_RE.fullmatch(tombstone.name)
-                        if not tombstone_match or tombstone.is_symlink() or not tombstone.is_file():
+                        if not tombstone_match or not _cleanup_is_real_entry(tombstone, directory=False):
                             continue
                         if _render_process_is_alive(int(tombstone_match.group(1))):
                             continue
