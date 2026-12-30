@@ -94,14 +94,48 @@ def _is_link_stat(info: os.stat_result) -> bool:
     )
 
 
+def _validate_storage_root(root: Path) -> Path:
+    """Reject a linked, reparse-point or non-directory raw storage root.
+
+    Callers resolve the configured root afterwards; resolving first would
+    follow a Windows NTFS junction and erase the reparse attribute, so the raw
+    path is checked here before any ``resolve()``.  An absent root stays absent
+    (read-only callers never create it).
+    """
+    from video_director import asset_catalog
+
+    try:
+        asset_catalog._ensure_library_path_has_no_redirects(root)
+    except asset_catalog.AssetLibraryError as exc:
+        raise HistoryError(f"共享素材存储根目录路径不安全，拒绝访问：{exc}") from exc
+    except OSError as exc:
+        raise HistoryError(f"共享素材存储根目录不可验证，拒绝访问：{exc}") from exc
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return root
+    except OSError as exc:
+        raise HistoryError(f"共享素材存储根目录不可读，拒绝访问：{exc}") from exc
+    if _is_link_stat(info) or not stat.S_ISDIR(info.st_mode):
+        raise HistoryError("共享素材存储根目录是符号链接、重解析点或不是目录，拒绝访问")
+    return root
+
+
 def _readonly_storage_root() -> Path:
-    """Mirror ``config.composer_storage_root`` without creating directories."""
+    """Mirror ``config.composer_storage_root`` without creating directories.
+
+    The raw configured root (including a legacy monkeypatched one) is
+    validated before any caller resolves it.
+    """
     if config.composer_storage_root is not _ORIGINAL_COMPOSER_STORAGE_ROOT:
-        return Path(config.composer_storage_root())
-    configured = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT", "").strip()
-    if configured:
-        return Path(configured).expanduser()
-    return Path(config.__file__).resolve().parent.parent / "storage" / "composer"
+        root = Path(config.composer_storage_root())
+    else:
+        configured = os.environ.get("VIDEO_DIRECTOR_STORAGE_ROOT", "").strip()
+        if configured:
+            root = Path(configured).expanduser()
+        else:
+            root = Path(config.__file__).resolve().parent.parent / "storage" / "composer"
+    return _validate_storage_root(root)
 
 
 def _load_catalog_readonly(storage: Path) -> dict[str, dict]:
@@ -700,6 +734,7 @@ class ProjectVersionStore:
         calculation and snapshot. Public callers acquire catalog -> project;
         direct callers still receive the catalog lock here.
         """
+        _readonly_storage_root()
         if not _catalog_lock_held:
             from video_director.asset_catalog import _catalog_lock
             with _catalog_lock():
@@ -1085,6 +1120,7 @@ class ProjectVersionStore:
         independent transactions were processed.
         """
         from video_director.asset_catalog import _catalog_lock
+        _readonly_storage_root()
         with _catalog_lock():
             return self._recover_interrupted_locked()
 
@@ -1624,6 +1660,7 @@ class ProjectVersionStore:
         CAS when missing, or refused without overwriting when the same Asset ID
         now maps to different content.
         """
+        _readonly_storage_root()
         if not _catalog_lock_held:
             from video_director.asset_catalog import _catalog_lock
             with _catalog_lock():
