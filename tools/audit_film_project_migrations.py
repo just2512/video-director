@@ -731,6 +731,42 @@ def _strict_history_refs(
     return True, refs
 
 
+def _history_store_unavailable_reason(project_root: Path) -> str | None:
+    """Return a path-free reason when the existing private History store is unavailable.
+
+    This check is strictly read-only: it uses lstat on each path component,
+    never creates the History directory, and rejects reparse points before
+    inspecting children. None means the Git directory and its HEAD file exist
+    as ordinary filesystem entries; Git refs/objects are verified separately.
+    """
+    current = project_root
+    for part in (".video-director", "history", "git"):
+        current = current / part
+        try:
+            metadata = current.lstat()
+        except FileNotFoundError:
+            return "HISTORY_STORE_MISSING"
+        except OSError:
+            return "HISTORY_STORE_PATH_UNREADABLE"
+        if _is_reparse_point(metadata):
+            return "HISTORY_STORE_PATH_UNSAFE"
+        if not stat.S_ISDIR(metadata.st_mode):
+            return "HISTORY_STORE_PATH_INVALID"
+
+    head = current / "HEAD"
+    try:
+        metadata = head.lstat()
+    except FileNotFoundError:
+        return "HISTORY_STORE_HEAD_MISSING"
+    except OSError:
+        return "HISTORY_STORE_HEAD_UNREADABLE"
+    if _is_reparse_point(metadata):
+        return "HISTORY_STORE_HEAD_UNSAFE"
+    if not stat.S_ISREG(metadata.st_mode):
+        return "HISTORY_STORE_HEAD_INVALID"
+    return None
+
+
 def _verify_migration_document_revision_history(
     storage_root: Path, project_root: Path, project_id: str, expected_revision: str
 ) -> tuple[str, list[str]]:
@@ -749,10 +785,14 @@ def _verify_migration_document_revision_history(
         if configured_root != Path(storage_root).resolve():
             return "UNKNOWN", ["STORAGE_ROOT_MISMATCH"]
 
+        unavailable_reason = _history_store_unavailable_reason(project_root)
+        if unavailable_reason:
+            return "UNKNOWN", [unavailable_reason]
+
         store = ProjectVersionStore(project_id)
         try:
             git_dir = store.existing_git_dir()
-        except Exception:  # noqa: BLE001 - do not reveal a private project path
+        except Exception:  # noqa: BLE001 - race or unexpected failure; keep it private
             return "UNKNOWN", ["HISTORY_STORE_UNAVAILABLE"]
 
         try:
