@@ -7988,6 +7988,7 @@ def film_payload(project_id: str, state: dict) -> dict:
     if not state.get("exists"):
         return {"ok": True, "exists": False, "project_id": project_id, "rev": state.get("rev")}
     doc = copy.deepcopy(state["doc"])
+    from video_director import color_lut as color_lut_mod
     lut_files: dict[str, dict] = {}
     try:
         from video_director import project_manifest as manifest_mod
@@ -8032,7 +8033,7 @@ def film_payload(project_id: str, state: dict) -> dict:
                             try:
                                 lut_path = _project_root(project_id) / lut_file
                                 if (lut_path.is_file() and not lut_path.is_symlink()
-                                        and lut_path.stat().st_size <= 4 * 1024 * 1024):
+                                        and lut_path.stat().st_size <= color_lut_mod.MAX_CUBE_BYTES):
                                     lut_bytes = lut_path.read_bytes()
                                     if hashlib.sha256(lut_bytes).hexdigest() == grade_lut_sha256:
                                         grade_lut_data = lut_bytes.decode("utf-8")
