@@ -13,6 +13,7 @@ Git database, writes objects and nested refs, and saves/restores versions.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 import subprocess
@@ -240,3 +241,188 @@ def test_git_object_and_nested_ref_writes_still_work(tmp_path, monkeypatch):
     assert git_store.read_ref(git_dir, work_tree, ref) == saved["version_id"]
     ref_file = git_dir / "refs" / "heads" / "positive" / "nested"
     assert ref_file.is_file()
+
+
+# ------------------------------------------- batched build_tree / layout cache
+
+
+def _spy_git_commands(monkeypatch) -> list[list[str]]:
+    """Record every Git subprocess command issued through history_git_store."""
+    commands: list[list[str]] = []
+    real_run = git_store.subprocess.run
+
+    def spy(command, *args, **kwargs):
+        commands.append(list(command))
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(git_store.subprocess, "run", spy)
+    return commands
+
+
+def _git_subcommands(commands: list[list[str]]) -> list[str]:
+    names: list[str] = []
+    for command in commands:
+        try:
+            names.append(command[command.index("--work-tree") + 2])
+        except (ValueError, IndexError):
+            names.append(command[0])
+    return names
+
+
+def _saved_git_store(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project("p1", storage, b"clip-v1", b"<html>scene-v1</html>")
+    store = history.ProjectVersionStore("p1")
+    saved = store.save()
+    return store, saved, history._git_dir("p1"), history._project_root("p1")
+
+
+def test_build_tree_batches_all_entries_into_one_update_index(
+        tmp_path, monkeypatch):
+    """A nested 80-entry tree is built with one update-index, not per path."""
+    _store, _saved, git_dir, work_tree = _saved_git_store(tmp_path, monkeypatch)
+    entries: dict[str, str] = {}
+    for index in range(80):
+        rel = f"library/bucket-{index % 7:02d}/nested/part-{index:03d}.bin"
+        entries[rel] = git_store.write_blob(
+            git_dir, work_tree, f"batched-blob-{index}".encode())
+
+    commands = _spy_git_commands(monkeypatch)
+    tree_id = git_store.build_tree(git_dir, work_tree, entries)
+    subcommands = _git_subcommands(commands)
+
+    assert subcommands.count("update-index") == 1
+    assert subcommands.count("write-tree") == 1
+    assert subcommands.count("ls-files") == 1
+    assert len(commands) == 3
+    assert subcommands.count("update-index") < len(entries)
+    assert git_store.list_tree_files(git_dir, work_tree, tree_id) == entries
+    assert not list(git_dir.glob(".build-*")), "a stale build index was left behind"
+
+
+def test_build_tree_fails_closed_when_update_index_ignores_entries(
+        tmp_path, monkeypatch):
+    """Paths --index-info would silently drop make build_tree raise, not shrink."""
+    _store, _saved, git_dir, work_tree = _saved_git_store(tmp_path, monkeypatch)
+    blob = git_store.write_blob(git_dir, work_tree, b"batched-conflict")
+    cases = [
+        {"../escape.txt": blob},
+        {"a": blob, "a/b": blob},
+    ]
+    for bad_entries in cases:
+        with pytest.raises(git_store.GitStoreError):
+            git_store.build_tree(git_dir, work_tree, bad_entries)
+        assert not list(git_dir.glob(".build-*")), "a stale build index was left behind"
+    tree_id = git_store.build_tree(git_dir, work_tree, {"ok/entry.txt": blob})
+    assert git_store.list_tree_files(git_dir, work_tree, tree_id) == {
+        "ok/entry.txt": blob}
+
+
+def test_warm_layout_cache_skips_rescan_until_a_directory_changes(
+        tmp_path, monkeypatch):
+    """Unchanged commands reuse the validated layout; changes rescan only them."""
+    _store, _saved, git_dir, work_tree = _saved_git_store(tmp_path, monkeypatch)
+    git_store.list_refs(git_dir, work_tree)
+
+    scans = {"count": 0}
+    original_scan = git_store._validate_git_subtree
+
+    def counting_scan(*args, **kwargs):
+        scans["count"] += 1
+        return original_scan(*args, **kwargs)
+
+    monkeypatch.setattr(git_store, "_validate_git_subtree", counting_scan)
+
+    git_store.list_refs(git_dir, work_tree)
+    assert scans["count"] == 0
+
+    git_store.write_blob(git_dir, work_tree, b"layout-cache-warm-write")
+    before = scans["count"]
+    git_store.list_refs(git_dir, work_tree)
+    changed_scans = scans["count"] - before
+    assert 1 <= changed_scans <= 4
+    warmed = scans["count"]
+
+    git_store.list_refs(git_dir, work_tree)
+    assert scans["count"] == warmed
+
+    data, blob_id = b"layout-cache-fresh-fanout", None
+    objects = git_dir / "objects"
+    for index in range(1000):
+        candidate = f"layout-cache-fresh-{index}".encode()
+        candidate_id = hashlib.sha1(
+            b"blob " + str(len(candidate)).encode("ascii") + b"\0" + candidate
+        ).hexdigest()
+        if not (objects / candidate_id[:2]).exists():
+            data, blob_id = candidate, candidate_id
+            break
+    assert blob_id is not None
+    fanout = objects / blob_id[:2]
+    outside = _outside_with_sentinel(tmp_path, "outside-layout-cache-fanout")
+    outside_before = _files_state(outside)
+    _link_directory(fanout, outside)
+    try:
+        _assert_reparse_point(fanout)
+        with pytest.raises(git_store.GitStoreError):
+            git_store.write_blob(git_dir, work_tree, data)
+        assert _files_state(outside) == outside_before
+    finally:
+        _unlink_directory_link(fanout)
+    # A rejected validation drops the cache entry and recovers afterwards.
+    assert git_store.write_blob(git_dir, work_tree, data) == blob_id
+
+
+def test_layout_cache_rejects_junction_planted_at_a_cached_nested_namespace(
+        tmp_path, monkeypatch):
+    """A nested namespace cached earlier is revalidated after replacement."""
+    _store, saved, git_dir, work_tree = _saved_git_store(tmp_path, monkeypatch)
+    ref = "refs/heads/cache/namespace"
+    git_store.update_ref(git_dir, work_tree, ref, saved["version_id"])
+    assert git_store.read_ref(git_dir, work_tree, ref) == saved["version_id"]
+
+    namespace = git_dir / "refs" / "heads" / "cache"
+    real = namespace.with_name("cache-real")
+    namespace.rename(real)
+    outside = _outside_with_sentinel(tmp_path, "outside-layout-cache-refs")
+    outside_before = _files_state(outside)
+    _link_directory(namespace, outside)
+    try:
+        _assert_reparse_point(namespace)
+        with pytest.raises(git_store.GitStoreError):
+            git_store.read_ref(git_dir, work_tree, ref)
+        with pytest.raises(git_store.GitStoreError):
+            git_store.update_ref(
+                git_dir, work_tree, "refs/heads/cache/other", saved["version_id"])
+        assert _files_state(outside) == outside_before
+        assert not (outside / "other").exists()
+    finally:
+        _unlink_directory_link(namespace)
+        real.rename(namespace)
+    assert git_store.read_ref(git_dir, work_tree, ref) == saved["version_id"]
+
+
+def test_layout_cache_missing_recorded_directory_falls_back_to_full_scan(
+        tmp_path, monkeypatch):
+    """A vanished recorded directory forces a rescan that still catches links."""
+    _store, _saved, git_dir, work_tree = _saved_git_store(tmp_path, monkeypatch)
+    vanished = git_dir / "aaa-recorded-empty"
+    vanished.mkdir()
+    git_store.list_refs(git_dir, work_tree)
+    vanished.rmdir()
+
+    pack = git_dir / "objects" / "pack"
+    real = pack.with_name("pack-real")
+    pack.rename(real)
+    outside = _outside_with_sentinel(tmp_path, "outside-layout-cache-fallback")
+    outside_before = _files_state(outside)
+    _link_directory(pack, outside)
+    try:
+        _assert_reparse_point(pack)
+        with pytest.raises(git_store.GitStoreError):
+            git_store.list_refs(git_dir, work_tree)
+        assert _files_state(outside) == outside_before
+        assert sorted(item.name for item in outside.iterdir()) == ["keep.txt"]
+    finally:
+        _unlink_directory_link(pack)
+        real.rename(pack)
+    assert git_store.list_refs(git_dir, work_tree) is not None
