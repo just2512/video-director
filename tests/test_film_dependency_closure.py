@@ -1981,3 +1981,76 @@ def test_missing_only_asset_graph_blocker_is_single_deterministic_and_preserves_
     assert census["unresolved_count"] == 1
     assert census["state"] == "UNRESOLVED"
     assert census["state"] != "VALID"
+
+
+def test_snapshot_retains_data_only_for_discoverable_text_suffixes(tmp_path):
+    """Large binary payloads are hashed streaming; only text is kept for parsing."""
+    from video_director import film_dependency_closure as closure
+
+    html = tmp_path / "scene.html"
+    html.write_bytes(b"<html><body>scene</body></html>")
+    html_snapshot = closure._snapshot(html)
+    assert html_snapshot["data"] == b"<html><body>scene</body></html>"
+    assert html_snapshot["sha256"] == _sha(b"<html><body>scene</body></html>")
+    assert html_snapshot["stable"] is True
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_bytes(b"[]")
+    manifest_snapshot = closure._snapshot(manifest)
+    assert manifest_snapshot["data"] == b"[]"
+    assert manifest_snapshot["sha256"] == _sha(b"[]")
+
+    media = tmp_path / "clip.mp4"
+    media.write_bytes(b"binary-media-bytes")
+    media_snapshot = closure._snapshot(media)
+    assert media_snapshot["data"] is None
+    assert media_snapshot["sha256"] == _sha(b"binary-media-bytes")
+    assert media_snapshot["size"] == len(b"binary-media-bytes")
+    assert media_snapshot["stable"] is True
+
+
+def test_closure_streams_large_binary_without_whole_file_copy(tmp_path, monkeypatch):
+    """Hash streaming must not retain chunks + joined copy of a large media file."""
+    import tracemalloc
+
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-bounded-memory"
+    root.mkdir(parents=True)
+    _write(
+        root,
+        "film.html",
+        b'<html><body><section><video src="media/clip.mp4"></video></section></body></html>',
+    )
+    _write(storage, "assets/catalog.json", b"{}")
+
+    media_mib = 16
+    block = b"\x01" * (1024 * 1024)
+    media = root / "media" / "clip.mp4"
+    media.parent.mkdir(parents=True)
+    expected = hashlib.sha256()
+    with media.open("wb") as stream:
+        for _ in range(media_mib):
+            stream.write(block)
+            expected.update(block)
+    media_size = media_mib * 1024 * 1024
+
+    from video_director import film_dependency_closure as closure
+
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        report = closure.compute_dependency_closure("p-bounded-memory")
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    node = _nodes(report)["media/clip.mp4"]
+    assert node["status"] == "PRESENT"
+    assert node["size_bytes"] == media_size
+    assert node["sha256"] == expected.hexdigest()
+    # The old chunks + b"".join(chunks) snapshot retained >= 2x the file.
+    assert peak < media_size, (
+        f"closure retained a whole-file copy: peak={peak} bytes for a "
+        f"{media_size}-byte media file"
+    )
