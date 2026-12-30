@@ -10,9 +10,12 @@ command is ever run from inside the project's working tree.
 from __future__ import annotations
 
 import os
+import re
 import stat
 import subprocess
 import tempfile
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 
@@ -25,6 +28,17 @@ _REPARSE_POINT_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _OBJECT_FANOUT_NAMES = frozenset(f"{value:02x}" for value in range(256))
 _OBJECT_DIRECTORY_NAMES = _OBJECT_FANOUT_NAMES | {"info", "pack"}
 _REF_DIRECTORY_NAMES = frozenset({"heads", "tags"})
+_GIT_TOP_LEVEL_DIRECTORY_NAMES = frozenset(
+    {"objects", "refs", "hooks", "info", "branches", "logs"})
+_OBJECT_ID_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+# Process-local validated-layout snapshots, keyed by normalized absolute
+# git_dir path.  Each snapshot maps a directory's relative path tuple to its
+# metadata signature; see _assert_layout_safe for the invalidation rules.
+_LAYOUT_CACHE_LIMIT = 64
+_LAYOUT_CACHE_LOCK = threading.Lock()
+_LAYOUT_CACHE: OrderedDict[str, dict[tuple[str, ...], tuple[int, ...]]] = (
+    OrderedDict())
 
 
 def _is_link_or_reparse(metadata: os.stat_result) -> bool:
@@ -33,7 +47,7 @@ def _is_link_or_reparse(metadata: os.stat_result) -> bool:
         & _REPARSE_POINT_ATTRIBUTE)
 
 
-def _require_ready_directory(git_dir: Path) -> None:
+def _require_ready_directory(git_dir: Path) -> os.stat_result:
     """Require an already-existing, real, non-reparse git directory.
 
     Every caller creates the directory through the validated history walk
@@ -57,12 +71,43 @@ def _require_ready_directory(git_dir: Path) -> None:
     if not stat.S_ISDIR(metadata.st_mode):
         raise GitStoreError(
             f"history git directory is not a directory: {git_dir}")
+    return metadata
+
+
+def _expected_child_directories(relative: tuple[str, ...]) -> frozenset[str]:
+    """Names that Git requires to be real directories at this tree depth."""
+    if not relative:
+        return _GIT_TOP_LEVEL_DIRECTORY_NAMES
+    if relative == ("objects",):
+        return _OBJECT_DIRECTORY_NAMES
+    if relative == ("refs",):
+        return _REF_DIRECTORY_NAMES
+    return frozenset()
+
+
+def _directory_signature(metadata: os.stat_result) -> tuple[int, ...]:
+    """Metadata identity of a validated directory for change detection.
+
+    ``st_ctime_ns`` is the creation/change time and moves if the directory is
+    replaced or its metadata is rewritten.  All recorded signatures come from
+    ``lstat`` so comparison is exact on Windows (``DirEntry.stat`` may round
+    timestamps from find data).
+    """
+    return (
+        int(metadata.st_mode),
+        int(getattr(metadata, "st_size", 0) or 0),
+        int(getattr(metadata, "st_mtime_ns", 0) or 0),
+        int(getattr(metadata, "st_ctime_ns", 0) or 0),
+    )
 
 
 def _validate_git_subtree(
         directory: Path,
         *,
-        expected_directories: frozenset[str] = frozenset()) -> None:
+        relative: tuple[str, ...] = (),
+        snapshot: dict[tuple[str, ...], tuple[int, ...]],
+        metadata: os.stat_result | None = None,
+        previous: dict[tuple[str, ...], tuple[int, ...]] | None = None) -> None:
     """Recursively reject links or reparse points below an existing directory.
 
     Git writes by path into deeper targets than ``objects`` and ``refs``:
@@ -78,9 +123,30 @@ def _validate_git_subtree(
     ``objects/pack``, ``objects/<2-hex>``, ``refs/heads``, ``refs/tags``) must
     be real directories when present.
 
+    Each validated real directory's metadata signature is recorded in
+    ``snapshot`` so a later call can revalidate without rescanning unchanged
+    directories (see ``_refresh_layout_snapshot``).  When ``previous`` is
+    supplied, a child directory whose signature still matches the previous
+    snapshot is carried over without recursing into it.
+
     TOCTOU (not closed): a link planted after this scan and before the Git
     subprocess runs is not blocked.
     """
+    if metadata is None:
+        try:
+            metadata = directory.lstat()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise GitStoreError(
+                f"history git directory is unreadable: {directory}: {exc}") from exc
+    if _is_link_or_reparse(metadata):
+        raise GitStoreError(
+            f"history git entry is a link or reparse point: {directory}")
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise GitStoreError(
+            f"history git entry is not a directory: {directory}")
+    snapshot[relative] = _directory_signature(metadata)
     try:
         entries = list(os.scandir(directory))
     except FileNotFoundError:
@@ -88,24 +154,101 @@ def _validate_git_subtree(
     except OSError as exc:
         raise GitStoreError(
             f"history git directory is unreadable: {directory}: {exc}") from exc
+    expected_directories = _expected_child_directories(relative)
     for entry in entries:
         child = directory / entry.name
         try:
-            metadata = child.lstat()
+            child_metadata = entry.stat(follow_symlinks=False)
         except FileNotFoundError:
             continue
         except OSError as exc:
             raise GitStoreError(
                 f"history git entry is unreadable: {child}: {exc}") from exc
-        if _is_link_or_reparse(metadata):
+        if _is_link_or_reparse(child_metadata):
             raise GitStoreError(
                 f"history git entry is a link or reparse point: {child}")
-        is_directory = stat.S_ISDIR(metadata.st_mode)
+        is_directory = stat.S_ISDIR(child_metadata.st_mode)
         if not is_directory and entry.name in expected_directories:
             raise GitStoreError(
                 f"history git entry is not a directory: {child}")
         if is_directory:
-            _validate_git_subtree(child)
+            child_relative = relative + (entry.name,)
+            # ``DirEntry.stat`` shares Windows find-data fields (mode and
+            # reparse attributes) but may round directory timestamps, so the
+            # canonical directory signature always comes from ``lstat``.
+            try:
+                directory_metadata = child.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise GitStoreError(
+                    f"history git entry is unreadable: {child}: {exc}") from exc
+            if _is_link_or_reparse(directory_metadata):
+                raise GitStoreError(
+                    f"history git entry is a link or reparse point: {child}")
+            if not stat.S_ISDIR(directory_metadata.st_mode):
+                raise GitStoreError(
+                    f"history git entry is not a directory: {child}")
+            child_signature = _directory_signature(directory_metadata)
+            if (previous is not None
+                    and previous.get(child_relative) == child_signature):
+                snapshot[child_relative] = child_signature
+                continue
+            _validate_git_subtree(
+                child, relative=child_relative, snapshot=snapshot,
+                metadata=directory_metadata, previous=previous)
+
+
+def _refresh_layout_snapshot(
+        git_dir: Path,
+        previous: dict[tuple[str, ...], tuple[int, ...]],
+        root_metadata: os.stat_result,
+) -> dict[tuple[str, ...], tuple[int, ...]] | None:
+    """Revalidate a cached layout snapshot without rescanning unchanged dirs.
+
+    Every recorded directory is ``lstat``-ed and compared with its recorded
+    metadata signature.  A directory whose metadata changed is rescanned entry
+    by entry and every new or changed child directory is validated recursively
+    with the same rules as a full scan.  A recorded directory that vanished
+    returns ``None`` so the caller falls back to a full scan.
+
+    Invalidation assumes the filesystem updates a directory's own metadata
+    (mtime/mode/inode/size) whenever its direct entries are added, removed or
+    replaced, which NTFS and POSIX filesystems do for ordinary creates,
+    renames and deletes.  A same-user actor who mutates a subtree without
+    changing any validated directory's metadata (for example an in-place
+    reparse attribute change on a leaf file, or a filesystem with coarse
+    timestamps) is not detected until the next full rescan; that is the same
+    same-user trust boundary as the documented TOCTOU window.
+    """
+    refreshed: dict[tuple[str, ...], tuple[int, ...]] = {}
+    for relative in sorted(previous, key=lambda item: (len(item), item)):
+        if relative in refreshed:
+            continue
+        directory = git_dir.joinpath(*relative) if relative else git_dir
+        if relative:
+            try:
+                metadata = directory.lstat()
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise GitStoreError(
+                    f"history git directory is unreadable: {directory}: {exc}") from exc
+            if _is_link_or_reparse(metadata):
+                raise GitStoreError(
+                    f"history git entry is a link or reparse point: {directory}")
+            if not stat.S_ISDIR(metadata.st_mode):
+                raise GitStoreError(
+                    f"history git entry is not a directory: {directory}")
+        else:
+            metadata = root_metadata
+        if _directory_signature(metadata) == previous[relative]:
+            refreshed[relative] = previous[relative]
+            continue
+        _validate_git_subtree(
+            directory, relative=relative, snapshot=refreshed,
+            metadata=metadata, previous=previous)
+    return refreshed
 
 
 def _assert_layout_safe(git_dir: Path) -> None:
@@ -113,34 +256,49 @@ def _assert_layout_safe(git_dir: Path) -> None:
 
     Git writes objects under ``<git>/objects`` and refs under ``<git>/refs`` by
     path, including nested fan-out/``info``/``pack`` and ref-namespace
-    directories.  A pre-planted junction/symlink at any of those targets
-    redirects writes outside the project while every check of ``git_dir``
-    itself still passes, so all existing targets are validated recursively
-    before any subprocess runs.  Missing targets are allowed here: ``git init``
-    creates them and a later command fails on its own when the database is
-    incomplete.
+    directories.  ``git init`` additionally copies its template into
+    ``<git>/hooks``, ``<git>/info`` and ``<git>/description`` by path.  A
+    pre-planted junction/symlink at any of those targets redirects writes
+    outside the project while every check of ``git_dir`` itself still passes,
+    so the whole existing tree is validated before any subprocess runs.
+    Missing targets are allowed here: ``git init`` creates them and a later
+    command fails on its own when the database is incomplete.
+
+    Validation results are cached per process as a directory-metadata snapshot
+    and revalidated on every call: unchanged directories are only ``lstat``-ed,
+    changed directories (and any new child subtree) are rescanned, and any
+    violation raises and drops the cached snapshot.  This avoids rescanning
+    every loose object on each Git command while still rejecting a junction
+    planted after an earlier successful command.  See
+    ``_refresh_layout_snapshot`` for the invalidation assumptions.
     """
-    _require_ready_directory(git_dir)
-    for name in ("objects", "refs"):
-        child = git_dir / name
+    root_metadata = _require_ready_directory(git_dir)
+    key = os.path.normcase(os.path.abspath(os.fspath(git_dir)))
+    with _LAYOUT_CACHE_LOCK:
+        cached = _LAYOUT_CACHE.get(key)
+        if cached is not None:
+            try:
+                refreshed = _refresh_layout_snapshot(
+                    git_dir, cached, root_metadata)
+            except Exception:
+                _LAYOUT_CACHE.pop(key, None)
+                raise
+            if refreshed is not None:
+                _LAYOUT_CACHE[key] = refreshed
+                _LAYOUT_CACHE.move_to_end(key)
+                return
+            _LAYOUT_CACHE.pop(key, None)
+        snapshot: dict[tuple[str, ...], tuple[int, ...]] = {}
         try:
-            metadata = child.lstat()
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise GitStoreError(
-                f"history git {name} directory is missing or unreadable: "
-                f"{child}: {exc}") from exc
-        if _is_link_or_reparse(metadata):
-            raise GitStoreError(
-                f"history git {name} directory is a link or reparse point: "
-                f"{child}")
-        if not stat.S_ISDIR(metadata.st_mode):
-            raise GitStoreError(
-                f"history git {name} is not a directory: {child}")
-        expected = (_OBJECT_DIRECTORY_NAMES if name == "objects"
-                    else _REF_DIRECTORY_NAMES)
-        _validate_git_subtree(child, expected_directories=expected)
+            _validate_git_subtree(
+                git_dir, snapshot=snapshot, metadata=root_metadata)
+        except Exception:
+            _LAYOUT_CACHE.pop(key, None)
+            raise
+        _LAYOUT_CACHE[key] = snapshot
+        _LAYOUT_CACHE.move_to_end(key)
+        while len(_LAYOUT_CACHE) > _LAYOUT_CACHE_LIMIT:
+            _LAYOUT_CACHE.popitem(last=False)
 
 
 def _git_env() -> dict[str, str]:
@@ -218,20 +376,57 @@ def write_blob(git_dir: Path, work_tree: Path, data: bytes) -> str:
     return hash_blob(git_dir, work_tree, data)
 
 
+def _index_matches_entries(output: bytes, entries: dict[str, str]) -> bool:
+    """Return True when ``git ls-files -z --stage`` matches ``entries`` exactly."""
+    records = output.split(b"\0")
+    if records and records[-1] == b"":
+        records.pop()
+    if len(records) != len(entries):
+        return False
+    seen: dict[bytes, bytes] = {}
+    for record in records:
+        meta, separator, path = record.partition(b"\t")
+        if not separator:
+            return False
+        fields = meta.split()
+        if (len(fields) != 3 or fields[0] != b"100644"
+                or fields[2] != b"0"):
+            return False
+        seen[path] = fields[1]
+    expected = {
+        os.fsencode(path): blob_id.encode("ascii")
+        for path, blob_id in entries.items()
+    }
+    return seen == expected
+
+
 def build_tree(git_dir: Path, work_tree: Path, entries: dict[str, str]) -> str:
     """Build a tree from ``relative path -> blob id``; return the tree id.
 
-    Uses ``update-index`` (one invocation per path so nested paths are created
-    exactly as recorded) against a *private, unique* index file, then a single
-    ``write-tree``.  A fixed index path would make a failed build leak stale
-    entries into the next build, so the index is created fresh per call and
-    removed in ``finally`` even when a command fails.  The working tree is
-    never touched.
+    All entries are fed to one ``update-index -z --index-info`` invocation
+    against a *private, unique* index file (one subprocess for the whole tree
+    instead of one ``update-index`` process per path), then the resulting index
+    is verified against the requested entries and written with a single
+    ``write-tree``.  ``--index-info`` silently ignores invalid paths or
+    conflicting file/directory entries, so the verification step makes any
+    rejection fail closed instead of returning a tree that is missing entries.
+    A fixed index path would make a failed build leak stale entries into the
+    next build, so the index is created fresh per call and removed in
+    ``finally`` even when a command fails.  The working tree is never touched.
     """
     _assert_layout_safe(git_dir)
     if not entries:
         return run_git(git_dir, work_tree, "hash-object", "-w", "-t", "tree",
                        stdin=b"").stdout.decode("utf-8").strip()
+    index_info = bytearray()
+    for path, blob_id in sorted(entries.items()):
+        if not isinstance(blob_id, str) or not _OBJECT_ID_PATTERN.fullmatch(blob_id):
+            raise GitStoreError(
+                f"private history git failed: update-index: invalid blob id "
+                f"for path {path!r}: {blob_id!r}"
+            )
+        index_info += b"100644 " + blob_id.encode("ascii") + b"\t"
+        index_info += os.fsencode(path) + b"\0"
     handle, index_name = tempfile.mkstemp(prefix=".build-", suffix=".index",
                                           dir=os.fspath(git_dir))
     os.close(handle)
@@ -245,17 +440,32 @@ def build_tree(git_dir: Path, work_tree: Path, entries: dict[str, str]) -> str:
         env["GIT_INDEX_FILE"] = index_name
         base = ["git", "--git-dir", os.fspath(git_dir),
                 "--work-tree", os.fspath(work_tree)]
-        for path, blob_id in sorted(entries.items()):
-            result = subprocess.run(
-                [*base, "update-index", "--add", "--cacheinfo",
-                 f"100644,{blob_id},{path}"],
-                capture_output=True, check=False, env=env, cwd=os.fspath(work_tree),
+        populated = subprocess.run(
+            [*base, "update-index", "-z", "--index-info"],
+            input=bytes(index_info),
+            capture_output=True, check=False, env=env, cwd=os.fspath(work_tree),
+        )
+        if populated.returncode != 0:
+            raise GitStoreError(
+                "private history git failed: update-index: "
+                + populated.stderr.decode("utf-8", "replace").strip()
             )
-            if result.returncode != 0:
-                raise GitStoreError(
-                    "private history git failed: update-index: "
-                    + result.stderr.decode("utf-8", "replace").strip()
-                )
+        listed = subprocess.run(
+            [*base, "ls-files", "-z", "--stage"],
+            capture_output=True, check=False, env=env, cwd=os.fspath(work_tree),
+        )
+        if listed.returncode != 0:
+            raise GitStoreError(
+                "private history git failed: update-index: "
+                + listed.stderr.decode("utf-8", "replace").strip()
+            )
+        if not _index_matches_entries(listed.stdout, entries):
+            detail = populated.stderr.decode("utf-8", "replace").strip()
+            raise GitStoreError(
+                "private history git failed: update-index: "
+                + (detail or "the index did not match the requested entries; "
+                   "refusing to build a partial tree")
+            )
         written = subprocess.run(
             [*base, "write-tree"],
             capture_output=True, check=False, env=env, cwd=os.fspath(work_tree),
