@@ -310,7 +310,11 @@ def test_migration_document_revision_can_be_proven_by_readonly_history_snapshot(
     assert old_revision != current_revision
 
     digest = hashlib.sha256(migration_film).hexdigest()
-    object_dir = project / ".video-director" / "history" / "objects"
+    history_root = project / ".video-director" / "history"
+    git_dir = history_root / "git"
+    git_dir.mkdir(parents=True)
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    object_dir = history_root / "objects"
     object_dir.mkdir(parents=True)
     (object_dir / digest).write_bytes(migration_film)
     marker = {
@@ -664,11 +668,139 @@ def test_migration_document_revision_without_history_proof_is_unknown(tmp_path):
     assert item["terminal_status"] == "UNKNOWN"
     assert item["reason_code"] == "MIGRATION_DOCUMENT_REVISION_HISTORY_UNVERIFIED"
     assert item["migration_document_revision_history_reason_codes"] == [
-        "HISTORY_STORE_UNAVAILABLE"
+        "HISTORY_STORE_MISSING"
     ]
     assert payload["unknown_count"] == 1
     # A failed proof is read-only: it must not initialize a new History store.
     assert not (project / ".video-director").exists()
+
+
+@pytest.mark.parametrize(
+    ("layout", "expected"),
+    [
+        ("missing_root", "HISTORY_STORE_MISSING"),
+        ("missing_history", "HISTORY_STORE_MISSING"),
+        ("missing_git", "HISTORY_STORE_MISSING"),
+        ("marker_file", "HISTORY_STORE_PATH_INVALID"),
+        ("history_file", "HISTORY_STORE_PATH_INVALID"),
+        ("git_file", "HISTORY_STORE_PATH_INVALID"),
+        ("head_missing", "HISTORY_STORE_HEAD_MISSING"),
+        ("head_directory", "HISTORY_STORE_HEAD_INVALID"),
+    ],
+)
+def test_history_store_preflight_reports_specific_path_free_reasons(
+        tmp_path, layout, expected):
+    from tools import audit_film_project_migrations as auditor
+
+    project = tmp_path / "project"
+    project.mkdir()
+    marker = project / ".video-director"
+    history = marker / "history"
+    git_dir = history / "git"
+
+    if layout != "missing_root":
+        if layout == "marker_file":
+            marker.write_text("not a directory", encoding="utf-8")
+        else:
+            marker.mkdir()
+    if layout not in {"missing_root", "marker_file", "missing_history"}:
+        if layout == "history_file":
+            history.write_text("not a directory", encoding="utf-8")
+        else:
+            history.mkdir()
+    if layout not in {
+        "missing_root", "marker_file", "missing_history", "history_file", "missing_git",
+    }:
+        if layout == "git_file":
+            git_dir.write_text("not a directory", encoding="utf-8")
+        else:
+            git_dir.mkdir()
+    if layout == "head_directory":
+        (git_dir / "HEAD").mkdir()
+
+    before = {
+        path.relative_to(project).as_posix(): (
+            path.lstat().st_mode, path.lstat().st_size, path.lstat().st_mtime_ns
+        )
+        for path in project.rglob("*")
+    }
+    assert auditor._history_store_unavailable_reason(project) == expected
+    after = {
+        path.relative_to(project).as_posix(): (
+            path.lstat().st_mode, path.lstat().st_size, path.lstat().st_mtime_ns
+        )
+        for path in project.rglob("*")
+    }
+    assert after == before
+
+
+def test_history_store_preflight_rejects_reparse_paths_without_following_them(
+        tmp_path):
+    from tools import audit_film_project_migrations as auditor
+
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = project / ".video-director"
+    if os.name == "nt":
+        result = subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(marker), str(outside)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, (
+            f"NTFS directory junction creation failed: {result.stdout} {result.stderr}"
+        )
+    else:
+        try:
+            marker.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"directory symlinks are unavailable on this runner: {exc}")
+
+    assert auditor._history_store_unavailable_reason(project) == (
+        "HISTORY_STORE_PATH_UNSAFE"
+    )
+    assert list(outside.iterdir()) == []
+
+
+def test_history_store_preflight_rejects_reparse_head_without_following_it(
+        tmp_path):
+    from tools import audit_film_project_migrations as auditor
+
+    project = tmp_path / "project"
+    git_dir = project / ".video-director" / "history" / "git"
+    git_dir.mkdir(parents=True)
+    outside_head = tmp_path / "outside-head"
+    if os.name == "nt":
+        outside_head.mkdir()
+        outside_marker = outside_head / "sentinel"
+        outside_marker.write_text("unchanged", encoding="utf-8")
+        result = subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(git_dir / "HEAD"), str(outside_head)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, (
+            f"NTFS HEAD junction creation failed: {result.stdout} {result.stderr}"
+        )
+    else:
+        outside_head.write_text("ref: refs/heads/main", encoding="utf-8")
+        try:
+            (git_dir / "HEAD").symlink_to(outside_head)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"file symlinks are unavailable on this runner: {exc}")
+
+    assert auditor._history_store_unavailable_reason(project) == (
+        "HISTORY_STORE_HEAD_UNSAFE"
+    )
+    if os.name == "nt":
+        assert outside_marker.read_text(encoding="utf-8") == "unchanged"
+    else:
+        assert outside_head.read_text(encoding="utf-8") == "ref: refs/heads/main"
+
 
 
 def test_migration_marker_with_stale_composition_revision_is_blocked(tmp_path):
