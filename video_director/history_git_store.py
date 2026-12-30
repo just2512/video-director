@@ -25,6 +25,8 @@ _REPARSE_POINT_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _OBJECT_FANOUT_NAMES = frozenset(f"{value:02x}" for value in range(256))
 _OBJECT_DIRECTORY_NAMES = _OBJECT_FANOUT_NAMES | {"info", "pack"}
 _REF_DIRECTORY_NAMES = frozenset({"heads", "tags"})
+_GIT_TOP_LEVEL_DIRECTORY_NAMES = frozenset(
+    {"objects", "refs", "hooks", "info", "branches", "logs"})
 
 
 def _is_link_or_reparse(metadata: os.stat_result) -> bool:
@@ -113,14 +115,17 @@ def _assert_layout_safe(git_dir: Path) -> None:
 
     Git writes objects under ``<git>/objects`` and refs under ``<git>/refs`` by
     path, including nested fan-out/``info``/``pack`` and ref-namespace
-    directories.  A pre-planted junction/symlink at any of those targets
-    redirects writes outside the project while every check of ``git_dir``
-    itself still passes, so all existing targets are validated recursively
-    before any subprocess runs.  Missing targets are allowed here: ``git init``
-    creates them and a later command fails on its own when the database is
-    incomplete.
+    directories.  ``git init`` additionally copies its template into
+    ``<git>/hooks``, ``<git>/info`` and ``<git>/description`` by path.  A
+    pre-planted junction/symlink at any of those targets redirects writes
+    outside the project while every check of ``git_dir`` itself still passes,
+    so the whole existing tree is validated recursively before any subprocess
+    runs.  Missing targets are allowed here: ``git init`` creates them and a
+    later command fails on its own when the database is incomplete.
     """
     _require_ready_directory(git_dir)
+    _validate_git_subtree(
+        git_dir, expected_directories=_GIT_TOP_LEVEL_DIRECTORY_NAMES)
     for name in ("objects", "refs"):
         child = git_dir / name
         try:
