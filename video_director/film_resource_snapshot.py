@@ -6,6 +6,7 @@ import os
 import re
 import time
 from pathlib import Path
+from urllib.parse import unquote
 
 from video_director import film_document as fd
 from video_director.film_resource_references import (
@@ -56,9 +57,62 @@ class SceneResourceSnapshot:
         self.hash_elapsed_ms = 0.0
         self.started = time.perf_counter()
         self.elapsed_ms = 0.0
+        # Project-scoped media roots are invariant for one snapshot lifecycle,
+        # so their resolution is reused (see _allowed_media_roots).
+        self._media_root_cache: tuple[Path, ...] | None = None
+        self._media_root_project_id: str | None = None
 
     def path_for(self, src: str) -> Path | None:
         return self.entries.get(_source_key(src))
+
+    def _allowed_media_roots(self) -> tuple[Path, ...]:
+        """Resolve the allowed media roots once per snapshot/project.
+
+        ``film_document.media_path_for_src`` re-resolves the composer storage
+        root, the project root and the two shared libraries on every call.
+        Those roots do not change while one snapshot is built, so they are
+        resolved here once.  This caches only that root boundary; every
+        concrete resource is still resolved and validated individually.
+        """
+        roots = self._media_root_cache
+        if roots is None or self._media_root_project_id != self.project_id:
+            roots = tuple(fd._allowed_media_roots(self.project_id))
+            self._media_root_project_id = self.project_id
+            self._media_root_cache = roots
+        return roots
+
+    def _resolve_media_source(self, src: str) -> Path:
+        """Resolve one local resource key with ``media_path_for_src`` semantics.
+
+        Mirrors ``film_document.media_path_for_src`` (same rejection rules,
+        error codes and messages) but validates the candidate against the
+        roots resolved once by ``_allowed_media_roots``.  No per-resource
+        outcome is cached: each key is freshly resolved, boundary checked and
+        checked for a regular file, so path escape, symlink/junction and
+        replacement checks still run for every resource.
+        """
+        raw = unquote(str(src or "")).strip().split("#", 1)[0]
+        if (not raw or raw.startswith(("/", "\\", "//")) or "\\" in raw
+                or _SCHEME.match(raw)):
+            raise fd.FilmError(
+                "INVALID_MEDIA_PATH", "影片素材必须是存储范围内的相对文件路径", 403)
+        roots = self._allowed_media_roots()
+        resolved = (roots[0] / raw).resolve()
+        for allowed in roots:
+            try:
+                resolved.relative_to(allowed)
+                break
+            except ValueError:
+                continue
+        else:
+            raise fd.FilmError(
+                "MEDIA_PATH_OUTSIDE_ALLOWED_ROOTS",
+                "素材路径必须位于当前项目、共享素材库或音频库中，不能跨项目读取",
+                403,
+            )
+        if not resolved.is_file():
+            raise fd.FilmError("MEDIA_NOT_FOUND", f"影片素材文件不存在：{raw}", 404)
+        return resolved
 
     def _discover(self, src: str, source_text: str) -> list[str]:
         """Return local child keys using the shared reference grammar.
@@ -105,7 +159,7 @@ class SceneResourceSnapshot:
         if not key or key in self.entries:
             return []
         try:
-            source = fd.media_path_for_src(self.project_id, key)
+            source = self._resolve_media_source(key)
             if source.is_symlink() or not source.is_file():
                 raise ResourceSnapshotError(
                     f"resource is not a regular file: {_safe_error_ref(key)}")
@@ -140,7 +194,10 @@ class SceneResourceSnapshot:
                 destination.unlink(missing_ok=True)
                 raise ResourceSnapshotError(
                     f"resource changed while snapshotting: {_safe_error_ref(key)}")
-            source_id = str(source.resolve())
+            # ``source`` is already the canonical path returned by the
+            # resolution above; re-resolving it here only repeated a full
+            # path resolution per resource without adding a check.
+            source_id = str(source)
             self.entries[key] = destination
             self.sources[key] = {
                 "path": source_id,
