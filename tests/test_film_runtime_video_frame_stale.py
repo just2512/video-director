@@ -46,3 +46,9 @@ def test_prepare_frame_entry_reseeks_when_presented_media_time_is_stale():
     assert "for(var retryAttempt=1;retryAttempt<=2&&!presented;retryAttempt++){" in prepare
     assert "frameWait.startPlayback();" in prepare
     assert "if(!retryError||!retryError.filmFrameOvershot||retryAttempt>=2)throw retryError;" in prepare
+    assert "maxWaitRate" in helper
+    assert "var waitPlaybackRate=Math.min(originalPlaybackRate,waitRateCap);" in helper
+    assert (
+        "frameWait=waitForPresentedVideoFrame(el,entry,clip,desired,entry.lastPresentedFrames,"
+        "entry.lastPresentedMediaTime,frameNumber,t,0.25);" in prepare
+    )

@@ -2188,7 +2188,7 @@
       }
     };
   }
-  function waitForPresentedVideoFrame(el,entry,clip,desired,previousPresentedFrames,previousPresentedMediaTime,frameNumber,timelineTime){
+  function waitForPresentedVideoFrame(el,entry,clip,desired,previousPresentedFrames,previousPresentedMediaTime,frameNumber,timelineTime,maxWaitRate){
     var resolvePromise,rejectPromise,done=false,timer=0,callbackId=null;
     var sourceFps=finite(clip.source_fps,finite(state.fps,30));
     var timeTolerance=0.5/Math.max(1,sourceFps)+0.002;
@@ -2201,9 +2201,13 @@
     var promise=new Promise(function(resolve,reject){resolvePromise=resolve;rejectPromise=reject;});
     var originalPlaybackRate=Number(el&&el.playbackRate);
     if(!Number.isFinite(originalPlaybackRate)||originalPlaybackRate<=0)originalPlaybackRate=1;
-    // Slow the temporary confirm playback so a heavy 4K/60fps decoder can
-    // deliver the target frame before advancing past it; restore afterwards.
-    var waitPlaybackRate=Math.min(originalPlaybackRate,0.25);
+    // Initial waits keep up to 1x (a paused seek can land on an earlier frame
+    // and must still reach the target before the 12s deadline).  Overshoot
+    // retries opt into a slower temporary rate so heavy decoders can deliver
+    // the pre-roll target frame before advancing past it.
+    var waitRateCap=Number(maxWaitRate);
+    if(!Number.isFinite(waitRateCap)||waitRateCap<=0)waitRateCap=1;
+    var waitPlaybackRate=Math.min(originalPlaybackRate,waitRateCap);
     var playbackRateAdjusted=false;
     function restorePlaybackRate(){
       if(!playbackRateAdjusted)return;
@@ -2458,7 +2462,7 @@
             var retrySeeked=waitForEvent(el,'seeked',12000);
             el.currentTime=retryTarget;
             await retrySeeked;
-            frameWait=waitForPresentedVideoFrame(el,entry,clip,desired,entry.lastPresentedFrames,entry.lastPresentedMediaTime,frameNumber,t);
+            frameWait=waitForPresentedVideoFrame(el,entry,clip,desired,entry.lastPresentedFrames,entry.lastPresentedMediaTime,frameNumber,t,0.25);
             frameWait.startPlayback();
             try{
               presented=await frameWait.promise;
