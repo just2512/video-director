@@ -2455,6 +2455,9 @@
         }
       }
       if(frameWait){
+        // Give the paused seek a brief chance to present the target frame and
+        // deliver its RVFC callback before temporary playback can advance past it.
+        await new Promise(function(resolve){setTimeout(resolve,100);});
         frameWait.startPlayback();
         var presented=null;
         try{
