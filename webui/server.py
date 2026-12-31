@@ -20,7 +20,9 @@ import logging
 import os
 import mimetypes
 import re
+import select
 import shutil
+import socket
 import stat
 import sys
 import tempfile
@@ -62,6 +64,40 @@ import queue as _queue_mod
 #: 全局 SSE 事件队列（多订阅者各持一个 Queue；无订阅者时事件即丢，不积压）
 _SSE_SUBSCRIBERS: list = []
 _SSE_LOCK = threading.Lock()
+
+#: SSE 心跳间隔（秒）：与旧版 q.get(timeout=15) 一致，空闲 15s 写一次 `: keepalive`
+SSE_KEEPALIVE_SECONDS = 15.0
+#: SSE 断连轮询间隔（秒）：队列等待上限 + 套接字 EOF 探测周期；
+#: 客户端断开后最迟约该时长内退出处理线程（避免非 daemon 服务器关闭长时间等待）
+SSE_POLL_INTERVAL_SECONDS = 0.25
+
+
+def _sse_peer_disconnected(conn) -> bool:
+    """探测 SSE 客户端套接字是否已断开（FIN/RST）。
+
+    select() + recv(MSG_PEEK) 只观察不消费：空闲的 EventSource 连接不发送
+    任何字节，只有对端关闭（EOF）或重置时才判定为断开。Windows/Linux 通用。
+    """
+    try:
+        readable, _, errored = select.select([conn], [], [conn], 0)
+    except (OSError, ValueError):
+        return True
+    if errored:
+        return True
+    if not readable:
+        return False
+    try:
+        peeked = conn.recv(1, socket.MSG_PEEK)
+    except (OSError, ValueError):
+        return True
+    if not peeked:
+        return True
+    # 客户端意外发来字节（如流水线请求）：读走，避免 select 每次都报可读而空转。
+    try:
+        conn.recv(4096)
+    except (OSError, ValueError):
+        return True
+    return False
 
 # ---------------------------------------------------------------------------
 # §82 Action 通路统一治理：命令级 Action 通道计数（后端视角）
@@ -2670,17 +2706,33 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b"event: hello\ndata: {\"connected\": true}\n\n")
                 self.wfile.flush()
                 import queue as _q
+                last_keepalive = time.monotonic()
                 while True:
+                    # 客户端关页/断网后及时退出：不再等到下一次心跳写失败才收尾。
+                    if _sse_peer_disconnected(self.connection):
+                        break
                     try:
-                        msg = q.get(timeout=15)
-                        self.wfile.write(f"data: {msg}\n\n".encode("utf-8"))
+                        msg = q.get(timeout=SSE_POLL_INTERVAL_SECONDS)
                     except _q.Empty:
-                        self.wfile.write(b": keepalive\n\n")  # 心跳防代理断连
+                        now = time.monotonic()
+                        if now - last_keepalive >= SSE_KEEPALIVE_SECONDS:
+                            if _sse_peer_disconnected(self.connection):
+                                break
+                            self.wfile.write(b": keepalive\n\n")  # 心跳防代理断连
+                            self.wfile.flush()
+                            last_keepalive = now
+                        continue
+                    self.wfile.write(f"data: {msg}\n\n".encode("utf-8"))
                     self.wfile.flush()
+                    last_keepalive = time.monotonic()
             except (ConnectionAbortedError, ConnectionResetError, OSError):
                 pass
             finally:
                 sse_unsubscribe(q)
+                # SSE 流已结束（客户端断开或写失败）：连接只属于本次事件流，
+                # 不再复用；避免 http.server 再读一次请求而打印连接中止 traceback。
+                self.close_connection = True
+            return
         elif route == "/api/voices":
             self._send_json([{"id": v, "label": l} for v, l in VOICES])
         elif route == "/api/voice/providers":
