@@ -7617,7 +7617,14 @@ def build_film_from_composition(project_id: str, ir, selected_variant_id: str | 
         ):
             volume_value = _number(migrated_style["bgm_volume"], "style bgm_volume", 0, 2)
         attrs = {"id": cid, "src": f"{uri}#t={_fmt(src_in)},{_fmt(src_out)}", "at": _fmt(start),
-                 "volume": _fmt(volume_value), "data-role": str(audio.get("type") or "audio"), "data-asset-id": str(audio.get("asset_id") or ("narration" if _narration_uri else "")), "data-source-id": str(audio_entry.get("source_id") or ""), "data-source-track-id": str(audio.get("track_id") or "")}
+                 "volume": _fmt(volume_value), "data-role": str(audio.get("type") or "audio"), "data-source-id": str(audio_entry.get("source_id") or ""), "data-source-track-id": str(audio.get("track_id") or "")}
+        # Project-generated narration is a local file dependency, not a Catalog
+        # asset. Omit the identity attribute entirely unless the source supplied
+        # a real asset_id; an empty or synthetic attribute would invent an
+        # unregistered business identity.
+        _source_asset_id = audio.get("asset_id")
+        if isinstance(_source_asset_id, str) and _source_asset_id.strip():
+            attrs["data-asset-id"] = _source_asset_id
         asset_metadata = _source_asset_metadata(str(audio.get("asset_id") or ""))
         if asset_metadata:
             attrs["data-source-asset-metadata"] = asset_metadata
