@@ -1079,3 +1079,26 @@ def test_js_token_stream_preserves_token_kinds_values_and_offsets():
     details = refs.discover_js_details(source, "js/edge.js")
     assert [r.value for r in details.references] == ["./re.js"]
     assert details.diagnostics == ()
+
+
+def test_js_huge_string_literals_stream_without_regex_backtracking_state():
+    body = "x" * (2 * 1024 * 1024)
+    source = (
+        'const closed = "' + body + '";\n'
+        "const escaped = '" + "\\'" * (128 * 1024) + "';\n"
+        "const open = '" + body + "\n"
+        "import './ok.js';\n"
+    )
+
+    tracemalloc.start()
+    try:
+        details = refs.discover_js_details(source, "js/huge-string.js")
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # The old alternation regex held backtracking state per repeated char:
+    # a multi-megabyte literal peaked at ~150x its size (~300MB here).
+    assert peak < 4 * 1024 * 1024
+    assert [r.value for r in details.references] == ["./ok.js"]
+    assert details.diagnostics == ()
