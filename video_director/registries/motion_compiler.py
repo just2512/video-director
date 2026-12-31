@@ -163,6 +163,9 @@ def compile_motion_to_ffmpeg(
     返回 Renderer 消费的结构（Renderer-neutral Render IR 的 FFmpeg 方言）：
         scale_expr  : zoompan 方言（时间变量=on/fps，fps 必传否则默认 30）
         opacity_expr: geq 方言（时间变量=T 秒）
+        opacity_final_value: opacity 末关键帧数值；无 opacity 通道时为 None
+        opacity_settled_at: opacity 末关键帧时间（秒，按表达式同精度 3 位小数）；
+            无 opacity 通道时为 None
         overlay_x/y : overlay 方言（时间变量=t 秒）
         params      : 透传实例参数（staggerMs 等由 renderer 特化消费）
 
@@ -197,6 +200,8 @@ def compile_motion_to_ffmpeg(
         "duration": inst_duration,
         "scale_expr": "1.0",          # zoompan 方言（时间变量=on 帧号/帧率）
         "opacity_expr": "1.0",        # geq 方言（时间变量=T 秒）
+        "opacity_final_value": None,
+        "opacity_settled_at": None,
         "overlay_x_expr": "0",        # overlay 方言（时间变量=t 秒）
         "overlay_y_expr": "0",
         "params": dict(parameters or {}),
@@ -207,6 +212,11 @@ def compile_motion_to_ffmpeg(
             out["scale_expr"] = _channel_expr(ch, inst_duration, on_var)
         elif ch.property == "opacity":
             out["opacity_expr"] = _channel_expr(ch, inst_duration, "T")
+            kfs = sorted(ch.keyframes, key=lambda k: k.at)
+            out["opacity_final_value"] = float(kfs[-1].value)
+            # Keep the same 3-decimal threshold as _channel_expr's segment
+            # conditions so renderer enable/lut switch exactly at the tail.
+            out["opacity_settled_at"] = float(f"{kfs[-1].at * inst_duration:.3f}")
         elif ch.property == "x":
             out["overlay_x_expr"] = _channel_expr(ch, inst_duration, "t")
         elif ch.property == "y":

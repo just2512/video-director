@@ -700,6 +700,34 @@ def freeze_last_frame(video_in: str, out_path: str, freeze_seconds: float) -> st
     return out_path
 
 
+def _opacity_alpha_filter(motion_comp: dict, clip_duration: float) -> str:
+    """format=yuva420p + alpha geq，opacity 稳定为 1.0 后跳过高成本 geq。
+
+    仅当 opacity 末关键帧值精确为 1.0 且 settle 时间落在片段内部时启用。
+    geq 禁用后会透传源 alpha；透明 PNG/视频仍须保持旧语义（最终 alpha=255），
+    因此 settle 后用轻量 ``lut=a=255`` 接管 alpha，RGB 保持不变。
+    """
+    opacity_expr = motion_comp["opacity_expr"]
+    base = (
+        "format=yuva420p,"
+        f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='255*({opacity_expr})'"
+    )
+    settled_at = motion_comp.get("opacity_settled_at")
+    final_value = motion_comp.get("opacity_final_value")
+    if (
+        settled_at is not None
+        and final_value is not None
+        and abs(float(final_value) - 1.0) <= 1e-9
+        and 0.0 < float(settled_at) < clip_duration
+    ):
+        threshold = f"{float(settled_at):.3f}"
+        return (
+            f"{base}:enable='lt(t,{threshold})'"
+            f",lut=a=255:enable='gte(t,{threshold})'"
+        )
+    return base
+
+
 def _render_image_layer_alpha_composite(
     asset: AssetRef,
     out_path: str,
@@ -726,10 +754,7 @@ def _render_image_layer_alpha_composite(
         )
     else:
         fg_chain += f",scale={width}:{height}"
-    fg_chain += (
-        f",format=yuva420p,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)'"
-        f":a='255*({motion_comp['opacity_expr']})'"
-    )
+    fg_chain += "," + _opacity_alpha_filter(motion_comp, float(frames) / float(fps))
     graph = (
         f"[0:v]{fg_chain}[fg];"
         f"color=c=black:s={width}x{height}:r={fps}[bg];"
@@ -768,10 +793,7 @@ def _render_video_layer_alpha_composite(
     if abs(layer.speed - 1.0) > 0.001:
         fg_chain.append(f"setpts={1.0 / layer.speed:.6f}*PTS")
     fg_chain.append(_cover_filter(asset.width or width, asset.height or height, width, height))
-    fg_chain.append(
-        f"format=yuva420p,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)'"
-        f":a='255*({motion_comp['opacity_expr']})'"
-    )
+    fg_chain.append(_opacity_alpha_filter(motion_comp, float(layer.duration)))
     graph = (
         f"[0:v]{','.join(fg_chain)}[fg];"
         f"color=c=black:s={width}x{height}:r={fps}[bg];"
