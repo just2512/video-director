@@ -105,6 +105,25 @@ def clip_duration(clip: dict) -> float | None:
     return (src_out - src_in) / speed
 
 
+_LOOPABLE_AUDIO_ROLES = frozenset({"bgm", "ambience"})
+
+
+def is_loopable_audio_clip(clip: dict) -> bool:
+    """Whether an audio clip may repeat its source beyond the media duration.
+
+    CompositionIR BGM/ambience tracks looped implicitly; migrated FilmDocuments
+    keep that intent in ``data-role`` while their source range spans the whole
+    timeline.  Explicit ``loop`` is also honoured.  Video clips never loop here.
+    """
+    if clip.get("tag") != "audio":
+        return False
+    attrs = clip.get("attrs") or {}
+    if "loop" in attrs:
+        return True
+    role = str(attrs.get("data-role") or "").strip().lower()
+    return role in _LOOPABLE_AUDIO_ROLES
+
+
 def clip_end(clip: dict) -> float | None:
     duration = clip_duration(clip)
     return None if duration is None else _number(clip["attrs"].get("at", 0), "at", 0) + duration
