@@ -1253,3 +1253,95 @@ def test_unsafe_source_fails_closed_without_raw_ref_leak(
     for reason in result["reasons"]:
         if reason["code"] == "SOURCE_UNSAFE":
             assert reason["source"] == compare._UNSAFE_SOURCE
+
+
+# ------------------------------------------ manifest reuse / source dedupe
+
+
+def _multi_source_film(*, extra_style: str = "") -> str:
+    """One duplicated source ref across two tracks plus a third unique source."""
+    style = f"{_STYLE};{extra_style}" if extra_style else _STYLE
+    tracks = (
+        _scene_track()
+        + _clip_track()
+        + '<section id="clip-track-2" data-label="clip2">'
+          f'<video id="clip-2" src="media/clip.mp4#t=0,1" at="0" '
+          f'style="{style}"></video></section>'
+        + '<section id="clip-track-3" data-label="clip3">'
+          f'<video id="clip-3" src="media/extra.mp4#t=0,1" at="0" '
+          f'style="{style}"></video></section>'
+    )
+    return _film(tracks)
+
+
+def test_compare_validates_each_version_manifest_once_and_dedupes_sources(
+        tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project(
+        "p1", storage, film_text=_multi_source_film(),
+        extra_files={"media/extra.mp4": b"extra-v1"})
+    first = _save()["version_id"]
+    (storage / "p1" / "film.html").write_text(
+        _multi_source_film(extra_style="opacity:0.9;"), encoding="utf-8")
+    second = _save()["version_id"]
+
+    # Control result without instrumentation; the reused-manifest path must
+    # return exactly the same comparison.
+    control = compare.plan_revision_comparison("p1", first, second, 0.5)
+
+    manifest_loads: list[str] = []
+    real_load = store_module.ProjectVersionStore.load_existing
+
+    def counting_load(self, version_id):
+        manifest_loads.append(version_id)
+        return real_load(self, version_id)
+
+    cas_reads: list[str] = []
+    real_read = read_service._read_version_file
+
+    def counting_read(project_id, manifest, ref):
+        cas_reads.append(ref)
+        return real_read(project_id, manifest, ref)
+
+    monkeypatch.setattr(
+        store_module.ProjectVersionStore, "load_existing", counting_load)
+    monkeypatch.setattr(read_service, "_read_version_file", counting_read)
+
+    result = compare.plan_revision_comparison("p1", first, second, 0.5)
+
+    assert result == control
+    assert result["status"] == compare.STATUS_COMPARABLE
+    assert sorted(_mapping_ids(result)) == [
+        "clip", "clip-2", "clip-3", "scene-frame"]
+
+    # One full manifest/tree/CAS-pointer validation per version side,
+    # independent of how many active sources the compare reads.
+    assert sorted(manifest_loads) == sorted([first, second])
+    # film.html once per side plus each distinct active source once per side:
+    # the shared media/clip.mp4 ref is read once per side, never per clip.
+    expected_refs = ["film.html", "scenes/a.html", "media/clip.mp4",
+                     "media/extra.mp4"]
+    assert sorted(cas_reads) == sorted(expected_refs * 2)
+
+
+def test_compare_same_version_side_loads_manifest_once(tmp_path, monkeypatch):
+    storage = _storage(tmp_path, monkeypatch)
+    _make_project(
+        "p1", storage, film_text=_multi_source_film(),
+        extra_files={"media/extra.mp4": b"extra-v1"})
+    version = _save()["version_id"]
+
+    manifest_loads: list[str] = []
+    real_load = store_module.ProjectVersionStore.load_existing
+
+    def counting_load(self, version_id):
+        manifest_loads.append(version_id)
+        return real_load(self, version_id)
+
+    monkeypatch.setattr(
+        store_module.ProjectVersionStore, "load_existing", counting_load)
+
+    result = compare.plan_revision_comparison("p1", version, version, 0.5)
+
+    assert result["comparable"] is True
+    assert manifest_loads == [version, version]

@@ -173,8 +173,11 @@ def _load_version(project_id: str, version_id: str) -> tuple[dict, dict]:
             f"历史版本缺少 film_revision：{version_id}")
 
     try:
-        film_file = read_service.read_version_file(
-            project_id, version_id, fd.FILM_NAME)
+        # Reuse the manifest already cross-checked above.  The public
+        # ``read_version_file`` would re-run the full manifest/tree/CAS-pointer
+        # validation, and a compare reads film.html plus every active source.
+        film_file = read_service._read_version_file(
+            project_id, manifest, fd.FILM_NAME)
     except read_service.HistoryReadError:
         raise RevisionCompareError(
             f"历史版本缺少 film.html：{version_id}") from None
@@ -568,7 +571,7 @@ def _pair_mapping(base_entries: list[dict],
     return pairs, reasons
 
 
-def _verify_sources(project_id: str, version_id: str, manifest: dict,
+def _verify_sources(project_id: str, manifest: dict,
                     entries: list[dict], side: str, reasons: list[dict]) -> None:
     """Each visible source must be recorded and readable from that version's CAS."""
     recorded = {entry.get("ref") for entry in manifest.get("entries") or []}
@@ -587,7 +590,10 @@ def _verify_sources(project_id: str, version_id: str, manifest: dict,
             continue
         try:
             # Historical CAS read only: never the live project working file.
-            read_service.read_version_file(project_id, version_id, ref)
+            # ``manifest`` was already validated once by ``_load_version``;
+            # reusing it avoids re-reading the tree and every CAS pointer for
+            # each distinct active source ref.
+            read_service._read_version_file(project_id, manifest, ref)
         except read_service.HistoryReadError:
             reasons.append({
                 "code": "SOURCE_UNREADABLE", "side": side, "source": ref,
@@ -739,9 +745,9 @@ def plan_revision_comparison(project_id: str, version_a: str, version_b: str,
     reasons.extend(mapping_reasons)
 
     _verify_sources(
-        pid, a, base_manifest, base_slots["visible"], "base", reasons)
+        pid, base_manifest, base_slots["visible"], "base", reasons)
     _verify_sources(
-        pid, b, target_manifest, target_slots["visible"], "target", reasons)
+        pid, target_manifest, target_slots["visible"], "target", reasons)
 
     return _result(
         project_id=pid, time_seconds=moment,
