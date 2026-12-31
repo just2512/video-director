@@ -36,3 +36,15 @@ All entries below are `VERIFIED` as explicit policy/decision text in the cited d
 - Rationale: prevent stale CI and synthetic evidence from certifying newer code or untested real-world behavior.
 - Source: contract section 7 and section 11.
 - Revalidation trigger: any change to acceptance or reporting policy.
+
+## D-006 — Tests that call the model-settings endpoint must restore process-level LLM provider state
+
+- Status: `VERIFIED` for the test-isolation behavior described below; this is not a claim that the production endpoint avoids updating runtime configuration.
+- Observed invariant: a test helper that calls the model-settings endpoint must restore both `llm_provider._runtime_config` and `llm_provider._provider_cache` in cleanup (`finally`) so that one test cannot affect later tests in the same Python process.
+- Deterministic fallback tests that must not invoke a configured provider should explicitly isolate `get_llm()` (for example, by monkeypatching it to return `None`).
+- Source task: PR [#528](https://github.com/just2512/video-director/pull/528), merged regression fix.
+- Source commit: `dc3157ab22ac80b7f843f4268e3751d663bccb99`; source files: `tests/test_model_config_persistence_contract.py`, `tests/test_shotcraft_regression_pack.py`, `video_director/model_config.py`, `video_director/llm_provider.py`, and `webui/server.py`.
+- Scope: Python tests in the Video Director process that exercise model-settings synchronization and provider fallback behavior.
+- Evidence limitation: relevant hosted regression evidence is tied to the source PR SHA. Windows-specific skipped tests remain skipped, and referenced local reproduction materials were not independently available during the audit. This entry does not claim Windows acceptance or a production runtime defect.
+- Naming precision: the original test name `test_model_config_endpoint_does_not_leak_llm_runtime_config` overstates what its assertion proves; because the helper restores state before the assertion, it verifies helper cleanup/test isolation, not that the production endpoint leaves runtime state unchanged.
+- Revalidation / invalidation trigger: re-check if provider state becomes request-scoped, the settings endpoint synchronization path changes, or the test helper/provider isolation mechanism is replaced.
