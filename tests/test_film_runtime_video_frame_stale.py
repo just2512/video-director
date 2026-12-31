@@ -19,6 +19,8 @@ def test_prepare_frame_entry_reseeks_when_presented_media_time_is_stale():
         )
     ]
     assert "var presentationTolerance=0.5/Math.max(1,sourceFps)+0.002;" in prepare
+    assert "Math.round(desired*sourceFps)" in prepare
+    assert "if(Math.abs(snapped-desired)<=0.5/Math.max(1,sourceFps)+0.002)desired=snapped;" in prepare
     assert (
         "var lastPresented=Number(entry.lastPresentedMediaTime);" in prepare
     )

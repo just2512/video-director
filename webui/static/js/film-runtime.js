@@ -2382,6 +2382,15 @@
       var desired=mediaTime(clip,t);
       if(Number.isFinite(el.duration)&&el.duration>0)desired=Math.min(desired,Math.max(0,el.duration-0.001));
       var sourceFps=finite(clip.source_fps,finite(state.fps,30));
+      if(tag==='video'&&Number.isFinite(sourceFps)&&sourceFps>0
+          &&Number.isFinite(el.duration)&&el.duration>0){
+        // Source frame times are on a 1/sourceFps grid starting at 0.  Snap
+        // desired to the nearest source frame before seeking so a target of
+        // (n+0.5)/fps can never nondeterministically match either neighbour.
+        var frameCount=Math.max(1,Math.round(el.duration*sourceFps));
+        var snapped=Math.min(Math.max(0,Math.round(desired*sourceFps)),frameCount-1)/sourceFps;
+        if(Math.abs(snapped-desired)<=0.5/Math.max(1,sourceFps)+0.002)desired=snapped;
+      }
       var seekThreshold=Math.max(0.001,0.5/Math.max(1,sourceFps));
       var presentationTolerance=0.5/Math.max(1,sourceFps)+0.002;
       var lastPresented=Number(entry.lastPresentedMediaTime);
