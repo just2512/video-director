@@ -1,0 +1,36 @@
+"""Offline runtime must re-seek when the presented frame is stale.
+
+`currentTime` can already be close to the next target while the last RVFC
+presented frame still belongs to the previous timeline frame.  The runtime
+must not accept that stale presentation or report a mismatch; it has to seek
+and confirm a fresh presented frame.
+"""
+from pathlib import Path
+
+
+def test_prepare_frame_entry_reseeks_when_presented_media_time_is_stale():
+    root = Path(__file__).resolve().parents[1]
+    runtime = (root / "webui" / "static" / "js" / "film-runtime.js").read_text(
+        encoding="utf-8"
+    )
+    prepare = runtime[
+        runtime.index("async function prepareFrameEntry"):runtime.index(
+            "function renderFrame", runtime.index("async function prepareFrameEntry")
+        )
+    ]
+    assert "var presentationTolerance=0.5/Math.max(1,sourceFps)+0.002;" in prepare
+    assert (
+        "var lastPresented=Number(entry.lastPresentedMediaTime);" in prepare
+    )
+    assert (
+        "var presentationStale=Number.isFinite(lastPresented)&&"
+        "Math.abs(lastPresented-desired)>presentationTolerance;" in prepare
+    )
+    assert (
+        "var needsSeek=Math.abs(finite(el.currentTime,0)-desired)>seekThreshold"
+        "||presentationStale;" in prepare
+    )
+    assert prepare.index("presentationStale") < prepare.index(
+        "if(tag==='video'&&needsSeek){"
+    )
+    assert "if(tag==='video'&&!needsSeek&&!Number.isFinite(entry.lastPresentedMediaTime)){" in prepare
