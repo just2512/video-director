@@ -442,6 +442,8 @@ def _load_catalog() -> dict:
         raise AssetLibraryError("CATALOG_UNREADABLE", f"素材台账不可读：{exc}") from exc
     if not isinstance(data, dict):
         raise AssetLibraryError("CATALOG_CORRUPT", "素材台账顶层结构必须是对象")
+    if any(not isinstance(item, dict) for item in data.values()):
+        raise AssetLibraryError("CATALOG_CORRUPT", "素材台账条目必须是对象")
     return data
 
 
