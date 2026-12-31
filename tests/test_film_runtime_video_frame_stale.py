@@ -34,3 +34,15 @@ def test_prepare_frame_entry_reseeks_when_presented_media_time_is_stale():
         "if(tag==='video'&&needsSeek){"
     )
     assert "if(tag==='video'&&!needsSeek&&!Number.isFinite(entry.lastPresentedMediaTime)){" in prepare
+
+    helper = runtime[
+        runtime.index("function waitForPresentedVideoFrame"):runtime.index(
+            "function nextFrame()", runtime.index("function waitForPresentedVideoFrame")
+        )
+    ]
+    assert "mediaTime>desired+timeTolerance" in helper
+    assert "overshootError.filmFrameOvershot=true;" in helper
+    assert "if(!error||!error.filmFrameOvershot)throw error;" in prepare
+    assert "for(var retryAttempt=1;retryAttempt<=2&&!presented;retryAttempt++){" in prepare
+    assert "frameWait.startPlayback();" in prepare
+    assert "if(!retryError||!retryError.filmFrameOvershot||retryAttempt>=2)throw retryError;" in prepare

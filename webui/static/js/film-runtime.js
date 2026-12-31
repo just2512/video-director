@@ -2201,7 +2201,9 @@
     var promise=new Promise(function(resolve,reject){resolvePromise=resolve;rejectPromise=reject;});
     var originalPlaybackRate=Number(el&&el.playbackRate);
     if(!Number.isFinite(originalPlaybackRate)||originalPlaybackRate<=0)originalPlaybackRate=1;
-    var waitPlaybackRate=Math.min(originalPlaybackRate,1);
+    // Slow the temporary confirm playback so a heavy 4K/60fps decoder can
+    // deliver the target frame before advancing past it; restore afterwards.
+    var waitPlaybackRate=Math.min(originalPlaybackRate,0.25);
     var playbackRateAdjusted=false;
     function restorePlaybackRate(){
       if(!playbackRateAdjusted)return;
@@ -2302,6 +2304,12 @@
           return;
         }
         finish(null,{mediaTime:mediaTime,presentedFrames:presentedFrames});
+        return;
+      }
+      if(frameAdvanced&&Number.isFinite(mediaTime)&&mediaTime>desired+timeTolerance){
+        var overshootError=new Error('视频片段 '+clip.id+' 播放越过目标源时间 '+desired.toFixed(6)+'s（当前 '+mediaTime.toFixed(6)+'s），将重新定位');
+        overshootError.filmFrameOvershot=true;
+        finish(overshootError);
         return;
       }
       requestNext();
@@ -2435,7 +2443,30 @@
       }
       if(frameWait){
         frameWait.startPlayback();
-        var presented=await frameWait.promise;
+        var presented=null;
+        try{
+          presented=await frameWait.promise;
+        }catch(error){
+          if(!error||!error.filmFrameOvershot)throw error;
+          // A heavy decoder can drop the first frames after play() and skip
+          // the exact target.  Retry from a short pre-roll window (slow wait
+          // rate) so the target frame is presented and still RVFC-verified.
+          for(var retryAttempt=1;retryAttempt<=2&&!presented;retryAttempt++){
+            var preroll=Math.max(0.15*retryAttempt,3/Math.max(1,sourceFps));
+            var retryTarget=Math.max(0,desired-preroll);
+            try{el.pause();}catch(_){}
+            var retrySeeked=waitForEvent(el,'seeked',12000);
+            el.currentTime=retryTarget;
+            await retrySeeked;
+            frameWait=waitForPresentedVideoFrame(el,entry,clip,desired,entry.lastPresentedFrames,entry.lastPresentedMediaTime,frameNumber,t);
+            frameWait.startPlayback();
+            try{
+              presented=await frameWait.promise;
+            }catch(retryError){
+              if(!retryError||!retryError.filmFrameOvershot||retryAttempt>=2)throw retryError;
+            }
+          }
+        }
         if(!presented)throw new Error('视频片段 '+clip.id+' 未确认所需时间的呈现帧');
         if(Number.isFinite(presented.presentedFrames))entry.lastPresentedFrames=presented.presentedFrames;
         entry.lastPresentedMediaTime=presented.mediaTime;
