@@ -2455,9 +2455,6 @@
         }
       }
       if(frameWait){
-        // Give the paused seek a brief chance to present the target frame and
-        // deliver its RVFC callback before temporary playback can advance past it.
-        await new Promise(function(resolve){setTimeout(resolve,100);});
         frameWait.startPlayback();
         var presented=null;
         try{
@@ -2468,13 +2465,18 @@
           // the exact target.  Retry from a short pre-roll window (slow wait
           // rate) so the target frame is presented and still RVFC-verified.
           for(var retryAttempt=1;retryAttempt<=2&&!presented;retryAttempt++){
-            var preroll=Math.max(0.15*retryAttempt,3/Math.max(1,sourceFps));
-            var retryTarget=Math.max(0,desired-preroll);
+            var retryTarget=retryAttempt===1
+              ?desired
+              :Math.max(0,desired-Math.max(0.15*retryAttempt,3/Math.max(1,sourceFps)));
             try{el.pause();}catch(_){}
+            frameWait=waitForPresentedVideoFrame(el,entry,clip,desired,entry.lastPresentedFrames,entry.lastPresentedMediaTime,frameNumber,t,0.25);
             var retrySeeked=waitForEvent(el,'seeked',12000);
             el.currentTime=retryTarget;
             await retrySeeked;
-            frameWait=waitForPresentedVideoFrame(el,entry,clip,desired,entry.lastPresentedFrames,entry.lastPresentedMediaTime,frameNumber,t,0.25);
+            // Register before seeking and allow a paused seek to present the
+            // target frame before playback could skip it; startPlayback is a
+            // no-op when RVFC already confirmed the target.
+            await new Promise(function(resolve){setTimeout(resolve,100);});
             frameWait.startPlayback();
             try{
               presented=await frameWait.promise;

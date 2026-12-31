@@ -22,6 +22,7 @@ def test_prepare_frame_entry_reseeks_when_presented_media_time_is_stale():
     assert "Math.round(desired*sourceFps)" in prepare
     assert "if(Math.abs(snapped-desired)<=0.5/Math.max(1,sourceFps)+0.002)desired=snapped;" in prepare
     assert "await new Promise(function(resolve){setTimeout(resolve,100);});" in prepare
+    assert prepare.index("await new Promise(function(resolve){setTimeout(resolve,100);});") > prepare.index("if(!error||!error.filmFrameOvershot)throw error;")
     assert (
         "var lastPresented=Number(entry.lastPresentedMediaTime);" in prepare
     )
