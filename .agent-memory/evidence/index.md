@@ -1,6 +1,6 @@
 # Evidence Index
 
-This index is intentionally initialized empty. It does not invent or inherit PASS results from historical conversation summaries.
+Evidence is recorded by exact claim and exact tested commit. The entries below do not certify later commits.
 
 ## Rules
 
@@ -28,6 +28,20 @@ This index is intentionally initialized empty. It does not invent or inherit PAS
   verified_at: <ISO-8601 timestamp>
 ```
 
-## Initial entries
+## Recorded evidence
 
-None. Initial memory creation is not runtime acceptance.
+### E-001 — Parallel governance task-card validation
+
+- Status: `PASS` for the Parallel governance workflow only.
+- Tested SHA: `beeb7353b4c6a49d4e2973ad725c22fb977c1752`.
+- Workflow: Parallel execution governance; event: `pull_request_target`.
+- Successful runs: [52984180594](https://github.com/just2512/video-director/actions/runs/52984180594), [52984276970](https://github.com/just2512/video-director/actions/runs/52984276970), [52984287101](https://github.com/just2512/video-director/actions/runs/52984287101).
+- Each run completed successfully; the single `Parallel governance` job and its task-card/branch/acceptance validation step succeeded.
+- Historical first run [52984097610](https://github.com/just2512/video-director/actions/runs/52984097610) failed because required task-card fields were absent. The task card was corrected and the later runs passed on the same SHA; the failure remains part of the audit trail.
+- Scope: validates PR task-card / branch governance metadata on the stated SHA.
+- Limitations: does not run application tests, prove memory correctness, validate runtime behavior, or provide Windows/browser/real-media acceptance. It is not evidence for any later SHA.
+- Verified: 2026-12-31.
+
+## Local acceptance
+
+No local Windows, browser, FFmpeg, real-media or private-project acceptance is recorded by this initial memory foundation.
