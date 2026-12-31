@@ -83,6 +83,7 @@ import posixpath
 import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from typing import NamedTuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 # Real resource-bearing attributes per tag.  Navigation tags (``a``, ``area``,
@@ -1122,12 +1123,22 @@ _JS_REGEX_KEYWORDS = frozenset({
 })
 
 
-@dataclass(frozen=True)
-class _JsToken:
+class _JsToken(NamedTuple):
     kind: str
     value: str
     start: int
     end: int
+
+
+# Quoted-string bodies are matched in one C-level scan per ordinary run.
+# A single ``(?:ordinary|escape)*`` alternation is deliberately avoided:
+# CPython's regex engine keeps backtracking state per repetition, so a
+# multi-megabyte string literal allocates ~150x its size.  Runs split by the
+# quote, backslash and raw line breaks stay linear with constant state.
+_JS_STRING_RUN_RE = {
+    '"': re.compile(r'[^"\\\r\n]+'),
+    "'": re.compile(r"[^'\\\r\n]+"),
+}
 
 
 def _skip_js_line_comment(text: str, start: int) -> int:
@@ -1144,32 +1155,50 @@ def _skip_js_block_comment(text: str, start: int) -> int:
     return len(text) if end < 0 else end + 2
 
 
-def _read_js_string(text: str, start: int) -> tuple[str, int, bool]:
-    """Read a single/double-quoted JS string; return raw value, end, closed."""
+def _read_js_string(
+    text: str, start: int, *, collect: bool = True,
+) -> tuple[str, int, bool]:
+    """Read a single/double-quoted JS string; return raw value, end, closed.
+
+    ``collect=False`` skips materializing the raw value for callers that only
+    need the token extent (skipping and identifier-only streaming).
+    """
     quote_char = text[start]
+    run_pattern = _JS_STRING_RUN_RE[quote_char]
     index = start + 1
     length = len(text)
     chunks: list[str] = []
     while index < length:
+        run = run_pattern.match(text, index)
+        if run is not None:
+            if collect:
+                chunks.append(run.group(0))
+            index = run.end()
+            continue
         char = text[index]
         if char == "\\":
             if index + 1 < length and text[index + 1] == "\r" \
                     and index + 2 < length and text[index + 2] == "\n":
-                chunks.append(text[index:index + 3])
-                index += 3
+                end = index + 3
             elif index + 1 < length:
-                chunks.append(text[index:index + 2])
-                index += 2
+                end = index + 2
             else:
+                # A lone trailing backslash at EOF contributes no raw value.
                 index += 1
+                continue
+            if collect:
+                chunks.append(text[index:end])
+            index = end
             continue
         if char == quote_char:
             return "".join(chunks), index + 1, True
-        if char in "\r\n":
-            return "".join(chunks), index, False
-        chunks.append(char)
-        index += 1
+        # An unescaped line break terminates an unterminated string.
+        return "".join(chunks), index, False
     return "".join(chunks), length, False
+
+
+_JS_TEMPLATE_RUN_RE = re.compile(r"[^`\\$]+")
+_JS_BRACED_RUN_RE = re.compile(r"""[^/"'`{}]+""")
 
 
 def _skip_js_template(text: str, start: int) -> int:
@@ -1177,6 +1206,10 @@ def _skip_js_template(text: str, start: int) -> int:
     index = start + 1
     length = len(text)
     while index < length:
+        run = _JS_TEMPLATE_RUN_RE.match(text, index)
+        if run is not None:
+            index = run.end()
+            continue
         char = text[index]
         if char == "\\":
             if index + 1 < length and text[index + 1] == "\r" \
@@ -1199,6 +1232,10 @@ def _skip_js_braced(text: str, index: int) -> int:
     length = len(text)
     depth = 1
     while index < length and depth > 0:
+        run = _JS_BRACED_RUN_RE.match(text, index)
+        if run is not None:
+            index = run.end()
+            continue
         char = text[index]
         if char == "/" and index + 1 < length:
             next_char = text[index + 1]
@@ -1209,7 +1246,7 @@ def _skip_js_braced(text: str, index: int) -> int:
                 index = _skip_js_block_comment(text, index)
                 continue
         if char in {'"', "'"}:
-            _, after, _closed = _read_js_string(text, index)
+            _, after, _closed = _read_js_string(text, index, collect=False)
             index = after if after > index else index + 1
             continue
         if char == "`":
@@ -1249,32 +1286,61 @@ def _read_js_regex(text: str, start: int) -> int | None:
     return None
 
 
-def _js_regex_allowed(tokens: list[_JsToken]) -> bool:
-    if not tokens:
+def _js_regex_allowed(
+    prev_kind: str | None, prev_value: str | None,
+    prev2_kind: str | None, prev2_value: str | None,
+) -> bool:
+    if prev_kind is None:
         return True
-    last = tokens[-1]
-    if last.kind == "ident":
-        return last.value in _JS_REGEX_KEYWORDS
-    if last.kind != "punct":
+    if prev_kind == "ident":
+        return prev_value in _JS_REGEX_KEYWORDS
+    if prev_kind != "punct":
         return False
-    if last.value in {")", "]", "}"}:
+    if prev_value in {")", "]", "}"}:
         return False
-    if last.value in {"+", "-"} and len(tokens) >= 2:
-        previous = tokens[-2]
-        if previous.kind == "punct" and previous.value == last.value:
-            return False
-    return True
+    return not (
+        prev_value in {"+", "-"} and prev2_kind == "punct"
+        and prev2_value == prev_value)
 
 
-def _js_tokens(text: str) -> list[_JsToken]:
-    tokens: list[_JsToken] = []
-    index = 0
+# Compiled scanners mirror the original token grammar: any non-ASCII
+# character is an identifier character (``ord >= 128``), and identifier
+# continuation includes unicode alphanumerics, ``_`` and ``$``.
+_JS_IDENT_START_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$")
+_JS_WHITESPACE_CHARS = frozenset(" \t\r\n\f\v")
+_JS_IDENT_RE = re.compile(r"[A-Za-z_$\u0080-\U0010ffff][\w$\u0080-\U0010ffff]*")
+_JS_NUMBER_RE = re.compile(r"[0-9][\w.]*|\.[0-9][\w.]*")
+
+
+def _js_token_stream(
+    text: str,
+    start: int = 0,
+    previous: _JsToken | None = None,
+    before_previous: _JsToken | None = None,
+    *,
+    idents_only: bool = False,
+):
+    """Yield JS tokens lazily without retaining previous tokens.
+
+    ``idents_only`` yields only identifier tokens that do not follow ``.``
+    (the tokens discovery acts on) while keeping the full token grammar and
+    regex-literal context internally.
+    """
+    index = start
     length = len(text)
+    prev_kind = previous.kind if previous is not None else None
+    prev_value = previous.value if previous is not None else None
+    prev2_kind = before_previous.kind if before_previous is not None else None
+    prev2_value = before_previous.value if before_previous is not None else None
     while index < length:
         char = text[index]
-        if char in " \t\r\n\f\v":
+        if char in _JS_WHITESPACE_CHARS:
             index += 1
+            while index < length and text[index] in _JS_WHITESPACE_CHARS:
+                index += 1
             continue
+        token_start = index
         if char == "/" and index + 1 < length:
             next_char = text[index + 1]
             if next_char == "/":
@@ -1283,51 +1349,102 @@ def _js_tokens(text: str) -> list[_JsToken]:
             if next_char == "*":
                 index = _skip_js_block_comment(text, index)
                 continue
-            if _js_regex_allowed(tokens):
+            if _js_regex_allowed(
+                    prev_kind, prev_value, prev2_kind, prev2_value):
                 regex_end = _read_js_regex(text, index)
                 if regex_end is not None:
-                    tokens.append(_JsToken(
-                        "regex", text[index:regex_end], index, regex_end))
+                    kind = "regex"
                     index = regex_end
-                    continue
-            tokens.append(_JsToken("punct", "/", index, index + 1))
-            index += 1
-            continue
-        if char in {'"', "'"}:
-            value, after, closed = _read_js_string(text, index)
-            tokens.append(_JsToken(
-                "string" if closed else "bad_string", value, index, after))
+                    value = "" if idents_only else text[token_start:index]
+                else:
+                    kind = "punct"
+                    value = "/"
+                    index += 1
+            else:
+                kind = "punct"
+                value = "/"
+                index += 1
+        elif char == '"' or char == "'":
+            string_value, after, closed = _read_js_string(
+                text, index, collect=not idents_only)
+            kind = "string" if closed else "bad_string"
+            value = "" if idents_only else string_value
             index = after if after > index else index + 1
-            continue
-        if char == "`":
+        elif char == "`":
             after = _skip_js_template(text, index)
-            tokens.append(_JsToken("template", text[index:after], index, after))
+            kind = "template"
+            value = "" if idents_only else text[token_start:after]
             index = after if after > index else index + 1
+        elif char in _JS_IDENT_START_CHARS or char >= "\u0080":
+            match = _JS_IDENT_RE.match(text, index)
+            index = match.end()
+            kind = "ident"
+            value = text[token_start:index]
+        elif "0" <= char <= "9":
+            match = _JS_NUMBER_RE.match(text, index)
+            index = match.end()
+            kind = "number"
+            value = "" if idents_only else text[token_start:index]
+        elif char == "." and index + 1 < length \
+                and text[index + 1].isdigit():
+            match = _JS_NUMBER_RE.match(text, index)
+            if match is not None:
+                index = match.end()
+            else:
+                end = index + 2
+                while end < length and (
+                        text[end].isalnum() or text[end] in "._"):
+                    end += 1
+                index = end
+            kind = "number"
+            value = "" if idents_only else text[token_start:index]
+        else:
+            kind = "punct"
+            value = char
+            index += 1
+        if idents_only and (
+                kind != "ident"
+                or (prev_kind == "punct" and prev_value == ".")):
+            prev2_kind, prev2_value = prev_kind, prev_value
+            prev_kind, prev_value = kind, value
             continue
-        if char.isalpha() or char in "_$" or ord(char) >= 128:
-            end = index + 1
-            while end < length and (
-                    text[end].isalnum() or text[end] in "_$" or ord(text[end]) >= 128):
-                end += 1
-            tokens.append(_JsToken("ident", text[index:end], index, end))
-            index = end
-            continue
-        if char.isdigit() or (
-                char == "." and index + 1 < length and text[index + 1].isdigit()):
-            end = index + 1
-            while end < length and (text[end].isalnum() or text[end] in "._"):
-                end += 1
-            tokens.append(_JsToken("number", text[index:end], index, end))
-            index = end
-            continue
-        tokens.append(_JsToken("punct", char, index, index + 1))
-        index += 1
-    return tokens
+        token = _JsToken(kind, value, token_start, index)
+        prev2_kind, prev2_value = prev_kind, prev_value
+        prev_kind, prev_value = kind, value
+        yield token
 
 
-def _js_after_dot(tokens: list[_JsToken], index: int) -> bool:
-    return index > 0 and tokens[index - 1].kind == "punct" \
-        and tokens[index - 1].value == "."
+def _js_tokens(text: str) -> list[_JsToken]:
+    """Materialize all tokens (diagnostics/tests); discovery streams instead."""
+    return list(_js_token_stream(text))
+
+
+class _JsTokenStream:
+    """Bounded-lookahead cursor over the lazy JS token stream.
+
+    ``peek(index)`` reads tokens starting at ``index`` relative to the first
+    token after the keyword that created the cursor.  Only lookahead tokens
+    stay buffered, so memory is bounded by the lookahead (or a single
+    import/export clause), not by the source file size.
+    """
+
+    __slots__ = ("_buffer", "_exhausted", "_iterator")
+
+    def __init__(self, text: str, start: int = 0,
+                 previous: _JsToken | None = None):
+        self._iterator = _js_token_stream(
+            text, start, previous, None)
+        self._buffer: list[_JsToken] = []
+        self._exhausted = False
+
+    def peek(self, index: int = 0) -> _JsToken | None:
+        buffer = self._buffer
+        while len(buffer) <= index and not self._exhausted:
+            try:
+                buffer.append(next(self._iterator))
+            except StopIteration:
+                self._exhausted = True
+        return buffer[index] if index < len(buffer) else None
 
 
 def _js_target(token: _JsToken) -> str | None:
@@ -1336,23 +1453,28 @@ def _js_target(token: _JsToken) -> str | None:
     return None
 
 
-def _js_from_clause_target(tokens: list[_JsToken], index: int) -> str | None:
+def _js_from_clause_target(
+    stream: _JsTokenStream, start_offset: int,
+) -> str | None:
     """Find ``from "target"`` in a static import/re-export clause."""
-    length = len(tokens)
-    while index < length:
-        token = tokens[index]
+    offset = start_offset
+    while True:
+        token = stream.peek(offset)
+        if token is None:
+            return None
         if token.kind == "ident":
-            if token.value == "from" and index + 1 < length:
-                target = _js_target(tokens[index + 1])
-                if target is not None:
-                    return target
-            index += 1
+            if token.value == "from":
+                following = stream.peek(offset + 1)
+                if following is not None:
+                    target = _js_target(following)
+                    if target is not None:
+                        return target
+            offset += 1
             continue
         if token.kind == "punct" and token.value in "{}*,":
-            index += 1
+            offset += 1
             continue
         return None
-    return None
 
 
 def _js_line_column(text: str, index: int) -> tuple[int, int]:
@@ -1371,18 +1493,19 @@ def _js_diagnostic(
         page_src=page_src, kind=kind, reason=reason, location=f"{line}:{column}")
 
 
-def _js_argument_complete(tokens: list[_JsToken], argument_index: int) -> bool:
-    if argument_index + 1 >= len(tokens):
-        return False
-    following = tokens[argument_index + 1]
-    return following.kind == "punct" and following.value in {",", ")"}
-
-
-def _js_next_is_plus(tokens: list[_JsToken], argument_index: int) -> bool:
+def _js_argument_complete(following: _JsToken | None) -> bool:
     return (
-        argument_index + 1 < len(tokens)
-        and tokens[argument_index + 1].kind == "punct"
-        and tokens[argument_index + 1].value == "+"
+        following is not None
+        and following.kind == "punct"
+        and following.value in {",", ")"}
+    )
+
+
+def _js_next_is_plus(following: _JsToken | None) -> bool:
+    return (
+        following is not None
+        and following.kind == "punct"
+        and following.value == "+"
     )
 
 
@@ -1444,26 +1567,25 @@ def _js_bare_diagnostic(
 
 
 def _discover_dynamic_import(
-    tokens: list[_JsToken],
-    index: int,
+    stream: _JsTokenStream,
+    keyword: _JsToken,
     text: str,
     page_src: str,
     found: list[Reference],
     diagnostics: list[DiscoveryDiagnostic],
 ) -> None:
-    keyword = tokens[index]
-    argument_index = index + 2
-    if argument_index >= len(tokens) or (
-        tokens[argument_index].kind == "punct"
-        and tokens[argument_index].value == ")"
+    argument = stream.peek(1)
+    if argument is None or (
+        argument.kind == "punct"
+        and argument.value == ")"
     ):
         diagnostics.append(_js_diagnostic(
             page_src, "js_computed_import", "DYNAMIC_IMPORT_EMPTY",
             text, keyword.start))
         return
-    argument = tokens[argument_index]
+    following = stream.peek(2)
     if argument.kind == "string":
-        if _js_argument_complete(tokens, argument_index):
+        if _js_argument_complete(following):
             if argument.value:
                 if _is_bare_module_specifier(argument.value):
                     diagnostics.append(_js_bare_diagnostic(
@@ -1478,14 +1600,14 @@ def _discover_dynamic_import(
             return
         reason = (
             "DYNAMIC_IMPORT_CONCATENATION"
-            if _js_next_is_plus(tokens, argument_index)
+            if _js_next_is_plus(following)
             else "DYNAMIC_IMPORT_COMPUTED")
         diagnostics.append(_js_diagnostic(
             page_src, "js_computed_import", reason, text, keyword.start))
         return
     if argument.kind == "template":
         template_value = _js_template_literal_value(argument)
-        if template_value is not None and _js_argument_complete(tokens, argument_index):
+        if template_value is not None and _js_argument_complete(following):
             if template_value:
                 if _is_bare_module_specifier(template_value):
                     diagnostics.append(_js_bare_diagnostic(
@@ -1500,7 +1622,7 @@ def _discover_dynamic_import(
             return
         if _js_template_has_expression(argument.value):
             reason = "DYNAMIC_IMPORT_TEMPLATE"
-        elif _js_next_is_plus(tokens, argument_index):
+        elif _js_next_is_plus(following):
             reason = "DYNAMIC_IMPORT_CONCATENATION"
         else:
             reason = "DYNAMIC_IMPORT_COMPUTED"
@@ -1513,22 +1635,21 @@ def _discover_dynamic_import(
 
 
 def _discover_new_url(
-    tokens: list[_JsToken],
-    index: int,
+    stream: _JsTokenStream,
+    keyword: _JsToken,
     text: str,
     page_src: str,
     found: list[Reference],
     diagnostics: list[DiscoveryDiagnostic],
 ) -> None:
-    keyword = tokens[index]
-    argument_index = index + 3
-    if argument_index >= len(tokens):
+    argument = stream.peek(2)
+    if argument is None:
         diagnostics.append(_js_diagnostic(
             page_src, "js_computed_url", "COMPUTED_URL", text, keyword.start))
         return
-    argument = tokens[argument_index]
+    following = stream.peek(3)
     if argument.kind == "string":
-        if _js_argument_complete(tokens, argument_index):
+        if _js_argument_complete(following):
             if argument.value:
                 found.append(Reference(
                     value=argument.value, kind="js_import", page_src=page_src))
@@ -1539,14 +1660,14 @@ def _discover_new_url(
             return
         reason = (
             "COMPUTED_URL_CONCATENATION"
-            if _js_next_is_plus(tokens, argument_index)
+            if _js_next_is_plus(following)
             else "COMPUTED_URL")
         diagnostics.append(_js_diagnostic(
             page_src, "js_computed_url", reason, text, keyword.start))
         return
     if argument.kind == "template":
         template_value = _js_template_literal_value(argument)
-        if template_value is not None and _js_argument_complete(tokens, argument_index):
+        if template_value is not None and _js_argument_complete(following):
             if template_value:
                 found.append(Reference(
                     value=template_value, kind="js_import", page_src=page_src))
@@ -1557,7 +1678,7 @@ def _discover_new_url(
             return
         if _js_template_has_expression(argument.value):
             reason = "COMPUTED_URL_TEMPLATE"
-        elif _js_next_is_plus(tokens, argument_index):
+        elif _js_next_is_plus(following):
             reason = "COMPUTED_URL_CONCATENATION"
         else:
             reason = "COMPUTED_URL"
@@ -1570,54 +1691,60 @@ def _discover_new_url(
 
 def discover_js_details(text: str, page_src: str) -> JsDiscovery:
     """Discover JS imports/re-exports/``new URL`` plus unresolved diagnostics."""
-    tokens = _js_tokens(text)
     found: list[Reference] = []
     diagnostics: list[DiscoveryDiagnostic] = []
-    for index, token in enumerate(tokens):
-        if token.kind != "ident" or _js_after_dot(tokens, index):
-            continue
+    for token in _js_token_stream(text, idents_only=True):
         if token.value == "import":
-            if index + 1 >= len(tokens):
-                continue
-            next_token = tokens[index + 1]
-            if next_token.kind == "punct" and next_token.value == "(":
-                _discover_dynamic_import(
-                    tokens, index, text, page_src, found, diagnostics)
-                continue
-            target = _js_target(next_token)
-            if target is None:
-                target = _js_from_clause_target(tokens, index + 1)
-            if target is not None:
-                if _is_bare_module_specifier(target):
-                    diagnostics.append(_js_bare_diagnostic(
-                        page_src, target, text, token.start))
+            stream = _JsTokenStream(text, token.end, token)
+            next_token = stream.peek(0)
+            if next_token is not None:
+                if next_token.kind == "punct" and next_token.value == "(":
+                    _discover_dynamic_import(
+                        stream, token, text, page_src, found, diagnostics)
                 else:
-                    found.append(Reference(
-                        value=target, kind="js_import", page_src=page_src))
+                    target = _js_target(next_token)
+                    if target is None:
+                        target = _js_from_clause_target(stream, 0)
+                    if target is not None:
+                        if _is_bare_module_specifier(target):
+                            diagnostics.append(_js_bare_diagnostic(
+                                page_src, target, text, token.start))
+                        else:
+                            found.append(Reference(
+                                value=target, kind="js_import",
+                                page_src=page_src))
         elif token.value == "export":
-            if index + 1 < len(tokens) and (
-                (tokens[index + 1].kind == "punct"
-                 and tokens[index + 1].value in "{}*")
-                or (tokens[index + 1].kind == "ident"
-                    and tokens[index + 1].value == "type")
+            stream = _JsTokenStream(text, token.end, token)
+            next_token = stream.peek(0)
+            target = None
+            if next_token is not None and (
+                (next_token.kind == "punct"
+                 and next_token.value in "{}*")
+                or (next_token.kind == "ident"
+                    and next_token.value == "type")
             ):
-                target = _js_from_clause_target(tokens, index + 1)
-            else:
-                target = None
+                target = _js_from_clause_target(stream, 0)
             if target is not None:
                 if _is_bare_module_specifier(target):
                     diagnostics.append(_js_bare_diagnostic(
                         page_src, target, text, token.start))
                 else:
                     found.append(Reference(
-                        value=target, kind="js_import", page_src=page_src))
-        elif (token.value == "new" and index + 3 < len(tokens)
-              and tokens[index + 1].kind == "ident"
-              and tokens[index + 1].value == "URL"
-              and tokens[index + 2].kind == "punct"
-              and tokens[index + 2].value == "("):
-            _discover_new_url(
-                tokens, index, text, page_src, found, diagnostics)
+                        value=target, kind="js_import",
+                        page_src=page_src))
+        elif token.value == "new":
+            stream = _JsTokenStream(text, token.end, token)
+            next_token = stream.peek(0)
+            call_token = stream.peek(1)
+            if (stream.peek(2) is not None
+                    and next_token is not None
+                    and next_token.kind == "ident"
+                    and next_token.value == "URL"
+                    and call_token is not None
+                    and call_token.kind == "punct"
+                    and call_token.value == "("):
+                _discover_new_url(
+                    stream, token, text, page_src, found, diagnostics)
     return JsDiscovery(tuple(found), tuple(diagnostics))
 
 

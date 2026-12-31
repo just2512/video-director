@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html as html_lib
 import re
+import tracemalloc
 
 import pytest
 
@@ -993,3 +994,111 @@ def test_resource_snapshot_discovers_inline_module_and_importmap_dependencies(
     # No fake node for the directory-prefix mapping target or bare specifiers.
     assert not any(entry.endswith("/") for entry in snapshot.entries)
     assert "scenes/lib" not in snapshot.entries
+
+
+# ------------------------------------------------------------ D-1 JS streaming
+
+
+def test_js_large_streaming_discovery_is_bounded_memory_and_correct():
+    unit = "var a=1,b=2;function f(a){return a+1}"
+    source = (
+        unit * ((1536 * 1024) // len(unit))
+        + "import './static.js';\n"
+        + "import { a as b } from './named.js';\n"
+        + "export * from './star.js';\n"
+        + "const m = import('./dynamic.js');\n"
+        + "const u = new URL('./img.png', import.meta.url);\n"
+        + 'import("bare-pkg");\n'
+    )
+    assert len(source) >= 1024 * 1024
+
+    tracemalloc.start()
+    try:
+        details = refs.discover_js_details(source, "js/large.js")
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # Streaming discovery must not materialize the full token list: the old
+    # list-based tokenizer peaked at ~90x the source size on this fixture.
+    assert peak < 16 * 1024 * 1024
+    assert [r.value for r in details.references] == [
+        "./static.js", "./named.js", "./star.js", "./dynamic.js", "./img.png"]
+    assert all(r.kind == "js_import" and r.page_src == "js/large.js"
+               for r in details.references)
+    assert [d.reason for d in details.diagnostics] == ["BARE_IMPORT_SPECIFIER"]
+    assert details.diagnostics[0].specifier == "bare-pkg"
+    index = source.index('import("bare-pkg")')
+    line = source.count("\n", 0, index) + 1
+    column = index - source.rfind("\n", 0, index)
+    assert details.diagnostics[0].location == f"{line}:{column}"
+
+
+def test_js_token_stream_preserves_token_kinds_values_and_offsets():
+    source = (
+        "const \u00e9 = 'a\\\r\nb';\n"
+        "let r = a++ / 2 / b;\n"
+        "let q = /x[/]y/g;\n"
+        "const t = `p $5 ${x ? `in ${y}` : 'z'}`;\n"
+        "const n = .5e; const m = 12abc.def;\n"
+        "obj.import('./prop.js');\n"
+        "export { y } from './re.js';\n"
+        'const bad = "tail\\'
+    )
+    tokens = refs._js_tokens(source)
+    tuples = [(t.kind, t.value, t.start, t.end) for t in tokens]
+    assert ("ident", "\u00e9", source.index("\u00e9"),
+            source.index("\u00e9") + 1) in tuples
+    assert any(kind == "string" and value == "a\\\r\nb" and
+               source[start:end].startswith("'a\\\r\nb'")
+               for kind, value, start, end in tuples)
+    assert ("regex", "/x[/]y/g", source.index("/x[/]y/g"),
+            source.index("/x[/]y/g") + len("/x[/]y/g")) in tuples
+    assert ("template", "`p $5 ${x ? `in ${y}` : 'z'}`",
+            source.index("`p $5"), source.index("`p $5") + len(
+                "`p $5 ${x ? `in ${y}` : 'z'}`")) in tuples
+    assert ("punct", "/", source.index("a++ /") + 4,
+            source.index("a++ /") + 5) in tuples
+    assert any(kind == "number" and value == ".5e"
+               for kind, value, _start, _end in tuples)
+    assert any(kind == "number" and value == "12abc.def"
+               for kind, value, _start, _end in tuples)
+    assert tuples[-1] == ("bad_string", "tail",
+                          source.index('"tail'), len(source))
+
+    expected_idents = []
+    for position, token in enumerate(tokens):
+        after_dot = (
+            position > 0 and tokens[position - 1].kind == "punct"
+            and tokens[position - 1].value == ".")
+        if token.kind == "ident" and not after_dot:
+            expected_idents.append((token.value, token.start, token.end))
+    streamed = refs._js_token_stream(source, idents_only=True)
+    assert [(t.value, t.start, t.end) for t in streamed] == expected_idents
+    assert "import" not in [value for value, _s, _e in expected_idents]
+    details = refs.discover_js_details(source, "js/edge.js")
+    assert [r.value for r in details.references] == ["./re.js"]
+    assert details.diagnostics == ()
+
+
+def test_js_huge_string_literals_stream_without_regex_backtracking_state():
+    body = "x" * (2 * 1024 * 1024)
+    source = (
+        'const closed = "' + body + '";\n'
+        "const escaped = '" + "\\'" * (128 * 1024) + "';\n"
+        "const open = '" + body + "\n"
+        "import './ok.js';\n"
+    )
+
+    tracemalloc.start()
+    try:
+        details = refs.discover_js_details(source, "js/huge-string.js")
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # The old alternation regex held backtracking state per repeated char:
+    # a multi-megabyte literal peaked at ~150x its size (~300MB here).
+    assert peak < 4 * 1024 * 1024
+    assert [r.value for r in details.references] == ["./ok.js"]
+    assert details.diagnostics == ()
