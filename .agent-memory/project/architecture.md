@@ -42,12 +42,19 @@ AI Director / human operation / local agent
 
 ## Existing reuse entry points named by the plan
 
-- Studio / Edit: `studio_ui/`, `remotion_runtime/src/film-store.ts`, `film-timeline-contract.ts`, `film-timeline-gesture-controller.ts`, `webui/static/js/film-studio.js`.
+- Studio / Edit: `studio_ui/`, `remotion_runtime/src/film-store.ts`, `remotion_runtime/src/film-timeline-contract.ts`, `remotion_runtime/src/film-timeline-gesture-controller.ts`, `webui/static/js/film-studio.js`.
 - FilmDocument / Runtime / Render: `video_director/film_document.py`, `video_director/film_scene_runtime.py`, `webui/static/js/film-runtime.js`, `video_director/film_render.py`.
 - Assets: `video_director/asset_catalog.py`, `video_director/project_manifest.py`, `video_director/film_resource_snapshot.py`.
 - Plugin / agent entry points: `video_director/capability_registry/`, `video_director/film_mcp_server.py`, `video_director/agent_gateway/`.
 
-These are candidate code entry points from the plan. Before implementation, inspect the current code at the task's frozen base SHA.
+These are candidate code entry points from the plan, not an implementation-completeness claim.
+
+## Read-only code-presence spot-check
+
+- Inspected repository tree and selected source-file headers at base commit `4b67a032ec3f19ea49961308e5171f331106826e` on 2026-12-31.
+- All paths listed above were present at that commit, including the three FilmStore/timeline TypeScript files under `remotion_runtime/src/`.
+- Read-only spot-check also confirmed the source files are real implementation files (for example, FilmDocument operations, deterministic MP4 rendering, project manifest updates, and resource snapshots), but this check did not trace complete call paths, execute tests, or verify runtime behavior.
+- Therefore this is only `PASS` for path existence / source-file inspection. Feature completeness and cross-component behavior remain `UNKNOWN` unless separately tested.
 
 ## Dependency and implementation order documented by the plan
 
