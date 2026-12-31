@@ -1130,19 +1130,14 @@ class _JsToken(NamedTuple):
     end: int
 
 
-# Quoted-string bodies are matched in one C-level scan.  The body grammar is
-# the original scanner rule: any char except the quote, a backslash or a raw
-# line break, or a backslash escape pair (``\`` + CRLF, or ``\`` + any char).
-_JS_STRING_BODY = r"(?:[^\"\\\r\n]|\\(?:\r\n|[\s\S]))*"
-_JS_STRING_PATTERNS = {
-    '"': (
-        re.compile(r'"(' + _JS_STRING_BODY + r')"'),
-        re.compile(r'"(' + _JS_STRING_BODY + r')'),
-    ),
-    "'": (
-        re.compile(r"'((?:[^'\\\r\n]|\\(?:\r\n|[\s\S]))*)'"),
-        re.compile(r"'((?:[^'\\\r\n]|\\(?:\r\n|[\s\S]))*)"),
-    ),
+# Quoted-string bodies are matched in one C-level scan per ordinary run.
+# A single ``(?:ordinary|escape)*`` alternation is deliberately avoided:
+# CPython's regex engine keeps backtracking state per repetition, so a
+# multi-megabyte string literal allocates ~150x its size.  Runs split by the
+# quote, backslash and raw line breaks stay linear with constant state.
+_JS_STRING_RUN_RE = {
+    '"': re.compile(r'[^"\\\r\n]+'),
+    "'": re.compile(r"[^'\\\r\n]+"),
 }
 
 
@@ -1160,20 +1155,46 @@ def _skip_js_block_comment(text: str, start: int) -> int:
     return len(text) if end < 0 else end + 2
 
 
-def _read_js_string(text: str, start: int) -> tuple[str, int, bool]:
-    """Read a single/double-quoted JS string; return raw value, end, closed."""
-    closed_pattern, open_pattern = _JS_STRING_PATTERNS[text[start]]
-    match = closed_pattern.match(text, start)
-    if match is not None:
-        return match.group(1), match.end(), True
-    match = open_pattern.match(text, start)
-    assert match is not None
-    end = match.end()
-    if end < len(text) and text[end] == "\\":
-        # A lone trailing backslash at EOF is consumed by the original
-        # scanner without contributing to the raw value.
-        end = len(text)
-    return match.group(1), end, False
+def _read_js_string(
+    text: str, start: int, *, collect: bool = True,
+) -> tuple[str, int, bool]:
+    """Read a single/double-quoted JS string; return raw value, end, closed.
+
+    ``collect=False`` skips materializing the raw value for callers that only
+    need the token extent (skipping and identifier-only streaming).
+    """
+    quote_char = text[start]
+    run_pattern = _JS_STRING_RUN_RE[quote_char]
+    index = start + 1
+    length = len(text)
+    chunks: list[str] = []
+    while index < length:
+        run = run_pattern.match(text, index)
+        if run is not None:
+            if collect:
+                chunks.append(run.group(0))
+            index = run.end()
+            continue
+        char = text[index]
+        if char == "\\":
+            if index + 1 < length and text[index + 1] == "\r" \
+                    and index + 2 < length and text[index + 2] == "\n":
+                end = index + 3
+            elif index + 1 < length:
+                end = index + 2
+            else:
+                # A lone trailing backslash at EOF contributes no raw value.
+                index += 1
+                continue
+            if collect:
+                chunks.append(text[index:end])
+            index = end
+            continue
+        if char == quote_char:
+            return "".join(chunks), index + 1, True
+        # An unescaped line break terminates an unterminated string.
+        return "".join(chunks), index, False
+    return "".join(chunks), length, False
 
 
 _JS_TEMPLATE_RUN_RE = re.compile(r"[^`\\$]+")
@@ -1225,7 +1246,7 @@ def _skip_js_braced(text: str, index: int) -> int:
                 index = _skip_js_block_comment(text, index)
                 continue
         if char in {'"', "'"}:
-            _, after, _closed = _read_js_string(text, index)
+            _, after, _closed = _read_js_string(text, index, collect=False)
             index = after if after > index else index + 1
             continue
         if char == "`":
@@ -1344,7 +1365,8 @@ def _js_token_stream(
                 value = "/"
                 index += 1
         elif char == '"' or char == "'":
-            string_value, after, closed = _read_js_string(text, index)
+            string_value, after, closed = _read_js_string(
+                text, index, collect=not idents_only)
             kind = "string" if closed else "bad_string"
             value = "" if idents_only else string_value
             index = after if after > index else index + 1
