@@ -123,6 +123,65 @@ def _is_reparse_point(info: os.stat_result) -> bool:
     )
 
 
+_LEXICAL_ANCESTRY_SAFE = "SAFE"
+_LEXICAL_ANCESTRY_UNSAFE = "UNSAFE"
+_LEXICAL_ANCESTRY_UNKNOWN = "UNKNOWN"
+
+
+def _lexical_ancestry_state(path: Path) -> str:
+    """Inspect an original (un-resolved) path from its anchor without following.
+
+    Every existing component is checked with ``lstat()`` so symlinks, Windows
+    junctions and reparse points are detected before ``resolve()`` could erase
+    that evidence. Missing components end the walk safely (nothing below them
+    can be a redirect); any inspection error yields ``UNKNOWN``, which callers
+    must treat as unsafe (fail closed).
+    """
+    try:
+        absolute = Path(os.path.abspath(os.fspath(path)))
+    except (OSError, TypeError, ValueError):
+        return _LEXICAL_ANCESTRY_UNKNOWN
+    if not absolute.anchor:
+        return _LEXICAL_ANCESTRY_UNKNOWN
+    current = Path(absolute.anchor)
+    for component in absolute.parts[1:]:
+        current = current / component
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return _LEXICAL_ANCESTRY_SAFE
+        except OSError:
+            return _LEXICAL_ANCESTRY_UNKNOWN
+        if _is_reparse_point(info):
+            return _LEXICAL_ANCESTRY_UNSAFE
+        is_junction = getattr(current, "is_junction", None)
+        if callable(is_junction):
+            try:
+                if is_junction():
+                    return _LEXICAL_ANCESTRY_UNSAFE
+            except OSError:
+                return _LEXICAL_ANCESTRY_UNKNOWN
+    return _LEXICAL_ANCESTRY_SAFE
+
+
+def _assert_lexical_ancestry_safe(path: Path, *, code: str, label: str) -> None:
+    """Fail closed unless the lexical path and all its ancestors are redirect-free."""
+    state = _lexical_ancestry_state(path)
+    if state == _LEXICAL_ANCESTRY_SAFE:
+        return
+    if state == _LEXICAL_ANCESTRY_UNSAFE:
+        raise fd.FilmError(
+            code,
+            f"{label}路径本身或其祖先包含符号链接 / Windows reparse point / junction，已拒绝读取",
+            403,
+        )
+    raise fd.FilmError(
+        code,
+        f"{label}路径安全状态无法确认（祖先路径检查失败），已拒绝读取",
+        403,
+    )
+
+
 REVIEWS_REL = ".video-director/reviews"
 _REVIEW_STATE_NAME = "review-state.json"
 
@@ -830,10 +889,12 @@ def _load_catalog_readonly(
         return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_CORRUPT"}, "UNREADABLE"
     if not isinstance(data, dict):
         return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_CORRUPT"}, "UNREADABLE"
+    if any(not isinstance(item, dict) for item in data.values()):
+        # Same contract as asset_catalog._load_catalog(): non-object rows make
+        # the whole Catalog corrupt. Never return a partial Catalog as PRESENT.
+        return {}, {"status": _ASSET_UNREADABLE, "reason": "CATALOG_CORRUPT"}, "UNREADABLE"
     assets: dict[str, dict[str, Any]] = {}
     for key, item in data.items():
-        if not isinstance(item, dict):
-            continue
         asset_id = item.get("asset_id") or key
         if isinstance(asset_id, str) and asset_id:
             assets[asset_id] = item
@@ -2504,7 +2565,14 @@ def compute_dependency_closure(
     Returns a report; never writes to the project.
     """
     pid = fd.validate_project_id(project_id)
-    storage = _readonly_storage_root().resolve()
+    storage_source = _readonly_storage_root()
+    # Validate the original, un-resolved storage and project paths first:
+    # resolve() would follow a symlink/junction and erase the redirect evidence.
+    _assert_lexical_ancestry_safe(
+        storage_source, code="STORAGE_PATH_UNSAFE", label="storage 根")
+    _assert_lexical_ancestry_safe(
+        storage_source / pid, code="PROJECT_PATH_UNSAFE", label="项目根")
+    storage = storage_source.resolve()
     root = _readonly_project_root(pid, storage)  # read-only, never mkdirs
     audio_library = _load_audio_library_readonly(storage, root)
 
