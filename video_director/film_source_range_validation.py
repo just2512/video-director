@@ -151,6 +151,15 @@ def collect_source_range_issues(
                 src_in >= duration
                 or src_out > duration + SOURCE_RANGE_DURATION_TOLERANCE
             ):
+                # Legacy CompositionIR BGM/ambience loops implicitly; FilmDocument
+                # migration keeps the source range spanning the timeline.  Accept
+                # only loopable audio whose start lies inside the real media.
+                if (
+                    fd.is_loopable_audio_clip(clip)
+                    and src_in < duration
+                    and src_out > duration + SOURCE_RANGE_DURATION_TOLERANCE
+                ):
+                    continue
                 issues.append(_issue(
                     SOURCE_RANGE_OUT_OF_BOUNDS,
                     clip_id,
