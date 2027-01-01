@@ -178,6 +178,24 @@ def _project_root(project_id: str, *, create: bool = True) -> Path:
         raise HistoryError(
             f"cannot validate project storage root: {exc}") from exc
     expected = storage / pid
+    try:
+        metadata = expected.lstat()
+    except OSError as exc:
+        raise HistoryError(
+            f"project root is missing or unreadable: {pid}: {exc}") from exc
+    if _is_linked_entry(metadata) or not stat.S_ISDIR(metadata.st_mode):
+        raise HistoryError(
+            f"项目目录是符号链接、重解析点或不是目录：{pid}")
+    try:
+        resolved = expected.resolve()
+    except OSError as exc:
+        raise HistoryError(f"project root is unreadable: {pid}: {exc}") from exc
+    if resolved != expected:
+        raise HistoryError(
+            f"项目目录解析后不是自身（可能指向其他项目）：{pid}")
+    return expected
+
+
 def _is_linked_entry(metadata: os.stat_result) -> bool:
     """True for a symlink or a Windows reparse point (junction)."""
     if stat.S_ISLNK(metadata.st_mode):

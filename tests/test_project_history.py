@@ -4181,3 +4181,159 @@ def test_storage_root_ancestor_junction_before_dotdot_is_rejected(
         assert not (outside / "p1" / ".video-director").exists()
     finally:
         _unlink_directory_link(junction)
+
+
+def _spy_history_side_effects(monkeypatch, root: Path) -> list[tuple[str, str]]:
+    """Record resolve/mkdir calls under ``root`` so rejection timing is asserted.
+
+    Events outside ``root`` (for example background watcher threads started by
+    earlier browser tests) are ignored: this spy observes only the storage and
+    project trees used by the current test.
+    """
+    events: list[tuple[str, str]] = []
+    root_text = os.path.normcase(os.path.abspath(str(root)))
+
+    def _record(kind: str, path) -> None:
+        text = os.path.normcase(os.path.abspath(str(path)))
+        if text == root_text or text.startswith(root_text + os.sep):
+            events.append((kind, str(path)))
+
+    real_resolve = Path.resolve
+    real_mkdir = Path.mkdir
+    real_os_mkdir = os.mkdir
+    real_os_makedirs = os.makedirs
+
+    def resolve(self, *args, **kwargs):
+        _record("resolve", self)
+        return real_resolve(self, *args, **kwargs)
+
+    def mkdir(self, *args, **kwargs):
+        _record("mkdir", self)
+        return real_mkdir(self, *args, **kwargs)
+
+    def os_mkdir(path, *args, **kwargs):
+        _record("os.mkdir", path)
+        return real_os_mkdir(path, *args, **kwargs)
+
+    def os_makedirs(name, *args, **kwargs):
+        _record("os.makedirs", name)
+        return real_os_makedirs(name, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    monkeypatch.setattr(os, "mkdir", os_mkdir)
+    monkeypatch.setattr(os, "makedirs", os_makedirs)
+
+    from video_director import history_git_store as git_store
+
+    for name in ("run_git", "init_repository", "list_refs"):
+        def _git_spy(*args, _name=name, **kwargs):
+            events.append(("git." + _name, ""))
+            raise AssertionError(
+                f"history git operation must not run after rejection: {_name}")
+        monkeypatch.setattr(git_store, name, _git_spy)
+    return events
+
+
+@pytest.mark.skipif(sys.platform != "win32",
+                    reason="requires a real Windows NTFS junction")
+def test_storage_root_itself_junction_is_rejected_before_side_effects(
+        tmp_path, monkeypatch):
+    """A junction at the storage root is rejected before resolve/mkdir/history."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "sentinel.bin").write_bytes(b"must-remain-unchanged")
+    _make_project("p1", outside, b"outside-clip",
+                  b"<html><head></head><body>outside</body></html>")
+    storage_link = tmp_path / "storage-root-junction"
+    _link_directory(storage_link, outside)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage_link))
+    outside_before = _files_state(outside)
+    events = _spy_history_side_effects(monkeypatch, tmp_path)
+    try:
+        _assert_reparse_point(storage_link)
+        for create in (False, True):
+            with pytest.raises(history.HistoryError):
+                history._project_root("p1", create=create)
+        with pytest.raises(history.HistoryError):
+            history.project_versions("p1")
+        assert events == []
+        assert _files_state(outside) == outside_before
+        assert not (outside / "p1" / ".video-director").exists()
+    finally:
+        _unlink_directory_link(storage_link)
+
+
+@pytest.mark.skipif(sys.platform != "win32",
+                    reason="requires a real Windows NTFS junction")
+def test_storage_root_ancestor_junction_is_rejected_before_side_effects(
+        tmp_path, monkeypatch):
+    """A junction above the storage root is rejected before resolve/mkdir/history."""
+    outside = tmp_path / "outside"
+    _make_project("p1", outside / "storage", b"outside-clip",
+                  b"<html><head></head><body>outside</body></html>")
+    (outside / "sentinel.bin").write_bytes(b"must-remain-unchanged")
+    linked_parent = tmp_path / "linked-parent"
+    _link_directory(linked_parent, outside)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(linked_parent / "storage"))
+    outside_before = _files_state(outside)
+    events = _spy_history_side_effects(monkeypatch, tmp_path)
+    try:
+        _assert_reparse_point(linked_parent)
+        for create in (False, True):
+            with pytest.raises(history.HistoryError):
+                history._project_root("p1", create=create)
+        with pytest.raises(history.HistoryError):
+            history.project_versions("p1")
+        assert events == []
+        assert _files_state(outside) == outside_before
+        assert not (outside / "storage" / "p1" / ".video-director").exists()
+    finally:
+        _unlink_directory_link(linked_parent)
+
+
+@pytest.mark.skipif(sys.platform != "win32",
+                    reason="requires a real Windows NTFS junction")
+def test_storage_root_junction_before_dotdot_rejected_before_side_effects(
+        tmp_path, monkeypatch):
+    """`junction/../safe-storage` is rejected before resolve/mkdir/history."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "sentinel.bin").write_bytes(b"must-remain-unchanged")
+    safe_storage = tmp_path / "safe-storage"
+    _make_project("p1", safe_storage, b"clip-v1",
+                  b"<html><head></head><body>scene</body></html>")
+    junction = tmp_path / "storage-ancestor-junction"
+    _link_directory(junction, outside)
+    monkeypatch.setenv(
+        "VIDEO_DIRECTOR_STORAGE_ROOT", str(junction / ".." / "safe-storage"))
+    outside_before = _files_state(outside)
+    safe_before = _files_state(safe_storage / "p1")
+    events = _spy_history_side_effects(monkeypatch, tmp_path)
+    try:
+        _assert_reparse_point(junction)
+        for create in (False, True):
+            with pytest.raises(history.HistoryError):
+                history._project_root("p1", create=create)
+        with pytest.raises(history.HistoryError):
+            history.project_versions("p1")
+        assert events == []
+        assert _files_state(outside) == outside_before
+        assert _files_state(safe_storage / "p1") == safe_before
+    finally:
+        _unlink_directory_link(junction)
+
+
+def test_storage_root_creation_semantics_preserved_without_junction(
+        tmp_path, monkeypatch):
+    """create=False never makes the storage root; create=True still makes it."""
+    storage = tmp_path / "fresh-storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+
+    with pytest.raises(history.HistoryError):
+        history._project_root("p1", create=False)
+    assert not storage.exists()
+
+    with pytest.raises(history.HistoryError):
+        history._project_root("p1", create=True)
+    assert storage.is_dir()
