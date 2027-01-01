@@ -129,27 +129,46 @@ _LEXICAL_ANCESTRY_UNKNOWN = "UNKNOWN"
 
 
 def _lexical_ancestry_state(path: Path) -> str:
-    """Inspect an original (un-resolved) path from its anchor without following.
+    """Inspect the original lexical path from its anchor without normalizing it.
 
-    Every existing component is checked with ``lstat()`` so symlinks, Windows
-    junctions and reparse points are detected before ``resolve()`` could erase
-    that evidence. Missing components end the walk safely (nothing below them
-    can be a redirect); any inspection error yields ``UNKNOWN``, which callers
-    must treat as unsafe (fail closed).
+    The raw component sequence is walked in order; ``..`` segments are only
+    applied after every component before them has been inspected, so a redirect
+    component followed by ``..`` (``junction/../storage``) is still detected.
+    ``~`` is expanded and relative paths are anchored at the current directory
+    without collapsing ``..``. Missing components cannot be redirects (the walk
+    continues so a later ``..`` pop can re-enter an existing prefix); any
+    inspection error or un-anchorable path yields ``UNKNOWN`` (fail closed).
     """
     try:
-        absolute = Path(os.path.abspath(os.fspath(path)))
-    except (OSError, TypeError, ValueError):
+        raw = Path(os.fspath(path)).expanduser()
+    except (OSError, RuntimeError, TypeError, ValueError):
         return _LEXICAL_ANCESTRY_UNKNOWN
-    if not absolute.anchor:
-        return _LEXICAL_ANCESTRY_UNKNOWN
-    current = Path(absolute.anchor)
-    for component in absolute.parts[1:]:
-        current = current / component
+    if raw.anchor:
+        base = Path(raw.anchor)
+        if not base.is_absolute():
+            return _LEXICAL_ANCESTRY_UNKNOWN
+        components = list(raw.parts[1:])
+    else:
+        try:
+            cwd = Path(os.getcwd())
+        except OSError:
+            return _LEXICAL_ANCESTRY_UNKNOWN
+        if not cwd.is_absolute():
+            return _LEXICAL_ANCESTRY_UNKNOWN
+        base = Path(cwd.anchor)
+        components = list(cwd.parts[1:]) + list(raw.parts)
+    prefix: list[str] = []
+    for component in components:
+        if component == "..":
+            if prefix:
+                prefix.pop()
+            continue
+        prefix.append(component)
+        current = base.joinpath(*prefix)
         try:
             info = current.lstat()
         except FileNotFoundError:
-            return _LEXICAL_ANCESTRY_SAFE
+            continue
         except OSError:
             return _LEXICAL_ANCESTRY_UNKNOWN
         if _is_reparse_point(info):
@@ -159,6 +178,8 @@ def _lexical_ancestry_state(path: Path) -> str:
             try:
                 if is_junction():
                     return _LEXICAL_ANCESTRY_UNSAFE
+            except FileNotFoundError:
+                continue
             except OSError:
                 return _LEXICAL_ANCESTRY_UNKNOWN
     return _LEXICAL_ANCESTRY_SAFE
