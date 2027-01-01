@@ -4146,3 +4146,38 @@ def test_unsafe_plugin_state_path_fails_closed_before_creating_a_version(
     assert "插件状态" in str(excinfo.value)
     assert blocker.is_file() and blocker.read_bytes() == b"not a directory"
     assert store.versions() == []
+
+
+@pytest.mark.skipif(sys.platform != "win32",
+                    reason="requires a real Windows NTFS junction")
+def test_storage_root_ancestor_junction_before_dotdot_is_rejected(
+        tmp_path, monkeypatch):
+    """A raw ancestor junction is rejected even when a later '..' leaves it."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "sentinel.bin").write_bytes(b"must-remain-unchanged")
+    safe_storage = tmp_path / "safe-storage"
+    _make_project("p1", safe_storage, b"clip-v1",
+                  b"<html><head></head><body>scene</body></html>")
+    junction = tmp_path / "storage-ancestor-junction"
+    _link_directory(junction, outside)
+
+    # The normalized destination is the safe sibling, but the raw path first
+    # traverses the junction. Validation must reject before resolving '..'.
+    raw_storage = junction / ".." / "safe-storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(raw_storage))
+    outside_before = _files_state(outside)
+    safe_before = _project_content(safe_storage / "p1")
+    try:
+        _assert_reparse_point(junction)
+        with pytest.raises(history.HistoryError):
+            history._project_root("p1")
+        with pytest.raises(history.HistoryError):
+            history._project_root("p1", create=False)
+        with pytest.raises(history.HistoryError):
+            history.project_versions("p1")
+        assert _files_state(outside) == outside_before
+        assert _project_content(safe_storage / "p1") == safe_before
+        assert not (outside / "p1" / ".video-director").exists()
+    finally:
+        _unlink_directory_link(junction)
