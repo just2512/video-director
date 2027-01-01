@@ -467,6 +467,10 @@ html.fs-studio-open,html.fs-studio-open body{overflow:hidden!important}
 .fs-review-entry-head{color:#8fd7e8;white-space:nowrap}
 .fs-review-entry-text{flex:1 1 160px;min-width:0;color:#e8eef2;overflow-wrap:anywhere}
 .fs-review-entry-meta{color:#8fa3b2;font-variant-numeric:tabular-nums;white-space:nowrap}
+.fs-review-entry[data-review-current="false"]{border-left-style:dashed}
+.fs-review-entry[aria-current="true"]{border-left-color:#45c2b4;background:#102328;box-shadow:inset 0 0 0 1px rgba(69,194,180,.35)}
+.fs-review-entry .fs-review-locate{margin-left:auto}
+.fs-review-entry .fs-review-locate:focus-visible{outline:2px solid #45c2b4;outline-offset:1px}
 /* B6 phase 2 built-in Workbench Host (plugin registry UI). */
 .fs-workbench-host{margin-bottom:6px}
 .fs-workbench-list{list-style:none;margin:6px 0 0;padding:0;display:flex;flex-direction:column;gap:4px}
