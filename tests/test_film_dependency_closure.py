@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -2581,3 +2582,350 @@ def test_closure_streams_large_binary_without_whole_file_copy(tmp_path, monkeypa
         f"closure retained a whole-file copy: peak={peak} bytes for a "
         f"{media_size}-byte media file"
     )
+
+
+# ---------------------------------------------------------------------------
+# Issue #551: Asset Graph / Dependency Closure Stage 2 alignment
+# ---------------------------------------------------------------------------
+
+def _junction_project(storage: Path, pid: str) -> Path:
+    root = storage / pid
+    root.mkdir(parents=True, exist_ok=True)
+    _write(root, "film.html", _simple_film().encode("utf-8"))
+    _write(root, "media/a.mp4", b"a-bytes")
+    return root
+
+
+def _forbid_reads(monkeypatch, closure):
+    def _must_not_read(*_args, **_kwargs):
+        raise AssertionError("closure must not read data through a redirected path")
+    monkeypatch.setattr(closure, "_snapshot", _must_not_read)
+    monkeypatch.setattr(closure, "_load_catalog_readonly", _must_not_read)
+    monkeypatch.setattr(closure, "_load_audio_library_readonly", _must_not_read)
+
+
+@pytest.mark.parametrize("malformed_row", ["not-an-object", None, ["list-row"]])
+def test_catalog_with_non_object_row_is_catalog_corrupt_not_partial(
+        tmp_path, monkeypatch, malformed_row):
+    """A non-object Catalog row must be CATALOG_CORRUPT, never skipped.
+
+    ``asset_catalog._load_catalog`` rejects non-object rows as CATALOG_CORRUPT;
+    the read-only closure loader must not accept the remaining partial Catalog
+    as PRESENT or disagree with the authoritative Catalog contract.
+    """
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-catalog-rows"
+    root.mkdir(parents=True)
+    _write(root, "film.html", _simple_film("lib-asset").encode("utf-8"))
+    _write(root, "media/a.mp4", b"a-bytes")
+    library_data = b"library-bytes"
+    library_entry = _library_asset(storage, "lib-asset", library_data)
+    _manifest(root, [{
+        "id": "lib-asset", "type": "video", "file": library_entry["file"],
+        "content_hash": _sha(library_data)[:24],
+    }])
+    catalog_path = storage / "assets" / "catalog.json"
+    catalog_path.write_text(
+        json.dumps({"lib-asset": library_entry, "malformed": malformed_row}),
+        encoding="utf-8")
+    before_catalog = catalog_path.read_bytes()
+
+    report = compute_dependency_closure("p-catalog-rows")
+    graph = report["asset_graph"]
+
+    assert graph["catalog"]["status"] == "UNREADABLE"
+    assert graph["catalog"]["reason"] == "CATALOG_CORRUPT"
+    assert any(
+        issue.get("node_id") == "catalog"
+        and issue.get("status") == "UNREADABLE"
+        and issue.get("reason") == "CATALOG_CORRUPT"
+        for issue in graph["issues"]
+    )
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    asset = nodes["asset:lib-asset"]
+    assert asset["status"] == "UNREADABLE"
+    assert asset["reason"] == "CATALOG_CORRUPT"
+    assert catalog_path.read_bytes() == before_catalog
+    assert str(tmp_path).lower() not in json.dumps(report, ensure_ascii=False).lower()
+
+
+def test_valid_catalog_still_resolves_shared_library_asset(tmp_path, monkeypatch):
+    """A valid Catalog remains PRESENT after non-object rows fail closed."""
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-catalog-valid"
+    root.mkdir(parents=True)
+    _write(root, "film.html", _simple_film("lib-asset").encode("utf-8"))
+    _write(root, "media/a.mp4", b"a-bytes")
+    library_data = b"library-bytes"
+    library_entry = _library_asset(storage, "lib-asset", library_data)
+    _catalog(storage, {"lib-asset": library_entry})
+    _manifest(root, [{
+        "id": "lib-asset", "type": "video", "file": library_entry["file"],
+        "content_hash": _sha(library_data)[:24],
+    }])
+
+    report = compute_dependency_closure("p-catalog-valid")
+    graph = report["asset_graph"]
+    nodes = {node["id"]: node for node in graph["nodes"]}
+
+    assert graph["catalog"]["status"] == "PRESENT"
+    assert graph["catalog"]["reason"] is None
+    asset = nodes["asset:lib-asset"]
+    assert asset["status"] == "PRESENT"
+    assert asset["sha256"] == _sha(library_data)
+
+
+def test_storage_root_junction_fails_closed_before_reads(tmp_path, monkeypatch):
+    real_storage = tmp_path / "real-storage"
+    _junction_project(real_storage, "p-junction")
+    _catalog(real_storage, {})
+    link_storage = tmp_path / "storage-link"
+    assert _make_directory_link(link_storage, real_storage)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(link_storage))
+    before = _tree_state(real_storage)
+
+    from video_director import film_dependency_closure as closure
+
+    _forbid_reads(monkeypatch, closure)
+    with pytest.raises(fd.FilmError) as excinfo:
+        compute_dependency_closure("p-junction")
+    assert excinfo.value.code == "STORAGE_PATH_UNSAFE"
+    assert _tree_state(real_storage) == before
+
+
+def test_storage_ancestor_junction_fails_closed_before_reads(tmp_path, monkeypatch):
+    real_parent = tmp_path / "real-parent"
+    real_storage = real_parent / "storage"
+    _junction_project(real_storage, "p-ancestor")
+    _catalog(real_storage, {})
+    linked_parent = tmp_path / "linked-parent"
+    assert _make_directory_link(linked_parent, real_parent)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(linked_parent / "storage"))
+    before = _tree_state(real_parent)
+
+    from video_director import film_dependency_closure as closure
+
+    _forbid_reads(monkeypatch, closure)
+    with pytest.raises(fd.FilmError) as excinfo:
+        compute_dependency_closure("p-ancestor")
+    assert excinfo.value.code == "STORAGE_PATH_UNSAFE"
+    assert _tree_state(real_parent) == before
+
+
+@pytest.mark.parametrize("target_kind", ["inside-storage", "outside-storage"])
+def test_project_root_junction_fails_closed_before_reads(
+        tmp_path, monkeypatch, target_kind):
+    storage = tmp_path / "storage"
+    storage.mkdir(parents=True)
+    if target_kind == "inside-storage":
+        target = _junction_project(storage, "other-project")
+    else:
+        target = _junction_project(tmp_path / "outside-storage", "other-project")
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    project_link = storage / "p-junction"
+    assert _make_directory_link(project_link, target)
+    before = _tree_state(target)
+
+    from video_director import film_dependency_closure as closure
+
+    _forbid_reads(monkeypatch, closure)
+    with pytest.raises(fd.FilmError) as excinfo:
+        compute_dependency_closure("p-junction")
+    assert excinfo.value.code == "PROJECT_PATH_UNSAFE"
+    assert _tree_state(target) == before
+
+
+def test_storage_root_junction_blocks_audio_library_manifest_and_entry_access(
+        tmp_path, monkeypatch):
+    real_storage = tmp_path / "real-storage"
+    root = real_storage / "p-audio-junction"
+    root.mkdir(parents=True)
+    audio_root = real_storage / "audio_library"
+    (audio_root / "bgm").mkdir(parents=True)
+    (audio_root / BGM_REL_FILE).write_bytes(b"bgm-library-bytes")
+    (audio_root / "audio_manifest.json").write_text(
+        json.dumps([_audio_entry()]), encoding="utf-8")
+    _manifest(root, [{
+        "id": BGM_ASSET_ID, "type": "bgm",
+        "file": str(audio_root / BGM_REL_FILE),
+    }])
+    _write(root, "film.html", (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=64,height=64"></head>'
+        '<body><section id="t1" data-label="scene">'
+        f'<audio id="audio-5" src="{BGM_SRC}" at="0" data-role="bgm" '
+        f'data-asset-id="{BGM_ASSET_ID}"></audio>'
+        "</section></body></html>"
+    ).encode("utf-8"))
+    link_storage = tmp_path / "storage-link"
+    assert _make_directory_link(link_storage, real_storage)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(link_storage))
+    before = _tree_state(real_storage)
+
+    from video_director import film_dependency_closure as closure
+
+    _forbid_reads(monkeypatch, closure)
+    with pytest.raises(fd.FilmError) as excinfo:
+        compute_dependency_closure("p-audio-junction")
+    assert excinfo.value.code == "STORAGE_PATH_UNSAFE"
+    assert _tree_state(real_storage) == before
+
+
+def test_is_reparse_point_detects_symlink_and_reparse_attribute():
+    from video_director import film_dependency_closure as closure
+
+    class _Info:
+        def __init__(self, st_mode, st_file_attributes=0):
+            self.st_mode = st_mode
+            self.st_file_attributes = st_file_attributes
+
+    assert closure._is_reparse_point(_Info(stat.S_IFLNK | 0o777)) is True
+    assert closure._is_reparse_point(_Info(stat.S_IFREG | 0o444, 0x400)) is True
+    assert closure._is_reparse_point(_Info(stat.S_IFREG | 0o444, 0)) is False
+
+
+def test_lexical_ancestry_state_reports_unknown_on_inspection_error(
+        tmp_path, monkeypatch):
+    from video_director import film_dependency_closure as closure
+
+    target = tmp_path / "storage" / "p1"
+    target.mkdir(parents=True)
+    real_lstat = Path.lstat
+    blocked = os.path.normcase(str(tmp_path / "storage"))
+
+    def failing_lstat(self):
+        if os.path.normcase(str(self)) == blocked:
+            raise PermissionError("simulated inspection failure")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", failing_lstat)
+    assert closure._lexical_ancestry_state(target) == "UNKNOWN"
+
+
+def test_unknown_storage_ancestry_state_fails_closed(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    root = storage / "p1"
+    root.mkdir(parents=True)
+    _write(root, "film.html", _simple_film().encode("utf-8"))
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+
+    from video_director import film_dependency_closure as closure
+
+    monkeypatch.setattr(closure, "_lexical_ancestry_state", lambda _path: "UNKNOWN")
+    _forbid_reads(monkeypatch, closure)
+    with pytest.raises(fd.FilmError) as excinfo:
+        compute_dependency_closure("p1")
+    assert excinfo.value.code == "STORAGE_PATH_UNSAFE"
+
+
+def test_unknown_project_ancestry_state_fails_closed(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    root = storage / "p1"
+    root.mkdir(parents=True)
+    _write(root, "film.html", _simple_film().encode("utf-8"))
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+
+    from video_director import film_dependency_closure as closure
+
+    real_state = closure._lexical_ancestry_state
+    storage_text = os.path.normcase(os.path.abspath(str(storage)))
+
+    def state_override(path):
+        if os.path.normcase(os.path.abspath(str(path))) == storage_text:
+            return "SAFE"
+        assert real_state(path) is not None
+        return "UNKNOWN"
+
+    monkeypatch.setattr(closure, "_lexical_ancestry_state", state_override)
+    _forbid_reads(monkeypatch, closure)
+    with pytest.raises(fd.FilmError) as excinfo:
+        compute_dependency_closure("p1")
+    assert excinfo.value.code == "PROJECT_PATH_UNSAFE"
+
+
+def test_lexical_ancestry_state_detects_reparse_component_before_dotdot(
+        tmp_path, monkeypatch):
+    """`junction/../storage` must not be collapsed before inspection.
+
+    ``os.path.abspath`` normalizes ``..`` away, which erased the redirect
+    component from the inspected path. The original component sequence must be
+    walked in order so the junction is rejected before any ``..`` can cancel it.
+    """
+    root = tmp_path / "root"
+    root.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    assert _make_directory_link(root / "junction", external)
+
+    from video_director import film_dependency_closure as closure
+
+    storage_via_dotdot = root / "junction" / ".." / "storage"
+    assert closure._lexical_ancestry_state(storage_via_dotdot) == "UNSAFE"
+
+
+def test_storage_path_junction_segment_before_dotdot_fails_closed_before_reads(
+        tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    assert _make_directory_link(root / "junction", external)
+    # The normalized path looks benign: root/storage is a normal project.
+    storage = root / "storage"
+    _junction_project(storage, "p-dotdot")
+    _catalog(storage, {})
+    monkeypatch.setenv(
+        "VIDEO_DIRECTOR_STORAGE_ROOT", str(root / "junction" / ".." / "storage"))
+    before_external = _tree_state(external)
+    before_storage = _tree_state(storage)
+
+    from video_director import film_dependency_closure as closure
+
+    _forbid_reads(monkeypatch, closure)
+    with pytest.raises(fd.FilmError) as excinfo:
+        compute_dependency_closure("p-dotdot")
+    assert excinfo.value.code == "STORAGE_PATH_UNSAFE"
+    assert _tree_state(external) == before_external
+    assert _tree_state(storage) == before_storage
+
+
+def test_storage_path_junction_segment_before_dotdot_blocks_audio_library_access(
+        tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    assert _make_directory_link(root / "junction", external)
+    storage = root / "storage"
+    project = storage / "p-dotdot-audio"
+    project.mkdir(parents=True)
+    audio_root = storage / "audio_library"
+    (audio_root / "bgm").mkdir(parents=True)
+    (audio_root / BGM_REL_FILE).write_bytes(b"bgm-library-bytes")
+    (audio_root / "audio_manifest.json").write_text(
+        json.dumps([_audio_entry()]), encoding="utf-8")
+    _manifest(project, [{
+        "id": BGM_ASSET_ID, "type": "bgm",
+        "file": str(audio_root / BGM_REL_FILE),
+    }])
+    _write(project, "film.html", (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=64,height=64"></head>'
+        '<body><section id="t1" data-label="scene">'
+        f'<audio id="audio-5" src="{BGM_SRC}" at="0" data-role="bgm" '
+        f'data-asset-id="{BGM_ASSET_ID}"></audio>'
+        "</section></body></html>"
+    ).encode("utf-8"))
+    monkeypatch.setenv(
+        "VIDEO_DIRECTOR_STORAGE_ROOT", str(root / "junction" / ".." / "storage"))
+    before_storage = _tree_state(storage)
+
+    from video_director import film_dependency_closure as closure
+
+    _forbid_reads(monkeypatch, closure)
+    with pytest.raises(fd.FilmError) as excinfo:
+        compute_dependency_closure("p-dotdot-audio")
+    assert excinfo.value.code == "STORAGE_PATH_UNSAFE"
+    assert _tree_state(storage) == before_storage
