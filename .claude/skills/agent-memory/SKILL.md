@@ -10,7 +10,7 @@ This skill belongs only to `just2512/video-director`. Never import or synchroniz
 ## Before work
 
 1. Read `AGENTS.md` and `CLAUDE.md`.
-2. For capability-enhancement tasks, read the current authoritative plan, contract, parallel execution protocol and local runbook in their prescribed order.
+2. For capability-enhancement tasks, read in this order: `docs/parallel-execution-protocol.md`, `docs/video-director-capability-enhancement-plan.md`, `docs/video-director-capability-enhancement-contract.md`, `docs/claude-code-local-execution-runbook.md` (matches the `AGENTS.md` and `.agent-memory/index.md` read order).
 3. Read `.agent-memory/index.md`, then only the topic files relevant to the task.
 4. Fetch/check the current repository state. Memory is not a substitute for live GitHub state.
 5. Freeze the current full main SHA and task ownership using the existing protocol before any edit.

@@ -8,12 +8,13 @@
 
 ## Read order
 
-1. `AGENTS.md` and `CLAUDE.md`
-2. `docs/parallel-execution-protocol.md`
-3. `docs/video-director-capability-enhancement-contract.md`
+1. `AGENTS.md`
+2. `CLAUDE.md`
+3. `docs/parallel-execution-protocol.md`
 4. `docs/video-director-capability-enhancement-plan.md`
-5. `docs/claude-code-local-execution-runbook.md`
-6. This memory index, then only the topic files relevant to the active task.
+5. `docs/video-director-capability-enhancement-contract.md`
+6. `docs/claude-code-local-execution-runbook.md`
+7. This memory index, then only the topic files relevant to the active task.
 
 ## Memory map
 
