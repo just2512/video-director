@@ -53,9 +53,11 @@ git branch --merged refs/remotes/origin/main
 ```text
 本次任务必须遵循仓库规约，不要先写代码或创建分支。
 
-1. 先读 AGENTS.md、CLAUDE.md、docs/parallel-execution-protocol.md、
-   docs/video-director-capability-enhancement-contract.md、
-   docs/video-director-capability-enhancement-plan.md 和本 Runbook。
+1. 按以下顺序完整阅读项目规约：
+   AGENTS.md → CLAUDE.md → docs/parallel-execution-protocol.md →
+   docs/video-director-capability-enhancement-plan.md →
+   docs/video-director-capability-enhancement-contract.md →
+   docs/claude-code-local-execution-runbook.md。
 2. 运行 git status --short --branch、git rev-parse HEAD、
    git fetch origin --prune、git rev-parse refs/remotes/origin/main。
 3. 运行 tools/cleanup_merged_local_branches.ps1，清理所有能证明已合入最新
