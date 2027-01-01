@@ -191,13 +191,16 @@ def _readonly_media_path(project_id: str, src: str, root: Path, storage: Path) -
 
 
 def _review_state_readonly(
-    pid: str, root: Path,
+    pid: str, root: Path, *, data: bytes | None = None,
 ) -> tuple[bool, list[tuple[str, str]], list[str], list[tuple[str, str]], str | None]:
     """Read review state without locks or directory creation.
 
     Returns ``(exists, local_refs, externals, unresolved, error)``.  ``local_refs``
     holds ``(target, relation)`` pairs from screenshots and review-item
     ``resource_snapshot`` resources; orphaned/malformed records fail closed.
+    When ``data`` is supplied it is the exact snapshot bytes already hashed by
+    the caller; discovery then parses only those bytes so the recorded SHA-256
+    and the discovered references always describe the same content version.
     """
     if not root.is_dir():
         return False, [], [], [], None
@@ -216,15 +219,23 @@ def _review_state_readonly(
     try:
         info = state_path.lstat()
     except FileNotFoundError:
-        return False, [], [], [], None
+        if data is None:
+            return False, [], [], [], None
     except OSError:
         return True, [], [], [], "REVIEW_STATE_UNSAFE"
-    if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
-        return True, [], [], [], "REVIEW_STATE_UNSAFE"
-    try:
-        payload = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return True, [], [], [], "INVALID_REVIEW_STATE"
+    else:
+        if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
+            return True, [], [], [], "REVIEW_STATE_UNSAFE"
+    if data is None:
+        try:
+            payload = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return True, [], [], [], "INVALID_REVIEW_STATE"
+    else:
+        try:
+            payload = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return True, [], [], [], "INVALID_REVIEW_STATE"
     if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
         return True, [], [], [], "INVALID_REVIEW_STATE"
     local: list[tuple[str, str]] = []
@@ -497,19 +508,26 @@ def _manifest_declared_references(
 def _snapshot(path: Path) -> dict[str, Any]:
     """Read a file exactly once and hash that same byte stream.
 
-    Returns digest, size and the UTF-8 text of the *same* bytes so a caller can
-    never attribute the hash of one content version to references discovered in
-    another.  ``stable`` is False when the path/descriptor identity or size
-    changed inside the read window, or the trailing stat did not match.
+    Returns digest, size and, for text files whose bytes are parsed for
+    dependency discovery (``_DISCOVER_SUFFIXES``; includes ``film.html``,
+    ``assets/manifest.json`` and ``review-state.json``), the exact source
+    bytes of the *same* stream so a caller can never attribute the hash of one
+    content version to references discovered in another.  Large binary/media
+    payloads are only hashed and stability-checked, so no copy of their bytes
+    is retained (``data`` is None).  ``stable`` is False when the path/
+    descriptor identity or size changed inside the read window, or the
+    trailing stat did not match.
     """
+    retain_data = path.suffix.lower() in _DISCOVER_SUFFIXES
     digest = hashlib.sha256()
-    chunks: list[bytes] = []
+    buffer = bytearray() if retain_data else None
     size = 0
     with path.open("rb") as stream:
         before = os.fstat(stream.fileno())
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
-            chunks.append(chunk)
+            if buffer is not None:
+                buffer.extend(chunk)
             size += len(chunk)
         after = os.fstat(stream.fileno())
     current = path.stat()
@@ -519,8 +537,7 @@ def _snapshot(path: Path) -> dict[str, Any]:
         == (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
         and size == int(after.st_size)
     )
-    data = b"".join(chunks)
-    del chunks
+    data = bytes(buffer) if buffer is not None else None
     return {"sha256": digest.hexdigest(), "size": size, "stable": stable, "data": data}
 
 
@@ -2060,7 +2077,7 @@ def compute_dependency_closure(
             if not stable:
                 continue
             _exists, review_local, review_externals, review_unresolved, review_parse_error = (
-                _review_state_readonly(pid, root)
+                _review_state_readonly(pid, root, data=snapshot["data"])
             )
             if review_parse_error:
                 nodes[key]["status"] = _STATUS_INVALID
