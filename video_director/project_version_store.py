@@ -57,6 +57,9 @@ logger = logging.getLogger(__name__)
 ASSET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,127}$")
 _ASSET_ENTRY_PREFIX = "asset-id/"
 _ASSET_SCOPE_LIBRARY = "asset_library"
+_AUDIO_LIBRARY_SCOPE = "audio_library"
+_AUDIO_LIBRARY_DIRNAME = "audio_library"
+_AUDIO_LIBRARY_REF_PREFIX = "../audio_library/"
 _ASSET_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _SCOPE_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -240,6 +243,218 @@ def _resolve_library_payload(
     return resolved
 
 
+def _path_within(base: Path, path: Path) -> str | None:
+    """Return ``path`` relative to ``base`` as POSIX text, or None if outside.
+
+    ``base`` itself returns None: a restore or save target must be a real
+    descendant, never the directory root.
+    """
+    try:
+        relative = path.relative_to(base)
+    except ValueError:
+        base_norm = os.path.normcase(os.path.abspath(str(base)))
+        path_norm = os.path.normcase(os.path.abspath(str(path)))
+        prefix = base_norm.rstrip("\\/") + os.sep
+        if not path_norm.startswith(prefix):
+            return None
+        relative = Path(os.path.relpath(path_norm, base_norm))
+    text = relative.as_posix()
+    return None if text in ("", ".") else text
+
+
+def _looks_like_audio_library_ref(ref: Any) -> bool:
+    if not isinstance(ref, str):
+        return False
+    normalized = ref.replace("\\", "/")
+    return (normalized.startswith(_AUDIO_LIBRARY_REF_PREFIX)
+            or normalized == _AUDIO_LIBRARY_REF_PREFIX.rstrip("/"))
+
+
+def _validate_audio_library_relative(relative: Any, asset_id: str) -> str:
+    """Validate an ``audio_library`` relative payload path without traversal."""
+    if not isinstance(relative, str) or not relative:
+        raise HistoryError(
+            f"audio_library 共享素材缺少合法相对路径：{asset_id}")
+    try:
+        rel = journal.validate_ref(relative)
+    except journal.TransactionError as exc:
+        raise HistoryError(
+            f"audio_library 共享素材相对路径不安全，拒绝访问：{asset_id}：{exc}"
+        ) from exc
+    if not _ASSET_SUFFIX_RE.fullmatch(Path(rel).suffix):
+        raise HistoryError(
+            f"audio_library 共享素材扩展名不合法：{asset_id}")
+    return rel
+
+
+def _resolve_audio_library_target(
+    storage: Path, relative: str, asset_id: str,
+) -> Path:
+    """Validate one ``storage/audio_library/<relative>`` target, read-only.
+
+    Rejects absolute/traversal syntax, symlinked or reparse-point storage,
+    audio_library root, ancestor directories and the target leaf itself, and
+    proves the lexical target stays inside ``storage/audio_library``.  The
+    lexical path is returned because ``resolve()`` would follow a link; a
+    missing target is legal (restore creates it, save later fails on read).
+    """
+    from video_director import asset_catalog as ac
+
+    rel = _validate_audio_library_relative(relative, asset_id)
+    audio_root = storage / _AUDIO_LIBRARY_DIRNAME
+    root_abs = Path(os.path.abspath(str(audio_root)))
+    target = Path(os.path.abspath(
+        str(audio_root.joinpath(*rel.split("/")))))
+    if _path_within(root_abs, target) is None:
+        raise HistoryError(f"audio_library 共享素材路径越界：{asset_id}")
+    try:
+        ac._ensure_library_path_has_no_redirects(storage)
+        ac._ensure_library_path_has_no_redirects(audio_root)
+        ac._ensure_library_path_has_no_redirects(target)
+    except ac.AssetLibraryError as exc:
+        raise HistoryError(
+            f"audio_library 共享素材路径不安全：{asset_id}：{exc}") from exc
+    except OSError as exc:
+        raise HistoryError(
+            f"audio_library 共享素材路径不可验证：{asset_id}：{exc}") from exc
+    try:
+        root_info = audio_root.lstat()
+    except FileNotFoundError:
+        root_info = None
+    except OSError as exc:
+        raise HistoryError(
+            f"audio_library 根目录不可验证：{asset_id}：{exc}") from exc
+    if root_info is not None and (
+            _is_link_stat(root_info) or not stat.S_ISDIR(root_info.st_mode)):
+        raise HistoryError(f"audio_library 根目录不是可信普通目录：{asset_id}")
+    cursor = audio_root
+    parts = rel.split("/")
+    for index, part in enumerate(parts):
+        cursor = cursor / part
+        try:
+            info = cursor.lstat()
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            raise HistoryError(
+                f"audio_library 共享素材路径不可验证：{asset_id}：{exc}") from exc
+        if _is_link_stat(info):
+            raise HistoryError(
+                f"audio_library 共享素材路径包含链接或重解析点：{asset_id}")
+        if index == len(parts) - 1:
+            if not stat.S_ISREG(info.st_mode):
+                raise HistoryError(
+                    f"audio_library 共享素材不是普通文件：{asset_id}")
+        elif not stat.S_ISDIR(info.st_mode):
+            raise HistoryError(
+                f"audio_library 共享素材父路径不是目录：{asset_id}")
+    try:
+        resolved_root = audio_root.resolve(strict=False)
+        resolved_target = target.resolve(strict=False)
+    except OSError as exc:
+        raise HistoryError(
+            f"audio_library 共享素材路径无法解析：{asset_id}：{exc}") from exc
+    if _path_within(resolved_root, resolved_target) is None:
+        raise HistoryError(f"audio_library 共享素材路径越界：{asset_id}")
+    return target
+
+
+def _audio_library_relative_for_closure_ref(
+    root: Path, storage: Path, ref: str,
+) -> str:
+    """Derive a safe ``audio_library`` relative path from a closure file ref."""
+    if not isinstance(ref, str) or not ref:
+        raise HistoryError("audio_library 闭包引用不合法")
+    normalized = ref.replace("\\", "/")
+    if Path(normalized).is_absolute() or re.match(r"^[A-Za-z]:", normalized):
+        raise HistoryError(
+            f"audio_library 闭包引用不是合法相对路径：{ref}")
+    root_abs = Path(os.path.abspath(str(root)))
+    candidate = Path(os.path.abspath(
+        str(root_abs.joinpath(*normalized.split("/")))))
+    audio_root_abs = Path(os.path.abspath(
+        str(storage / _AUDIO_LIBRARY_DIRNAME)))
+    relative = _path_within(audio_root_abs, candidate)
+    if relative is None:
+        raise HistoryError(
+            f"audio_library 闭包引用不在 audio_library 内：{ref}")
+    return _validate_audio_library_relative(relative, ref)
+
+
+def _audio_library_closure_scopes(closure: dict) -> tuple[set[str], set[str]]:
+    """Return (audio-scoped file refs, asset-id -> linked file refs)."""
+    graph = closure.get("asset_graph") or {}
+    if not isinstance(graph, dict):
+        return set(), {}
+    nodes = graph.get("nodes") if isinstance(graph.get("nodes"), list) else []
+    edges = graph.get("edges") if isinstance(graph.get("edges"), list) else []
+    audio_refs: set[str] = set()
+    for node in nodes:
+        if not isinstance(node, dict) or node.get("node_type") != "file":
+            continue
+        ref = node.get("ref")
+        if not isinstance(ref, str):
+            continue
+        if (node.get("storage_scope") == _AUDIO_LIBRARY_SCOPE
+                or _looks_like_audio_library_ref(ref)):
+            audio_refs.add(ref)
+    by_asset: dict[str, set[str]] = {}
+    for edge in edges:
+        if not isinstance(edge, dict) or edge.get("relation") != "references":
+            continue
+        source = edge.get("from")
+        target = edge.get("to")
+        if (not isinstance(source, str) or not isinstance(target, str)
+                or not source.startswith("asset:")
+                or not target.startswith("file:")):
+            continue
+        asset_id = source[len("asset:"):]
+        ref = target[len("file:"):]
+        if ref in audio_refs or _looks_like_audio_library_ref(ref):
+            audio_refs.add(ref)
+            by_asset.setdefault(asset_id, set()).add(ref)
+    for node in closure.get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        ref = node.get("ref")
+        if isinstance(ref, str) and _looks_like_audio_library_ref(ref):
+            audio_refs.add(ref)
+    return audio_refs, {asset: refs for asset, refs in by_asset.items()}
+
+
+def _audio_library_file_refs(
+    closure: dict, present_audio_assets: list[dict], audio_refs: set[str],
+    by_asset: dict[str, set[str]],
+) -> dict[str, str]:
+    """Map each present audio_library asset to exactly one closure file node."""
+    closure_nodes = [
+        node for node in (closure.get("nodes") or [])
+        if isinstance(node, dict) and node.get("status") == "PRESENT"
+        and node.get("ref") in audio_refs
+    ]
+    result: dict[str, str] = {}
+    for asset in present_audio_assets:
+        asset_id = asset["asset_id"]
+        refs = by_asset.get(asset_id) or set()
+        if len(refs) == 1:
+            result[asset_id] = next(iter(refs))
+            continue
+        if len(refs) > 1:
+            raise HistoryError(
+                f"audio_library 共享资产对应多个闭包文件节点：{asset_id}")
+        matches = [
+            node for node in closure_nodes
+            if node.get("sha256") == asset.get("sha256")
+            and node.get("size_bytes") == asset.get("size_bytes")
+        ]
+        if len(matches) == 1:
+            result[asset_id] = matches[0]["ref"]
+            continue
+        raise HistoryError(
+            f"audio_library 共享资产缺少唯一闭包文件节点：{asset_id}")
+    return result
+
+
 def _shared_asset_nodes(closure: dict) -> tuple[list[dict], list[dict]]:
     """Split B1 ``asset_graph`` shared-library nodes into stored/degraded."""
     graph = closure.get("asset_graph")
@@ -260,7 +475,8 @@ def _shared_asset_nodes(closure: dict) -> tuple[list[dict], list[dict]]:
         # example a clip data-asset-id with no catalog entry) as scope
         # ``unknown``.  Those are shared Asset references too; degrade them
         # instead of silently omitting the dependency.
-        if scope not in (_ASSET_SCOPE_LIBRARY, "unknown"):
+        if scope not in (
+                _ASSET_SCOPE_LIBRARY, _AUDIO_LIBRARY_SCOPE, "unknown"):
             continue
         asset_id = node.get("asset_id")
         if not isinstance(asset_id, str) or not ASSET_ID_RE.fullmatch(asset_id):
@@ -268,7 +484,7 @@ def _shared_asset_nodes(closure: dict) -> tuple[list[dict], list[dict]]:
         if asset_id in seen:
             raise HistoryError(f"Asset Graph 重复的共享资产节点：{asset_id}")
         seen.add(asset_id)
-        if scope == _ASSET_SCOPE_LIBRARY and node.get("status") == "PRESENT":
+        if scope in (_ASSET_SCOPE_LIBRARY, _AUDIO_LIBRARY_SCOPE) and node.get("status") == "PRESENT":
             present.append(node)
         else:
             degraded.append(node)
@@ -319,21 +535,36 @@ def _sanitize_asset_catalog_metadata(entry: Any) -> dict:
 
 def _normalize_asset_metadata(
     metadata: Any, version_id: str, ref: str,
+    storage_scope: str = _ASSET_SCOPE_LIBRARY,
 ) -> dict:
     if not isinstance(metadata, dict):
         raise HistoryError(
             f"version asset entry has invalid metadata: {version_id}: {ref}")
-    if set(metadata) - {"zone", "suffix", "catalog"}:
-        raise HistoryError(
-            f"version asset entry has unknown metadata fields: {version_id}: {ref}")
-    zone = metadata.get("zone")
-    if not isinstance(zone, str) or zone not in _LIBRARY_ZONES:
-        raise HistoryError(
-            f"version asset entry has an invalid Library zone: {version_id}: {ref}")
-    suffix = metadata.get("suffix")
-    if not isinstance(suffix, str) or not _ASSET_SUFFIX_RE.fullmatch(suffix):
-        raise HistoryError(
-            f"version asset entry has an invalid file suffix: {version_id}: {ref}")
+    if storage_scope == _AUDIO_LIBRARY_SCOPE:
+        if set(metadata) - {"relative", "suffix", "catalog"}:
+            raise HistoryError(
+                f"version asset entry has unknown metadata fields: {version_id}: {ref}")
+        relative = _validate_audio_library_relative(
+            metadata.get("relative"), ref)
+        suffix = metadata.get("suffix")
+        if (not isinstance(suffix, str)
+                or suffix != Path(relative).suffix
+                or not _ASSET_SUFFIX_RE.fullmatch(suffix)):
+            raise HistoryError(
+                f"version asset entry has an invalid audio_library suffix: {version_id}: {ref}")
+    else:
+        if set(metadata) - {"zone", "suffix", "catalog"}:
+            raise HistoryError(
+                f"version asset entry has unknown metadata fields: {version_id}: {ref}")
+        zone = metadata.get("zone")
+        if not isinstance(zone, str) or zone not in _LIBRARY_ZONES:
+            raise HistoryError(
+                f"version asset entry has an invalid Library zone: {version_id}: {ref}")
+        suffix = metadata.get("suffix")
+        if not isinstance(suffix, str) or not _ASSET_SUFFIX_RE.fullmatch(suffix):
+            raise HistoryError(
+                f"version asset entry has an invalid file suffix: {version_id}: {ref}")
+        relative = None
     catalog = metadata.get("catalog", {})
     if not isinstance(catalog, dict):
         raise HistoryError(
@@ -356,6 +587,8 @@ def _normalize_asset_metadata(
             raise HistoryError(
                 f"version asset entry has invalid catalog metadata: {version_id}: {ref}") from exc
         clean[key] = list(value) if isinstance(value, list) else value
+    if storage_scope == _AUDIO_LIBRARY_SCOPE:
+        return {"relative": relative, "suffix": suffix, "catalog": clean}
     return {"zone": zone, "suffix": suffix, "catalog": clean}
 
 
@@ -434,7 +667,7 @@ def _normalize_entry(entry: Any, version_id: str) -> dict:
         })
         if "asset_metadata" in entry:
             normalized["asset_metadata"] = _normalize_asset_metadata(
-                entry.get("asset_metadata"), version_id, ref)
+                entry.get("asset_metadata"), version_id, ref, storage_scope)
     elif "asset_id" in entry and entry.get("asset_id") not in (None, ""):
         raise HistoryError(
             f"version project entry must not carry asset_id: {version_id}: {ref}")
@@ -935,6 +1168,22 @@ class ProjectVersionStore:
             raise HistoryError("film.html 在闭包计算与保存之间发生变化，请重试")
         closure_status = _closure_status(closure)
         present_assets, degraded_assets = _shared_asset_nodes(closure)
+        present_library_assets = [
+            node for node in present_assets
+            if node.get("storage_scope") == _ASSET_SCOPE_LIBRARY
+        ]
+        present_audio_assets = [
+            node for node in present_assets
+            if node.get("storage_scope") == _AUDIO_LIBRARY_SCOPE
+        ]
+        audio_scoped_refs, audio_refs_by_asset = (
+            _audio_library_closure_scopes(closure))
+        audio_file_refs: dict[str, str] = {}
+        if present_audio_assets:
+            audio_file_refs = _audio_library_file_refs(
+                closure, present_audio_assets,
+                audio_scoped_refs, audio_refs_by_asset)
+        audio_skip_refs = set(audio_file_refs.values())
         asset_missing: list[str] = []
         asset_invalid: list[dict] = []
         asset_unknown: list[dict] = []
@@ -959,6 +1208,21 @@ class ProjectVersionStore:
             if node["status"] != "PRESENT":
                 continue
             ref = node["ref"]
+            if isinstance(ref, str) and ref in audio_skip_refs:
+                # This audio_library file is stored once as asset-id/<id> from
+                # its registered shared asset node; never as a "../" tree path.
+                continue
+            if (isinstance(ref, str)
+                    and (ref in audio_scoped_refs
+                         or _looks_like_audio_library_ref(ref))):
+                raise HistoryError(
+                    "audio_library 共享文件缺少登记的资产身份，拒绝保存工程版本："
+                    f"{ref}")
+            try:
+                journal.validate_ref(ref)
+            except journal.TransactionError as exc:
+                raise HistoryError(
+                    f"工程版本引用不是合法的项目相对路径，拒绝保存：{ref}") from exc
             if ref == fd.FILM_NAME:
                 data = film_text.encode("utf-8")
                 digest = _sha256_bytes(data)
@@ -1004,8 +1268,10 @@ class ProjectVersionStore:
 
         if present_assets:
             storage = _readonly_storage_root().resolve()
-            catalog = _load_catalog_readonly(storage)
-            for node in present_assets:
+            catalog = (
+                _load_catalog_readonly(storage) if present_library_assets else {}
+            )
+            for node in present_library_assets:
                 asset_id = node["asset_id"]
                 asset_sha = node.get("sha256")
                 asset_size = node.get("size_bytes")
@@ -1060,6 +1326,78 @@ class ProjectVersionStore:
                     "asset_metadata": asset_metadata,
                 }
                 total += size
+            if present_audio_assets:
+                root = _project_root(self.project_id, create=False)
+                for node in present_audio_assets:
+                    asset_id = node["asset_id"]
+                    asset_sha = node.get("sha256")
+                    asset_size = node.get("size_bytes")
+                    if (not isinstance(asset_sha, str)
+                            or not _HEX64_RE.fullmatch(asset_sha)):
+                        raise HistoryError(
+                            f"共享资产 {asset_id} 的图谱 SHA-256 不合法，拒绝保存工程版本")
+                    if (not isinstance(asset_size, int)
+                            or isinstance(asset_size, bool) or asset_size < 0):
+                        raise HistoryError(
+                            f"共享资产 {asset_id} 的图谱大小不合法，拒绝保存工程版本")
+                    asset_type = node.get("asset_type")
+                    if isinstance(asset_type, str):
+                        asset_type = asset_type.strip().lower()
+                    if (not isinstance(asset_type, str)
+                            or not _ASSET_TYPE_RE.fullmatch(asset_type)):
+                        asset_type = "other"
+                    closure_ref = audio_file_refs[asset_id]
+                    relative = _audio_library_relative_for_closure_ref(
+                        root, storage, closure_ref)
+                    payload_path = _resolve_audio_library_target(
+                        storage, relative, asset_id)
+                    try:
+                        info = payload_path.lstat()
+                    except FileNotFoundError as exc:
+                        raise HistoryError(
+                            f"audio_library 共享素材缺失：{asset_id}") from exc
+                    except OSError as exc:
+                        raise HistoryError(
+                            f"audio_library 共享素材不可读：{asset_id}：{exc}") from exc
+                    if _is_link_stat(info) or not stat.S_ISREG(info.st_mode):
+                        raise HistoryError(
+                            f"audio_library 共享素材不是普通文件：{asset_id}")
+                    suffix = Path(relative).suffix
+                    if not _ASSET_SUFFIX_RE.fullmatch(suffix):
+                        raise HistoryError(
+                            f"audio_library 共享素材扩展名不合法：{asset_id}")
+                    asset_metadata = {
+                        "relative": relative,
+                        "suffix": suffix,
+                        "catalog": {},
+                    }
+                    ref = _asset_entry_ref(asset_id)
+                    if ref in tree_entries or ref in cas_index:
+                        raise HistoryError(f"共享素材引用与项目文件冲突：{asset_id}")
+                    kind, digest, size = _stream_stable_cas_object(
+                        self.project_id, payload_path, ref,
+                        temp_dir=stream_temp_dir,
+                        expected_sha256=asset_sha, expected_size=asset_size,
+                        mismatch_message=f"共享素材在闭包计算与保存之间发生变化：{asset_id}",
+                    )
+                    cas_digest = digest
+                    blob_id = git_store.write_blob(
+                        self.git_dir, self.work_tree,
+                        _pointer_bytes(kind, cas_digest, size),
+                    )
+                    tree_entries[ref] = blob_id
+                    cas_index[ref] = {
+                        "kind": kind,
+                        "sha256": digest,
+                        "size_bytes": size,
+                        "cas": cas_digest,
+                        "entry_type": manifest_codec.ENTRY_TYPE_ASSET_ID,
+                        "asset_id": asset_id,
+                        "asset_type": asset_type,
+                        "storage_scope": _AUDIO_LIBRARY_SCOPE,
+                        "asset_metadata": asset_metadata,
+                    }
+                    total += size
 
         # The new commit's parent is the current head itself, so the DAG grows
         # even when the head is a restored (non-linear) version.
@@ -1324,6 +1662,7 @@ class ProjectVersionStore:
             # Phase 1: every destination must hold exactly the recorded bytes,
             # and any shared Library asset in that version is restored from
             # verified CAS before HEAD can move.
+            plans: list[dict] = []
             try:
                 self._validate_journal_objects(record)
                 manifest_codec._complete_journal(
@@ -1342,9 +1681,18 @@ class ProjectVersionStore:
                         self._prepare_shared_asset_restores(prepared, manifest)
                     )
                     self._apply_shared_asset_restores(
-                        plans, catalog_work, storage)
+                        plans, catalog_work, storage, transaction_id)
             except Exception:  # noqa: BLE001 - materialization failure rolls back
+                audio_errors = self._rollback_applied_audio_plans(plans)
                 outcome = self._rollback_transaction(transaction_id, record)
+                if audio_errors and outcome["result"] == "ROLLED_BACK":
+                    outcome = {
+                        "transaction_id": transaction_id,
+                        "result": "ROLLBACK_INCOMPLETE",
+                        "failed_refs": audio_errors,
+                        "rolled_back_refs": [],
+                        "errors": audio_errors,
+                    }
                 outcomes.append(outcome)
                 if outcome["result"] == "ROLLBACK_INCOMPLETE":
                     incomplete.append(outcome)
@@ -1358,7 +1706,16 @@ class ProjectVersionStore:
                 # If the ref already points at the version, the restore is
                 # committed and a file rollback would contradict HEAD.
                 if self._head_ref() != version_id:
+                    audio_errors = self._rollback_applied_audio_plans(plans)
                     outcome = self._rollback_transaction(transaction_id, record)
+                    if audio_errors and outcome["result"] == "ROLLED_BACK":
+                        outcome = {
+                            "transaction_id": transaction_id,
+                            "result": "ROLLBACK_INCOMPLETE",
+                            "failed_refs": audio_errors,
+                            "rolled_back_refs": [],
+                            "errors": audio_errors,
+                        }
                     outcomes.append(outcome)
                     if outcome["result"] == "ROLLBACK_INCOMPLETE":
                         incomplete.append(outcome)
@@ -1606,6 +1963,65 @@ class ProjectVersionStore:
                         )
         raise HistoryError(f"历史版本缺少共享素材恢复元数据：{asset_id}")
 
+    def _prepare_audio_library_restore(
+        self, entry: dict, data: bytes, sha256: str, storage: Path,
+    ) -> dict:
+        """Preflight one historical audio_library shared asset, read-only."""
+        asset_id = entry["asset_id"]
+        metadata = entry.get("asset_metadata")
+        if not isinstance(metadata, dict):
+            raise HistoryError(
+                f"历史版本缺少 audio_library 共享素材恢复元数据：{asset_id}")
+        try:
+            normalized = _normalize_asset_metadata(
+                metadata, "restore", str(entry.get("ref") or ""),
+                _AUDIO_LIBRARY_SCOPE)
+        except HistoryError as exc:
+            raise HistoryError(
+                f"历史版本 audio_library 共享素材元数据不合法：{asset_id}：{exc}"
+            ) from exc
+        relative = normalized["relative"]
+        suffix = normalized["suffix"]
+        target = _resolve_audio_library_target(storage, relative, asset_id)
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            info = None
+        except OSError as exc:
+            raise HistoryError(
+                f"audio_library 共享素材目标无法核验：{asset_id}：{exc}") from exc
+        if info is not None:
+            if _is_link_stat(info) or not stat.S_ISREG(info.st_mode):
+                raise HistoryError(f"audio_library 共享素材目标不是普通文件：{asset_id}")
+            try:
+                digest = _sha256_bytes(_read_stable(target, f"asset:{asset_id}"))
+            except Exception as exc:
+                raise HistoryError(
+                    f"audio_library 共享素材目标不可读：{asset_id}：{exc}") from exc
+            need_file = digest != sha256
+            before_exists = True
+            before_sha = digest
+        else:
+            need_file = True
+            before_exists = False
+            before_sha = None
+        return {
+            "scope": _AUDIO_LIBRARY_SCOPE,
+            "asset_id": asset_id,
+            "data": data,
+            "sha256": sha256,
+            "relative": relative,
+            "suffix": suffix,
+            "target": target,
+            "storage": storage,
+            "need_file": need_file,
+            "need_catalog": False,
+            "catalog_entry": None,
+            "before_exists": before_exists,
+            "before_sha": before_sha,
+            "applied": False,
+        }
+
     def _prepare_shared_asset_restores(
         self, prepared: list[tuple[dict, bytes]], manifest: dict,
     ) -> tuple[list[dict], dict[str, Any], Path]:
@@ -1622,14 +2038,19 @@ class ProjectVersionStore:
             asset_id = entry.get("asset_id")
             if not isinstance(asset_id, str) or not ASSET_ID_RE.fullmatch(asset_id):
                 raise HistoryError("历史版本共享素材 asset_id 不合法")
-            if entry.get("storage_scope") != _ASSET_SCOPE_LIBRARY:
-                raise HistoryError(f"共享素材条目作用域不是 Asset Library：{asset_id}")
+            scope = entry.get("storage_scope")
+            if scope not in (_ASSET_SCOPE_LIBRARY, _AUDIO_LIBRARY_SCOPE):
+                raise HistoryError(f"共享素材条目作用域不受支持：{asset_id}")
             if asset_id in seen:
                 raise HistoryError(f"历史版本重复共享素材条目：{asset_id}")
             seen.add(asset_id)
             sha256 = entry["sha256"]
             if _sha256_bytes(data) != sha256:
                 raise HistoryError(f"共享素材历史 CAS 校验失败：{asset_id}")
+            if scope == _AUDIO_LIBRARY_SCOPE:
+                plans.append(self._prepare_audio_library_restore(
+                    entry, data, sha256, storage))
+                continue
             existing = catalog_work.get(asset_id)
             catalog_entry: dict[str, Any] | None = None
             if existing is not None:
@@ -1686,6 +2107,7 @@ class ProjectVersionStore:
             else:
                 need_file = True
             plans.append({
+                "scope": _ASSET_SCOPE_LIBRARY,
                 "asset_id": asset_id,
                 "data": data,
                 "sha256": sha256,
@@ -1788,39 +2210,348 @@ class ProjectVersionStore:
             except OSError:
                 pass
 
+    def _ensure_audio_library_parent(
+        self, storage: Path, relative: str, asset_id: str,
+    ) -> Path:
+        """Create missing ``storage/audio_library`` parent directories safely."""
+        from video_director import asset_catalog as ac
+
+        rel = _validate_audio_library_relative(relative, asset_id)
+        audio_root = storage / _AUDIO_LIBRARY_DIRNAME
+        try:
+            ac._ensure_library_path_has_no_redirects(storage)
+            ac._ensure_library_path_has_no_redirects(audio_root)
+            root_info = audio_root.lstat()
+        except FileNotFoundError:
+            root_info = None
+        except (ac.AssetLibraryError, OSError) as exc:
+            raise HistoryError(
+                f"audio_library 根目录不安全：{asset_id}：{exc}") from exc
+        if root_info is None:
+            try:
+                audio_root.mkdir()
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise HistoryError(
+                    f"audio_library 根目录无法创建：{asset_id}：{exc}") from exc
+            try:
+                ac._ensure_library_path_has_no_redirects(audio_root)
+                root_info = audio_root.lstat()
+            except (ac.AssetLibraryError, OSError) as exc:
+                raise HistoryError(
+                    f"audio_library 根目录无法核验：{asset_id}：{exc}") from exc
+        if _is_link_stat(root_info) or not stat.S_ISDIR(root_info.st_mode):
+            raise HistoryError(f"audio_library 根目录不是可信普通目录：{asset_id}")
+        cursor = audio_root
+        for part in rel.split("/")[:-1]:
+            cursor = cursor / part
+            try:
+                ac._ensure_library_path_has_no_redirects(cursor)
+                info = cursor.lstat()
+            except FileNotFoundError:
+                try:
+                    cursor.mkdir()
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise HistoryError(
+                        f"audio_library 目录无法创建：{asset_id}：{exc}") from exc
+                try:
+                    ac._ensure_library_path_has_no_redirects(cursor)
+                    info = cursor.lstat()
+                except (ac.AssetLibraryError, OSError) as exc:
+                    raise HistoryError(
+                        f"audio_library 目录无法核验：{asset_id}：{exc}") from exc
+            except (ac.AssetLibraryError, OSError) as exc:
+                raise HistoryError(
+                    f"audio_library 目录不安全：{asset_id}：{exc}") from exc
+            if _is_link_stat(info) or not stat.S_ISDIR(info.st_mode):
+                raise HistoryError(
+                    f"audio_library 父路径不是可信目录：{asset_id}")
+        return _resolve_audio_library_target(storage, rel, asset_id)
+
+    def _write_audio_library_payload(
+        self, storage: Path, relative: str, data: bytes, asset_id: str, *,
+        replace: bool, expected_before_sha: str | None = None,
+    ) -> Path:
+        """Atomically create or replace one audio_library payload file."""
+        from video_director import asset_catalog as ac
+
+        target = self._ensure_audio_library_parent(storage, relative, asset_id)
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            info = None
+        except OSError as exc:
+            raise HistoryError(
+                f"audio_library 共享素材目标无法核验：{asset_id}：{exc}") from exc
+        if info is not None:
+            if _is_link_stat(info) or not stat.S_ISREG(info.st_mode):
+                raise HistoryError(
+                    f"audio_library 共享素材目标不是普通文件：{asset_id}")
+            if not replace:
+                raise HistoryError(
+                    f"audio_library 共享素材目标已存在，拒绝覆盖：{asset_id}")
+            try:
+                current_sha = _sha256_bytes(
+                    _read_stable(target, f"asset:{asset_id}"))
+            except Exception as exc:
+                raise HistoryError(
+                    f"audio_library 共享素材目标不可读：{asset_id}：{exc}") from exc
+            if expected_before_sha is None or current_sha != expected_before_sha:
+                raise HistoryError(
+                    f"audio_library 共享素材在恢复前发生变化，拒绝覆盖：{asset_id}")
+        elif replace:
+            raise HistoryError(
+                f"audio_library 共享素材目标在恢复前缺失，拒绝继续：{asset_id}")
+        parent = target.parent
+        descriptor: int | None = None
+        temporary: Path | None = None
+        try:
+            ac._ensure_library_path_has_no_redirects(parent)
+            ac._ensure_library_path_has_no_redirects(target)
+            descriptor, temp_name = tempfile.mkstemp(
+                prefix=f".{asset_id}.", suffix=".tmp", dir=str(parent))
+            temporary = Path(temp_name)
+            ac._ensure_library_path_has_no_redirects(temporary)
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise HistoryError(f"audio_library 临时文件不是普通文件：{asset_id}")
+            with os.fdopen(descriptor, "wb") as stream:
+                descriptor = None
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            ac._ensure_library_path_has_no_redirects(parent)
+            ac._ensure_library_path_has_no_redirects(target)
+            if not atomic_replace(temporary, target):
+                if not replace:
+                    try:
+                        target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise HistoryError(
+                    f"audio_library 共享素材文件持久化未确认：{asset_id}")
+            temporary = None
+        except HistoryError:
+            raise
+        except (OSError, ac.AssetLibraryError) as exc:
+            raise HistoryError(
+                f"audio_library 共享素材文件恢复失败：{asset_id}：{exc}") from exc
+        finally:
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return target
+
+    def _rollback_audio_plan(self, plan: dict) -> None:
+        """Restore one audio_library target to its exact pre-restore state."""
+        asset_id = plan["asset_id"]
+        storage = plan.get("storage")
+        if not isinstance(storage, Path):
+            raise HistoryError(f"audio_library 回滚缺少存储根信息：{asset_id}")
+        relative = plan["relative"]
+        target = _resolve_audio_library_target(storage, relative, asset_id)
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            info = None
+        except OSError as exc:
+            raise HistoryError(
+                f"audio_library 回滚目标无法核验：{asset_id}：{exc}") from exc
+        if info is not None and (
+                _is_link_stat(info) or not stat.S_ISREG(info.st_mode)):
+            raise HistoryError(f"audio_library 回滚目标不是普通文件：{asset_id}")
+        current_sha: str | None = None
+        if info is not None:
+            try:
+                current_sha = _sha256_bytes(
+                    _read_stable(target, f"asset:{asset_id}"))
+            except Exception as exc:
+                raise HistoryError(
+                    f"audio_library 回滚目标不可读：{asset_id}：{exc}") from exc
+        if plan.get("before_exists"):
+            before = plan.get("before_bytes")
+            expected_before = plan.get("before_sha")
+            if (not isinstance(before, (bytes, bytearray))
+                    or not isinstance(expected_before, str)
+                    or _sha256_bytes(bytes(before)) != expected_before):
+                raise HistoryError(f"audio_library 回滚备份校验失败：{asset_id}")
+            if current_sha == expected_before:
+                # The write never replaced the target (or was already undone).
+                return
+            if current_sha is not None and current_sha != plan["sha256"]:
+                raise HistoryError(
+                    f"audio_library 回滚目标已被外部修改，拒绝覆盖：{asset_id}")
+            self._write_audio_library_payload(
+                storage, relative, bytes(before), asset_id,
+                replace=current_sha is not None,
+                expected_before_sha=current_sha)
+            actual = _sha256_bytes(_read_stable(target, f"asset:{asset_id}"))
+            if actual != expected_before:
+                raise HistoryError(f"audio_library 回滚后文件校验失败：{asset_id}")
+        else:
+            if info is None:
+                return
+            if current_sha != plan["sha256"]:
+                raise HistoryError(
+                    f"audio_library 回滚目标已被外部修改，拒绝删除：{asset_id}")
+            try:
+                target.unlink()
+            except OSError as exc:
+                raise HistoryError(
+                    f"audio_library 新建文件回滚失败：{asset_id}：{exc}") from exc
+
+    def _rollback_applied_audio_plans(self, plans: list[dict]) -> list[str]:
+        errors: list[str] = []
+        for plan in reversed(list(plans or [])):
+            if (plan.get("scope") != _AUDIO_LIBRARY_SCOPE
+                    or not plan.get("applied")):
+                continue
+            try:
+                self._rollback_audio_plan(plan)
+            except Exception as exc:  # noqa: BLE001 - collect every rollback failure
+                errors.append(f"{plan.get('asset_id')}: {exc}")
+            else:
+                plan["applied"] = False
+        return errors
+
+    def _apply_audio_library_restores(
+        self, plans: list[dict], storage: Path, transaction_id: str | None,
+    ) -> list[str]:
+        """Create or replace audio_library payloads with backup + rollback."""
+        pending = [plan for plan in plans if plan.get("need_file")]
+        if not pending:
+            return []
+        if not transaction_id:
+            raise HistoryError("audio_library 共享素材恢复缺少事务标识，拒绝写入")
+        applied: list[dict] = []
+        try:
+            for plan in pending:
+                asset_id = plan["asset_id"]
+                target = _resolve_audio_library_target(
+                    storage, plan["relative"], asset_id)
+                try:
+                    info = target.lstat()
+                except FileNotFoundError:
+                    info = None
+                except OSError as exc:
+                    raise HistoryError(
+                        f"audio_library 共享素材目标无法核验：{asset_id}：{exc}") from exc
+                if info is not None:
+                    if _is_link_stat(info) or not stat.S_ISREG(info.st_mode):
+                        raise HistoryError(
+                            f"audio_library 共享素材目标不是普通文件：{asset_id}")
+                    try:
+                        before = _read_stable(target, f"asset:{asset_id}")
+                    except Exception as exc:
+                        raise HistoryError(
+                            f"audio_library 共享素材目标不可读：{asset_id}：{exc}") from exc
+                    before_sha = _sha256_bytes(before)
+                    if (not plan["before_exists"]
+                            or before_sha != plan["before_sha"]):
+                        raise HistoryError(
+                            f"audio_library 共享素材在恢复前发生变化，拒绝覆盖：{asset_id}")
+                    backup_path = manifest_codec._backup_before_bytes(
+                        self.project_id, transaction_id,
+                        f"audio:{asset_id}:{plan['relative']}", before)
+                    plan["backup_path"] = backup_path
+                    plan["before_bytes"] = before
+                else:
+                    if plan["before_exists"]:
+                        raise HistoryError(
+                            f"audio_library 共享素材在恢复前被移除，拒绝继续：{asset_id}")
+                    plan["before_bytes"] = None
+                plan["target"] = target
+                plan["storage"] = storage
+            for plan in pending:
+                plan["applied"] = True
+                applied.append(plan)
+                self._write_audio_library_payload(
+                    storage, plan["relative"], plan["data"], plan["asset_id"],
+                    replace=plan["before_exists"],
+                    expected_before_sha=plan["before_sha"])
+            for plan in applied:
+                target = _resolve_audio_library_target(
+                    storage, plan["relative"], plan["asset_id"])
+                try:
+                    digest = _sha256_bytes(
+                        _read_stable(target, f"asset:{plan['asset_id']}"))
+                except Exception as exc:
+                    raise HistoryError(
+                        f"audio_library 共享素材恢复后不可读：{plan['asset_id']}：{exc}"
+                    ) from exc
+                if digest != plan["sha256"]:
+                    raise HistoryError(
+                        f"audio_library 共享素材恢复后校验失败：{plan['asset_id']}")
+        except Exception as exc:
+            errors = self._rollback_applied_audio_plans(pending)
+            if errors:
+                raise HistoryError(
+                    "audio_library 共享素材恢复失败且回滚不完整："
+                    + "；".join(errors)) from exc
+            if isinstance(exc, HistoryError):
+                raise
+            raise HistoryError(
+                f"audio_library 共享素材恢复失败：{exc}") from exc
+        return [plan["asset_id"] for plan in pending]
+
     def _apply_shared_asset_restores(
         self, plans: list[dict], catalog_work: dict[str, Any], storage: Path,
+        transaction_id: str | None = None,
     ) -> list[str]:
         if not plans:
             return []
         from video_director import asset_catalog as ac
 
-        needs_file = [plan for plan in plans if plan["need_file"]]
-        needs_catalog = any(plan["need_catalog"] for plan in plans)
-        if not needs_file and not needs_catalog:
-            return []
-        created: list[Path] = []
-        try:
-            if needs_file:
-                root = ac.library_root()
-                for plan in needs_file:
-                    ac._ensure_library_subdir(root, plan["zone"])
-                    ac._ensure_library_path_has_no_redirects(plan["target"])
-                    self._write_library_payload(
-                        plan["target"], plan["data"], plan["asset_id"])
-                    created.append(plan["target"])
-            if needs_catalog:
-                ac._save_catalog(catalog_work)
-        except Exception as exc:
-            self._cleanup_new_library_files(created, storage)
-            if isinstance(exc, HistoryError):
-                raise
-            raise HistoryError(
-                f"共享素材恢复失败，已清理新建且未被引用的文件：{exc}") from exc
-        return [
-            plan["asset_id"] for plan in plans
-            if plan["need_file"] or plan["need_catalog"]
+        library_plans = [
+            plan for plan in plans
+            if plan.get("scope", _ASSET_SCOPE_LIBRARY) == _ASSET_SCOPE_LIBRARY
         ]
+        audio_plans = [
+            plan for plan in plans
+            if plan.get("scope") == _AUDIO_LIBRARY_SCOPE
+        ]
+        restored: list[str] = []
+        # audio_library targets are outside the project and Asset Catalog; write
+        # them first so a later Library failure can still roll them back from
+        # the per-plan backups instead of leaving a half-restored version.
+        restored.extend(
+            self._apply_audio_library_restores(
+                audio_plans, storage, transaction_id))
+        needs_file = [plan for plan in library_plans if plan["need_file"]]
+        needs_catalog = any(plan["need_catalog"] for plan in library_plans)
+        if needs_file or needs_catalog:
+            created: list[Path] = []
+            try:
+                if needs_file:
+                    root = ac.library_root()
+                    for plan in needs_file:
+                        ac._ensure_library_subdir(root, plan["zone"])
+                        ac._ensure_library_path_has_no_redirects(plan["target"])
+                        self._write_library_payload(
+                            plan["target"], plan["data"], plan["asset_id"])
+                        created.append(plan["target"])
+                if needs_catalog:
+                    ac._save_catalog(catalog_work)
+            except Exception as exc:
+                self._cleanup_new_library_files(created, storage)
+                if isinstance(exc, HistoryError):
+                    raise
+                raise HistoryError(
+                    f"共享素材恢复失败，已清理新建且未被引用的文件：{exc}") from exc
+            restored.extend(
+                plan["asset_id"] for plan in library_plans
+                if plan["need_file"] or plan["need_catalog"]
+            )
+        return restored
 
     def restore(self, version_id: str, *,
                 _catalog_lock_held: bool = False) -> dict:
@@ -1923,9 +2654,14 @@ class ProjectVersionStore:
                         or _sha256_bytes(destination.read_bytes()) != operation["after_sha"]):
                     raise HistoryError(f"恢复后文件校验失败：{operation['ref']}")
             restored_library_assets = self._apply_shared_asset_restores(
-                asset_plans, catalog_work, library_storage)
+                asset_plans, catalog_work, library_storage, transaction_id)
         except Exception as exc:
+            audio_errors = self._rollback_applied_audio_plans(asset_plans)
             self._rollback_after_failure(transaction_id, exc)
+            if audio_errors:
+                raise HistoryError(
+                    "恢复失败且 audio_library 共享素材回滚不完整："
+                    + "；".join(audio_errors)) from exc
             raise
 
         # Phase 2: validate the target commit, then move HEAD.  A failure here
@@ -1934,7 +2670,12 @@ class ProjectVersionStore:
             self._validate_version_commit(version_id)
             self._write_head(version_id)
         except Exception as exc:
+            audio_errors = self._rollback_applied_audio_plans(asset_plans)
             self._rollback_after_failure(transaction_id, exc)
+            if audio_errors:
+                raise HistoryError(
+                    "恢复失败且 audio_library 共享素材回滚不完整："
+                    + "；".join(audio_errors)) from exc
             raise
 
         # Phase 3: HEAD is durable.  A terminal-bookkeeping failure must not
