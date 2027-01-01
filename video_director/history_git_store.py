@@ -15,6 +15,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 
@@ -34,11 +35,24 @@ _OBJECT_ID_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
 # Process-local validated-layout snapshots, keyed by normalized absolute
 # git_dir path.  Each snapshot maps a directory's relative path tuple to its
-# metadata signature; see _assert_layout_safe for the invalidation rules.
+# metadata signature and the wall-clock time (ns) when its entries were last
+# scanned; see _assert_layout_safe for the invalidation rules.
 _LAYOUT_CACHE_LIMIT = 64
 _LAYOUT_CACHE_LOCK = threading.Lock()
-_LAYOUT_CACHE: OrderedDict[str, dict[tuple[str, ...], tuple[int, ...]]] = (
-    OrderedDict())
+_LayoutSignature = tuple[int, ...]
+_LayoutSnapshot = dict[tuple[str, ...], tuple[_LayoutSignature, int]]
+_LAYOUT_CACHE: OrderedDict[str, _LayoutSnapshot] = OrderedDict()
+
+# NTFS directory timestamps advance with the system clock tick (measured here
+# at 0.35-1.5 ms; default Windows timer ticks can be ~15.6 ms).  A directory
+# whose mtime/ctime is within this window of the time its entries were scanned
+# could be modified again in the same tick without its recorded timestamps
+# moving, so its signature is not trusted without one more rescan.
+_DIRECTORY_TIMESTAMP_SLACK_NS = 16_000_000
+
+
+def _now_ns() -> int:
+    return time.time_ns()
 
 
 def _is_link_or_reparse(metadata: os.stat_result) -> bool:
@@ -85,15 +99,23 @@ def _expected_child_directories(relative: tuple[str, ...]) -> frozenset[str]:
     return frozenset()
 
 
-def _directory_signature(metadata: os.stat_result) -> tuple[int, ...]:
+def _directory_signature(metadata: os.stat_result) -> _LayoutSignature:
     """Metadata identity of a validated directory for change detection.
 
-    ``st_ctime_ns`` is the creation/change time and moves if the directory is
-    replaced or its metadata is rewritten.  All recorded signatures come from
-    ``lstat`` so comparison is exact on Windows (``DirEntry.stat`` may round
-    timestamps from find data).
+    The volume/device and file index (``st_dev`` / ``st_ino``; on NTFS the
+    volume serial and MFT file reference) identify the directory itself, so a
+    directory that is deleted and recreated or replaced by another directory
+    is detected even when its timestamps are identical (same clock tick or
+    copied with ``SetFileTime``).  ``st_mtime_ns`` changes when entries are
+    added, renamed or removed.  ``st_ctime_ns`` is the metadata-change time on
+    POSIX but the creation time (``st_birthtime_ns``) on Windows, so it does
+    not detect rewritten Windows directories.  Every signature is taken from
+    ``lstat``: ``DirEntry.stat`` on Windows reports ``st_ino`` as 0 and may
+    use find-data timestamps.
     """
     return (
+        int(getattr(metadata, "st_dev", 0) or 0),
+        int(getattr(metadata, "st_ino", 0) or 0),
         int(metadata.st_mode),
         int(getattr(metadata, "st_size", 0) or 0),
         int(getattr(metadata, "st_mtime_ns", 0) or 0),
@@ -101,13 +123,19 @@ def _directory_signature(metadata: os.stat_result) -> tuple[int, ...]:
     )
 
 
+def _directory_is_racy(signature: _LayoutSignature, validated_ns: int) -> bool:
+    """True when the directory's timestamps could still move in their clock tick."""
+    newest_timestamp_ns = max(signature[4], signature[5])
+    return newest_timestamp_ns + _DIRECTORY_TIMESTAMP_SLACK_NS > validated_ns
+
+
 def _validate_git_subtree(
         directory: Path,
         *,
         relative: tuple[str, ...] = (),
-        snapshot: dict[tuple[str, ...], tuple[int, ...]],
+        snapshot: _LayoutSnapshot,
         metadata: os.stat_result | None = None,
-        previous: dict[tuple[str, ...], tuple[int, ...]] | None = None) -> None:
+        previous: _LayoutSnapshot | None = None) -> None:
     """Recursively reject links or reparse points below an existing directory.
 
     Git writes by path into deeper targets than ``objects`` and ``refs``:
@@ -123,11 +151,12 @@ def _validate_git_subtree(
     ``objects/pack``, ``objects/<2-hex>``, ``refs/heads``, ``refs/tags``) must
     be real directories when present.
 
-    Each validated real directory's metadata signature is recorded in
-    ``snapshot`` so a later call can revalidate without rescanning unchanged
-    directories (see ``_refresh_layout_snapshot``).  When ``previous`` is
-    supplied, a child directory whose signature still matches the previous
-    snapshot is carried over without recursing into it.
+    Each validated real directory's metadata signature and validation time are
+    recorded in ``snapshot`` so a later call can revalidate without rescanning
+    unchanged directories (see ``_refresh_layout_snapshot``).  When
+    ``previous`` is supplied, a child directory is carried over without
+    recursing only when its signature still matches and it is no longer inside
+    its timestamp tick (see ``_directory_is_racy``); otherwise it is rescanned.
 
     TOCTOU (not closed): a link planted after this scan and before the Git
     subprocess runs is not blocked.
@@ -146,7 +175,9 @@ def _validate_git_subtree(
     if not stat.S_ISDIR(metadata.st_mode):
         raise GitStoreError(
             f"history git entry is not a directory: {directory}")
-    snapshot[relative] = _directory_signature(metadata)
+    signature = _directory_signature(metadata)
+    validated_ns = _now_ns()
+    snapshot[relative] = (signature, validated_ns)
     try:
         entries = list(os.scandir(directory))
     except FileNotFoundError:
@@ -174,8 +205,9 @@ def _validate_git_subtree(
         if is_directory:
             child_relative = relative + (entry.name,)
             # ``DirEntry.stat`` shares Windows find-data fields (mode and
-            # reparse attributes) but may round directory timestamps, so the
-            # canonical directory signature always comes from ``lstat``.
+            # reparse attributes) but reports ``st_ino`` as 0 and may round
+            # directory timestamps, so the canonical directory signature
+            # always comes from ``lstat``.
             try:
                 directory_metadata = child.lstat()
             except FileNotFoundError:
@@ -190,9 +222,11 @@ def _validate_git_subtree(
                 raise GitStoreError(
                     f"history git entry is not a directory: {child}")
             child_signature = _directory_signature(directory_metadata)
-            if (previous is not None
-                    and previous.get(child_relative) == child_signature):
-                snapshot[child_relative] = child_signature
+            prior = (previous.get(child_relative)
+                     if previous is not None else None)
+            if (prior is not None and prior[0] == child_signature
+                    and not _directory_is_racy(prior[0], prior[1])):
+                snapshot[child_relative] = prior
                 continue
             _validate_git_subtree(
                 child, relative=child_relative, snapshot=snapshot,
@@ -201,27 +235,33 @@ def _validate_git_subtree(
 
 def _refresh_layout_snapshot(
         git_dir: Path,
-        previous: dict[tuple[str, ...], tuple[int, ...]],
+        previous: _LayoutSnapshot,
         root_metadata: os.stat_result,
-) -> dict[tuple[str, ...], tuple[int, ...]] | None:
+) -> _LayoutSnapshot | None:
     """Revalidate a cached layout snapshot without rescanning unchanged dirs.
 
-    Every recorded directory is ``lstat``-ed and compared with its recorded
-    metadata signature.  A directory whose metadata changed is rescanned entry
-    by entry and every new or changed child directory is validated recursively
-    with the same rules as a full scan.  A recorded directory that vanished
-    returns ``None`` so the caller falls back to a full scan.
+    Every recorded directory is ``lstat``-ed, reparse-checked and compared
+    with its recorded signature.  The signature includes ``st_dev`` and
+    ``st_ino``, so a directory that was deleted and recreated (or swapped for
+    another directory) is rescanned even if its timestamps were copied or
+    collided on the coarse Windows clock.  A directory whose signature changed
+    is rescanned entry by entry and every new or changed child directory is
+    validated recursively with the same rules as a full scan.  A directory
+    whose signature still matches but is within ``_DIRECTORY_TIMESTAMP_SLACK_NS``
+    of its last validation is rescanned as well: a child planted during the
+    same clock tick could otherwise be invisible.  A recorded directory that
+    vanished returns ``None`` so the caller falls back to a full scan.
 
-    Invalidation assumes the filesystem updates a directory's own metadata
-    (mtime/mode/inode/size) whenever its direct entries are added, removed or
-    replaced, which NTFS and POSIX filesystems do for ordinary creates,
-    renames and deletes.  A same-user actor who mutates a subtree without
-    changing any validated directory's metadata (for example an in-place
-    reparse attribute change on a leaf file, or a filesystem with coarse
-    timestamps) is not detected until the next full rescan; that is the same
-    same-user trust boundary as the documented TOCTOU window.
+    Residual risk: rewriting an existing leaf file into a reparse point in
+    place (``FSCTL_SET_REPARSE_POINT`` on the file itself) does not change the
+    containing directory's metadata, so the cached directory is not rescanned
+    and the file is only rejected by a later full scan.  Ordinary creation,
+    rename or replacement of an entry moves the directory's mtime and triggers
+    a rescan; on Windows a mount-point reparse is rejected on files and a
+    symlink reparse needs ``SeCreateSymbolicLinkPrivilege``.  This is the
+    documented same-user metadata/TOCTOU trust boundary.
     """
-    refreshed: dict[tuple[str, ...], tuple[int, ...]] = {}
+    refreshed: _LayoutSnapshot = {}
     for relative in sorted(previous, key=lambda item: (len(item), item)):
         if relative in refreshed:
             continue
@@ -242,7 +282,10 @@ def _refresh_layout_snapshot(
                     f"history git entry is not a directory: {directory}")
         else:
             metadata = root_metadata
-        if _directory_signature(metadata) == previous[relative]:
+        prior_signature, prior_validated_ns = previous[relative]
+        if (_directory_signature(metadata) == prior_signature
+                and not _directory_is_racy(
+                    prior_signature, prior_validated_ns)):
             refreshed[relative] = previous[relative]
             continue
         _validate_git_subtree(
@@ -265,12 +308,15 @@ def _assert_layout_safe(git_dir: Path) -> None:
     command fails on its own when the database is incomplete.
 
     Validation results are cached per process as a directory-metadata snapshot
-    and revalidated on every call: unchanged directories are only ``lstat``-ed,
-    changed directories (and any new child subtree) are rescanned, and any
-    violation raises and drops the cached snapshot.  This avoids rescanning
-    every loose object on each Git command while still rejecting a junction
-    planted after an earlier successful command.  See
-    ``_refresh_layout_snapshot`` for the invalidation assumptions.
+    and revalidated on every call: every recorded directory is re-lstat'ed and
+    reparse-checked, unchanged directories outside their timestamp tick are
+    only compared by signature (device, file identity, mode, size and
+    timestamps), changed or racy directories (and any new child subtree) are
+    rescanned, and any violation raises and drops the cached snapshot.  This
+    avoids rescanning every loose object on each Git command while still
+    rejecting a junction planted or swapped in after an earlier successful
+    command.  See ``_refresh_layout_snapshot`` for the invalidation
+    assumptions.
     """
     root_metadata = _require_ready_directory(git_dir)
     key = os.path.normcase(os.path.abspath(os.fspath(git_dir)))
@@ -288,7 +334,7 @@ def _assert_layout_safe(git_dir: Path) -> None:
                 _LAYOUT_CACHE.move_to_end(key)
                 return
             _LAYOUT_CACHE.pop(key, None)
-        snapshot: dict[tuple[str, ...], tuple[int, ...]] = {}
+        snapshot: _LayoutSnapshot = {}
         try:
             _validate_git_subtree(
                 git_dir, snapshot=snapshot, metadata=root_metadata)
