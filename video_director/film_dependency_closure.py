@@ -77,6 +77,12 @@ _ASSET_UNSAFE_PATH = "UNSAFE_PATH"
 _ASSET_CHANGED_DURING_READ = "CHANGED_DURING_READ"
 _ASSET_UNREADABLE = "UNREADABLE"
 _ASSET_CONTENT_MISMATCH = "CONTENT_MISMATCH"
+_AUDIO_LIBRARY_ENTRY_MISSING = "AUDIO_LIBRARY_ENTRY_MISSING"
+_AUDIO_LIBRARY_INVALID = "AUDIO_LIBRARY_INVALID"
+_AUDIO_LIBRARY_DUPLICATE_ID = "AUDIO_LIBRARY_DUPLICATE_ID"
+_AUDIO_LIBRARY_IDENTITY_MISMATCH = "AUDIO_LIBRARY_IDENTITY_MISMATCH"
+
+_AUDIO_MANIFEST_NAME = "audio_manifest.json"
 
 _ASSET_RELATIONS = frozenset({
     "contains", "references", "imports", "renders-with", "sidecar-of", "version-pins",
@@ -191,13 +197,16 @@ def _readonly_media_path(project_id: str, src: str, root: Path, storage: Path) -
 
 
 def _review_state_readonly(
-    pid: str, root: Path,
+    pid: str, root: Path, *, data: bytes | None = None,
 ) -> tuple[bool, list[tuple[str, str]], list[str], list[tuple[str, str]], str | None]:
     """Read review state without locks or directory creation.
 
     Returns ``(exists, local_refs, externals, unresolved, error)``.  ``local_refs``
     holds ``(target, relation)`` pairs from screenshots and review-item
     ``resource_snapshot`` resources; orphaned/malformed records fail closed.
+    When ``data`` is supplied it is the exact snapshot bytes already hashed by
+    the caller; discovery then parses only those bytes so the recorded SHA-256
+    and the discovered references always describe the same content version.
     """
     if not root.is_dir():
         return False, [], [], [], None
@@ -216,15 +225,23 @@ def _review_state_readonly(
     try:
         info = state_path.lstat()
     except FileNotFoundError:
-        return False, [], [], [], None
+        if data is None:
+            return False, [], [], [], None
     except OSError:
         return True, [], [], [], "REVIEW_STATE_UNSAFE"
-    if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
-        return True, [], [], [], "REVIEW_STATE_UNSAFE"
-    try:
-        payload = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return True, [], [], [], "INVALID_REVIEW_STATE"
+    else:
+        if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
+            return True, [], [], [], "REVIEW_STATE_UNSAFE"
+    if data is None:
+        try:
+            payload = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return True, [], [], [], "INVALID_REVIEW_STATE"
+    else:
+        try:
+            payload = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return True, [], [], [], "INVALID_REVIEW_STATE"
     if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
         return True, [], [], [], "INVALID_REVIEW_STATE"
     local: list[tuple[str, str]] = []
@@ -497,19 +514,26 @@ def _manifest_declared_references(
 def _snapshot(path: Path) -> dict[str, Any]:
     """Read a file exactly once and hash that same byte stream.
 
-    Returns digest, size and the UTF-8 text of the *same* bytes so a caller can
-    never attribute the hash of one content version to references discovered in
-    another.  ``stable`` is False when the path/descriptor identity or size
-    changed inside the read window, or the trailing stat did not match.
+    Returns digest, size and, for text files whose bytes are parsed for
+    dependency discovery (``_DISCOVER_SUFFIXES``; includes ``film.html``,
+    ``assets/manifest.json`` and ``review-state.json``), the exact source
+    bytes of the *same* stream so a caller can never attribute the hash of one
+    content version to references discovered in another.  Large binary/media
+    payloads are only hashed and stability-checked, so no copy of their bytes
+    is retained (``data`` is None).  ``stable`` is False when the path/
+    descriptor identity or size changed inside the read window, or the
+    trailing stat did not match.
     """
+    retain_data = path.suffix.lower() in _DISCOVER_SUFFIXES
     digest = hashlib.sha256()
-    chunks: list[bytes] = []
+    buffer = bytearray() if retain_data else None
     size = 0
     with path.open("rb") as stream:
         before = os.fstat(stream.fileno())
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
-            chunks.append(chunk)
+            if buffer is not None:
+                buffer.extend(chunk)
             size += len(chunk)
         after = os.fstat(stream.fileno())
     current = path.stat()
@@ -519,8 +543,7 @@ def _snapshot(path: Path) -> dict[str, Any]:
         == (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
         and size == int(after.st_size)
     )
-    data = b"".join(chunks)
-    del chunks
+    data = bytes(buffer) if buffer is not None else None
     return {"sha256": digest.hexdigest(), "size": size, "stable": stable, "data": data}
 
 
@@ -539,6 +562,26 @@ class _DiscoveredReference:
     kind: str | None = None
     location: str | None = None
     specifier: str | None = None
+
+
+@dataclass(frozen=True)
+class _AudioLibraryEntry:
+    asset_id: str
+    asset_type: str | None
+    file_rel: str | None
+    lexical_path: Path | None
+    path_key: str | None
+    status: str | None
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class _AudioLibraryState:
+    status: str
+    reason: str | None
+    entries: dict[str, _AudioLibraryEntry]
+    by_path: dict[str, str]
+    duplicate_ids: frozenset[str]
 
 
 def _diagnostic_ref(kind: str) -> str:
@@ -575,6 +618,7 @@ def _discover(
     project_id: str,
     root: Path,
     storage: Path,
+    audio_library: _AudioLibraryState | None = None,
 ) -> list[_DiscoveredReference]:
     """Discover references with the shared grammar, then apply closure policy.
 
@@ -634,6 +678,31 @@ def _discover(
             # existing read-only Film media-path policy prove this narrow case.
             # Nested scene HTML, CSS/JS and arbitrary attributes never use this
             # fallback. Missing or out-of-root paths remain unresolved.
+            audio_resolution = _audio_library_reference_resolution(
+                reference.value, root, storage, audio_library)
+            if audio_resolution is not None and audio_resolution[0] != "absent":
+                resolution_kind, resolution_payload = audio_resolution
+                if resolution_kind == "entry":
+                    entry = resolution_payload
+                    if (entry.path_key
+                            and entry.status in (None, _STATUS_MISSING)):
+                        found.append(_DiscoveredReference(
+                            entry.path_key, "references"))
+                    else:
+                        found.append(_DiscoveredReference(
+                            target, "unresolved",
+                            reason=entry.reason or entry.status
+                            or "AUDIO_LIBRARY_UNRESOLVED",
+                        ))
+                elif resolution_kind == "invalid":
+                    found.append(_DiscoveredReference(
+                        target, "unresolved", reason=str(resolution_payload)))
+                else:
+                    found.append(_DiscoveredReference(
+                        target, "unresolved",
+                        reason=str(resolution_payload or _AUDIO_LIBRARY_ENTRY_MISSING),
+                    ))
+                continue
             try:
                 _readonly_media_path(project_id, reference.value, root, storage)
             except (fd.FilmError, OSError):
@@ -769,6 +838,411 @@ def _load_catalog_readonly(
         if isinstance(asset_id, str) and asset_id:
             assets[asset_id] = item
     return assets, None, "PRESENT"
+
+
+# ---------------------------------------------------------------------------
+# Read-only audio_library registry (audio_library/audio_manifest.json)
+# ---------------------------------------------------------------------------
+
+def _normcase_abs(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _lexical_path_under(base: Path, candidate: Path) -> bool:
+    try:
+        base_abs = Path(os.path.abspath(str(base)))
+        candidate_abs = Path(os.path.abspath(str(candidate)))
+        return _contained_relative(base_abs, candidate_abs) is not None
+    except (OSError, ValueError):
+        return False
+
+
+def _audio_library_rel_key(root: Path, path: Path) -> str | None:
+    try:
+        rel = os.path.relpath(os.path.abspath(str(path)), os.path.abspath(str(root)))
+    except ValueError:
+        return None
+    return Path(rel).as_posix()
+
+
+def _audio_library_lexical_for_reference(value: str, root: Path) -> Path | None:
+    raw = unquote(str(value or "")).strip().split("#", 1)[0]
+    if (not raw or raw.startswith(("/", "\\")) or "\\" in raw
+            or _SCHEME_RE.match(raw)):
+        return None
+    return Path(os.path.abspath(os.path.normpath(str(root / raw))))
+
+
+def _audio_library_path_has_reparse(audio_root: Path, candidate: Path) -> bool:
+    try:
+        root_abs = Path(os.path.abspath(str(audio_root)))
+        root_info = root_abs.lstat()
+    except OSError:
+        return False
+    if _is_reparse_point(root_info):
+        return True
+    rel = _contained_relative(root_abs, Path(os.path.abspath(str(candidate))))
+    if rel is None:
+        return False
+    current = root_abs
+    for part in [part for part in rel.split("/") if part]:
+        current = current / part
+        try:
+            info = current.lstat()
+        except OSError:
+            return False
+        if _is_reparse_point(info):
+            return True
+    return False
+
+
+def _check_audio_library_file_state(
+    audio_root: Path, candidate: Path,
+) -> tuple[str | None, str | None]:
+    """Validate one already-lexically-contained audio_library file path.
+
+    Returns ``(status, reason)`` where ``None`` means a safe regular file.
+    Never follows symlinks/junctions and never returns an absolute path.
+    """
+    audio_abs = Path(os.path.abspath(str(audio_root)))
+    candidate_abs = Path(os.path.abspath(str(candidate)))
+    rel = _contained_relative(audio_abs, candidate_abs)
+    if rel is None:
+        return _ASSET_UNSAFE_PATH, "AUDIO_MANIFEST_PATH_TRAVERSAL"
+    if not rel:
+        return _ASSET_UNSAFE_PATH, "UNSAFE_PATH_NOT_REGULAR"
+    parts = [part for part in rel.split("/") if part]
+    current = audio_abs
+    for index, part in enumerate(parts):
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return _STATUS_MISSING, "AUDIO_LIBRARY_FILE_MISSING"
+        except OSError:
+            return _ASSET_UNREADABLE, "READ_FAILED"
+        if _is_reparse_point(info):
+            return _ASSET_UNSAFE_PATH, "UNSAFE_PATH_SYMLINK_OR_REPARSE"
+        is_last = index == len(parts) - 1
+        if is_last:
+            if not stat.S_ISREG(info.st_mode):
+                return _ASSET_UNSAFE_PATH, "UNSAFE_PATH_NOT_REGULAR"
+        elif not stat.S_ISDIR(info.st_mode):
+            return _STATUS_MISSING, "AUDIO_LIBRARY_FILE_MISSING"
+    try:
+        resolved = candidate_abs.resolve(strict=True)
+    except FileNotFoundError:
+        return _STATUS_MISSING, "AUDIO_LIBRARY_FILE_MISSING"
+    except OSError:
+        return _ASSET_UNREADABLE, "READ_FAILED"
+    if _normcase_abs(resolved) != _normcase_abs(candidate_abs):
+        return _ASSET_UNSAFE_PATH, "UNSAFE_PATH_SYMLINK_OR_REPARSE"
+    if not _lexical_path_under(audio_root, resolved):
+        return _ASSET_UNSAFE_PATH, "UNSAFE_PATH_OUTSIDE_AUDIO_LIBRARY"
+    return None, None
+
+
+def _load_audio_library_readonly(
+    storage: Path, root: Path,
+) -> _AudioLibraryState:
+    """Load ``audio_library/**/audio_manifest.json`` without writes.
+
+    The registry is a distinct shared-asset domain, not an ``assets/catalog``
+    substitute. Malformed manifests or duplicate identities fail closed;
+    individual unsafe/missing entries remain explicit per-ID errors.
+    """
+    audio_root = Path(os.path.abspath(str(storage / "audio_library")))
+    try:
+        root_info = audio_root.lstat()
+    except FileNotFoundError:
+        return _AudioLibraryState("ABSENT", None, {}, {}, frozenset())
+    except OSError:
+        return _AudioLibraryState(
+            _STATUS_INVALID, "AUDIO_LIBRARY_PATH_UNSAFE", {}, {}, frozenset())
+    if _is_reparse_point(root_info) or not stat.S_ISDIR(root_info.st_mode):
+        return _AudioLibraryState(
+            _STATUS_INVALID, "AUDIO_LIBRARY_PATH_UNSAFE", {}, {}, frozenset())
+
+    manifest_paths: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(audio_root, followlinks=False):
+        safe_dirs: list[str] = []
+        for name in sorted(dirnames):
+            child = Path(dirpath) / name
+            if name == _AUDIO_MANIFEST_NAME:
+                manifest_paths.append(child)
+                continue
+            try:
+                info = child.lstat()
+            except OSError:
+                continue
+            if _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
+                continue
+            safe_dirs.append(name)
+        dirnames[:] = safe_dirs
+        if _AUDIO_MANIFEST_NAME in filenames:
+            manifest_paths.append(Path(dirpath) / _AUDIO_MANIFEST_NAME)
+    if not manifest_paths:
+        return _AudioLibraryState("ABSENT", None, {}, {}, frozenset())
+
+    records: list[dict[str, Any]] = []
+    for manifest_path in sorted(manifest_paths, key=lambda p: str(p).casefold()):
+        try:
+            manifest_info = manifest_path.lstat()
+        except OSError:
+            return _AudioLibraryState(
+                _STATUS_INVALID, "AUDIO_MANIFEST_UNREADABLE", {}, {}, frozenset())
+        if _is_reparse_point(manifest_info) or not stat.S_ISREG(manifest_info.st_mode):
+            return _AudioLibraryState(
+                _STATUS_INVALID, "AUDIO_MANIFEST_PATH_UNSAFE", {}, {}, frozenset())
+        try:
+            manifest_snapshot = _snapshot(manifest_path)
+        except OSError:
+            return _AudioLibraryState(
+                _STATUS_INVALID, "AUDIO_MANIFEST_UNREADABLE", {}, {}, frozenset())
+        if not manifest_snapshot["stable"]:
+            return _AudioLibraryState(
+                _STATUS_INVALID, "AUDIO_MANIFEST_CHANGED_DURING_READ",
+                {}, {}, frozenset())
+        try:
+            payload = json.loads(manifest_snapshot["data"].decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return _AudioLibraryState(
+                _STATUS_INVALID, "AUDIO_MANIFEST_JSON_INVALID", {}, {}, frozenset())
+        if not isinstance(payload, list) or any(
+                not isinstance(row, dict) for row in payload):
+            return _AudioLibraryState(
+                _STATUS_INVALID, "AUDIO_MANIFEST_STRUCTURE_INVALID",
+                {}, {}, frozenset())
+        manifest_dir = manifest_path.parent
+        for row in payload:
+            raw_id = row.get("asset_id")
+            raw_file = row.get("file")
+            if (not isinstance(raw_id, str) or not raw_id.strip()
+                    or not isinstance(raw_file, str) or not raw_file.strip()):
+                return _AudioLibraryState(
+                    _STATUS_INVALID, "AUDIO_MANIFEST_ENTRY_INVALID",
+                    {}, {}, frozenset())
+            asset_id = raw_id.strip()
+            if asset_id != raw_id:
+                return _AudioLibraryState(
+                    _STATUS_INVALID, "AUDIO_MANIFEST_ENTRY_INVALID",
+                    {}, {}, frozenset())
+            file_rel = raw_file.strip()
+            if file_rel != raw_file:
+                return _AudioLibraryState(
+                    _STATUS_INVALID, "AUDIO_MANIFEST_ENTRY_INVALID",
+                    {}, {}, frozenset())
+            records.append({
+                "asset_id": asset_id,
+                "file_rel": file_rel,
+                "type": (
+                    row.get("type").strip().lower()
+                    if isinstance(row.get("type"), str) and row.get("type").strip()
+                    else None
+                ),
+                "manifest_dir": manifest_dir,
+            })
+
+    id_counts: dict[str, int] = {}
+    for record in records:
+        aid = record["asset_id"]
+        id_counts[aid] = id_counts.get(aid, 0) + 1
+    duplicate_ids = frozenset(aid for aid, count in id_counts.items() if count > 1)
+
+    entries: dict[str, _AudioLibraryEntry] = {}
+    by_path: dict[str, str] = {}
+    for record in records:
+        aid = record["asset_id"]
+        if aid in duplicate_ids:
+            if aid not in entries:
+                entries[aid] = _AudioLibraryEntry(
+                    asset_id=aid,
+                    asset_type=record["type"] or _infer_asset_type_from_ref(
+                        record["file_rel"]),
+                    file_rel=record["file_rel"],
+                    lexical_path=None,
+                    path_key=None,
+                    status=_AUDIO_LIBRARY_DUPLICATE_ID,
+                    reason="AUDIO_MANIFEST_DUPLICATE_ID",
+                )
+            continue
+        file_rel = record["file_rel"]
+        asset_type = record["type"] or _infer_asset_type_from_ref(file_rel) or "audio"
+        parts = file_rel.split("/")
+        if ("\\" in file_rel or file_rel.startswith(("/", "//"))
+                or re.match(r"^[A-Za-z]:", file_rel)
+                or _SCHEME_RE.match(file_rel)
+                or any(part in ("", ".", "..") for part in parts)):
+            entries[aid] = _AudioLibraryEntry(
+                aid, asset_type, file_rel, None, None,
+                _ASSET_UNSAFE_PATH, "AUDIO_MANIFEST_PATH_TRAVERSAL")
+            continue
+        manifest_dir = record["manifest_dir"]
+        candidate = Path(os.path.abspath(
+            os.path.normpath(str(manifest_dir / Path(*parts)))))
+        if (not _lexical_path_under(manifest_dir, candidate)
+                or not _lexical_path_under(audio_root, candidate)):
+            entries[aid] = _AudioLibraryEntry(
+                aid, asset_type, file_rel, None, None,
+                _ASSET_UNSAFE_PATH, "AUDIO_MANIFEST_PATH_TRAVERSAL")
+            continue
+        path_key = _audio_library_rel_key(root, candidate)
+        status, reason = _check_audio_library_file_state(audio_root, candidate)
+        entries[aid] = _AudioLibraryEntry(
+            aid, asset_type, file_rel, candidate, path_key, status, reason)
+        if path_key:
+            by_path[_normcase_abs(candidate)] = aid
+
+    # One physical file cannot silently stand for two distinct business IDs.
+    path_owners: dict[str, list[str]] = {}
+    for aid, entry in entries.items():
+        if entry.lexical_path is not None and aid not in duplicate_ids:
+            path_owners.setdefault(_normcase_abs(entry.lexical_path), []).append(aid)
+    for norm_path, owners in path_owners.items():
+        if len(owners) > 1:
+            for aid in owners:
+                old = entries[aid]
+                entries[aid] = _AudioLibraryEntry(
+                    old.asset_id, old.asset_type, old.file_rel,
+                    old.lexical_path, old.path_key,
+                    _AUDIO_LIBRARY_IDENTITY_MISMATCH,
+                    "AUDIO_LIBRARY_FILE_SHARED_BY_MULTIPLE_IDS",
+                )
+            by_path.pop(norm_path, None)
+    return _AudioLibraryState(
+        "PRESENT", None, entries, by_path, duplicate_ids)
+
+
+def _audio_library_entry_for_lexical(
+    audio_library: _AudioLibraryState | None, lexical: Path | None,
+) -> _AudioLibraryEntry | None:
+    if audio_library is None or lexical is None:
+        return None
+    aid = audio_library.by_path.get(_normcase_abs(lexical))
+    if not aid:
+        return None
+    return audio_library.entries.get(aid)
+
+
+def _audio_library_reference_resolution(
+    value: str, root: Path, storage: Path,
+    audio_library: _AudioLibraryState | None,
+) -> tuple[str, Any] | None:
+    if audio_library is None:
+        return None
+    lexical = _audio_library_lexical_for_reference(value, root)
+    if lexical is None:
+        return None
+    audio_root = Path(os.path.abspath(str(storage / "audio_library")))
+    if not _lexical_path_under(audio_root, lexical):
+        return None
+    if _audio_library_path_has_reparse(audio_root, lexical):
+        return ("invalid", "UNSAFE_PATH_SYMLINK_OR_REPARSE")
+    if audio_library.status == _STATUS_INVALID:
+        return ("invalid", audio_library.reason or "AUDIO_LIBRARY_INVALID")
+    if audio_library.status == "ABSENT":
+        return ("absent", None)
+    entry = _audio_library_entry_for_lexical(audio_library, lexical)
+    if entry is not None:
+        return ("entry", entry)
+    return ("unregistered", _AUDIO_LIBRARY_ENTRY_MISSING)
+
+
+def _audio_library_seed_key(
+    value: str, root: Path, storage: Path,
+    audio_library: _AudioLibraryState | None,
+) -> str | None:
+    resolution = _audio_library_reference_resolution(
+        value, root, storage, audio_library)
+    if resolution and resolution[0] == "entry":
+        entry = resolution[1]
+        if entry.path_key and entry.status in (None, _STATUS_MISSING):
+            return entry.path_key
+    return None
+
+
+def _manifest_record_lexical_path(
+    record: dict[str, Any] | None, root: Path,
+) -> Path | None:
+    if not record:
+        return None
+    if record.get("bucket") == "local":
+        ref = record.get("ref")
+        if isinstance(ref, str) and ref:
+            return Path(os.path.abspath(os.path.normpath(str(root / ref))))
+        return None
+    if record.get("bucket") == "external":
+        raw = record.get("raw") or record.get("ref")
+        if isinstance(raw, str) and raw.strip():
+            candidate = Path(raw.strip())
+            if candidate.is_absolute():
+                return Path(os.path.abspath(os.path.normpath(str(candidate))))
+    return None
+
+
+def _manifest_record_points_to_audio_library(
+    record: dict[str, Any] | None, root: Path, storage: Path,
+) -> bool:
+    lexical = _manifest_record_lexical_path(record, root)
+    return lexical is not None and _lexical_path_under(
+        storage / "audio_library", lexical)
+
+
+def _manifest_record_matches_audio_entry(
+    record: dict[str, Any] | None, root: Path, entry: _AudioLibraryEntry,
+) -> bool:
+    if record is None:
+        return True
+    lexical = _manifest_record_lexical_path(record, root)
+    if lexical is None or entry.lexical_path is None:
+        return False
+    return _normcase_abs(lexical) == _normcase_abs(entry.lexical_path)
+
+
+def _manifest_record_is_audio_library_domain(
+    record: dict[str, Any] | None, root: Path, storage: Path,
+    audio_library: _AudioLibraryState,
+) -> bool:
+    if not record:
+        return False
+    asset_id = record.get("id")
+    if isinstance(asset_id, str) and (
+            asset_id in audio_library.entries
+            or asset_id in audio_library.duplicate_ids):
+        return True
+    return _manifest_record_points_to_audio_library(record, root, storage)
+
+
+def _manifest_integrity_evidence(
+    record: dict[str, Any] | None, *,
+    actual_sha: str | None,
+    status: str,
+    reason: str | None,
+) -> tuple[str, str | None]:
+    """Return explicit integrity evidence independent from file existence."""
+    if record is None:
+        return "UNKNOWN", "NO_HASH_DECLARED"
+    constraints = _hash_constraints(record)
+    if "hash_declared" in record:
+        declared = bool(record.get("hash_declared"))
+    else:
+        declared = any(
+            key in record and record.get(key) is not None and record.get(key) != ""
+            for key in ("sha256", "content_hash")
+        )
+    if declared and not constraints:
+        return "INVALID", "MANIFEST_HASH_INVALID"
+    if not constraints:
+        return "UNKNOWN", "NO_HASH_DECLARED"
+    if not isinstance(actual_sha, str) or not actual_sha:
+        return "UNKNOWN", reason or "UNVERIFIED"
+    if _actual_hash_mismatch(constraints, actual_sha):
+        return "MISMATCH", reason or "MANIFEST_CONTENT_MISMATCH"
+    if status == _STATUS_PRESENT:
+        return "VERIFIED", None
+    if reason == "MANIFEST_CONTENT_MISMATCH":
+        return "MISMATCH", reason
+    return "UNVERIFIED", reason or status
 
 
 def _hash_constraints(obj: Any) -> list[tuple[str, str]]:
@@ -1052,6 +1526,8 @@ def _asset_node(
     asset_type: str | None,
     storage_scope: str,
     catalog_content_hash: str | None = None,
+    integrity_status: str = "UNKNOWN",
+    integrity_reason: str | None = "NO_HASH_DECLARED",
 ) -> dict[str, Any]:
     return {
         "id": f"asset:{asset_id}",
@@ -1064,6 +1540,8 @@ def _asset_node(
         "asset_type": asset_type,
         "storage_scope": storage_scope,
         "catalog_content_hash": catalog_content_hash,
+        "integrity_status": integrity_status,
+        "integrity_reason": integrity_reason,
     }
 
 
@@ -1130,6 +1608,153 @@ def _local_manifest_asset_status(
     return _STATUS_UNKNOWN, file_reason or "UNKNOWN"
 
 
+def _resolve_audio_library_asset(
+    asset_id: str,
+    manifest_record: dict[str, Any] | None,
+    audio_library: _AudioLibraryState,
+    root: Path,
+    storage: Path,
+    file_nodes_by_ref: dict[str, dict[str, Any]],
+    clip_media_paths_by_asset: dict[str, list[str]],
+) -> dict[str, Any] | None:
+    """Resolve one identity in the registered audio_library domain.
+
+    Returns ``None`` when this asset id has no audio-library relationship so
+    the existing project/catalog/external machinery stays untouched.
+    """
+    manifest_type = (
+        manifest_record.get("type") if manifest_record else None
+    )
+    if isinstance(manifest_type, str):
+        manifest_type = manifest_type.strip().lower() or None
+    clip_paths = list(clip_media_paths_by_asset.get(asset_id) or [])
+    audio_root = storage / "audio_library"
+    manifest_audio_scope = _manifest_record_points_to_audio_library(
+        manifest_record, root, storage)
+    clip_audio_scope = any(
+        _lexical_path_under(audio_root, Path(path)) for path in clip_paths)
+    entry = audio_library.entries.get(asset_id)
+    if not (
+        entry is not None
+        or asset_id in audio_library.duplicate_ids
+        or manifest_audio_scope
+        or clip_audio_scope
+    ):
+        return None
+
+    scope = "audio_library"
+    base_type = manifest_type or (entry.asset_type if entry else None) or "audio"
+
+    def error_node(
+        status: str, reason: str | None, asset_type: str | None = None,
+    ) -> dict[str, Any]:
+        integrity_status, integrity_reason = _manifest_integrity_evidence(
+            manifest_record, actual_sha=None, status=status, reason=reason)
+        return _asset_node(
+            asset_id,
+            status=status,
+            reason=reason,
+            sha256=None,
+            size_bytes=None,
+            asset_type=asset_type or base_type,
+            storage_scope=scope,
+            integrity_status=integrity_status,
+            integrity_reason=integrity_reason,
+        )
+
+    if audio_library.status == _STATUS_INVALID:
+        return error_node(
+            _AUDIO_LIBRARY_INVALID,
+            audio_library.reason or _AUDIO_LIBRARY_INVALID,
+        )
+    if asset_id in audio_library.duplicate_ids:
+        return error_node(
+            _AUDIO_LIBRARY_DUPLICATE_ID, "AUDIO_MANIFEST_DUPLICATE_ID")
+    if entry is None:
+        manifest_lexical = _manifest_record_lexical_path(manifest_record, root)
+        candidate_paths = list(clip_paths)
+        if manifest_lexical is not None and _lexical_path_under(
+                audio_root, manifest_lexical):
+            candidate_paths.append(str(manifest_lexical))
+        for candidate_path in candidate_paths:
+            candidate_lexical = Path(candidate_path)
+            if _audio_library_path_has_reparse(audio_root, candidate_lexical):
+                return error_node(
+                    _ASSET_UNSAFE_PATH, "UNSAFE_PATH_SYMLINK_OR_REPARSE")
+            other_id = audio_library.by_path.get(_normcase_abs(candidate_lexical))
+            if other_id and other_id != asset_id:
+                return error_node(
+                    _AUDIO_LIBRARY_IDENTITY_MISMATCH,
+                    "AUDIO_LIBRARY_IDENTITY_FILE_MISMATCH",
+                )
+        reason = (
+            "AUDIO_LIBRARY_MANIFEST_MISSING"
+            if audio_library.status == "ABSENT"
+            else _AUDIO_LIBRARY_ENTRY_MISSING
+        )
+        return error_node(_AUDIO_LIBRARY_ENTRY_MISSING, reason)
+    if entry.status is not None:
+        return error_node(
+            entry.status,
+            entry.reason or entry.status,
+            asset_type=manifest_type or entry.asset_type or "audio",
+        )
+
+    # A registered identity must not be silently paired with another file
+    # through a project Manifest row or a FilmDocument clip src.
+    mismatch_status = _AUDIO_LIBRARY_IDENTITY_MISMATCH
+    mismatch_reason = "AUDIO_LIBRARY_IDENTITY_FILE_MISMATCH"
+    if (manifest_record is not None
+            and not _manifest_record_matches_audio_entry(
+                manifest_record, root, entry)):
+        return error_node(mismatch_status, mismatch_reason)
+    for clip_path in clip_paths:
+        if (entry.lexical_path is None
+                or _normcase_abs(Path(clip_path))
+                != _normcase_abs(entry.lexical_path)):
+            return error_node(mismatch_status, mismatch_reason)
+
+    file_node = file_nodes_by_ref.get(entry.path_key) if entry.path_key else None
+    asset_type = manifest_type or entry.asset_type or "audio"
+    if file_node is None:
+        return error_node(_STATUS_UNKNOWN, "AUDIO_LIBRARY_FILE_UNRESOLVED", asset_type)
+    file_status = file_node.get("status")
+    file_reason = str(file_node.get("reason") or "")
+    if file_status != _STATUS_PRESENT:
+        if file_status == _STATUS_MISSING:
+            return error_node(_STATUS_MISSING, "AUDIO_LIBRARY_FILE_MISSING", asset_type)
+        if file_status == _STATUS_UNKNOWN and "CHANGED_DURING_READ" in file_reason:
+            return error_node(
+                _ASSET_CHANGED_DURING_READ, "CHANGED_DURING_READ", asset_type)
+        if file_status == _STATUS_UNKNOWN and "READ_FAILED" in file_reason:
+            return error_node(_ASSET_UNREADABLE, "READ_FAILED", asset_type)
+        if file_status == _STATUS_INVALID:
+            return error_node(
+                _ASSET_UNSAFE_PATH, "UNSAFE_PATH_NOT_REGULAR", asset_type)
+        if file_status == _STATUS_UNRESOLVED:
+            return error_node(
+                _ASSET_UNSAFE_PATH, "UNSAFE_PATH_OR_REDIRECT", asset_type)
+        if file_status == _STATUS_UNKNOWN:
+            return error_node(_ASSET_UNREADABLE, "READ_FAILED", asset_type)
+        return error_node(str(file_status), file_reason or None, asset_type)
+
+    actual_sha = file_node.get("sha256")
+    integrity_status, integrity_reason = _manifest_integrity_evidence(
+        manifest_record, actual_sha=actual_sha,
+        status=_STATUS_PRESENT, reason=None)
+    return _asset_node(
+        asset_id,
+        status=_STATUS_PRESENT,
+        reason=None,
+        sha256=actual_sha,
+        size_bytes=file_node.get("size_bytes"),
+        asset_type=asset_type,
+        storage_scope=scope,
+        integrity_status=integrity_status,
+        integrity_reason=integrity_reason,
+    )
+
+
 def _resolve_asset_node(
     asset_id: str,
     manifest_record: dict[str, Any] | None,
@@ -1138,6 +1763,8 @@ def _resolve_asset_node(
     root: Path,
     storage: Path,
     file_nodes_by_ref: dict[str, dict[str, Any]],
+    audio_library: _AudioLibraryState,
+    clip_media_paths_by_asset: dict[str, list[str]],
 ) -> dict[str, Any]:
     """Resolve one business asset id into an explicit Asset Graph node."""
     manifest_type = (
@@ -1172,6 +1799,9 @@ def _resolve_asset_node(
     # An explicit manifest traversal/escape is an unsafe path before any catalog
     # lookup or file read.
     if manifest_record and manifest_record.get("bucket") == "unresolved":
+        integrity_status, integrity_reason = _manifest_integrity_evidence(
+            manifest_record, actual_sha=None, status=_ASSET_UNSAFE_PATH,
+            reason=_manifest_unresolved_reason(manifest_record))
         return _asset_node(
             asset_id,
             status=_ASSET_UNSAFE_PATH,
@@ -1180,7 +1810,15 @@ def _resolve_asset_node(
             size_bytes=size_bytes,
             asset_type=asset_type,
             storage_scope=storage_scope,
+            integrity_status=integrity_status,
+            integrity_reason=integrity_reason,
         )
+
+    audio_library_node = _resolve_audio_library_asset(
+        asset_id, manifest_record, audio_library, root, storage,
+        file_nodes_by_ref, clip_media_paths_by_asset)
+    if audio_library_node is not None:
+        return audio_library_node
 
     # Project-local manifest records are verified against the stable-read file
     # snapshot, not against global Catalog health.  A matching local file must
@@ -1194,6 +1832,8 @@ def _resolve_asset_node(
             and file_node is not None):
         status, reason = _local_manifest_asset_status(
             manifest_record, file_node)
+        integrity_status, integrity_reason = _manifest_integrity_evidence(
+            manifest_record, actual_sha=sha256, status=status, reason=reason)
         return _asset_node(
             asset_id,
             status=status,
@@ -1202,6 +1842,8 @@ def _resolve_asset_node(
             size_bytes=size_bytes,
             asset_type=asset_type,
             storage_scope="project",
+            integrity_status=integrity_status,
+            integrity_reason=integrity_reason,
         )
 
     if catalog_issue is not None:
@@ -1348,6 +1990,9 @@ def _resolve_asset_node(
         status, reason = _ASSET_CONTENT_MISMATCH, "CATALOG_CONTENT_HASH_MISMATCH"
     else:
         status, reason = _STATUS_PRESENT, None
+    integrity_record = manifest_record if manifest_record is not None else catalog_entry
+    integrity_status, integrity_reason = _manifest_integrity_evidence(
+        integrity_record, actual_sha=actual_sha, status=status, reason=reason)
     return _asset_node(
         asset_id,
         status=status,
@@ -1357,6 +2002,8 @@ def _resolve_asset_node(
         asset_type=asset_type,
         storage_scope=storage_scope,
         catalog_content_hash=catalog_content_hash,
+        integrity_status=integrity_status,
+        integrity_reason=integrity_reason,
     )
 
 
@@ -1384,6 +2031,15 @@ def _parse_clip_grade(attrs: dict[str, Any]) -> dict[str, Any] | None:
     return {"invalid": False, "lut_asset_id": lut_asset_id}
 
 
+def _file_ref_storage_scope(root: Path, storage: Path, ref: str) -> str:
+    candidate = Path(os.path.abspath(os.path.normpath(str(root / ref))))
+    try:
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        resolved = candidate
+    return _storage_scope_for_path(root, storage, resolved)
+
+
 def _build_asset_graph(
     *,
     project_id: str,
@@ -1400,6 +2056,8 @@ def _build_asset_graph(
     catalog_issue: dict[str, str] | None,
     catalog_status: str,
     plugin_seed_keys: set[str],
+    audio_library: _AudioLibraryState,
+    clip_media_paths_by_asset: dict[str, list[str]],
 ) -> dict[str, Any]:
     graph_nodes: dict[str, dict[str, Any]] = {}
     edges: set[tuple[str, str, str]] = set()
@@ -1432,7 +2090,7 @@ def _build_asset_graph(
             "reason": file_reason,
             "sha256": node.get("sha256"),
             "size_bytes": node.get("size_bytes"),
-            "storage_scope": "project",
+            "storage_scope": _file_ref_storage_scope(root, storage, ref),
         }
         graph_nodes[file_node["id"]] = file_node
         file_nodes_by_ref[ref] = file_node
@@ -1500,6 +2158,12 @@ def _build_asset_graph(
                 src = str(attrs.get("src") or "").split("#", 1)[0].strip()
                 if src:
                     key = _resolve_local(src, fd.FILM_NAME, project_id)
+                    if not key:
+                        lexical = _audio_library_lexical_for_reference(src, root)
+                        audio_entry = _audio_library_entry_for_lexical(
+                            audio_library, lexical)
+                        if audio_entry is not None and audio_entry.path_key:
+                            key = audio_entry.path_key
                     if key and f"file:{key}" in graph_nodes:
                         edges.add((clip_node_id, "references", f"file:{key}"))
                 asset_id = str(attrs.get("data-asset-id") or "").strip()
@@ -1549,8 +2213,18 @@ def _build_asset_graph(
             root,
             storage,
             file_nodes_by_ref,
+            audio_library,
+            clip_media_paths_by_asset,
         )
         graph_nodes[asset_node["id"]] = asset_node
+        audio_library_asset_entry = audio_library.entries.get(asset_id)
+        if (audio_library_asset_entry is not None
+                and audio_library_asset_entry.path_key
+                and f"file:{audio_library_asset_entry.path_key}" in graph_nodes):
+            edges.add((
+                asset_node["id"], "references",
+                f"file:{audio_library_asset_entry.path_key}",
+            ))
         manifest_file_node = f"file:{MANIFEST_REF}"
         if manifest_record is not None and manifest_file_node in graph_nodes:
             if _hash_constraints(manifest_record):
@@ -1649,6 +2323,12 @@ def _build_asset_graph(
             "status": catalog_status,
             "reason": catalog_issue.get("reason") if catalog_issue else None,
         },
+        "audio_library": {
+            "status": audio_library.status,
+            "reason": audio_library.reason,
+            "entry_count": len(audio_library.entries),
+            "duplicate_id_count": len(audio_library.duplicate_ids),
+        },
         "node_count": len(nodes_sorted),
         "edge_count": len(graph_edges),
         "asset_count": len(asset_nodes_sorted),
@@ -1663,7 +2343,11 @@ def _build_asset_graph(
     }
 
 
-_MISSING_LIKE_ASSET_STATUSES = frozenset({_STATUS_MISSING, _ASSET_CATALOG_MISSING})
+_MISSING_LIKE_ASSET_STATUSES = frozenset({
+    _STATUS_MISSING,
+    _ASSET_CATALOG_MISSING,
+    _AUDIO_LIBRARY_ENTRY_MISSING,
+})
 
 
 def _asset_issue_propagation(
@@ -1822,6 +2506,7 @@ def compute_dependency_closure(
     pid = fd.validate_project_id(project_id)
     storage = _readonly_storage_root().resolve()
     root = _readonly_project_root(pid, storage)  # read-only, never mkdirs
+    audio_library = _load_audio_library_readonly(storage, root)
 
     nodes: dict[str, dict[str, Any]] = {}
     edges: list[dict[str, str]] = []
@@ -1859,13 +2544,27 @@ def compute_dependency_closure(
     seeds: list[str] = []
     if film_status == _STATUS_PRESENT:
         seeds.append(fd.FILM_NAME)
+    clip_media_paths_by_asset: dict[str, list[str]] = {}
+    audio_asset_seed_keys: list[str] = []
     # Clip seeds come from the exact film snapshot that produced the hash.
     if doc is not None:
         for track in doc.get("tracks", []) or []:
             for clip in track.get("clips", []) or []:
-                src = str((clip.get("attrs") or {}).get("src") or "").split("#", 1)[0].strip()
+                attrs = clip.get("attrs") or {}
+                src = str(attrs.get("src") or "").split("#", 1)[0].strip()
                 if src and src not in seeds:
                     seeds.append(src)
+                asset_id = str(attrs.get("data-asset-id") or "").strip()
+                if asset_id:
+                    lexical = _audio_library_lexical_for_reference(src, root)
+                    if lexical is not None:
+                        clip_media_paths_by_asset.setdefault(asset_id, []).append(
+                            _normcase_abs(lexical))
+                    audio_entry = audio_library.entries.get(asset_id)
+                    if (audio_entry is not None and audio_entry.path_key
+                            and audio_entry.status in (None, _STATUS_MISSING)
+                            and audio_entry.path_key not in audio_asset_seed_keys):
+                        audio_asset_seed_keys.append(audio_entry.path_key)
     plugin_seed_keys: set[str] = set()
     if seed_sources:
         for item in seed_sources:
@@ -1880,6 +2579,13 @@ def compute_dependency_closure(
         key = _resolve_local(item, fd.FILM_NAME, pid) if item else None
         if key:
             queue.append((key, "seed", None))
+            continue
+        audio_key = _audio_library_seed_key(
+            item, root, storage, audio_library) if item else None
+        if audio_key:
+            queue.append((audio_key, "audio_library", None))
+    for audio_key in audio_asset_seed_keys:
+        queue.append((audio_key, "audio_library", None))
 
     catalog_assets, catalog_issue, catalog_status = _load_catalog_readonly(storage)
 
@@ -2034,6 +2740,25 @@ def compute_dependency_closure(
                         # Catalog-owned shared library assets are represented as
                         # Asset Catalog Asset nodes, never as plain externals.
                         continue
+                    if _manifest_record_is_audio_library_domain(
+                            record, root, storage, audio_library):
+                        audio_entry = (
+                            audio_library.entries.get(record_id)
+                            if isinstance(record_id, str) else None
+                        )
+                        if (audio_entry is not None and audio_entry.path_key
+                                and audio_entry.status in (None, _STATUS_MISSING)
+                                and _manifest_record_matches_audio_entry(
+                                    record, root, audio_entry)):
+                            child = audio_entry.path_key
+                            if child not in nodes:
+                                queue.append((child, "manifest", key))
+                            else:
+                                edges.append({
+                                    "from": key, "to": child,
+                                    "relation": "manifest",
+                                })
+                        continue
                     externals.append({
                         "ref": record.get("ref"),
                         "discovered_from": key,
@@ -2060,7 +2785,7 @@ def compute_dependency_closure(
             if not stable:
                 continue
             _exists, review_local, review_externals, review_unresolved, review_parse_error = (
-                _review_state_readonly(pid, root)
+                _review_state_readonly(pid, root, data=snapshot["data"])
             )
             if review_parse_error:
                 nodes[key]["status"] = _STATUS_INVALID
@@ -2092,7 +2817,8 @@ def compute_dependency_closure(
             except UnicodeDecodeError:
                 nodes[key]["reason"] = "NON_UTF8_DISCOVERY_SKIPPED"
                 continue
-            for discovered in _discover(key, suffix, text, pid, root, storage):
+            for discovered in _discover(
+                    key, suffix, text, pid, root, storage, audio_library):
                 child_relation = discovered.relation
                 child = discovered.ref
                 child_reason = discovered.reason
@@ -2141,6 +2867,8 @@ def compute_dependency_closure(
         catalog_issue=catalog_issue,
         catalog_status=catalog_status,
         plugin_seed_keys=plugin_seed_keys,
+        audio_library=audio_library,
+        clip_media_paths_by_asset=clip_media_paths_by_asset,
     )
     local_ref_by_id = {
         record["id"]: record["ref"]

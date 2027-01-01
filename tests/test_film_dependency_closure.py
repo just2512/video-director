@@ -11,6 +11,7 @@ import pytest
 
 from video_director import film_document as fd
 from video_director import project_review_state as review_state
+from video_director.models import CompositionIR
 from video_director.film_dependency_closure import (
     REVIEW_STATE_REF,
     compute_dependency_closure,
@@ -1981,3 +1982,602 @@ def test_missing_only_asset_graph_blocker_is_single_deterministic_and_preserves_
     assert census["unresolved_count"] == 1
     assert census["state"] == "UNRESOLVED"
     assert census["state"] != "VALID"
+
+
+def _narration_migration_ir(*, asset_id: str | None = None) -> CompositionIR:
+    return CompositionIR.model_validate({
+        "project": {"width": 320, "height": 180, "fps": 24, "duration": 1},
+        "scenes": [{
+            "id": "scene-narration", "start": 0, "duration": 1, "text": "旁白",
+            "layers": [{
+                "id": "still-layer", "type": "image", "asset_id": "still-asset",
+                "start": 0, "duration": 1,
+            }],
+        }],
+        "audio": [{
+            "id": "narration-track", "type": "narration", "asset_id": asset_id,
+            "start": 0, "duration": 1, "source_in": 0, "source_out": 1,
+            "volume": 0.75,
+        }],
+    })
+
+
+def _migration_project_with_narration(tmp_path, monkeypatch, pid: str):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / pid
+    assets = root / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    _write(root, "assets/still.png", b"still-bytes")
+    _write(root, "audio/narration.mp3", b"synthesized-narration")
+    _manifest(root, [
+        {"id": "still-asset", "type": "image", "file": "assets/still.png"},
+    ])
+    return storage, root
+
+
+def test_generated_narration_is_local_file_dependency_without_asset_identity(
+        tmp_path, monkeypatch):
+    storage, root = _migration_project_with_narration(
+        tmp_path, monkeypatch, "p-narration-local")
+    auditor, migration_batch, project_history = _consumer_modules()
+    result = fd.build_film_from_composition("p-narration-local", _narration_migration_ir())
+    for rel, page in result["pages"].items():
+        _write(root, rel, page.encode("utf-8"))
+    _write(root, "film.html", fd.serialize_film(result["document"]).encode("utf-8"))
+
+    report = compute_dependency_closure("p-narration-local")
+    nodes = _nodes(report)
+    graph = report["asset_graph"]
+    graph_nodes = {node["id"]: node for node in graph["nodes"]}
+    edges = {(edge["from"], edge["relation"], edge["to"]) for edge in graph["edges"]}
+
+    assert nodes["audio/narration.mp3"]["status"] == "PRESENT"
+    assert nodes["audio/narration.mp3"]["sha256"] == _sha(b"synthesized-narration")
+    assert "asset:narration" not in graph_nodes
+    assert "asset:narration" not in {item["ref"] for item in report["missing"]}
+    assert report["missing"] == []
+    assert report["unresolved"] == []
+    assert report["external"] == []
+    assert graph["issues"] == []
+    assert ("clip:audio-narration-track", "references", "file:audio/narration.mp3") in edges
+    assert project_history._closure_status(report) == "COMPLETE"
+    assert migration_batch._closure_outcome("p-narration-local", [])["status"] == "MIGRATED"
+    census = auditor._inspect_asset_dependency_closure(
+        storage, "p-narration-local",
+        _sha((root / "film.html").read_bytes()))
+    assert census["state"] == "VALID"
+
+
+def test_supplied_narration_asset_id_still_validates_asset_graph_identity(
+        tmp_path, monkeypatch):
+    storage, root = _migration_project_with_narration(
+        tmp_path, monkeypatch, "p-narration-real")
+    _write(root, "assets/narration.wav", b"real-narration")
+    _manifest(root, [
+        {"id": "still-asset", "type": "image", "file": "assets/still.png"},
+        {"id": "narration-real", "type": "audio", "file": "assets/narration.wav",
+         "sha256": _sha(b"real-narration")},
+    ])
+    result = fd.build_film_from_composition(
+        "p-narration-real", _narration_migration_ir(asset_id="narration-real"))
+    for rel, page in result["pages"].items():
+        _write(root, rel, page.encode("utf-8"))
+    _write(root, "film.html", fd.serialize_film(result["document"]).encode("utf-8"))
+    _consumer_modules()
+
+    report = compute_dependency_closure("p-narration-real")
+    graph_nodes = {node["id"]: node for node in report["asset_graph"]["nodes"]}
+    edges = {(edge["from"], edge["relation"], edge["to"])
+             for edge in report["asset_graph"]["edges"]}
+    asset = graph_nodes["asset:narration-real"]
+    assert asset["status"] == "PRESENT"
+    assert asset["reason"] is None
+    assert asset["storage_scope"] == "project"
+    assert asset["sha256"] == _sha(b"real-narration")
+    assert asset["size_bytes"] == len(b"real-narration")
+    assert asset["integrity_status"] == "VERIFIED"
+    assert ("clip:audio-narration-track", "references", "asset:narration-real") in edges
+    assert report["missing"] == []
+
+    (root / "assets/narration.wav").unlink()
+    report_missing = compute_dependency_closure("p-narration-real")
+    missing_asset = next(
+        node for node in report_missing["asset_graph"]["nodes"]
+        if node.get("id") == "asset:narration-real"
+    )
+    assert missing_asset["status"] == "MISSING"
+    assert missing_asset["reason"] == "PROJECT_FILE_MISSING"
+    assert any(item["ref"] == "assets/narration.wav" for item in report_missing["missing"])
+
+
+def test_missing_local_narration_file_remains_missing_dependency(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-narration-gone"
+    root.mkdir(parents=True)
+    _write(root, "film.html", (
+        b'<!doctype html><html><head><meta charset="utf-8">'
+        b'<meta name="viewport" content="width=64,height=64"></head>'
+        b'<body><section id="t1" data-label="scene">'
+        b'<audio id="audio-1" src="audio/narration.mp3#t=0,1" at="0" '
+        b'data-role="narration"></audio>'
+        b"</section></body></html>"
+    ))
+    _auditor, _migration_batch, project_history = _consumer_modules()
+
+    report = compute_dependency_closure("p-narration-gone")
+    nodes = _nodes(report)
+    assert nodes["audio/narration.mp3"]["status"] == "MISSING"
+    assert any(item["ref"] == "audio/narration.mp3" for item in report["missing"])
+    assert project_history._closure_status(report) == "MISSING_ASSETS"
+
+
+BGM_ASSET_ID = "bgm-calm-piano-pad"
+BGM_REL_FILE = "bgm/calm-piano-pad.mp3"
+BGM_SRC = "../audio_library/bgm/calm-piano-pad.mp3#t=0,37.694"
+BGM_KEY = "../audio_library/bgm/calm-piano-pad.mp3"
+
+
+def _audio_library_project(
+        tmp_path, monkeypatch, pid: str, *,
+        audio_manifest: list[dict] | bytes | None = None,
+        bgm_rel: str = BGM_REL_FILE,
+        bgm_data: bytes | None = b"bgm-library-bytes",
+        clip_src: str | None = BGM_SRC,
+        clip_asset_id: str | None = BGM_ASSET_ID,
+        manifest_id: str = BGM_ASSET_ID,
+        manifest_rel: str | None = None,
+        film_extra: str = "",
+):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / pid
+    root.mkdir(parents=True)
+    audio_root = storage / "audio_library"
+    bgm_path = audio_root / bgm_rel
+    bgm_path.parent.mkdir(parents=True, exist_ok=True)
+    if bgm_data is not None:
+        bgm_path.write_bytes(bgm_data)
+    if audio_manifest is not None:
+        manifest_path = audio_root / "audio_manifest.json"
+        if isinstance(audio_manifest, bytes):
+            manifest_path.write_bytes(audio_manifest)
+        else:
+            manifest_path.write_text(json.dumps(audio_manifest), encoding="utf-8")
+    if manifest_rel is not None:
+        manifest_file = audio_root / manifest_rel
+    else:
+        manifest_file = bgm_path
+    _manifest(root, [{
+        "id": manifest_id, "type": "bgm", "file": str(manifest_file),
+    }])
+    audio_attr = (
+        f'<audio id="audio-5" src="{clip_src}" at="0" data-role="bgm" '
+        f'data-asset-id="{clip_asset_id}"></audio>'
+        if clip_src is not None and clip_asset_id is not None
+        else '<audio id="audio-5" src="../audio_library/bgm/calm-piano-pad.mp3#t=0,1" '
+             'at="0" data-role="bgm"></audio>'
+    )
+    _write(root, "film.html", (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=64,height=64"></head>'
+        f'<body><section id="t1" data-label="scene">{audio_attr}{film_extra}'
+        "</section></body></html>"
+    ).encode("utf-8"))
+    return storage, root, audio_root, bgm_path
+
+
+def _audio_entry(asset_id: str = BGM_ASSET_ID, file: str = BGM_REL_FILE) -> dict:
+    return {
+        "asset_id": asset_id,
+        "file": file,
+        "type": "bgm",
+        "license": {
+            "source": "self-generated", "commercial_use": True,
+            "attribution_required": False,
+        },
+    }
+
+
+def test_registered_audio_library_bgm_resolves_as_shared_dependency(
+        tmp_path, monkeypatch):
+    storage, root, _audio_root, bgm_path = _audio_library_project(
+        tmp_path, monkeypatch, "p-audio-ok",
+        audio_manifest=[_audio_entry()],
+    )
+    _consumer_modules()
+
+    report = compute_dependency_closure("p-audio-ok")
+    nodes = _nodes(report)
+    graph = report["asset_graph"]
+    graph_nodes = {node["id"]: node for node in graph["nodes"]}
+    edges = {(edge["from"], edge["relation"], edge["to"])
+             for edge in graph["edges"]}
+    asset = graph_nodes[f"asset:{BGM_ASSET_ID}"]
+
+    assert asset["status"] == "PRESENT"
+    assert asset["reason"] is None
+    assert asset["storage_scope"] == "audio_library"
+    assert asset["asset_type"] == "bgm"
+    assert asset["sha256"] == _sha(b"bgm-library-bytes")
+    assert asset["size_bytes"] == len(b"bgm-library-bytes")
+    assert asset["integrity_status"] == "UNKNOWN"
+    assert asset["integrity_reason"] == "NO_HASH_DECLARED"
+    assert f"file:{BGM_KEY}" in graph_nodes
+    assert graph_nodes[f"file:{BGM_KEY}"]["storage_scope"] == "audio_library"
+    assert graph_nodes[f"file:{BGM_KEY}"]["status"] == "PRESENT"
+    assert nodes[BGM_KEY]["status"] == "PRESENT"
+    assert ("clip:audio-5", "references", f"asset:{BGM_ASSET_ID}") in edges
+    assert (f"asset:{BGM_ASSET_ID}", "references", f"file:{BGM_KEY}") in edges
+    assert ("clip:audio-5", "references", f"file:{BGM_KEY}") in edges
+    assert ("file:film.html", "references", f"file:{BGM_KEY}") in edges
+    assert not any(issue.get("asset_id") == BGM_ASSET_ID for issue in graph["issues"])
+    assert not any(
+        BGM_ASSET_ID in str(issue.get("status")) for issue in graph["issues"]
+    )
+    assert report["missing"] == []
+    assert report["unresolved"] == []
+    assert report["external"] == []
+    assert str(tmp_path).lower() not in json.dumps(report, ensure_ascii=False).lower()
+    assert str(bgm_path).lower() not in json.dumps(report, ensure_ascii=False).lower()
+    assert project_history_closure_status(report) == "COMPLETE"
+
+
+def project_history_closure_status(report):
+    _auditor, _migration_batch, project_history = _consumer_modules()
+    return project_history._closure_status(report)
+
+
+def test_audio_library_clip_only_bgm_resolves_without_project_manifest_record(
+        tmp_path, monkeypatch):
+    _storage, root, _audio_root, _bgm_path = _audio_library_project(
+        tmp_path, monkeypatch, "p-audio-clip-only",
+        audio_manifest=[_audio_entry()],
+    )
+    _manifest(root, [])
+    report = compute_dependency_closure("p-audio-clip-only")
+    graph_nodes = {node["id"]: node for node in report["asset_graph"]["nodes"]}
+    asset = graph_nodes[f"asset:{BGM_ASSET_ID}"]
+    assert asset["status"] == "PRESENT"
+    assert asset["storage_scope"] == "audio_library"
+    assert asset["sha256"] == _sha(b"bgm-library-bytes")
+    assert asset["integrity_status"] == "UNKNOWN"
+    assert asset["integrity_reason"] == "NO_HASH_DECLARED"
+    assert _nodes(report)[BGM_KEY]["status"] == "PRESENT"
+    assert report["missing"] == []
+    assert report["unresolved"] == []
+    assert report["external"] == []
+    assert project_history_closure_status(report) == "COMPLETE"
+
+
+def test_audio_library_preserves_existing_external_url_behavior(tmp_path, monkeypatch):
+    storage, _root, _audio_root, _bgm_path = _audio_library_project(
+        tmp_path, monkeypatch, "p-audio-external",
+        audio_manifest=[_audio_entry()],
+        film_extra='<img id="remote" src="https://cdn.example.com/x.png">',
+    )
+    report = compute_dependency_closure("p-audio-external")
+    external = {(item["ref"], item["discovered_from"]) for item in report["external"]}
+    assert ("https://cdn.example.com/x.png", "film.html") in external
+    assert not any("audio_library" in str(ref) for ref, _ in external)
+
+
+@pytest.mark.parametrize("manifest_kind", ["absent", "empty"])
+def test_audio_library_missing_registration_fails_closed(
+        tmp_path, monkeypatch, manifest_kind):
+    audio_manifest = None if manifest_kind == "absent" else []
+    _storage, _root, _audio_root, _bgm_path = _audio_library_project(
+        tmp_path, monkeypatch, f"p-audio-missing-reg-{manifest_kind}",
+        audio_manifest=audio_manifest,
+    )
+    report = compute_dependency_closure(f"p-audio-missing-reg-{manifest_kind}")
+    asset = next(node for node in report["asset_graph"]["nodes"]
+                 if node.get("id") == f"asset:{BGM_ASSET_ID}")
+    assert asset["status"] == "AUDIO_LIBRARY_ENTRY_MISSING"
+    assert asset["reason"] in {
+        "AUDIO_LIBRARY_ENTRY_MISSING", "AUDIO_LIBRARY_MANIFEST_MISSING",
+    }
+    assert asset["storage_scope"] == "audio_library"
+    assert any(issue.get("asset_id") == BGM_ASSET_ID for issue in report["issues"])
+    assert report["missing"] or report["unresolved"]
+    assert project_history_closure_status(report) != "COMPLETE"
+
+
+@pytest.mark.parametrize(("payload", "reason"), [
+    (b"{not-json", "AUDIO_MANIFEST_JSON_INVALID"),
+    (b'{"not": "a list"}', "AUDIO_MANIFEST_STRUCTURE_INVALID"),
+    (b'[{"asset_id": "bgm-calm-piano-pad"}]', "AUDIO_MANIFEST_ENTRY_INVALID"),
+])
+def test_audio_library_malformed_manifest_fails_closed(
+        tmp_path, monkeypatch, payload, reason):
+    _storage, _root, _audio_root, _bgm_path = _audio_library_project(
+        tmp_path, monkeypatch, "p-audio-malformed", audio_manifest=payload)
+    report = compute_dependency_closure("p-audio-malformed")
+    asset = next(node for node in report["asset_graph"]["nodes"]
+                 if node.get("id") == f"asset:{BGM_ASSET_ID}")
+    assert asset["status"] == "AUDIO_LIBRARY_INVALID"
+    assert asset["reason"] == reason
+    assert asset["storage_scope"] == "audio_library"
+    assert any(issue.get("asset_id") == BGM_ASSET_ID for issue in report["issues"])
+    assert project_history_closure_status(report) != "COMPLETE"
+
+
+def test_audio_library_duplicate_id_fails_closed(tmp_path, monkeypatch):
+    _storage, _root, _audio_root, _bgm_path = _audio_library_project(
+        tmp_path, monkeypatch, "p-audio-duplicate",
+        audio_manifest=[_audio_entry(), _audio_entry()])
+    report = compute_dependency_closure("p-audio-duplicate")
+    asset = next(node for node in report["asset_graph"]["nodes"]
+                 if node.get("id") == f"asset:{BGM_ASSET_ID}")
+    assert asset["status"] == "AUDIO_LIBRARY_DUPLICATE_ID"
+    assert asset["reason"] == "AUDIO_MANIFEST_DUPLICATE_ID"
+    assert asset["storage_scope"] == "audio_library"
+    assert any(issue.get("asset_id") == BGM_ASSET_ID for issue in report["issues"])
+    assert project_history_closure_status(report) != "COMPLETE"
+
+
+def test_audio_library_path_traversal_fails_closed(tmp_path, monkeypatch):
+    (tmp_path / "escape.mp3").write_bytes(b"outside-audio-library")
+    _storage, _root, _audio_root, _bgm_path = _audio_library_project(
+        tmp_path, monkeypatch, "p-audio-traversal",
+        audio_manifest=[_audio_entry(file="../escape.mp3")])
+    report = compute_dependency_closure("p-audio-traversal")
+    asset = next(node for node in report["asset_graph"]["nodes"]
+                 if node.get("id") == f"asset:{BGM_ASSET_ID}")
+    assert asset["status"] == "UNSAFE_PATH"
+    assert asset["reason"] == "AUDIO_MANIFEST_PATH_TRAVERSAL"
+    assert str(tmp_path).lower() not in json.dumps(report, ensure_ascii=False).lower()
+    assert project_history_closure_status(report) != "COMPLETE"
+
+
+def test_audio_library_symlink_or_junction_escape_fails_closed(tmp_path, monkeypatch):
+    external_dir = tmp_path / "external-audio"
+    external_dir.mkdir()
+    (external_dir / "calm-piano-pad.mp3").write_bytes(b"escaped-audio")
+    storage, _root, audio_root, _bgm_path = _audio_library_project(
+        tmp_path, monkeypatch, "p-audio-link",
+        audio_manifest=[_audio_entry(file="linked/calm-piano-pad.mp3")],
+        bgm_rel="linked/calm-piano-pad.mp3",
+    )
+    # Replace the real linked directory with a junction/symlink to an external dir.
+    import shutil
+    shutil.rmtree(audio_root / "linked")
+    if not _make_directory_link(audio_root / "linked", external_dir):
+        pytest.skip("directory links are unavailable on this runner")
+    report = compute_dependency_closure("p-audio-link")
+    asset = next(node for node in report["asset_graph"]["nodes"]
+                 if node.get("id") == f"asset:{BGM_ASSET_ID}")
+    assert asset["status"] == "UNSAFE_PATH"
+    assert asset["reason"] == "UNSAFE_PATH_SYMLINK_OR_REPARSE"
+    assert str(tmp_path).lower() not in json.dumps(report, ensure_ascii=False).lower()
+    assert project_history_closure_status(report) != "COMPLETE"
+
+
+def test_audio_library_missing_target_file_fails_closed(tmp_path, monkeypatch):
+    _storage, _root, _audio_root, _bgm_path = _audio_library_project(
+        tmp_path, monkeypatch, "p-audio-gone",
+        audio_manifest=[_audio_entry()],
+        bgm_data=None,
+        manifest_rel=BGM_REL_FILE,
+    )
+    report = compute_dependency_closure("p-audio-gone")
+    asset = next(node for node in report["asset_graph"]["nodes"]
+                 if node.get("id") == f"asset:{BGM_ASSET_ID}")
+    assert asset["status"] == "MISSING"
+    assert asset["reason"] == "AUDIO_LIBRARY_FILE_MISSING"
+    assert asset["storage_scope"] == "audio_library"
+    assert any(issue.get("asset_id") == BGM_ASSET_ID for issue in report["issues"])
+    assert project_history_closure_status(report) == "MISSING_ASSETS"
+
+
+@pytest.mark.parametrize("mismatch_kind", ["clip_src", "manifest_file"])
+def test_audio_library_identity_file_mismatch_fails_closed(
+        tmp_path, monkeypatch, mismatch_kind):
+    _storage, _root, audio_root, _bgm_path = _audio_library_project(
+        tmp_path, monkeypatch, f"p-audio-mismatch-{mismatch_kind}",
+        audio_manifest=[_audio_entry()],
+        clip_src=("../audio_library/bgm/other.mp3#t=0,37.694"
+                  if mismatch_kind == "clip_src" else BGM_SRC),
+        manifest_rel=("bgm/other.mp3" if mismatch_kind == "manifest_file" else None),
+    )
+    if mismatch_kind == "clip_src":
+        (audio_root / "bgm" / "other.mp3").write_bytes(b"other-bgm")
+    else:
+        (audio_root / "bgm" / "other.mp3").write_bytes(b"other-bgm")
+    report = compute_dependency_closure(f"p-audio-mismatch-{mismatch_kind}")
+    asset = next(node for node in report["asset_graph"]["nodes"]
+                 if node.get("id") == f"asset:{BGM_ASSET_ID}")
+    assert asset["status"] == "AUDIO_LIBRARY_IDENTITY_MISMATCH"
+    assert asset["reason"] == "AUDIO_LIBRARY_IDENTITY_FILE_MISMATCH"
+    assert asset["storage_scope"] == "audio_library"
+    assert any(issue.get("asset_id") == BGM_ASSET_ID for issue in report["issues"])
+    assert project_history_closure_status(report) != "COMPLETE"
+
+
+def test_audio_library_does_not_auto_claim_asset_id_from_basename_or_content(
+        tmp_path, monkeypatch):
+    _storage, _root, _audio_root, _bgm_path = _audio_library_project(
+        tmp_path, monkeypatch, "p-audio-no-auto-claim",
+        audio_manifest=[_audio_entry()],
+        clip_asset_id="bgm-unregistered-alias",
+    )
+    report = compute_dependency_closure("p-audio-no-auto-claim")
+    graph_nodes = {node["id"]: node for node in report["asset_graph"]["nodes"]}
+    asset = graph_nodes["asset:bgm-unregistered-alias"]
+    assert asset["status"] != "PRESENT"
+    assert asset["status"] in {
+        "AUDIO_LIBRARY_IDENTITY_MISMATCH", "AUDIO_LIBRARY_ENTRY_MISSING",
+    }
+    assert asset["status"] != "PRESENT"
+    assert project_history_closure_status(report) != "COMPLETE"
+
+
+def test_manifest_without_hash_is_present_with_unknown_integrity(
+        tmp_path, monkeypatch):
+    storage, _root, _film, _entry = _local_manifest_project(
+        tmp_path, monkeypatch, "p-integrity-none", asset_type="video",
+        rel="media/a.mp4", data=b"local-media", declared=None)
+    _auditor, _migration_batch, project_history = _consumer_modules()
+
+    report = compute_dependency_closure("p-integrity-none")
+    asset = next(node for node in report["asset_graph"]["nodes"]
+                 if node.get("id") == "asset:local-asset")
+
+    assert asset["status"] == "PRESENT"
+    assert asset["reason"] is None
+    assert asset["sha256"] == _sha(b"local-media")
+    assert asset["integrity_status"] == "UNKNOWN"
+    assert asset["integrity_reason"] == "NO_HASH_DECLARED"
+    assert report["missing"] == []
+    assert report["unresolved"] == []
+    assert report["asset_graph"]["issues"] == []
+    assert project_history._closure_status(report) == "COMPLETE"
+
+
+@pytest.mark.parametrize("declared", ["sha256", "content_hash"])
+def test_manifest_correct_hash_is_verified(
+        tmp_path, monkeypatch, declared):
+    storage, _root, _film, _entry = _local_manifest_project(
+        tmp_path, monkeypatch, f"p-integrity-{declared}", asset_type="video",
+        rel="media/a.mp4", data=b"local-media", declared=declared)
+    _auditor, _migration_batch, project_history = _consumer_modules()
+
+    report = compute_dependency_closure(f"p-integrity-{declared}")
+    asset = next(node for node in report["asset_graph"]["nodes"]
+                 if node.get("id") == "asset:local-asset")
+
+    assert asset["status"] == "PRESENT"
+    assert asset["integrity_status"] == "VERIFIED"
+    assert asset["integrity_reason"] is None
+    assert report["missing"] == []
+    assert report["unresolved"] == []
+    assert project_history._closure_status(report) == "COMPLETE"
+
+
+def test_manifest_wrong_hash_is_mismatch_and_never_verified(
+        tmp_path, monkeypatch):
+    storage, root, _film, _entry = _local_manifest_project(
+        tmp_path, monkeypatch, "p-integrity-wrong", asset_type="video",
+        rel="media/a.mp4", data=b"local-media-original", declared="sha256")
+    _write(root, "media/a.mp4", b"local-media-tampered")
+    _auditor, _migration_batch, project_history = _consumer_modules()
+
+    report = compute_dependency_closure("p-integrity-wrong")
+    asset = next(node for node in report["asset_graph"]["nodes"]
+                 if node.get("id") == "asset:local-asset")
+
+    assert asset["status"] == "MANIFEST_CONTENT_MISMATCH"
+    assert asset["reason"] == "MANIFEST_CONTENT_MISMATCH"
+    assert asset["sha256"] == _sha(b"local-media-tampered")
+    assert asset["integrity_status"] == "MISMATCH"
+    assert asset["integrity_reason"] == "MANIFEST_CONTENT_MISMATCH"
+    assert asset["integrity_status"] != "VERIFIED"
+    assert project_history._closure_status(report) != "COMPLETE"
+    assert project_history._closure_status(report) == "UNRESOLVED_ASSETS"
+
+
+def test_manifest_integrity_uses_same_immutable_snapshot_bytes(
+        tmp_path, monkeypatch):
+    storage, root, _film, _entry = _local_manifest_project(
+        tmp_path, monkeypatch, "p-integrity-snapshot", asset_type="video",
+        rel="media/a.mp4", data=b"snapshot-bytes", declared="sha256")
+    from video_director import film_dependency_closure as closure
+
+    real_snapshot = closure._snapshot
+    target = (root / "media/a.mp4").resolve()
+    calls = {"count": 0}
+
+    def snapshot_then_mutate(path):
+        snapshot = real_snapshot(path)
+        if Path(path) == target:
+            calls["count"] += 1
+            # A second read/hash for manifest verification would see this.
+            (root / "media/a.mp4").write_bytes(b"mutated-after-snapshot")
+        return snapshot
+
+    monkeypatch.setattr(closure, "_snapshot", snapshot_then_mutate)
+
+    report = compute_dependency_closure("p-integrity-snapshot")
+    asset = next(node for node in report["asset_graph"]["nodes"]
+                 if node.get("id") == "asset:local-asset")
+    node = _nodes(report)["media/a.mp4"]
+
+    assert calls["count"] == 1
+    assert node["status"] == "PRESENT"
+    assert node["sha256"] == _sha(b"snapshot-bytes")
+    assert asset["status"] == "PRESENT"
+    assert asset["sha256"] == _sha(b"snapshot-bytes")
+    assert asset["integrity_status"] == "VERIFIED"
+    assert asset["integrity_reason"] is None
+def test_snapshot_retains_data_only_for_discoverable_text_suffixes(tmp_path):
+    """Large binary payloads are hashed streaming; only text is kept for parsing."""
+    from video_director import film_dependency_closure as closure
+
+    html = tmp_path / "scene.html"
+    html.write_bytes(b"<html><body>scene</body></html>")
+    html_snapshot = closure._snapshot(html)
+    assert html_snapshot["data"] == b"<html><body>scene</body></html>"
+    assert html_snapshot["sha256"] == _sha(b"<html><body>scene</body></html>")
+    assert html_snapshot["stable"] is True
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_bytes(b"[]")
+    manifest_snapshot = closure._snapshot(manifest)
+    assert manifest_snapshot["data"] == b"[]"
+    assert manifest_snapshot["sha256"] == _sha(b"[]")
+
+    media = tmp_path / "clip.mp4"
+    media.write_bytes(b"binary-media-bytes")
+    media_snapshot = closure._snapshot(media)
+    assert media_snapshot["data"] is None
+    assert media_snapshot["sha256"] == _sha(b"binary-media-bytes")
+    assert media_snapshot["size"] == len(b"binary-media-bytes")
+    assert media_snapshot["stable"] is True
+
+
+def test_closure_streams_large_binary_without_whole_file_copy(tmp_path, monkeypatch):
+    """Hash streaming must not retain chunks + joined copy of a large media file."""
+    import tracemalloc
+
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    root = storage / "p-bounded-memory"
+    root.mkdir(parents=True)
+    _write(
+        root,
+        "film.html",
+        b'<html><body><section><video src="media/clip.mp4"></video></section></body></html>',
+    )
+    _write(storage, "assets/catalog.json", b"{}")
+
+    media_mib = 16
+    block = b"\x01" * (1024 * 1024)
+    media = root / "media" / "clip.mp4"
+    media.parent.mkdir(parents=True)
+    expected = hashlib.sha256()
+    with media.open("wb") as stream:
+        for _ in range(media_mib):
+            stream.write(block)
+            expected.update(block)
+    media_size = media_mib * 1024 * 1024
+
+    from video_director import film_dependency_closure as closure
+
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        report = closure.compute_dependency_closure("p-bounded-memory")
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    node = _nodes(report)["media/clip.mp4"]
+    assert node["status"] == "PRESENT"
+    assert node["size_bytes"] == media_size
+    assert node["sha256"] == expected.hexdigest()
+    # The old chunks + b"".join(chunks) snapshot retained >= 2x the file.
+    assert peak < media_size, (
+        f"closure retained a whole-file copy: peak={peak} bytes for a "
+        f"{media_size}-byte media file"
+    )
