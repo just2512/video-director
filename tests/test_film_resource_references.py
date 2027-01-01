@@ -1102,3 +1102,69 @@ def test_js_huge_string_literals_stream_without_regex_backtracking_state():
     assert peak < 4 * 1024 * 1024
     assert [r.value for r in details.references] == ["./ok.js"]
     assert details.diagnostics == ()
+
+
+def test_js_unicode_identifiers_preserve_token_and_discovery_grammar():
+    source = (
+        "const \u53d8\u91cf = 1;\n"
+        "const caf\u00e9 = 2;\n"
+        "const \u0661 = 3;\n"
+        "const \u00e9\u00a9 = 4;\n"
+        "const \u0301x = 5;\n"
+        "import\u00e9('./fake-unicode.js');\n"
+        "obj.import('./property.js');\n"
+        "obj.\u5bfc\u5165('./property-unicode.js');\n"
+        "import './real.js';\n"
+    )
+    tokens = refs._js_tokens(source)
+    tuples = [(token.kind, token.value, token.start, token.end)
+              for token in tokens]
+    for value in ("\u53d8\u91cf", "caf\u00e9", "\u0661", "\u00e9\u00a9",
+                  "\u0301x", "import\u00e9", "\u5bfc\u5165"):
+        start = source.index(value)
+        assert ("ident", value, start, start + len(value)) in tuples
+    # `importé` is a single identifier, not the `import` keyword; property
+    # names after `.` are skipped; Unicode identifiers keep their full extent.
+    expected_idents = []
+    for position, token in enumerate(tokens):
+        after_dot = (
+            position > 0 and tokens[position - 1].kind == "punct"
+            and tokens[position - 1].value == ".")
+        if token.kind == "ident" and not after_dot:
+            expected_idents.append((token.value, token.start, token.end))
+    streamed = refs._js_token_stream(source, idents_only=True)
+    assert [(t.value, t.start, t.end) for t in streamed] == expected_idents
+    details = refs.discover_js_details(source, "js/unicode.js")
+    assert [r.value for r in details.references] == ["./real.js"]
+    assert details.diagnostics == ()
+
+
+def test_js_string_boundaries_unterminated_cr_lf_and_dense_escapes():
+    escaped_body = "\\'" * 1024
+    source = (
+        'const a = "x\\\r\ny";\n'
+        'const b = "unterminated\n'
+        "const c = 'unterminated\r"
+        'const d = "a\\\\";\n'
+        "const e = '" + escaped_body + "';\n"
+        "import './after.js';\n"
+    )
+    tokens = refs._js_tokens(source)
+    strings = [(token.kind, token.value, token.start, token.end)
+               for token in tokens if token.kind in {"string", "bad_string"}]
+    assert [(kind, value) for kind, value, _s, _e in strings] == [
+        ("string", "x\\\r\ny"),
+        ("bad_string", "unterminated"),
+        ("bad_string", "unterminated"),
+        ("string", "a\\\\"),
+        ("string", escaped_body),
+        ("string", "./after.js"),
+    ]
+    for kind, _value, _start, end in strings:
+        if kind == "bad_string":
+            # An unescaped CR/LF terminates an unterminated string at the
+            # break itself; the break is left for the next token line.
+            assert source[end] in "\r\n"
+    details = refs.discover_js_details(source, "js/strings.js")
+    assert [r.value for r in details.references] == ["./after.js"]
+    assert details.diagnostics == ()
