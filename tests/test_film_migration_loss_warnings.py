@@ -498,4 +498,4 @@ def test_migration_brings_synthesized_narration_into_film(tmp_path, monkeypatch)
     ]
     assert len(narration_clips) == 1, result["document"]["tracks"]
     assert narration_clips[0]["attrs"]["src"].startswith("audio/narration.mp3")
-    assert narration_clips[0]["attrs"]["data-asset-id"] == "narration"
+    assert "data-asset-id" not in narration_clips[0]["attrs"]
