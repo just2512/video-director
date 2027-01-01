@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -438,7 +439,6 @@ def test_build_tree_fails_closed_when_update_index_ignores_entries(
         {"a\x00b": blob},
         {"a\x00" + "100644 " + blob + "\t" + "evil": blob},
         {"/absolute.txt": blob},
-        {"drive:/absolute.txt": blob},
         {"./dot-segment.txt": blob},
         {"double//slash.txt": blob},
         {".git/config": blob},
@@ -449,6 +449,10 @@ def test_build_tree_fails_closed_when_update_index_ignores_entries(
         {"none-id.txt": None},
         {"int-id.txt": 123},
     ]
+    if sys.platform == "win32":
+        # Git for Windows rejects ':'/drive prefixes; on POSIX they are plain
+        # relative file names and therefore valid tree paths.
+        cases.append({"drive:/absolute.txt": blob})
     for bad_entries in cases:
         with pytest.raises(git_store.GitStoreError):
             git_store.build_tree(git_dir, work_tree, bad_entries)
@@ -527,6 +531,7 @@ def test_warm_layout_cache_skips_rescan_until_a_directory_changes(
     # nothing at all.
     settled = False
     for _ in range(8):
+        time.sleep(0.02)
         previous_scans = scans["count"]
         git_store.list_refs(git_dir, work_tree)
         if scans["count"] == previous_scans:
@@ -546,6 +551,7 @@ def test_warm_layout_cache_skips_rescan_until_a_directory_changes(
     # of its first validation; the racy-snapshot rule may rescan it once more
     # until a full clock tick has passed and its signature is trusted.
     for _ in range(4):
+        time.sleep(0.02)
         previous_scans = scans["count"]
         git_store.list_refs(git_dir, work_tree)
         if scans["count"] == previous_scans:
