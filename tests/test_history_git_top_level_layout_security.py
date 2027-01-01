@@ -511,6 +511,81 @@ def test_build_tree_handles_one_thousand_entries_completely(
     assert not list(git_dir.glob(".build-*")), "a stale build index was left behind"
 
 
+@pytest.mark.parametrize("attack_after", ["update-index", "ls-files"])
+def test_build_tree_rechecks_layout_before_each_git_subprocess(
+        tmp_path, monkeypatch, attack_after):
+    """A junction/symlink planted between build_tree's Git commands is rejected.
+
+    The original objects directory is moved intact to an external directory and
+    ``git_dir/objects`` is replaced by a junction (Windows) or directory symlink
+    (POSIX) pointing at it.  Because the blobs remain reachable through the
+    link, an unprotected ``write-tree`` would succeed and write the new tree
+    object into the external directory; the test asserts the next Git command
+    never starts and the external objects are byte-for-byte unchanged.
+    """
+    _store, _saved, git_dir, work_tree = _saved_git_store(tmp_path, monkeypatch)
+    blob = git_store.write_blob(git_dir, work_tree, b"interprocess-attack-blob")
+    entries = {
+        "nested/first.bin": blob,
+        "nested/second.bin": blob,
+    }
+    objects = git_dir / "objects"
+    objects_before = _snapshot_tree(objects)
+    outside_root = tmp_path / f"outside-interprocess-{attack_after}"
+    outside_objects = outside_root / "objects"
+    commands: list[list[str]] = []
+    planted = {"done": False}
+    real_run = git_store.subprocess.run
+
+    def plant_junction() -> None:
+        if planted["done"]:
+            return
+        planted["done"] = True
+        outside_root.mkdir()
+        objects.rename(outside_objects)
+        _link_directory(objects, outside_objects)
+        _assert_reparse_point(objects)
+
+    def spy(command, *args, **kwargs):
+        is_git = bool(command) and str(command[0]) == "git"
+        if is_git:
+            commands.append(list(command))
+        result = real_run(command, *args, **kwargs)
+        if is_git and _git_subcommands([list(command)]) == [attack_after]:
+            plant_junction()
+        return result
+
+    try:
+        with monkeypatch.context() as spy_context:
+            spy_context.setattr(git_store.subprocess, "run", spy)
+            with pytest.raises(git_store.GitStoreError):
+                git_store.build_tree(git_dir, work_tree, entries)
+        assert planted["done"] is True
+        subcommands = _git_subcommands(commands)
+        expected = (["update-index"] if attack_after == "update-index"
+                    else ["update-index", "ls-files"])
+        assert subcommands == expected
+        assert "write-tree" not in subcommands
+        assert _snapshot_tree(outside_objects) == objects_before
+        assert not list(git_dir.glob(".build-*")), (
+            "a stale build index was left behind")
+    finally:
+        try:
+            link_metadata = objects.lstat()
+        except FileNotFoundError:
+            link_metadata = None
+        if link_metadata is not None and _is_reparse(link_metadata):
+            _unlink_directory_link(objects)
+        if outside_objects.exists() and not objects.exists():
+            outside_objects.rename(objects)
+            try:
+                outside_root.rmdir()
+            except OSError:
+                pass
+    tree_id = git_store.build_tree(git_dir, work_tree, entries)
+    assert git_store.list_tree_files(git_dir, work_tree, tree_id) == entries
+
+
 def test_warm_layout_cache_skips_rescan_until_a_directory_changes(
         tmp_path, monkeypatch):
     """Unchanged commands reuse the validated layout; changes rescan only them."""

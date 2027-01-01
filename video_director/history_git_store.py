@@ -458,7 +458,11 @@ def build_tree(git_dir: Path, work_tree: Path, entries: dict[str, str]) -> str:
     rejection fail closed instead of returning a tree that is missing entries.
     A fixed index path would make a failed build leak stale entries into the
     next build, so the index is created fresh per call and removed in
-    ``finally`` even when a command fails.  The working tree is never touched.
+    ``finally`` even when a command fails.  The layout is revalidated before
+    every Git subprocess (``update-index``, ``ls-files`` and ``write-tree``),
+    so a junction or symlink planted into the object store between two
+    commands fails closed before the next process starts.  The working tree is
+    never touched.
     """
     _assert_layout_safe(git_dir)
     if not entries:
@@ -486,6 +490,7 @@ def build_tree(git_dir: Path, work_tree: Path, entries: dict[str, str]) -> str:
         env["GIT_INDEX_FILE"] = index_name
         base = ["git", "--git-dir", os.fspath(git_dir),
                 "--work-tree", os.fspath(work_tree)]
+        _assert_layout_safe(git_dir)
         populated = subprocess.run(
             [*base, "update-index", "-z", "--index-info"],
             input=bytes(index_info),
@@ -496,6 +501,7 @@ def build_tree(git_dir: Path, work_tree: Path, entries: dict[str, str]) -> str:
                 "private history git failed: update-index: "
                 + populated.stderr.decode("utf-8", "replace").strip()
             )
+        _assert_layout_safe(git_dir)
         listed = subprocess.run(
             [*base, "ls-files", "-z", "--stage"],
             capture_output=True, check=False, env=env, cwd=os.fspath(work_tree),
@@ -512,6 +518,7 @@ def build_tree(git_dir: Path, work_tree: Path, entries: dict[str, str]) -> str:
                 + (detail or "the index did not match the requested entries; "
                    "refusing to build a partial tree")
             )
+        _assert_layout_safe(git_dir)
         written = subprocess.run(
             [*base, "write-tree"],
             capture_output=True, check=False, env=env, cwd=os.fspath(work_tree),
