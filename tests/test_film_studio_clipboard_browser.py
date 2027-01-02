@@ -7,6 +7,7 @@ import threading
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 from video_director import film_document as fd
@@ -161,7 +162,7 @@ def _studio(tmp_path, monkeypatch, projects: dict[str, str], initial_project: st
                 if response.url.endswith("/api/editor/film/edit"):
                     try:
                         body = response.json()
-                    except Exception:
+                    except (PlaywrightError, ValueError):
                         body = {"_unparseable": True}
                     session["edit_responses"].append(
                         {"status": response.status, "body": body}
@@ -171,7 +172,7 @@ def _studio(tmp_path, monkeypatch, projects: dict[str, str], initial_project: st
                 ):
                     try:
                         body = response.json()
-                    except Exception:
+                    except (PlaywrightError, ValueError):
                         body = {"_unparseable": True}
                     session["history_responses"].append(
                         {
