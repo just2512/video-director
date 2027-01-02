@@ -95,6 +95,15 @@ _FONT_SUFFIXES = {".woff", ".woff2", ".ttf", ".otf", ".eot"}
 _LUT_SUFFIXES = {".cube", ".3dl", ".m3d", ".look"}
 _SUBTITLE_SUFFIXES = {".vtt", ".srt", ".ass", ".ssa"}
 
+# Historical FilmDocument migration wrote a synthetic ``data-asset-id="narration"``
+# for project-generated narration (audio/narration.mp3 or .wav).  It was never
+# a Catalog asset; compatibility is limited to that exact legacy clip shape.
+_LEGACY_NARRATION_ASSET_ID = "narration"
+_LEGACY_NARRATION_ROLE = "narration"
+_LEGACY_NARRATION_SRCS = frozenset({"audio/narration.mp3", "audio/narration.wav"})
+_LEGACY_NARRATION_FRAGMENT_RE = re.compile(
+    r"t=-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?")
+
 _MANIFEST_TYPE_RESOURCE = {
     "video": "media",
     "image": "image",
@@ -820,6 +829,83 @@ def _parse_film_document(film_text: str | None) -> dict[str, Any] | None:
         return fd.parse_film(film_text)
     except (fd.FilmError, ValueError):
         return None
+
+
+def _legacy_narration_clip_ref(clip: dict[str, Any]) -> str | None:
+    """Return the exact local ref of a historical synthetic narration clip.
+
+    Only the legacy migration form qualifies: an audio clip whose asset id and
+    role are exactly ``narration`` and whose ``src`` is exactly one of the
+    project-local narration files (optionally with a ``#t=in,out`` fragment).
+    Any other spelling, basename, or unknown asset id returns ``None`` so the
+    normal fail-closed Asset Graph identity checks still apply.
+    """
+    if not isinstance(clip, dict) or str(clip.get("tag") or "") != "audio":
+        return None
+    attrs = clip.get("attrs")
+    if not isinstance(attrs, dict):
+        return None
+    if attrs.get("data-asset-id") != _LEGACY_NARRATION_ASSET_ID:
+        return None
+    if attrs.get("data-role") != _LEGACY_NARRATION_ROLE:
+        return None
+    src = attrs.get("src")
+    if not isinstance(src, str):
+        return None
+    base, separator, fragment = src.strip().partition("#")
+    if base not in _LEGACY_NARRATION_SRCS:
+        return None
+    if separator and not _LEGACY_NARRATION_FRAGMENT_RE.fullmatch(fragment):
+        return None
+    return base
+
+
+def _legacy_narration_refs(doc: dict[str, Any] | None) -> set[str]:
+    refs: set[str] = set()
+    if not isinstance(doc, dict):
+        return refs
+    for track in doc.get("tracks", []) or []:
+        for clip in track.get("clips", []) or []:
+            ref = _legacy_narration_clip_ref(clip)
+            if ref is not None:
+                refs.add(ref)
+    return refs
+
+
+def _legacy_narration_file_state(root: Path, ref: str) -> tuple[str, str | None]:
+    """Fail-closed state for an exact legacy narration project-local file."""
+    if ref not in _LEGACY_NARRATION_SRCS:
+        return _STATUS_INVALID, "UNSAFE_PATH_NOT_LEGACY_NARRATION"
+    try:
+        lexical = Path(os.path.abspath(os.path.normpath(str(root / ref))))
+    except (OSError, ValueError):
+        return _STATUS_INVALID, "UNSAFE_PATH_OR_REDIRECT"
+    if _contained_relative(root, lexical) != ref:
+        return _STATUS_INVALID, "UNSAFE_PATH_OUTSIDE_PROJECT"
+    ancestry = _lexical_ancestry_state(lexical)
+    if ancestry == _LEXICAL_ANCESTRY_UNSAFE:
+        return _STATUS_INVALID, "UNSAFE_PATH_SYMLINK_OR_REPARSE"
+    if ancestry != _LEXICAL_ANCESTRY_SAFE:
+        return _STATUS_INVALID, "UNSAFE_PATH_UNKNOWN"
+    try:
+        info = lexical.lstat()
+    except FileNotFoundError:
+        return _STATUS_MISSING, "MEDIA_NOT_FOUND"
+    except OSError:
+        return _STATUS_INVALID, "UNSAFE_PATH_OR_REDIRECT"
+    if _is_reparse_point(info) or not stat.S_ISREG(info.st_mode):
+        return _STATUS_INVALID, "UNSAFE_PATH_NOT_REGULAR"
+    try:
+        resolved = lexical.resolve(strict=True)
+    except FileNotFoundError:
+        return _STATUS_MISSING, "MEDIA_NOT_FOUND"
+    except (OSError, RuntimeError):
+        return _STATUS_INVALID, "UNSAFE_PATH_OR_REDIRECT"
+    if _normcase_abs(resolved) != _normcase_abs(lexical):
+        return _STATUS_INVALID, "UNSAFE_PATH_SYMLINK_OR_REPARSE"
+    if _contained_relative(root, resolved) is None:
+        return _STATUS_INVALID, "UNSAFE_PATH_OUTSIDE_PROJECT"
+    return _STATUS_PRESENT, None
 
 
 def _film_seed_sources(project_id: str, root: Path, film_text: str | None = None) -> list[str]:
@@ -2122,6 +2208,54 @@ def _file_ref_storage_scope(root: Path, storage: Path, ref: str) -> str:
     return _storage_scope_for_path(root, storage, resolved)
 
 
+def _legacy_narration_asset_is_local_only(
+    clip_ids: list[str],
+    clip_legacy_refs: dict[str, str | None],
+    *,
+    file_nodes_by_ref: dict[str, dict[str, Any]],
+    manifest_records_by_id: dict[str, dict[str, Any]],
+    manifest_state: str,
+    catalog_assets: dict[str, dict[str, Any]],
+    catalog_issue: dict[str, str] | None,
+    catalog_status: str,
+    audio_library: _AudioLibraryState,
+) -> bool:
+    """True only when every reference is the exact verified legacy clip form.
+
+    The synthetic legacy identity must not shadow a registered Manifest,
+    Catalog, or audio-library identity, and it is only resolved when the exact
+    project-local file node is already PRESENT after the strict redirect-free
+    path checks.
+    """
+    if not clip_ids:
+        return False
+    refs: set[str] = set()
+    for clip_id in clip_ids:
+        ref = clip_legacy_refs.get(clip_id)
+        if not ref:
+            return False
+        refs.add(ref)
+    if len(refs) != 1:
+        return False
+    ref = next(iter(refs))
+    if _LEGACY_NARRATION_ASSET_ID in manifest_records_by_id:
+        return False
+    if manifest_state not in {"PRESENT", "ABSENT"}:
+        return False
+    if catalog_issue is not None or catalog_status not in {"PRESENT", "ABSENT"}:
+        return False
+    if _LEGACY_NARRATION_ASSET_ID in catalog_assets:
+        return False
+    if audio_library.status == _STATUS_INVALID:
+        return False
+    if _LEGACY_NARRATION_ASSET_ID in audio_library.entries:
+        return False
+    if _LEGACY_NARRATION_ASSET_ID in audio_library.duplicate_ids:
+        return False
+    file_node = file_nodes_by_ref.get(ref)
+    return bool(file_node and file_node.get("status") == _STATUS_PRESENT)
+
+
 def _build_asset_graph(
     *,
     project_id: str,
@@ -2134,6 +2268,7 @@ def _build_asset_graph(
     closure_nodes: dict[str, dict[str, Any]],
     closure_edges: list[dict[str, str]],
     manifest_records: list[dict[str, Any]],
+    manifest_state: str,
     catalog_assets: dict[str, dict[str, Any]],
     catalog_issue: dict[str, str] | None,
     catalog_status: str,
@@ -2209,6 +2344,7 @@ def _build_asset_graph(
             "manifest": record,
         }
 
+    clip_legacy_narration_refs: dict[str, str | None] = {}
     grade_issues: list[dict[str, Any]] = []
     if doc is not None:
         for track in doc.get("tracks", []) or []:
@@ -2237,6 +2373,7 @@ def _build_asset_graph(
                 }
                 edges.add((track_node_id, "contains", clip_node_id))
                 attrs = clip.get("attrs") or {}
+                clip_legacy_narration_refs[clip_id] = _legacy_narration_clip_ref(clip)
                 src = str(attrs.get("src") or "").split("#", 1)[0].strip()
                 if src:
                     key = _resolve_local(src, fd.FILM_NAME, project_id)
@@ -2283,6 +2420,22 @@ def _build_asset_graph(
                         if clip_id not in ref_info["grades"]:
                             ref_info["grades"].append(clip_id)
                         edges.add((grade_node_id, "renders-with", f"asset:{lut_asset_id}"))
+
+    narration_info = asset_refs.get(_LEGACY_NARRATION_ASSET_ID)
+    if (narration_info is not None
+            and not narration_info.get("grades")
+            and _legacy_narration_asset_is_local_only(
+                narration_info.get("clips", []),
+                clip_legacy_narration_refs,
+                file_nodes_by_ref=file_nodes_by_ref,
+                manifest_records_by_id=manifest_records_by_id,
+                manifest_state=manifest_state,
+                catalog_assets=catalog_assets,
+                catalog_issue=catalog_issue,
+                catalog_status=catalog_status,
+                audio_library=audio_library,
+            )):
+        del asset_refs[_LEGACY_NARRATION_ASSET_ID]
 
     for asset_id in sorted(asset_refs):
         info = asset_refs[asset_id]
@@ -2623,6 +2776,7 @@ def compute_dependency_closure(
                 film_status = _STATUS_UNKNOWN
 
     doc = _parse_film_document(film_text)
+    legacy_narration_refs = _legacy_narration_refs(doc)
     film_revision = (
         fd.revision_of(film_text)
         if film_text is not None and film_status == _STATUS_PRESENT
@@ -2747,6 +2901,26 @@ def compute_dependency_closure(
             if parent is not None:
                 edges.append({"from": parent, "to": key, "relation": relation})
             continue
+        if key in legacy_narration_refs:
+            legacy_status, legacy_reason = _legacy_narration_file_state(root, key)
+            if legacy_status != _STATUS_PRESENT:
+                nodes[key] = {
+                    "ref": key,
+                    "kind": "missing" if legacy_status == _STATUS_MISSING else "invalid",
+                    "status": legacy_status,
+                    "size_bytes": None,
+                    "sha256": None,
+                    "reason": legacy_reason,
+                }
+                if parent is not None:
+                    edges.append({"from": parent, "to": key, "relation": relation})
+                if legacy_status != _STATUS_MISSING:
+                    unresolved.append({
+                        "ref": key,
+                        "discovered_from": parent or fd.FILM_NAME,
+                        "reason": legacy_reason or "UNSAFE_PATH",
+                    })
+                continue
         try:
             path = _readonly_media_path(pid, key, root, storage)
         except fd.FilmError as exc:
@@ -2952,6 +3126,7 @@ def compute_dependency_closure(
         closure_nodes=nodes,
         closure_edges=edges,
         manifest_records=manifest_records,
+        manifest_state=manifest_state,
         catalog_assets=catalog_assets,
         catalog_issue=catalog_issue,
         catalog_status=catalog_status,
