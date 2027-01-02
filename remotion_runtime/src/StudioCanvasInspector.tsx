@@ -700,6 +700,19 @@ type FilmStudioUnmatchedReplacePreview = {
   candidateKind: string;
   candidateLabel: string;
 };
+type FilmStudioMatchedReplacePreview = {
+  projectId: string;
+  targetClipId: string;
+  targetTag: string;
+  targetAt: number;
+  targetDuration: number | null;
+  targetSrc: string;
+  targetLocked: boolean;
+  revision: string;
+  candidateAssetId: string;
+  candidateKind: string;
+  candidateLabel: string;
+};
 type FilmStudioAssetsModel = {
   clips: FilmStudioAssetClip[];
 };
@@ -877,6 +890,17 @@ const normalizeLibraryAssets = (source: unknown[]): FilmStudioLibraryAsset[] => 
     !!asset && typeof asset === "object" && !Array.isArray(asset))
   .filter(asset => ["video","image","audio"].includes(String(asset.type || "").toLowerCase()))
   .map(toLibraryAsset);
+
+const matchedReplaceAssetKind = (clipTag: string): string => {
+  if (clipTag === "video") return "video";
+  if (clipTag === "audio") return "audio";
+  if (clipTag === "img" || clipTag === "iframe") return "image";
+  return "";
+};
+
+const assetThumbnailUrl = (assetId: string, projectId: string): string =>
+  "/api/asset_thumbnail?asset_id=" + encodeURIComponent(assetId) +
+  "&project_id=" + encodeURIComponent(projectId);
 
 type ClipInspectorBuildResult =
   | {ok: true; ops: FilmOperation[]}
@@ -4098,14 +4122,27 @@ const StudioAssets: React.FC<{model: FilmStudioAssetsModel; mode: FilmStudioAsse
   const [preview,setPreview]=useState<FilmStudioUnmatchedReplacePreview | null>(null);
   const [thumbnailState,setThumbnailState]=useState<"loading"|"loaded"|"error">("loading");
   const thumbnailRef=useRef<HTMLImageElement | null>(null);
+  const [replacePreview,setReplacePreview]=useState<FilmStudioMatchedReplacePreview | null>(null);
+  const [replaceThumbnailState,setReplaceThumbnailState]=useState<"loading"|"loaded"|"error">("loading");
+  const replaceThumbnailRef=useRef<HTMLImageElement | null>(null);
+  const [replaceError,setReplaceError]=useState("");
   // Closing Studio clears the timeline surface but leaves the assets portal mounted;
   // drop the transient preview so reopening never shows an obsolete snapshot.
   useEffect(() => {
-    if (!timelineVisible) setPreview(null);
+    if (!timelineVisible) {
+      setPreview(null);
+      setReplacePreview(null);
+      setReplaceError("");
+    }
   }, [timelineVisible]);
 
   const selectedClip=useMemo(() => buildClipInspectorModel(film,selectedId),[film,selectedId]);
   const selectedClipUnmatched=selectedClip?.tag === "unmatched";
+  const selectedClipReplaceKind=matchedReplaceAssetKind(selectedClip?.tag || "");
+  const selectedClipLocked=!!selectedClip && (
+    selectedClip.trackLocked ||
+    Object.prototype.hasOwnProperty.call(selectedClip.attrs,"data-clip-locked")
+  );
   const selectedRequirement=selectedClip ? String(selectedClip.attrs["data-unmatched-requirement"] || "") : "";
   const previewStale=preview != null && (
     preview.projectId !== projectId ||
@@ -4131,8 +4168,7 @@ const StudioAssets: React.FC<{model: FilmStudioAssetsModel; mode: FilmStudioAsse
     if (!selectedClip || selectedClip.tag !== "unmatched") return;
     // Reopening the same candidate reuses the mounted <img> with an unchanged src;
     // the browser fires no new load event, so derive the state from the decoded image.
-    const expectedSrc="/api/asset_thumbnail?asset_id="+encodeURIComponent(asset.id)+
-      "&project_id="+encodeURIComponent(projectId);
+    const expectedSrc=assetThumbnailUrl(asset.id, projectId);
     const image=thumbnailRef.current;
     if (image && image.getAttribute("src") === expectedSrc) {
       setThumbnailState(image.complete ? (image.naturalWidth > 0 ? "loaded" : "error") : "loading");
@@ -4202,7 +4238,7 @@ const StudioAssets: React.FC<{model: FilmStudioAssetsModel; mode: FilmStudioAsse
         data-preview-thumbnail
         className="fs-unmatched-replace-preview-thumb"
         alt=""
-        src={"/api/asset_thumbnail?asset_id="+encodeURIComponent(preview.candidateAssetId)+"&project_id="+encodeURIComponent(preview.projectId)}
+        src={assetThumbnailUrl(preview.candidateAssetId, preview.projectId)}
         onLoad={() => setThumbnailState("loaded")}
         onError={() => setThumbnailState("error")}
       />
@@ -4231,6 +4267,171 @@ const StudioAssets: React.FC<{model: FilmStudioAssetsModel; mode: FilmStudioAsse
     </div>
   ) : null;
 
+  const replacePreviewStale=replacePreview != null && (
+    replacePreview.projectId !== projectId ||
+    replacePreview.targetClipId !== selectedId ||
+    replacePreview.revision !== revision ||
+    !selectedClip ||
+    selectedClip.tag !== replacePreview.targetTag ||
+    selectedClip.at !== replacePreview.targetAt ||
+    selectedClip.duration !== replacePreview.targetDuration ||
+    String(selectedClip.attrs["src"] || "") !== replacePreview.targetSrc ||
+    selectedClipLocked ||
+    replacePreview.targetLocked
+  );
+  const replaceNeedsThumbnail=replacePreview != null && replacePreview.candidateKind !== "audio";
+  const replacePreviewState:"loading"|"ready"|"error"|"stale"=replacePreviewStale
+    ? "stale"
+    : replaceError
+      ? "error"
+      : replaceNeedsThumbnail && replaceThumbnailState === "error"
+        ? "error"
+        : replaceNeedsThumbnail && replaceThumbnailState === "loading"
+          ? "loading"
+          : "ready";
+  const replaceCandidate=replacePreview == null ? null
+    : libraryAssets.find(asset => asset.id === replacePreview.candidateAssetId) || null;
+
+  const startReplacePreview=(asset:FilmStudioLibraryAsset) => {
+    if (!selectedClip || !selectedClipReplaceKind || selectedClipLocked) return;
+    if (asset.kind !== selectedClipReplaceKind) return;
+    setReplaceError("");
+    if (asset.kind === "audio") {
+      setReplaceThumbnailState("loaded");
+    } else {
+      // Same decoded-image reuse rule as the UNMATCHED preview.
+      const expectedSrc="/api/asset_thumbnail?asset_id="+encodeURIComponent(asset.id)+
+        "&project_id="+encodeURIComponent(projectId);
+      const image=replaceThumbnailRef.current;
+      if (image && image.getAttribute("src") === expectedSrc) {
+        setReplaceThumbnailState(image.complete ? (image.naturalWidth > 0 ? "loaded" : "error") : "loading");
+      } else {
+        setReplaceThumbnailState("loading");
+      }
+    }
+    setReplacePreview({
+      projectId,
+      targetClipId:selectedId,
+      targetTag:selectedClip.tag,
+      targetAt:selectedClip.at,
+      targetDuration:selectedClip.duration,
+      targetSrc:String(selectedClip.attrs["src"] || ""),
+      targetLocked:selectedClipLocked,
+      revision,
+      candidateAssetId:asset.id,
+      candidateKind:asset.kind,
+      candidateLabel:asset.label,
+    });
+  };
+  const confirmReplacePreview=async () => {
+    if (!replacePreview) return;
+    const snapshot=filmStore.getSnapshot();
+    const current=buildClipInspectorModel(snapshot.film,snapshot.selectedId);
+    const currentLocked=!!current && (
+      current.trackLocked ||
+      Object.prototype.hasOwnProperty.call(current.attrs,"data-clip-locked")
+    );
+    const mismatch=snapshot.projectId !== replacePreview.projectId ||
+      snapshot.selectedId !== replacePreview.targetClipId ||
+      snapshot.revision !== replacePreview.revision ||
+      !current ||
+      current.tag !== replacePreview.targetTag ||
+      current.at !== replacePreview.targetAt ||
+      current.duration !== replacePreview.targetDuration ||
+      String(current.attrs["src"] || "") !== replacePreview.targetSrc ||
+      currentLocked;
+    if (mismatch) {
+      setReplacePreview(null);
+      setReplaceError("");
+      return;
+    }
+    if (replacePreview.candidateKind !== "audio") {
+      const image=replaceThumbnailRef.current;
+      if (!image || !image.complete || image.naturalWidth <= 0) return;
+    }
+    const candidate=normalizeLibraryAssets(snapshot.libraryAssets)
+      .find(asset => asset.id === replacePreview.candidateAssetId);
+    if (!candidate || candidate.kind !== matchedReplaceAssetKind(replacePreview.targetTag)) {
+      setReplacePreview(null);
+      setReplaceError("");
+      return;
+    }
+    const commit=window.filmStudioCommitPreparedClipOperations;
+    if (typeof commit !== "function") {
+      setReplaceError("当前 Studio 未提供编辑提交接口，无法替换片段媒体。");
+      return;
+    }
+    setReplaceError("");
+    try {
+      const committed=await commit([{
+        op:"replace_media",
+        clip:replacePreview.targetClipId,
+        asset_id:replacePreview.candidateAssetId,
+        source_in:0,
+      }] as unknown as FilmOperation[]);
+      if (!committed) {
+        setReplaceError("替换未提交：影片 revision 已变化或服务端拒绝了该素材，请查看状态提示后重试。");
+        return;
+      }
+      setReplacePreview(null);
+    } catch (error) {
+      setReplaceError("替换片段媒体失败：" + String(error instanceof Error ? error.message : error));
+    }
+  };
+
+  const replacePreviewPanel=replacePreview ? (
+    <div
+      id="fs-clip-replace-preview"
+      className="fs-unmatched-replace-preview"
+      data-replace-state={replacePreviewState}
+      data-replace-base-revision={replacePreview.revision}
+      data-replace-target-clip={replacePreview.targetClipId}
+    >
+      <div className="fs-unmatched-replace-preview-head">替换当前片段媒体预览</div>
+      <div className="fs-unmatched-replace-preview-meta">
+        <span>候选：{replacePreview.candidateLabel}</span>
+        <span>类型：{replacePreview.candidateKind.toUpperCase()}</span>
+        <span>素材时长：{replaceCandidate?.duration != null ? replaceCandidate.duration.toFixed(2)+"s" : "未知"}</span>
+      </div>
+      <div className="fs-unmatched-replace-preview-meta">
+        <span>目标片段：{replacePreview.targetClipId}</span>
+        <span>目标类型：{replacePreview.targetTag.toUpperCase()}</span>
+        <span>目标时长：{replacePreview.targetDuration != null ? replacePreview.targetDuration.toFixed(2)+"s" : "未知"}</span>
+      </div>
+      {replacePreview.candidateKind !== "audio" ? <img
+        ref={replaceThumbnailRef}
+        data-replace-thumbnail
+        className="fs-unmatched-replace-preview-thumb"
+        alt=""
+        src={assetThumbnailUrl(replacePreview.candidateAssetId, replacePreview.projectId)}
+        onLoad={() => setReplaceThumbnailState("loaded")}
+        onError={() => setReplaceThumbnailState("error")}
+      /> : <div className="fs-unmatched-replace-preview-status">音频素材无需缩略图；替换前需确认素材真实时长足以覆盖目标片段。</div>}
+      {replacePreviewState === "loading"
+        ? <div className="fs-unmatched-replace-preview-status">缩略图生成中，确认暂不可用。</div>
+        : replacePreviewState === "error"
+          ? <div className="fs-unmatched-replace-preview-status fs-error">{replaceError || "缩略图加载失败，无法确认替换。"}</div>
+          : replacePreviewState === "stale"
+            ? <div className="fs-unmatched-replace-preview-status fs-error">目标片段或影片已变化，请重新打开预览。</div>
+            : null}
+      <div className="fs-unmatched-replace-preview-actions">
+        <button
+          type="button"
+          className="fs-btn fs-primary"
+          data-replace-confirm
+          disabled={replacePreviewState !== "ready"}
+          onClick={(event) => { event.stopPropagation(); void confirmReplacePreview(); }}
+        >确认替换</button>
+        <button
+          type="button"
+          className="fs-btn"
+          data-replace-cancel
+          onClick={(event) => { event.stopPropagation(); setReplacePreview(null); setReplaceError(""); }}
+        >取消</button>
+      </div>
+    </div>
+  ) : null;
+
   if (mode === "director") return null;
   if (mode === "library") {
     return <>
@@ -4239,6 +4440,7 @@ const StudioAssets: React.FC<{model: FilmStudioAssetsModel; mode: FilmStudioAsse
           ? <div className="fs-empty">素材库没有可直接加入时间线的视频或图片。已上传的项目素材和全局素材会在此显示。</div>
           : libraryAssets.map((asset) => {
             const canPreview=selectedClipUnmatched && (asset.kind === "video" || asset.kind === "image");
+            const canReplace=!!selectedClipReplaceKind && asset.kind === selectedClipReplaceKind;
             return (
               <div className="fs-asset-item" data-react-library-asset={asset.id} key={asset.id}>
                 <span className="fs-asset-icon">{asset.kind.toUpperCase()}</span>
@@ -4255,6 +4457,19 @@ const StudioAssets: React.FC<{model: FilmStudioAssetsModel; mode: FilmStudioAsse
                     startPreview(asset);
                   }}
                 >预览</button> : null}
+                {canReplace ? <button
+                  type="button"
+                  className="fs-btn"
+                  data-replace-asset={asset.id}
+                  disabled={selectedClipLocked}
+                  title={selectedClipLocked
+                    ? "片段或所在轨道已锁定，不能替换媒体"
+                    : "预览替换当前片段的媒体（不写入）"}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    startReplacePreview(asset);
+                  }}
+                >替换</button> : null}
                 <button
                   type="button"
                   className="fs-btn fs-primary"
@@ -4270,6 +4485,7 @@ const StudioAssets: React.FC<{model: FilmStudioAssetsModel; mode: FilmStudioAsse
           })}
       </div>
       {previewPanel}
+      {replacePreviewPanel}
     </>;
   }
   if (!model.clips.length) {

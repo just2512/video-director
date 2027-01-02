@@ -3182,6 +3182,90 @@ def apply_ops(
                 "requirement": str((target.get("attrs") or {}).get("data-unmatched-requirement") or ""),
                 "reason": str((target.get("attrs") or {}).get("data-unmatched-reason") or "UNSPECIFIED"),
             })
+        elif kind == "replace_media":
+            if op.get("_validated_asset") is not True:
+                raise FilmError(
+                    "REPLACE_MEDIA_REQUIRES_USER_ACTION",
+                    "replacement must be resolved by the explicit Studio asset-selection path",
+                    403,
+                )
+            target_id = str(op.get("clip") or "")
+            track, target = _find_clip(out, target_id)
+            _ensure_unlocked(track, target)
+            target_tag = target.get("tag")
+            if target_tag not in {"video", "audio", "img", "iframe"}:
+                raise FilmError(
+                    "REPLACE_MEDIA_TARGET_INVALID",
+                    "replace_media target must be a matched video, audio, image or iframe clip",
+                    422,
+                )
+            replacement = op.get("replacement")
+            if (not isinstance(replacement, dict) or replacement.get("tag") != target_tag
+                    or not isinstance(replacement.get("attrs"), dict)):
+                raise FilmError(
+                    "REPLACE_MEDIA_ASSET_INVALID",
+                    "replacement must carry a validated media update for the target clip",
+                    422,
+                )
+            replacement_attrs = replacement["attrs"]
+            _reject_client_data_link(replacement_attrs, "replace_media")
+            if set(replacement_attrs) - {"src", "data-asset-id"}:
+                raise FilmError(
+                    "REPLACE_MEDIA_ASSET_INVALID",
+                    "replacement may update only src and data-asset-id",
+                    422,
+                )
+            asset_id = str(op.get("asset_id") or "").strip()
+            if not asset_id:
+                raise FilmError("ASSET_ID_REQUIRED", "replacement requires a real asset ID", 400)
+            if str(replacement_attrs.get("data-asset-id") or "").strip() != asset_id:
+                raise FilmError(
+                    "REPLACE_MEDIA_ASSET_ID_MISMATCH",
+                    "replacement asset ID does not match its validated asset reference",
+                    422,
+                )
+            src = _validate_src_syntax(replacement_attrs.get("src"))
+            src_in, src_out = _source_range(src)
+            if src_out is None or src_out <= src_in:
+                raise FilmError(
+                    "REPLACE_MEDIA_SOURCE_RANGE_INVALID",
+                    "replacement source range must be explicit and positive",
+                    422,
+                )
+            target_attrs = target.get("attrs")
+            if not isinstance(target_attrs, dict):
+                raise FilmError("REPLACE_MEDIA_TARGET_INVALID", "target clip attributes are malformed", 422)
+            target_duration = clip_duration(target)
+            if target_duration is None or not math.isfinite(float(target_duration)) or target_duration <= 0:
+                raise FilmError(
+                    "REPLACE_MEDIA_TARGET_INVALID",
+                    f"target clip {target_id} has no positive timeline duration",
+                    422,
+                )
+            if target_tag in {"img", "iframe"} and abs(src_in) > 0.001:
+                raise FilmError(
+                    "REPLACE_MEDIA_SOURCE_RANGE_INVALID",
+                    f"{target_tag} replacement source range must start at zero",
+                    422,
+                )
+            speed = (
+                _number(target_attrs.get("speed", 1), "speed", 0.25, 4)
+                if target_tag in {"video", "audio"} else 1.0
+            )
+            replacement_duration = (src_out - src_in) / speed
+            if abs(replacement_duration - target_duration) > 0.001:
+                raise FilmError(
+                    "REPLACE_MEDIA_DURATION_MISMATCH",
+                    "replacement must preserve the target clip timeline duration",
+                    422,
+                )
+            target_attrs["src"] = src
+            target_attrs["data-asset-id"] = asset_id
+            normalized.append({
+                "op": "replace_media", "clip": target_id, "asset_id": asset_id,
+                "tag": target_tag, "at": _fmt(_number(target_attrs.get("at", 0), "at", 0)),
+                "duration": _fmt(target_duration), "source_in": _fmt(src_in),
+            })
         elif kind == "remove":
             track, clip = _find_clip(out, str(op.get("clip") or ""))
             _ensure_unlocked(track, clip)
@@ -4483,6 +4567,154 @@ def _validate_trim_source_bounds(
             )
 
 
+_REPLACE_MEDIA_TARGET_ASSET_TAG = {"video": "video", "audio": "audio", "img": "img", "iframe": "img"}
+_REPLACE_MEDIA_ALLOWED_KEYS = {"op", "clip", "asset_id", "source_in"}
+
+
+def _probe_replace_media_duration(project_id: str, src: str, target_tag: str) -> float:
+    """Trust only the real replacement asset duration for source-range checks."""
+    from video_director import prober
+
+    path = media_path_for_src(project_id, src)
+    try:
+        probe = prober.probe_media(str(path))
+    except prober.ProbeError as exc:
+        raise FilmError("SOURCE_PROBE_FAILED", f"无法验证替换素材的真实时长：{exc}", 422) from None
+    if target_tag == "video" and not probe.has_video_stream:
+        raise FilmError("VIDEO_STREAM_MISSING", "替换视频素材没有视频流", 422)
+    if target_tag == "audio" and not probe.has_audio_stream:
+        raise FilmError("AUDIO_STREAM_MISSING", "替换音频素材没有音频流", 422)
+    if probe.duration is None or not math.isfinite(float(probe.duration)) or float(probe.duration) <= 0:
+        raise FilmError("SOURCE_DURATION_UNKNOWN", "无法确认替换素材的真实时长", 422)
+    return float(probe.duration)
+
+
+def _prepare_replace_media_ops(
+    project_id: str, document: dict, ops: list[dict], source_label: str,
+) -> list[dict]:
+    """Resolve a user-selected library asset into one atomic in-place media replacement."""
+    if not isinstance(ops, list):
+        return ops
+    media_ops = [op for op in ops if isinstance(op, dict) and op.get("op") == "replace_media"]
+    if not media_ops:
+        return ops
+    if source_label != "studio":
+        raise FilmError(
+            "REPLACE_MEDIA_REQUIRES_USER_ACTION",
+            "matched clip media replacement is available only through an explicit Studio edit",
+            403,
+        )
+    if len(ops) != 1 or len(media_ops) != 1:
+        raise FilmError(
+            "REPLACE_MEDIA_MUST_BE_ATOMIC",
+            "replace_media must be the only operation in its transaction",
+            422,
+        )
+    op = ops[0]
+    forbidden = sorted(set(op) - _REPLACE_MEDIA_ALLOWED_KEYS)
+    if forbidden:
+        raise FilmError(
+            "REPLACE_MEDIA_ASSET_INVALID",
+            "clients must select an asset ID only; internal media descriptors and reserved fields are not accepted",
+            422,
+        )
+    target_id = str(op.get("clip") or "")
+    track, target = _find_clip(document, target_id)
+    _ensure_unlocked(track, target)
+    target_tag = target.get("tag")
+    expected_asset_tag = _REPLACE_MEDIA_TARGET_ASSET_TAG.get(target_tag)
+    if expected_asset_tag is None:
+        raise FilmError(
+            "REPLACE_MEDIA_TARGET_INVALID",
+            "replace_media target must be a matched video, audio, image or iframe clip",
+            422,
+        )
+    target_attrs = target.get("attrs")
+    if not isinstance(target_attrs, dict):
+        raise FilmError("REPLACE_MEDIA_TARGET_INVALID", "target clip attributes are malformed", 422)
+    target_src = str(target_attrs.get("src") or "")
+    try:
+        target_src_in, target_src_out = _source_range(target_src)
+        target_duration = clip_duration(target)
+    except FilmError:
+        raise FilmError(
+            "REPLACE_MEDIA_TARGET_INVALID",
+            f"target clip {target_id} has a malformed source range or speed",
+            422,
+        ) from None
+    if target_src_out is None or target_src_out <= target_src_in:
+        raise FilmError(
+            "REPLACE_MEDIA_TARGET_INVALID",
+            f"target clip {target_id} has no explicit source range",
+            422,
+        )
+    if target_duration is None or not math.isfinite(float(target_duration)) or target_duration <= 0:
+        raise FilmError(
+            "REPLACE_MEDIA_TARGET_INVALID",
+            f"target clip {target_id} has no positive timeline duration",
+            422,
+        )
+    target_speed = (
+        _number(target_attrs.get("speed", 1), "speed", 0.25, 4)
+        if target_tag in {"video", "audio"} else 1.0
+    )
+    at = _number(target_attrs.get("at", 0), "at", 0)
+    asset_id = str(op.get("asset_id") or "").strip()
+    if not asset_id:
+        raise FilmError("ASSET_ID_REQUIRED", "replacement requires a real asset ID", 400)
+    source_in = _number(op.get("source_in", 0), "source_in", 0)
+    resolved = library_asset_clip(project_id, asset_id, at, still_duration=target_duration)
+    resolved_tag = resolved.get("tag") if isinstance(resolved, dict) else None
+    if resolved_tag not in {"video", "audio", "img"}:
+        raise FilmError("REPLACE_MEDIA_ASSET_INVALID", "asset resolver returned invalid media type", 422)
+    if resolved_tag != expected_asset_tag:
+        raise FilmError(
+            "REPLACE_MEDIA_ASSET_TYPE_MISMATCH",
+            f"{target_tag} clip can only be replaced by a {expected_asset_tag} asset",
+            422,
+        )
+    resolved_attrs = resolved.get("attrs")
+    if not isinstance(resolved_attrs, dict):
+        raise FilmError("REPLACE_MEDIA_ASSET_INVALID", "asset resolver returned invalid clip attributes", 422)
+    resolved_attrs = copy.deepcopy(resolved_attrs)
+    _reject_client_data_link(resolved_attrs, "replace_media")
+    if str(resolved_attrs.get("data-asset-id") or "").strip() != asset_id:
+        raise FilmError("REPLACE_MEDIA_ASSET_ID_MISMATCH", "asset resolver returned a different asset ID", 422)
+    resolved_src = _validate_src_syntax(resolved_attrs.get("src"))
+    base_src = resolved_src.split("#", 1)[0]
+    if expected_asset_tag == "img":
+        if abs(source_in) > 0.001:
+            raise FilmError("REPLACE_MEDIA_SOURCE_RANGE_INVALID", "image replacement source_in must be zero", 422)
+        source_in = 0.0
+        new_src = _validate_src_syntax(f"{base_src}#t=0,{_fmt(target_duration)}")
+    else:
+        asset_duration = _probe_replace_media_duration(project_id, base_src, target_tag)
+        source_span = target_duration * target_speed
+        source_out = source_in + source_span
+        if source_out <= source_in + 0.001:
+            raise FilmError("REPLACE_MEDIA_SOURCE_RANGE_INVALID", "replacement source span must be positive", 422)
+        if source_out > asset_duration + 0.001:
+            raise FilmError(
+                "REPLACE_MEDIA_SOURCE_RANGE_UNAVAILABLE",
+                "selected asset does not contain the required source interval",
+                422,
+            )
+        new_src = _validate_src_syntax(_with_source_range(base_src, source_in, source_out))
+    replacement = {
+        "id": target_id,
+        "tag": target_tag,
+        "attrs": {"src": new_src, "data-asset-id": asset_id},
+    }
+    return [{
+        "op": "replace_media",
+        "clip": target_id,
+        "asset_id": asset_id,
+        "source_in": _fmt(source_in),
+        "replacement": replacement,
+        "_validated_asset": True,
+    }]
+
+
 def _prepare_unmatched_replacement_ops(
     project_id: str, document: dict, ops: list[dict], source_label: str,
 ) -> list[dict]:
@@ -4569,6 +4801,7 @@ def edit_project_film(
             raise FilmError("REVISION_CONFLICT", "影片文档已变化；该 AI 提案已过期，请重新生成提案。", 409)
         original_doc = current["doc"]
         prepared_ops = _prepare_unmatched_replacement_ops(pid, original_doc, ops, source_label)
+        prepared_ops = _prepare_replace_media_ops(pid, original_doc, prepared_ops, source_label)
         doc, normalized = apply_ops(original_doc, prepared_ops, allow_source_extension=True)
         _validate_slip_source_bounds(pid, doc, normalized)
         _validate_trim_source_bounds(pid, original_doc, doc, normalized)
