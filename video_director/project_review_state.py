@@ -23,6 +23,8 @@ REVIEW_STATE_REF = ".video-director/reviews/review-state.json"
 REVIEWS_REL = ".video-director/reviews"
 REVIEW_STATE_NAME = "review-state.json"
 ITEM_TYPES = {"annotation", "comment", "question"}
+ITEM_STATUSES = {"open", "resolved"}
+DEFAULT_ITEM_STATUS = "open"
 GEOMETRY_KINDS = {"rect", "point", "freehand"}
 MAX_ITEMS = 500
 MAX_TEXT = 4000
@@ -362,7 +364,7 @@ def _validate_item_fields(item: Any, seen_ids: set[str], reviews: Path | None) -
     if not isinstance(item, dict):
         raise ReviewStateError("INVALID_REVIEW_STATE", "review item 必须是对象")
     allowed = {"id", "type", "film_revision", "clip_id", "time", "time_range",
-               "geometry", "text", "screenshot", "resource_snapshot"}
+               "geometry", "text", "screenshot", "resource_snapshot", "status"}
     unknown = set(item) - allowed
     if unknown:
         raise ReviewStateError(
@@ -382,6 +384,13 @@ def _validate_item_fields(item: Any, seen_ids: set[str], reviews: Path | None) -
     record: dict[str, Any] = {
         "id": item_id, "type": item_type, "film_revision": film_revision.strip(),
     }
+    # ``status`` is optional on disk: legacy items without it normalize to
+    # "open", and normalized output always carries the field so callers and
+    # validate_review_state round-trip consistently.
+    status = item.get("status", DEFAULT_ITEM_STATUS)
+    if not isinstance(status, str) or status not in ITEM_STATUSES:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "status 只能是 open 或 resolved")
+    record["status"] = status
     if "clip_id" in item:
         clip_id = item["clip_id"]
         if not isinstance(clip_id, str) or not clip_id.strip():
@@ -552,6 +561,122 @@ def save_review_state(project_id: str, state: dict) -> dict:
         if path is None:
             raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看目录不可用")
         return _write_review_state_locked(pid, path, state)
+
+
+_MUTATION_ACTIONS = {"update_text", "resolve", "reopen", "delete"}
+
+
+def _apply_item_mutation(pid: str, expected_revision: str, item_id: str,
+                         action: str, *, text: Any = None,
+                         status: str | None = None) -> dict:
+    """Apply one revision-bound mutation to a current-revision review item.
+
+    Pre-lock checks mirror append/create: a rejected request must not create
+    plans/ or project.lock.  The checks are repeated inside project_lock so the
+    FilmDocument revision and the item list are read and written atomically.
+    Historical-revision items are read-only; screenshots are never deleted.
+    """
+    if not isinstance(expected_revision, str) or not expected_revision.strip():
+        raise ReviewStateError("EXPECTED_REVISION_REQUIRED", "审看记录变更需要明确的影片版本")
+    revision = expected_revision.strip()
+    if not isinstance(item_id, str) or not _ID_RE.fullmatch(item_id):
+        raise ReviewStateError("INVALID_REVIEW_STATE", "review item id 不合法")
+    if action not in _MUTATION_ACTIONS:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "不支持的审看记录操作")
+    if action == "update_text":
+        if text is not None and (not isinstance(text, str) or len(text) > MAX_TEXT):
+            raise ReviewStateError("INVALID_REVIEW_STATE", "text 不合法")
+        if status is not None:
+            raise ReviewStateError("INVALID_REVIEW_STATE", "text 变更不接受 status")
+    elif action in {"resolve", "reopen"}:
+        expected_status = "resolved" if action == "resolve" else "open"
+        if status != expected_status:
+            raise ReviewStateError("INVALID_REVIEW_STATE", "status 只能是 open 或 resolved")
+        if text is not None:
+            raise ReviewStateError("INVALID_REVIEW_STATE", "status 变更不接受 text")
+    elif text is not None or status is not None:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "删除不接受额外字段")
+
+    def check() -> tuple[str, dict, int]:
+        film_state = fd.read_project_film(pid)
+        if not film_state.get("exists"):
+            raise ReviewStateError("FILM_NOT_INITIALIZED", "当前项目尚未初始化 film.html")
+        current_revision = str(film_state.get("rev") or "")
+        if current_revision != revision:
+            raise ReviewStateError(
+                "REVISION_CONFLICT", "影片文档已变化；审看记录未变更，请重新载入。")
+        state = _load_review_state_unlocked(pid)
+        matches = [index for index, entry in enumerate(state["items"])
+                   if entry.get("id") == item_id]
+        if not matches:
+            raise ReviewStateError("REVIEW_ITEM_NOT_FOUND", "审看记录不存在。")
+        if len(matches) != 1:
+            raise ReviewStateError("INVALID_REVIEW_STATE", "审看记录 id 不唯一。")
+        index = matches[0]
+        if str(state["items"][index].get("film_revision") or "").strip() != current_revision:
+            raise ReviewStateError(
+                "REVIEW_ITEM_READ_ONLY", "历史版本的审看记录为只读，不能修改或删除。")
+        return current_revision, state, index
+
+    _validated_project_root(pid)
+    check()
+    with project_lock(pid):
+        _validated_project_root(pid)
+        current_revision, state, index = check()
+        items = copy.deepcopy(state["items"])
+        if action == "delete":
+            del items[index]
+        elif action == "update_text":
+            if text is None:
+                items[index].pop("text", None)
+            else:
+                items[index]["text"] = text
+        else:
+            items[index]["status"] = status
+        merged = {"schema": state["schema"], "items": items}
+        path = review_state_path(pid, create=True)
+        if path is None:
+            raise ReviewStateError("REVIEW_PATH_UNSAFE", "审看目录不可用")
+        normalized = _write_review_state_locked(pid, path, merged)
+        updated = None
+        if action != "delete":
+            updated = next(entry for entry in normalized["items"] if entry["id"] == item_id)
+        return {"revision": current_revision, "state": normalized, "item": updated}
+
+
+def update_review_item_for_revision(project_id: str, expected_revision: str,
+                                    item_id: str, *, text: str | None = None) -> dict:
+    """Update ``text`` of a current-revision item; ``None`` removes the field.
+
+    comment/question items require text, so removing it fails with
+    INVALID_REVIEW_STATE without writing.  Returns
+    ``{"revision", "state", "item"}``.
+    """
+    pid = fd.validate_project_id(project_id)
+    return _apply_item_mutation(pid, expected_revision, item_id, "update_text", text=text)
+
+
+def set_review_item_status_for_revision(project_id: str, expected_revision: str,
+                                        item_id: str, status: str) -> dict:
+    """Set ``open``/``resolved`` on a current-revision item.
+
+    Returns ``{"revision", "state", "item"}``.
+    """
+    pid = fd.validate_project_id(project_id)
+    if not isinstance(status, str) or status not in ITEM_STATUSES:
+        raise ReviewStateError("INVALID_REVIEW_STATE", "status 只能是 open 或 resolved")
+    action = "resolve" if status == "resolved" else "reopen"
+    return _apply_item_mutation(pid, expected_revision, item_id, action, status=status)
+
+
+def delete_review_item_for_revision(project_id: str, expected_revision: str,
+                                    item_id: str) -> dict:
+    """Remove one current-revision item; screenshot files are retained.
+
+    Returns ``{"revision", "state", "item": None}``.
+    """
+    pid = fd.validate_project_id(project_id)
+    return _apply_item_mutation(pid, expected_revision, item_id, "delete")
 
 
 def _validate_screenshot_target(pid: str, film_state: dict, revision: str,
