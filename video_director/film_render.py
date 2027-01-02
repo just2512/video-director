@@ -1524,6 +1524,8 @@ def _validate_source_ranges(project_id: str, doc: dict, resource_snapshot=None) 
             if clip["tag"] == "audio" and not probe.has_audio_stream:
                 raise FilmRenderError("AUDIO_STREAM_MISSING", f"音频片段 {clip['id']} 指向的素材没有音频流：{path.name}", 422)
             if probe.duration is not None and src_out > float(probe.duration) + 0.05:
+                if fd.is_loopable_audio_clip(clip) and src_in < float(probe.duration):
+                    continue
                 raise FilmRenderError(
                     "SOURCE_RANGE_OUT_OF_BOUNDS",
                     f"片段 {clip['id']} 的源出点 {src_out:.3f}s 超出素材时长 {float(probe.duration):.3f}s。",
@@ -1638,12 +1640,16 @@ def _audio_specs(project_id: str, doc: dict, duration: float, resource_snapshot=
                         422,
                     )
                 continue
+            loop_source = False
             if probe.duration is not None and src_out > float(probe.duration) + 0.05:
-                raise FilmRenderError(
-                    "SOURCE_RANGE_OUT_OF_BOUNDS",
-                    f"片段 {clip['id']} 的源出点 {src_out:.3f}s 超出素材时长 {float(probe.duration):.3f}s。",
-                    422,
-                )
+                if fd.is_loopable_audio_clip(clip) and src_in < float(probe.duration):
+                    loop_source = True
+                else:
+                    raise FilmRenderError(
+                        "SOURCE_RANGE_OUT_OF_BOUNDS",
+                        f"片段 {clip['id']} 的源出点 {src_out:.3f}s 超出素材时长 {float(probe.duration):.3f}s。",
+                        422,
+                    )
             if start >= duration:
                 continue
             specs.append({
@@ -1654,6 +1660,7 @@ def _audio_specs(project_id: str, doc: dict, duration: float, resource_snapshot=
                 "volume_envelope": fd._parse_volume_envelope(attrs.get("volume_envelope")),
                 "fade_in": fd._parse_fade(attrs.get("fade"))[0],
                 "fade_out": fd._parse_fade(attrs.get("fade"))[1],
+                "loop": loop_source,
             })
     return specs
 
@@ -1682,6 +1689,8 @@ def _mux_audio(
         return
     command = [ffmpeg, "-y", "-loglevel", "error", "-i", str(silent_video)]
     for spec in specs:
+        if spec.get("loop"):
+            command.extend(["-stream_loop", "-1"])
         command.extend(["-i", spec["path"]])
     filters = []
     labels = []
