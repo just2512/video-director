@@ -2178,7 +2178,7 @@
       }
     };
   }
-  function waitForPresentedVideoFrame(el,entry,clip,desired,previousPresentedFrames,previousPresentedMediaTime,frameNumber,timelineTime){
+  function waitForPresentedVideoFrame(el,entry,clip,desired,previousPresentedFrames,previousPresentedMediaTime,frameNumber,timelineTime,maxWaitRate){
     var resolvePromise,rejectPromise,done=false,timer=0,callbackId=null;
     var sourceFps=finite(clip.source_fps,finite(state.fps,30));
     var timeTolerance=0.5/Math.max(1,sourceFps)+0.002;
@@ -2191,7 +2191,13 @@
     var promise=new Promise(function(resolve,reject){resolvePromise=resolve;rejectPromise=reject;});
     var originalPlaybackRate=Number(el&&el.playbackRate);
     if(!Number.isFinite(originalPlaybackRate)||originalPlaybackRate<=0)originalPlaybackRate=1;
-    var waitPlaybackRate=Math.min(originalPlaybackRate,1);
+    // Initial waits keep up to 1x (a paused seek can land on an earlier frame
+    // and must still reach the target before the 12s deadline).  Overshoot
+    // retries opt into a slower temporary rate so heavy decoders can deliver
+    // the pre-roll target frame before advancing past it.
+    var waitRateCap=Number(maxWaitRate);
+    if(!Number.isFinite(waitRateCap)||waitRateCap<=0)waitRateCap=1;
+    var waitPlaybackRate=Math.min(originalPlaybackRate,waitRateCap);
     var playbackRateAdjusted=false;
     function restorePlaybackRate(){
       if(!playbackRateAdjusted)return;
@@ -2294,6 +2300,12 @@
         finish(null,{mediaTime:mediaTime,presentedFrames:presentedFrames});
         return;
       }
+      if(frameAdvanced&&Number.isFinite(mediaTime)&&mediaTime>desired+timeTolerance){
+        var overshootError=new Error('视频片段 '+clip.id+' 播放越过目标源时间 '+desired.toFixed(6)+'s（当前 '+mediaTime.toFixed(6)+'s），将重新定位');
+        overshootError.filmFrameOvershot=true;
+        finish(overshootError);
+        return;
+      }
       requestNext();
     }
     function numberOrNull(value){
@@ -2360,8 +2372,20 @@
       var desired=mediaTime(clip,t);
       if(Number.isFinite(el.duration)&&el.duration>0)desired=Math.min(desired,Math.max(0,el.duration-0.001));
       var sourceFps=finite(clip.source_fps,finite(state.fps,30));
+      if(tag==='video'&&Number.isFinite(sourceFps)&&sourceFps>0
+          &&Number.isFinite(el.duration)&&el.duration>0){
+        // Source frame times are on a 1/sourceFps grid starting at 0.  Snap
+        // desired to the nearest source frame before seeking so a target of
+        // (n+0.5)/fps can never nondeterministically match either neighbour.
+        var frameCount=Math.max(1,Math.round(el.duration*sourceFps));
+        var snapped=Math.min(Math.max(0,Math.round(desired*sourceFps)),frameCount-1)/sourceFps;
+        if(Math.abs(snapped-desired)<=0.5/Math.max(1,sourceFps)+0.002)desired=snapped;
+      }
       var seekThreshold=Math.max(0.001,0.5/Math.max(1,sourceFps));
-      var needsSeek=Math.abs(finite(el.currentTime,0)-desired)>seekThreshold;
+      var presentationTolerance=0.5/Math.max(1,sourceFps)+0.002;
+      var lastPresented=Number(entry.lastPresentedMediaTime);
+      var presentationStale=Number.isFinite(lastPresented)&&Math.abs(lastPresented-desired)>presentationTolerance;
+      var needsSeek=Math.abs(finite(el.currentTime,0)-desired)>seekThreshold||presentationStale;
       var frameWait=null;
       if(tag==='video'&&needsSeek){
         if(typeof el.requestVideoFrameCallback!=='function'){
@@ -2422,7 +2446,35 @@
       }
       if(frameWait){
         frameWait.startPlayback();
-        var presented=await frameWait.promise;
+        var presented=null;
+        try{
+          presented=await frameWait.promise;
+        }catch(error){
+          if(!error||!error.filmFrameOvershot)throw error;
+          // A heavy decoder can drop the first frames after play() and skip
+          // the exact target.  Retry from a short pre-roll window (slow wait
+          // rate) so the target frame is presented and still RVFC-verified.
+          for(var retryAttempt=1;retryAttempt<=2&&!presented;retryAttempt++){
+            var retryTarget=retryAttempt===1
+              ?desired
+              :Math.max(0,desired-Math.max(0.15*retryAttempt,3/Math.max(1,sourceFps)));
+            try{el.pause();}catch(_){}
+            frameWait=waitForPresentedVideoFrame(el,entry,clip,desired,entry.lastPresentedFrames,entry.lastPresentedMediaTime,frameNumber,t,0.25);
+            var retrySeeked=waitForEvent(el,'seeked',12000);
+            el.currentTime=retryTarget;
+            await retrySeeked;
+            // Register before seeking and allow a paused seek to present the
+            // target frame before playback could skip it; startPlayback is a
+            // no-op when RVFC already confirmed the target.
+            await new Promise(function(resolve){setTimeout(resolve,100);});
+            frameWait.startPlayback();
+            try{
+              presented=await frameWait.promise;
+            }catch(retryError){
+              if(!retryError||!retryError.filmFrameOvershot||retryAttempt>=2)throw retryError;
+            }
+          }
+        }
         if(!presented)throw new Error('视频片段 '+clip.id+' 未确认所需时间的呈现帧');
         if(Number.isFinite(presented.presentedFrames))entry.lastPresentedFrames=presented.presentedFrames;
         entry.lastPresentedMediaTime=presented.mediaTime;
