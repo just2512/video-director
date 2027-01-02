@@ -1,4 +1,4 @@
-// Structured Grade v1/v2 execution: Basic + optional 1D/3D .cube LUT.
+// Structured Grade v1-v4 execution: Basic + optional 1D/3D .cube LUT chain.
 // One shared WebGL2 engine (or a CPU fallback) applies the exact same math in
 // preview, Screening/look and offline frame capture. No second render path.
 (function () {
@@ -25,6 +25,11 @@
   const V3_TOP_LEVEL_KEYS = [
     'version', 'space', 'exposure_domain', 'basic', 'wheels', 'curves', 'hsl', 'lut',
   ];
+  const V4_TOP_LEVEL_KEYS = [
+    'version', 'space', 'exposure_domain', 'basic', 'wheels', 'curves', 'hsl', 'luts',
+  ];
+  const MAX_CHAIN_LUTS = 4;
+  const MAX_GRADE_CHAIN_LENGTH = 64000;
   const WHEEL_CHANNELS = ['r', 'g', 'b', 'm'];
   const WHEEL_DEFAULTS = Object.freeze({
     lift: Object.freeze({ r: 0, g: 0, b: 0, m: 0 }),
@@ -182,6 +187,91 @@
     }
     return result;
   }
+  function round6(value) {
+    const rounded = Math.round(value * 1e6) / 1e6;
+    return rounded === 0 ? 0 : rounded;
+  }
+  function parseV4Basic(value) {
+    const basic = parseV3Basic(value);
+    const result = {};
+    for (const key of Object.keys(basic)) result[key] = round6(basic[key]);
+    return result;
+  }
+  function parseV4Wheels(value) {
+    const wheels = parseV3Wheels(value);
+    const result = {};
+    for (const name of ['lift', 'gamma', 'gain']) {
+      result[name] = {};
+      for (const channel of WHEEL_CHANNELS) {
+        result[name][channel] = round6(wheels[name][channel]);
+      }
+    }
+    return result;
+  }
+  function parseV4Curve(value, name) {
+    const points = parseV3Curve(value, name);
+    const rounded = points.map(([x, y]) => [round6(x), round6(y)]);
+    for (let index = 1; index < rounded.length; index += 1) {
+      if (rounded[index][0] <= rounded[index - 1][0]) {
+        throw fail('INVALID_GRADE', 'curves.' + name + ' 四舍五入后 x 必须严格递增');
+      }
+      if (rounded[index][1] < rounded[index - 1][1]) {
+        throw fail('INVALID_GRADE', 'curves.' + name + ' 四舍五入后 y 不能递减');
+      }
+    }
+    if (rounded[0][0] !== 0 || rounded[rounded.length - 1][0] !== 1) {
+      throw fail('INVALID_GRADE', 'curves.' + name + ' 首尾 x 必须分别为 0 和 1');
+    }
+    return rounded;
+  }
+  function parseV4Curves(value) {
+    const curves = strictObject(value, 'curves', CURVE_NAMES);
+    const result = {};
+    for (const name of CURVE_NAMES) result[name] = parseV4Curve(curves[name], name);
+    return result;
+  }
+  function parseV4Hsl(value) {
+    const hsl = parseV3Hsl(value);
+    const result = {};
+    for (const band of HSL_BAND_NAMES) {
+      result[band] = {};
+      for (const field of HSL_FIELD_NAMES) {
+        result[band][field] = round6(hsl[band][field]);
+      }
+    }
+    return result;
+  }
+  function parseV4Luts(value) {
+    if (!Array.isArray(value)) throw fail('INVALID_GRADE', 'luts 必须是数组');
+    if (value.length > MAX_CHAIN_LUTS) {
+      throw fail('INVALID_GRADE', 'luts 最多允许 ' + MAX_CHAIN_LUTS + ' 个 LUT');
+    }
+    const result = [];
+    for (let index = 0; index < value.length; index += 1) {
+      const item = value[index];
+      const label = 'luts[' + index + ']';
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+        throw fail('INVALID_GRADE', label + ' 必须是对象');
+      }
+      for (const key of Object.keys(item)) {
+        if (!['asset_id', 'strength'].includes(key)) {
+          throw fail('INVALID_GRADE', '未知 ' + label + ' 字段：' + key);
+        }
+      }
+      if (!Object.prototype.hasOwnProperty.call(item, 'asset_id')) {
+        throw fail('INVALID_GRADE', label + ' 缺少字段：asset_id');
+      }
+      const assetId = item.asset_id;
+      if (typeof assetId !== 'string' || /[\r\n]/.test(assetId) || !ASSET_ID.test(assetId)) {
+        throw fail('INVALID_GRADE', label + '.asset_id 无效');
+      }
+      const strength = round6(item.strength === undefined ? 1
+        : strictNum(item.strength, label + '.strength', 0, 1));
+      if (strength === 0) continue;
+      result.push({ asset_id: assetId, strength });
+    }
+    return result;
+  }
   function parseV3Lut(value) {
     if (value === undefined || value === null) return null;
     if (typeof value !== 'object' || Array.isArray(value)) {
@@ -201,6 +291,7 @@
   }
   function parseGrade(text) {
     let value = text;
+    const rawText = typeof text === 'string' ? text : null;
     if (typeof value === 'string') {
       if (!value) return null;
       try { value = JSON.parse(value); } catch (_) { throw fail('INVALID_GRADE', 'Grade 不是合法 JSON'); }
@@ -208,8 +299,41 @@
     if (value == null) return null;
     if (typeof value !== 'object' || Array.isArray(value)) throw fail('INVALID_GRADE', 'Grade 必须是对象');
     const version = value.version;
-    if (typeof version !== 'number' || (version !== 1 && version !== 2 && version !== 3)) {
-      throw fail('INVALID_GRADE', 'Grade version 必须是数字 1、2 或 3');
+    if (typeof version !== 'number' || (version !== 1 && version !== 2 && version !== 3 && version !== 4)) {
+      throw fail('INVALID_GRADE', 'Grade version 必须是数字 1、2、3 或 4');
+    }
+    if (version === 4) {
+      if (rawText !== null) {
+        if (rawText.length > MAX_GRADE_CHAIN_LENGTH) throw fail('FIELD_TOO_LARGE', 'data-film-grade 太长');
+        const literal = rawText.match(/"version"\s*:\s*(-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)/);
+        if (literal && literal[1] !== '4') throw fail('INVALID_GRADE', 'Grade version 必须是整数 4');
+      }
+      for (const key of Object.keys(value)) {
+        if (!V4_TOP_LEVEL_KEYS.includes(key)) throw fail('INVALID_GRADE', '未知 Grade 字段：' + key);
+      }
+      if (value.space !== undefined && value.space !== 'rec709') throw fail('INVALID_GRADE', '只支持 rec709');
+      const domain = value.exposure_domain === undefined ? 'display' : value.exposure_domain;
+      if (typeof domain !== 'string' || !EXPOSURE_DOMAINS.includes(domain)) {
+        throw fail('INVALID_GRADE', 'exposure_domain 只支持 display 或 linear');
+      }
+      for (const section of ['basic', 'wheels', 'curves', 'hsl']) {
+        if (!Object.prototype.hasOwnProperty.call(value, section)) {
+          throw fail('INVALID_GRADE', 'Grade v4 缺少字段：' + section);
+        }
+      }
+      if (!Object.prototype.hasOwnProperty.call(value, 'luts')) {
+        throw fail('INVALID_GRADE', 'Grade v4 缺少字段：luts');
+      }
+      return {
+        version: 4,
+        space: 'rec709',
+        exposure_domain: domain,
+        basic: parseV4Basic(value.basic),
+        wheels: parseV4Wheels(value.wheels),
+        curves: parseV4Curves(value.curves),
+        hsl: parseV4Hsl(value.hsl),
+        luts: parseV4Luts(value.luts),
+      };
     }
     if (version === 3) {
       for (const key of Object.keys(value)) {
@@ -271,8 +395,12 @@
   }
   function isNeutral(grade) {
     if (!grade) return true;
-    if (grade.lut) return false;
-    if (grade.version === 3) {
+    if (grade.version === 4) {
+      if (grade.luts && grade.luts.length) return false;
+    } else if (grade.lut) {
+      return false;
+    }
+    if (grade.version === 3 || grade.version === 4) {
       if (!Object.keys(V2_BASIC_DEFAULTS).every(
         (key) => Math.abs(grade.basic[key] - V2_BASIC_DEFAULTS[key]) <= 1e-9)) return false;
       if (grade.exposure_domain !== 'display'
@@ -381,7 +509,7 @@
       + (basic.whites / 100) * 0.30 * whites;
   }
   function applyBasic(r, g, b, basic, options) {
-    const v2 = !!(options && (options.version === 2 || options.version === 3));
+    const v2 = !!(options && (options.version === 2 || options.version === 3 || options.version === 4));
     const linear = v2 && options.exposure_domain === 'linear';
     const exposure = Math.pow(2, basic.exposure_ev);
     let rr, gg, bb;
@@ -737,9 +865,25 @@
     return out;
   }
 
+  function resolveEngineLuts(grade, lut) {
+    if (grade.version === 4) {
+      const required = Array.isArray(grade.luts) ? grade.luts.length : 0;
+      if (required === 0) return [];
+      if (!Array.isArray(lut) || lut.length !== required) {
+        throw fail('GRADE_LUT_MISSING', 'Grade v4 LUT 链不完整');
+      }
+      return lut.map((item, index) => {
+        if (!item) throw fail('GRADE_LUT_MISSING', 'Grade v4 LUT 链不完整');
+        return { lut: item, strength: grade.luts[index].strength };
+      });
+    }
+    if (!lut || Array.isArray(lut)) return [];
+    return [{ lut, strength: grade.lut ? grade.lut.strength : 1 }];
+  }
+
   function createEngine() {
     let gl = null, canvas = null, program = null, uniforms = {}, sourceTex = null;
-    let lut3dTex = null, lut2dTex = null, lutKey = '', lutTextureInfo = null;
+    const lutSlotState = [];
     let disabled = false;
 
     function initGl() {
@@ -764,9 +908,13 @@
       uniform float uExposure, uContrast, uSaturation, uTemp, uTint;
       uniform float uVibrance, uHighlights, uShadows, uWhites, uBlacks;
       uniform float uGradeV2, uLinearExposure, uGradeV3;
-      uniform int uLutKind; uniform float uLutStrength, uLutSize;
-      uniform sampler3D uLut3D; uniform sampler2D uLut2D;
-      uniform vec3 uDomainMin, uDomainMax;
+      uniform int uLutKind[4];
+      uniform float uLutStrength[4], uLutSize[4];
+      uniform sampler3D uLut3D0; uniform sampler3D uLut3D1;
+      uniform sampler3D uLut3D2; uniform sampler3D uLut3D3;
+      uniform sampler2D uLut2D0; uniform sampler2D uLut2D1;
+      uniform sampler2D uLut2D2; uniform sampler2D uLut2D3;
+      uniform vec3 uDomainMin[4], uDomainMax[4];
       uniform vec4 uLift, uGamma, uGain;
       uniform vec4 uCurvePts[64];
       uniform int uCurveCount[4];
@@ -815,17 +963,38 @@
         float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
         return vec3(luma) + (c - vec3(luma)) * uSaturation;
       }
-      vec3 sampleLut(vec3 c){
-        vec3 span = max(uDomainMax - uDomainMin, vec3(1e-6));
-        vec3 t = clamp((c - uDomainMin) / span, 0.0, 1.0);
-        if (uLutKind == 2) {
-          vec3 coord = (t * (uLutSize - 1.0) + 0.5) / uLutSize;
-          return texture(uLut3D, coord).rgb;
+      vec3 sampleLutAt(int slot, vec3 c){
+        vec3 span = max(uDomainMax[slot] - uDomainMin[slot], vec3(1e-6));
+        vec3 t = clamp((c - uDomainMin[slot]) / span, 0.0, 1.0);
+        int kind = uLutKind[slot];
+        float size = uLutSize[slot];
+        vec3 sampled = c;
+        if (slot == 0) {
+          if (kind == 2) sampled = texture(uLut3D0, (t * (size - 1.0) + 0.5) / size).rgb;
+          else sampled = vec3(
+            texture(uLut2D0, vec2((t.r * (size - 1.0) + 0.5) / size, 0.5)).r,
+            texture(uLut2D0, vec2((t.g * (size - 1.0) + 0.5) / size, 0.5)).g,
+            texture(uLut2D0, vec2((t.b * (size - 1.0) + 0.5) / size, 0.5)).b);
+        } else if (slot == 1) {
+          if (kind == 2) sampled = texture(uLut3D1, (t * (size - 1.0) + 0.5) / size).rgb;
+          else sampled = vec3(
+            texture(uLut2D1, vec2((t.r * (size - 1.0) + 0.5) / size, 0.5)).r,
+            texture(uLut2D1, vec2((t.g * (size - 1.0) + 0.5) / size, 0.5)).g,
+            texture(uLut2D1, vec2((t.b * (size - 1.0) + 0.5) / size, 0.5)).b);
+        } else if (slot == 2) {
+          if (kind == 2) sampled = texture(uLut3D2, (t * (size - 1.0) + 0.5) / size).rgb;
+          else sampled = vec3(
+            texture(uLut2D2, vec2((t.r * (size - 1.0) + 0.5) / size, 0.5)).r,
+            texture(uLut2D2, vec2((t.g * (size - 1.0) + 0.5) / size, 0.5)).g,
+            texture(uLut2D2, vec2((t.b * (size - 1.0) + 0.5) / size, 0.5)).b);
+        } else {
+          if (kind == 2) sampled = texture(uLut3D3, (t * (size - 1.0) + 0.5) / size).rgb;
+          else sampled = vec3(
+            texture(uLut2D3, vec2((t.r * (size - 1.0) + 0.5) / size, 0.5)).r,
+            texture(uLut2D3, vec2((t.g * (size - 1.0) + 0.5) / size, 0.5)).g,
+            texture(uLut2D3, vec2((t.b * (size - 1.0) + 0.5) / size, 0.5)).b);
         }
-        float r = texture(uLut2D, vec2((t.r * (uLutSize - 1.0) + 0.5) / uLutSize, 0.5)).r;
-        float g = texture(uLut2D, vec2((t.g * (uLutSize - 1.0) + 0.5) / uLutSize, 0.5)).g;
-        float b = texture(uLut2D, vec2((t.b * (uLutSize - 1.0) + 0.5) / uLutSize, 0.5)).b;
-        return vec3(r, g, b);
+        return mix(c, sampled, uLutStrength[slot]);
       }
       vec3 applyWheels(vec3 c){
         vec3 lifted = c + uLift.rgb + vec3(uLift.a);
@@ -940,7 +1109,10 @@
           c = applyCurves(c);
           c = applyHsl(c);
         }
-        if (uLutKind > 0) c = mix(c, sampleLut(c), uLutStrength);
+        if (uLutKind[0] > 0) c = sampleLutAt(0, c);
+        if (uLutKind[1] > 0) c = sampleLutAt(1, c);
+        if (uLutKind[2] > 0) c = sampleLutAt(2, c);
+        if (uLutKind[3] > 0) c = sampleLutAt(3, c);
         outColor = vec4(clamp(c, 0.0, 1.0), source.a);
       }`;
       function compile(type, text) {
@@ -970,7 +1142,9 @@
           'uVibrance', 'uHighlights', 'uShadows', 'uWhites', 'uBlacks', 'uGradeV2', 'uLinearExposure',
           'uGradeV3', 'uLift', 'uGamma', 'uGain', 'uCurvePts', 'uCurveCount',
           'uHslKnots', 'uHslA', 'uHslB', 'uHslC', 'uHslCount',
-          'uLutKind', 'uLutStrength', 'uLutSize', 'uLut3D', 'uLut2D', 'uDomainMin', 'uDomainMax']) {
+          'uLutKind', 'uLutStrength', 'uLutSize', 'uDomainMin', 'uDomainMax',
+          'uLut3D0', 'uLut3D1', 'uLut3D2', 'uLut3D3',
+          'uLut2D0', 'uLut2D1', 'uLut2D2', 'uLut2D3']) {
           let location = gl.getUniformLocation(program, name);
           if (location === null) location = gl.getUniformLocation(program, name + '[0]');
           uniforms[name] = location;
@@ -983,6 +1157,10 @@
           gl.texParameteri(gl.TEXTURE_2D, key, value);
         }
         gl.uniform1i(uniforms.uSource, 0);
+        for (let slot = 0; slot < 4; slot += 1) {
+          gl.uniform1i(uniforms['uLut2D' + slot], 1 + slot);
+          gl.uniform1i(uniforms['uLut3D' + slot], 5 + slot);
+        }
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
         canvas.addEventListener('webglcontextlost', () => { disabled = true; gl = null; });
         return gl;
@@ -992,8 +1170,11 @@
       }
     }
 
-    function uploadLut(lut, key) {
-      if (lutKey === key) return;
+    function uploadLutSlot(lut, slot, key) {
+      let state = lutSlotState[slot];
+      if (!state) state = lutSlotState[slot] = { key: null, kind: '', tex2d: null, tex3d: null };
+      const effectiveKey = key || '';
+      if (effectiveKey && state.key === effectiveKey && state.kind === lut.kind) return;
       // Upload as RGB16F/FLOAT: 8-bit RGB clamped LUT outputs above 1.0 and made
       // the GPU diverge from the CPU float path. Values >1 must survive here.
       const data = lut.data instanceof Float32Array ? lut.data : new Float32Array(lut.data);
@@ -1001,9 +1182,9 @@
         /* drain stale errors before upload; bounded in case the context is lost */
       }
       if (lut.kind === '3d') {
-        if (!lut3dTex) lut3dTex = gl.createTexture();
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_3D, lut3dTex);
+        if (!state.tex3d) state.tex3d = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0 + 5 + slot);
+        gl.bindTexture(gl.TEXTURE_3D, state.tex3d);
         gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         for (const axis of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R]) {
@@ -1012,25 +1193,23 @@
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
         gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB16F, lut.size, lut.size, lut.size, 0,
           gl.RGB, gl.FLOAT, data);
-        gl.uniform1i(uniforms.uLut3D, 1);
       } else {
-        if (!lut2dTex) lut2dTex = gl.createTexture();
-        gl.activeTexture(gl.TEXTURE2);
-        gl.bindTexture(gl.TEXTURE_2D, lut2dTex);
+        if (!state.tex2d) state.tex2d = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0 + 1 + slot);
+        gl.bindTexture(gl.TEXTURE_2D, state.tex2d);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB16F, lut.size, 1, 0, gl.RGB, gl.FLOAT, data);
-        gl.uniform1i(uniforms.uLut2D, 2);
       }
       const error = gl.getError();
       if (error !== gl.NO_ERROR) {
         throw fail('GRADE_GL_FAILED', 'LUT 纹理上传失败（WebGL error ' + error + '）');
       }
-      lutKey = key;
-      lutTextureInfo = lut;
+      state.key = effectiveKey;
+      state.kind = lut.kind;
     }
 
     function applyGl(source, grade, lut, target, width, height, lutKeyText) {
@@ -1046,8 +1225,8 @@
       gl.uniform1f(uniforms.uSaturation, grade.basic.saturation);
       gl.uniform1f(uniforms.uTemp, grade.basic.temperature_shift / 100);
       gl.uniform1f(uniforms.uTint, grade.basic.tint_shift / 100);
-      const v2 = grade.version === 2 || grade.version === 3;
-      const v3 = grade.version === 3;
+      const v2 = grade.version === 2 || grade.version === 3 || grade.version === 4;
+      const v3 = grade.version === 3 || grade.version === 4;
       gl.uniform1f(uniforms.uGradeV2, v2 ? 1 : 0);
       gl.uniform1f(uniforms.uLinearExposure,
         v2 && grade.exposure_domain === 'linear' ? 1 : 0);
@@ -1096,16 +1275,38 @@
       gl.uniform1f(uniforms.uShadows, v2 ? grade.basic.shadows : 0);
       gl.uniform1f(uniforms.uWhites, v2 ? grade.basic.whites : 0);
       gl.uniform1f(uniforms.uBlacks, v2 ? grade.basic.blacks : 0);
-      if (lut) {
-        uploadLut(lut, lutKeyText);
-        gl.uniform1i(uniforms.uLutKind, lut.kind === '3d' ? 2 : 1);
-        gl.uniform1f(uniforms.uLutStrength, grade.lut ? grade.lut.strength : 1);
-        gl.uniform1f(uniforms.uLutSize, lut.size);
-        gl.uniform3f(uniforms.uDomainMin, lut.domainMin[0], lut.domainMin[1], lut.domainMin[2]);
-        gl.uniform3f(uniforms.uDomainMax, lut.domainMax[0], lut.domainMax[1], lut.domainMax[2]);
+      const chain = resolveEngineLuts(grade, lut);
+      if (chain.length) {
+        chain.forEach((item, slot) => {
+          const identity = lutKeyText || item.lut.cacheKey || '';
+          const slotKey = identity ? (identity + '|' + (item.lut.cacheKey || '') + '|' + slot) : '';
+          uploadLutSlot(item.lut, slot, slotKey);
+        });
+        const kinds = new Int32Array(4);
+        const strengths = new Float32Array(4);
+        const sizes = new Float32Array(4);
+        const domainMin = new Float32Array(12);
+        const domainMax = new Float32Array(12);
+        chain.forEach((item, slot) => {
+          const entryLut = item.lut;
+          kinds[slot] = entryLut.kind === '3d' ? 2 : 1;
+          strengths[slot] = item.strength;
+          sizes[slot] = entryLut.size;
+          domainMin[slot * 3] = entryLut.domainMin[0];
+          domainMin[slot * 3 + 1] = entryLut.domainMin[1];
+          domainMin[slot * 3 + 2] = entryLut.domainMin[2];
+          domainMax[slot * 3] = entryLut.domainMax[0];
+          domainMax[slot * 3 + 1] = entryLut.domainMax[1];
+          domainMax[slot * 3 + 2] = entryLut.domainMax[2];
+        });
+        gl.uniform1iv(uniforms.uLutKind, kinds);
+        gl.uniform1fv(uniforms.uLutStrength, strengths);
+        gl.uniform1fv(uniforms.uLutSize, sizes);
+        gl.uniform3fv(uniforms.uDomainMin, domainMin);
+        gl.uniform3fv(uniforms.uDomainMax, domainMax);
       } else {
-        gl.uniform1i(uniforms.uLutKind, 0);
-        gl.uniform1f(uniforms.uLutStrength, 0);
+        gl.uniform1iv(uniforms.uLutKind, new Int32Array(4));
+        gl.uniform1fv(uniforms.uLutStrength, new Float32Array(4));
       }
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       const context = target.getContext('2d');
@@ -1129,22 +1330,23 @@
       context.drawImage(source, 0, 0, width, height);
       const image = context.getImageData(0, 0, width, height);
       const pixels = image.data;
-      const strength = grade.lut && lut ? grade.lut.strength : 1;
+      const chain = resolveEngineLuts(grade, lut);
       const neutral = isNeutral(grade);
-      const hslFits = grade.version === 3 && !neutral ? prepareHslCurves(grade.hsl) : null;
+      const v3 = grade.version === 3 || grade.version === 4;
+      const hslFits = v3 && !neutral ? prepareHslCurves(grade.hsl) : null;
       for (let index = 0; index < pixels.length; index += 4) {
         if (neutral) continue;
         let [r, g, b] = applyBasic(pixels[index] / 255, pixels[index + 1] / 255, pixels[index + 2] / 255, grade.basic, grade);
-        if (grade.version === 3) {
+        if (v3) {
           [r, g, b] = applyGradeV3(r, g, b, grade, hslFits);
         }
-        if (lut) {
-          const mapped = lut.kind === '3d'
-            ? sample3d(lut, r, g, b)
-            : [sample1d(lut, r, 0), sample1d(lut, g, 1), sample1d(lut, b, 2)];
-          r = lerp(r, mapped[0], strength);
-          g = lerp(g, mapped[1], strength);
-          b = lerp(b, mapped[2], strength);
+        for (const item of chain) {
+          const mapped = item.lut.kind === '3d'
+            ? sample3d(item.lut, r, g, b)
+            : [sample1d(item.lut, r, 0), sample1d(item.lut, g, 1), sample1d(item.lut, b, 2)];
+          r = lerp(r, mapped[0], item.strength);
+          g = lerp(g, mapped[1], item.strength);
+          b = lerp(b, mapped[2], item.strength);
         }
         pixels[index] = Math.max(0, Math.min(255, Math.round(r * 255)));
         pixels[index + 1] = Math.max(0, Math.min(255, Math.round(g * 255)));
@@ -1230,14 +1432,16 @@
       return window.FilmGrade.parseCube(new TextDecoder('utf-8').decode(buffer));
     });
   }
-  function loadGradeLut(clip){
-    var url=String(clip&&clip.grade_lut_url||'');
-    var sha=String(clip&&clip.grade_lut_sha256||'');
-    var inline=clip&&clip.grade_lut_data;
+  function loadOneGradeLut(spec,label){
+    var url=String(spec&&spec.url||'');
+    var sha=String(spec&&spec.sha||'');
+    var inline=spec&&spec.inline;
     if(!url&&typeof inline!=='string'){
-      return Promise.reject(new Error('LUT 资产缺失：'+String(clip&&clip.id||'')));
+      return Promise.reject(new Error('LUT 资产缺失：'+label));
     }
-    var key=sha||url||'inline';
+    var key=sha||url||(spec&&spec.asset_id
+      ?('inline:'+String(spec.asset_id)+':'+(typeof inline==='string'?inline.length:0))
+      :'inline');
     if(gradeLutCache[key])return gradeLutCache[key];
     var source;
     if(typeof inline==='string'&&inline){
@@ -1269,6 +1473,39 @@
     });
     return gradeLutCache[key];
   }
+  function loadGradeLut(clip){
+    return loadOneGradeLut({
+      url:clip&&clip.grade_lut_url,
+      sha:clip&&clip.grade_lut_sha256,
+      inline:clip&&clip.grade_lut_data,
+      asset_id:''
+    },String(clip&&clip.id||''));
+  }
+  function loadGradeLuts(clip,grade){
+    if(!grade)return Promise.resolve(null);
+    if(grade.version!==4){
+      return grade.lut?loadGradeLut(clip):Promise.resolve(null);
+    }
+    var entries=Array.isArray(grade.luts)?grade.luts:[];
+    if(!entries.length)return Promise.resolve([]);
+    var payloads=Array.isArray(clip&&clip.grade_luts)?clip.grade_luts:[];
+    var chain=entries.map(function(entry,index){
+      var item=payloads[index];
+      var label=String(clip&&clip.id||'')+'#'+index;
+      if(!item||typeof item!=='object'){
+        return Promise.reject(new Error('LUT 资产缺失：'+label));
+      }
+      if(item.asset_id!==undefined&&String(item.asset_id)!==String(entry.asset_id)){
+        return Promise.reject(new Error('LUT 资产不匹配：'+label));
+      }
+      return loadOneGradeLut({
+        url:item.url,sha:item.sha256,inline:item.data,asset_id:entry.asset_id
+      },label).catch(function(error){
+        throw new Error('LUT 链加载失败（'+label+'）：'+String(error&&error.message||error));
+      });
+    });
+    return Promise.all(chain);
+  }
   function copyGradeStyles(source,target){
     var computed=window.getComputedStyle(source);
     target.style.cssText='';
@@ -1289,8 +1526,31 @@
     entry.gradeCanvas=canvas;
     return canvas;
   }
+  function hasGradeLut(entry){
+    if(!entry||!entry.grade)return false;
+    if(entry.grade.version===4)return !!(entry.grade.luts&&entry.grade.luts.length);
+    return !!entry.grade.lut;
+  }
+  function gradeLutReady(entry){
+    if(!hasGradeLut(entry))return true;
+    if(entry.grade.version===4){
+      return Array.isArray(entry.gradeLut)&&entry.gradeLut.length===entry.grade.luts.length;
+    }
+    return !!entry.gradeLut;
+  }
   function gradeLutKey(entry){
-    if(!entry||!entry.grade||!entry.grade.lut)return '';
+    if(!entry||!entry.grade)return '';
+    if(entry.grade.version===4){
+      if(Array.isArray(entry.gradeLut)&&entry.gradeLut.length){
+        return entry.gradeLut.map(function(lut){return String(lut&&lut.cacheKey||'');}).join('|');
+      }
+      var items=Array.isArray(entry.clip&&entry.clip.grade_luts)?entry.clip.grade_luts:[];
+      return items.map(function(item,index){
+        return String(item&&(item.sha256||item.url)||
+          (entry.grade.luts&&entry.grade.luts[index]&&entry.grade.luts[index].asset_id)||'');
+      }).join('|');
+    }
+    if(!entry.grade.lut)return '';
     // GPU textures are cached by this key; the asset id alone would reuse a stale
     // texture when the same asset id is re-imported with new bytes.
     return String(entry.clip&&entry.clip.grade_lut_sha256||'')||entry.grade.lut.asset_id;
@@ -1299,7 +1559,7 @@
     if(!entry.grade)return false;
     if(entry.gradeError)throw entry.gradeError;
     if(!gradeEngine)throw new Error('Grade runtime 不可用');
-    if(entry.grade.lut&&!entry.gradeLut)return false;
+    if(!gradeLutReady(entry))return false;
     var width=Number(source.videoWidth||source.naturalWidth||source.width||0);
     var height=Number(source.videoHeight||source.naturalHeight||source.height||0);
     if(!(width>0&&height>0))return false;
@@ -1591,9 +1851,9 @@
       entry.gradeError=grade.error;
     }else if(grade&&(clip.tag==='video'||clip.tag==='img')){
       entry.grade=grade;
-      entry.gradeLutPromise=grade.lut?loadGradeLut(clip).then(function(lut){
-        entry.gradeLut=lut;return lut;
-      }).catch(function(error){entry.gradeError=error;return null;}):Promise.resolve(null);
+      entry.gradeLutPromise=loadGradeLuts(clip,grade).then(function(luts){
+        entry.gradeLut=luts;return luts;
+      }).catch(function(error){entry.gradeError=error;return null;});
     }
     // Register before assigning src; this captures the first frame even when it
     // arrives before prepareFrameEntry begins its exact-time seek.
@@ -2443,7 +2703,7 @@
       if(typeof el.decode==='function')await el.decode();
       if(entry.grade){
         if(entry.gradeError)throw entry.gradeError;
-        if(entry.grade.lut&&!entry.gradeLut)throw new Error('LUT 尚未加载：'+clip.id);
+        if(!gradeLutReady(entry))throw new Error('LUT 尚未加载：'+clip.id);
         var imageCanvas=ensureGradeCanvas(entry);
         if(imageCanvas.parentNode!==el.parentNode||imageCanvas.previousElementSibling!==el){
           el.parentNode.insertBefore(imageCanvas,el.nextSibling);
@@ -2642,7 +2902,7 @@
     var context=canvas.getContext('2d');
     if(entry.grade){
       if(entry.gradeError)throw entry.gradeError;
-      if(entry.grade.lut&&!entry.gradeLut){
+      if(!gradeLutReady(entry)){
         throw new Error('LUT 尚未加载：'+String(entry.clip.id||'(unknown)'));
       }
       copyGradeStyles(video,canvas);

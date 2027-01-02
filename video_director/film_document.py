@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import quote, unquote, urlencode
 
 from video_director import config
+from video_director import film_grade_chain
 from video_director.project_lock import project_lock, validate_project_id
 
 FILM_NAME = "film.html"
@@ -5434,6 +5435,10 @@ def _normalize_grade(value: Any) -> str | None:
     are strictly validated; when wheels/curves/HSL are all neutral the document
     collapses through the v2 path, otherwise the complete canonical v3 object
     is written.
+
+    Grade v4 dispatches to :mod:`video_director.film_grade_chain`: the frozen
+    contract keeps the complete v3 base sections plus an ordered ``luts`` chain
+    (0..4 entries).  v4 never downgrades to an earlier version when non-neutral.
     """
     raw_length = None
     if isinstance(value, str):
@@ -5451,10 +5456,17 @@ def _normalize_grade(value: Any) -> str | None:
             raise FilmError("FIELD_TOO_LARGE", "data-film-grade 太长", 422)
         raise FilmError("INVALID_FILM_GRADE", "data-film-grade 必须是 JSON 对象", 422)
     version = value.get("version")
+    if type(version) is int and version == film_grade_chain.GRADE_CHAIN_VERSION:
+        try:
+            return film_grade_chain.normalize_grade_v4(value)
+        except film_grade_chain.GradeChainError as exc:
+            if exc.code == film_grade_chain.CODE_FIELD_TOO_LARGE:
+                raise FilmError("FIELD_TOO_LARGE", "data-film-grade 太长", 422) from None
+            raise FilmError("INVALID_FILM_GRADE", exc.message, 422) from None
     if type(version) is not int or version not in {1, 2, 3}:
         if raw_length is not None and raw_length > _FILM_GRADE_MAX_LENGTH_V2:
             raise FilmError("FIELD_TOO_LARGE", "data-film-grade 太长", 422)
-        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.version 必须是 1、2 或 3", 422)
+        raise FilmError("INVALID_FILM_GRADE", "data-film-grade.version 必须是 1、2、3 或 4", 422)
     if version == 1:
         if raw_length is not None and raw_length > _FILM_GRADE_MAX_LENGTH_V1:
             raise FilmError("FIELD_TOO_LARGE", "data-film-grade 太长", 422)
@@ -7991,6 +8003,36 @@ def _initialize_project_film_locked(
     return {"ok": True, "project_id": pid, "rev": revision_of(text), "document": parse_film(text), "warnings": warnings, "migration": migration}
 
 
+def _resolve_grade_lut_payload(project_id: str, lut_files: dict[str, dict],
+                               asset_id: Any) -> dict:
+    """Resolve one manifest LUT asset to URL/SHA/inline text without throwing."""
+    lut_entry = lut_files.get(str(asset_id or ""))
+    lut_file = str(lut_entry.get("file") or "") if lut_entry else ""
+    resolved = {"url": "", "sha256": None, "data": None}
+    if not lut_file:
+        return resolved
+    resolved["url"] = (
+        "/api/editor/film/media?project_id=" + quote(project_id, safe="")
+        + "&src=" + quote(lut_file, safe="")
+    )
+    sha256 = str(lut_entry.get("sha256") or "") or None
+    resolved["sha256"] = sha256
+    if not sha256:
+        return resolved
+    try:
+        root = _project_root(project_id)
+        lut_path = root / lut_file
+        lut_path.resolve().relative_to(root)
+        if (lut_path.is_file() and not lut_path.is_symlink()
+                and lut_path.stat().st_size <= 4 * 1024 * 1024):
+            lut_bytes = lut_path.read_bytes()
+            if hashlib.sha256(lut_bytes).hexdigest() == sha256:
+                resolved["data"] = lut_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError, ValueError):
+        resolved["data"] = None
+    return resolved
+
+
 def film_payload(project_id: str, state: dict) -> dict:
     if not state.get("exists"):
         return {"ok": True, "exists": False, "project_id": project_id, "rev": state.get("rev")}
@@ -8019,40 +8061,53 @@ def film_payload(project_id: str, state: dict) -> dict:
             grade_lut_url = None
             grade_lut_sha256 = None
             grade_lut_data = None
+            grade_luts = None
             grade_text = attrs.get("data-film-grade")
             if grade_text:
                 try:
                     grade_data = json.loads(str(grade_text))
                 except (TypeError, json.JSONDecodeError):
                     grade_data = {}
-                lut = grade_data.get("lut") if isinstance(grade_data, dict) else None
-                if isinstance(lut, dict):
-                    lut_entry = lut_files.get(str(lut.get("asset_id") or ""))
-                    lut_file = str(lut_entry.get("file") or "") if lut_entry else ""
-                    if lut_file:
-                        grade_lut_url = (
-                            "/api/editor/film/media?project_id=" + quote(project_id, safe="")
-                            + "&src=" + quote(lut_file, safe="")
-                        )
-                        grade_lut_sha256 = str(lut_entry.get("sha256") or "") or None
-                        if grade_lut_sha256:
-                            try:
-                                lut_path = _project_root(project_id) / lut_file
-                                if (lut_path.is_file() and not lut_path.is_symlink()
-                                        and lut_path.stat().st_size <= 4 * 1024 * 1024):
-                                    lut_bytes = lut_path.read_bytes()
-                                    if hashlib.sha256(lut_bytes).hexdigest() == grade_lut_sha256:
-                                        grade_lut_data = lut_bytes.decode("utf-8")
-                            except (OSError, UnicodeDecodeError, ValueError):
-                                grade_lut_data = None
-                    else:
-                        grade_lut_url = ""
-            clips.append({"id": clip["id"], "tag": clip["tag"], "attrs": attrs, "at": float(attrs.get("at", 0) or 0),
-                          "duration": clip_duration(clip), "end": clip_end(clip), "src_in": src_in,
-                          "src_out": src_out, "media_url": None if source_less else media_url,
-                          "grade_lut_url": grade_lut_url,
-                          "grade_lut_sha256": grade_lut_sha256,
-                          "grade_lut_data": grade_lut_data})
+                is_v4_grade = (
+                    isinstance(grade_data, dict)
+                    and type(grade_data.get("version")) is int
+                    and grade_data.get("version") == film_grade_chain.GRADE_CHAIN_VERSION
+                )
+                if is_v4_grade:
+                    # Grade v4 resolves the ordered LUT chain; legacy grade_lut_*
+                    # fields stay empty so v1-v3 payload consumers keep their shape.
+                    grade_luts = []
+                    raw_luts = grade_data.get("luts")
+                    if isinstance(raw_luts, list):
+                        for item in raw_luts:
+                            if not isinstance(item, dict):
+                                continue
+                            resolved = _resolve_grade_lut_payload(
+                                project_id, lut_files, item.get("asset_id"))
+                            grade_luts.append({
+                                "asset_id": str(item.get("asset_id") or ""),
+                                "strength": item.get("strength", 1.0),
+                                "url": resolved["url"],
+                                "sha256": resolved["sha256"],
+                                "data": resolved["data"],
+                            })
+                else:
+                    lut = grade_data.get("lut") if isinstance(grade_data, dict) else None
+                    if isinstance(lut, dict):
+                        resolved = _resolve_grade_lut_payload(
+                            project_id, lut_files, lut.get("asset_id"))
+                        grade_lut_url = resolved["url"]
+                        grade_lut_sha256 = resolved["sha256"]
+                        grade_lut_data = resolved["data"]
+            clip_payload = {"id": clip["id"], "tag": clip["tag"], "attrs": attrs, "at": float(attrs.get("at", 0) or 0),
+                            "duration": clip_duration(clip), "end": clip_end(clip), "src_in": src_in,
+                            "src_out": src_out, "media_url": None if source_less else media_url,
+                            "grade_lut_url": grade_lut_url,
+                            "grade_lut_sha256": grade_lut_sha256,
+                            "grade_lut_data": grade_lut_data}
+            if grade_luts is not None:
+                clip_payload["grade_luts"] = grade_luts
+            clips.append(clip_payload)
         tracks.append({"id": track["id"], "attrs": track["attrs"], "clips": clips})
     metadata_path = _project_root(project_id) / MIGRATION_NAME
     migration = None

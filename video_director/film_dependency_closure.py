@@ -34,6 +34,7 @@ from urllib.parse import unquote
 
 from video_director import asset_catalog, config
 from video_director import film_document as fd
+from video_director import film_grade_chain
 from video_director import film_resource_references as resource_references
 
 _CLOSURE_ROUTE = "/closure"
@@ -2104,6 +2105,13 @@ def _parse_clip_grade(attrs: dict[str, Any]) -> dict[str, Any] | None:
         return {"invalid": True, "lut_asset_id": None}
     if not isinstance(value, dict):
         return {"invalid": True, "lut_asset_id": None}
+    version = value.get("version")
+    if not isinstance(version, bool) and version == film_grade_chain.GRADE_CHAIN_VERSION:
+        try:
+            asset_ids = film_grade_chain.chain_asset_ids(value)
+        except film_grade_chain.GradeChainError:
+            return {"invalid": True, "lut_asset_id": None, "lut_asset_ids": []}
+        return {"invalid": False, "lut_asset_id": None, "lut_asset_ids": asset_ids}
     lut_asset_id = None
     lut = value.get("lut")
     if isinstance(lut, dict) and isinstance(lut.get("asset_id"), str):
@@ -2258,7 +2266,7 @@ def _build_asset_graph(
                 grade = _parse_clip_grade(attrs)
                 if grade is not None:
                     grade_node_id = f"grade:{clip_id}"
-                    graph_nodes[grade_node_id] = {
+                    grade_node = {
                         "id": grade_node_id,
                         "node_type": "grade",
                         "clip_id": clip_id,
@@ -2266,6 +2274,9 @@ def _build_asset_graph(
                         "reason": "GRADE_INVALID" if grade["invalid"] else None,
                         "lut_asset_id": grade.get("lut_asset_id"),
                     }
+                    if "lut_asset_ids" in grade:
+                        grade_node["lut_asset_ids"] = list(grade["lut_asset_ids"])
+                    graph_nodes[grade_node_id] = grade_node
                     edges.add((clip_node_id, "renders-with", grade_node_id))
                     if grade["invalid"]:
                         grade_issues.append({
@@ -2275,8 +2286,13 @@ def _build_asset_graph(
                             "status": _STATUS_INVALID,
                             "reason": "GRADE_INVALID",
                         })
-                    lut_asset_id = grade.get("lut_asset_id")
-                    if lut_asset_id:
+                    lut_asset_ids = grade.get("lut_asset_ids")
+                    if lut_asset_ids is None:
+                        lut_asset_id = grade.get("lut_asset_id")
+                        lut_asset_ids = [lut_asset_id] if lut_asset_id else []
+                    for lut_asset_id in lut_asset_ids:
+                        if not lut_asset_id:
+                            continue
                         ref_info = asset_refs.setdefault(
                             lut_asset_id, {"clips": [], "grades": [], "manifest": None}
                         )
