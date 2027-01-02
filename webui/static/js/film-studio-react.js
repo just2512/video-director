@@ -28125,6 +28125,16 @@
     }
     return { ok: true, ops };
   };
+  var summarizeClipAttributeTargets = (targets, clipboard) => {
+    const compatibleIds = [];
+    const incompatible = [];
+    for (const target of targets) {
+      const result = buildClipAttributeApply([target], clipboard);
+      if (result.ok) compatibleIds.push(target.id);
+      else incompatible.push({ id: target.id, message: result.message });
+    }
+    return { total: targets.length, compatibleIds, incompatible };
+  };
   var toHexColor = (value) => {
     const text = String(value || "").trim();
     const rgb = text.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
@@ -29087,6 +29097,10 @@
     const [feedback, setFeedback] = (0, import_react6.useState)("");
     const [copyFields, setCopyFields] = (0, import_react6.useState)(() => [...FILM_CLIP_COPY_FIELDS]);
     const [copyFeedback, setCopyFeedback] = (0, import_react6.useState)("");
+    const [copyStateVersion, setCopyStateVersion] = (0, import_react6.useState)(0);
+    const selectedIdsVersion = useFilmStoreField("selectedIdsVersion");
+    const inspectorFilmValue = useFilmStoreField("film");
+    void selectedIdsVersion;
     const [gradeDraft, setGradeDraft] = (0, import_react6.useState)(() => parseFilmGradeDraft(String(clip?.attrs?.["data-film-grade"] || "")));
     const [gradeDirty, setGradeDirty] = (0, import_react6.useState)(false);
     const [gradeFeedback, setGradeFeedback] = (0, import_react6.useState)("");
@@ -29185,6 +29199,12 @@
     const trackLocked = Boolean(clip.trackLocked);
     const readOnly = clipLocked || trackLocked;
     const gradeControlsDisabled = readOnly || gradeDraft.error !== "";
+    const currentProject = projectId || filmStore.getField("projectId") || "";
+    const clipboardForProject = filmClipAttributeClipboard && filmClipAttributeClipboard.projectId === currentProject ? filmClipAttributeClipboard : null;
+    void copyStateVersion;
+    const selectedTargetIds = (filmStore.getField("selectedIds") || []).filter((id) => id !== clip.id);
+    const selectedTargetModels = selectedTargetIds.map((id) => buildClipInspectorModel(inspectorFilmValue, id)).filter((target) => target !== null);
+    const targetSummary = clipboardForProject && selectedTargetModels.length ? summarizeClipAttributeTargets(selectedTargetModels, clipboardForProject) : null;
     const markGradeChanged = () => {
       setGradeDirty(true);
       setGradeFeedback("");
@@ -30337,103 +30357,167 @@
       /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { className: "fs-inspector-description fs-inspector-section", children: "\u66F4\u6539\u7ECF\u7EDF\u4E00\u7F16\u8F91 API \u5199\u5165 film.html\u3002\u9501\u5B9A\u8F68\u9053\u4F1A\u62D2\u7EDD\u4FEE\u6539\uFF1B\u540C\u8F68\u7247\u6BB5\u4E0D\u53EF\u91CD\u53E0\u3002" }),
       trackLocked ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { className: "fs-alert fs-visible fs-error", role: "status", children: "\u6240\u5728\u8F68\u9053\u5DF2\u9501\u5B9A\uFF1B\u89E3\u9501\u8F68\u9053\u540E\u624D\u80FD\u7F16\u8F91\u8BE5\u7247\u6BB5\u3002" }) : clipLocked ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { className: "fs-alert fs-visible fs-error", role: "status", children: "\u8BE5\u7247\u6BB5\u6765\u81EA\u5DF2\u9501\u5B9A\u56FE\u5C42\uFF0C\u53EA\u8BFB\u4FDD\u7559\u5176\u539F\u59CB\u65F6\u95F4\u7EBF\u4F4D\u7F6E\u4E0E\u753B\u9762\u3002" }) : null,
       feedback ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { id: "fs-clip-inspector-feedback", className: "fs-alert fs-visible fs-error", role: "status", children: feedback }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("section", { className: "fs-inspector-section fs-clip-attribute-copy", "data-clip-attribute-copy": "true", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("h4", { children: "\u590D\u5236\u5C5E\u6027\u5230\u6240\u9009\u7247\u6BB5" }),
-        /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { className: "fs-inspector-description", children: "\u52FE\u9009\u8981\u590D\u5236\u7684\u5C5E\u6027\uFF0C\u5148\u201C\u590D\u5236\u5C5E\u6027\u201D\uFF0C\u518D\u201C\u5E94\u7528\u5230\u6240\u9009\u7247\u6BB5\u201D\u3002\u76EE\u6807\u53D6\u5F53\u524D\u591A\u9009\u7247\u6BB5\uFF08\u4E0D\u542B\u5F53\u524D\u7247\u6BB5\uFF09\uFF1B\u4EFB\u4E00\u76EE\u6807\u4E0D\u517C\u5BB9\u3001\u5DF2\u9501\u5B9A\u6216 revision \u5DF2\u53D8\u5316\u65F6\u6574\u6279\u62D2\u7EDD\uFF0C\u4E0D\u4F1A\u90E8\u5206\u5199\u5165\u3002" }),
-        /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { className: "fs-copy-field-list", children: FILM_CLIP_COPY_FIELDS.map((field) => /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("label", { className: "fs-inspector-field", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
-            "input",
-            {
-              id: "fs-copy-field-" + field,
-              type: "checkbox",
-              checked: copyFields.includes(field),
-              onChange: () => setCopyFields((current) => {
-                const next = new Set(current);
-                if (next.has(field)) next.delete(field);
-                else next.add(field);
-                return FILM_CLIP_COPY_FIELDS.filter((item) => next.has(item));
-              })
-            }
-          ),
-          FILM_CLIP_COPY_FIELD_LABELS[field]
-        ] }, field)) }),
-        /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { className: "fs-grade-batch-actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
-            "button",
-            {
-              type: "button",
-              id: "fs-copy-attributes",
-              className: "fs-btn",
-              onClick: () => {
-                const result = buildClipAttributeCopy(
-                  clip,
-                  copyFields,
-                  projectId || filmStore.getField("projectId") || ""
-                );
-                if (!result.ok) {
-                  setCopyFeedback(result.message);
-                  return;
+      /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
+        "section",
+        {
+          className: "fs-inspector-section fs-clip-attribute-copy",
+          "data-clip-attribute-copy": "true",
+          "data-clip-attribute-project": currentProject,
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("h4", { children: "\u590D\u5236\u5C5E\u6027\u5230\u6240\u9009\u7247\u6BB5" }),
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { className: "fs-inspector-description", children: "\u52FE\u9009\u8981\u590D\u5236\u7684\u5C5E\u6027\uFF0C\u5148\u201C\u590D\u5236\u5C5E\u6027\u201D\uFF0C\u518D\u201C\u5E94\u7528\u5230\u6240\u9009\u7247\u6BB5\u201D\u3002\u76EE\u6807\u53D6\u5F53\u524D\u591A\u9009\u7247\u6BB5\uFF08\u4E0D\u542B\u5F53\u524D\u7247\u6BB5\uFF09\uFF1B\u4EFB\u4E00\u76EE\u6807\u4E0D\u517C\u5BB9\u3001\u5DF2\u9501\u5B9A\u6216 revision \u5DF2\u53D8\u5316\u65F6\u6574\u6279\u62D2\u7EDD\uFF0C\u4E0D\u4F1A\u90E8\u5206\u5199\u5165\u3002\u5C5E\u6027\u901A\u8FC7\u5355\u4E2A\u7CBE\u786E revision \u4E8B\u52A1\u63D0\u4EA4\u3002" }),
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { className: "fs-copy-field-list", children: FILM_CLIP_COPY_FIELDS.map((field) => /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("label", { className: "fs-inspector-field", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
+                "input",
+                {
+                  id: "fs-copy-field-" + field,
+                  "data-clip-copy-field": field,
+                  type: "checkbox",
+                  checked: copyFields.includes(field),
+                  onChange: () => setCopyFields((current) => {
+                    const next = new Set(current);
+                    if (next.has(field)) next.delete(field);
+                    else next.add(field);
+                    return FILM_CLIP_COPY_FIELDS.filter((item) => next.has(item));
+                  })
                 }
-                filmClipAttributeClipboard = result.clipboard;
-                setCopyFeedback("\u5DF2\u590D\u5236 " + result.clipboard.fields.length + " \u9879\u5C5E\u6027\uFF1A" + result.clipboard.fields.map((field) => FILM_CLIP_COPY_FIELD_LABELS[field]).join("\u3001"));
-              },
-              children: "\u590D\u5236\u5C5E\u6027"
-            }
-          ),
-          /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
-            "button",
-            {
-              type: "button",
-              id: "fs-apply-attributes-selected",
-              className: "fs-btn",
-              onClick: () => {
-                if (!filmClipAttributeClipboard) {
-                  setCopyFeedback("\u8FD8\u6CA1\u6709\u53EF\u5E94\u7528\u7684\u5C5E\u6027\uFF1B\u8BF7\u5148\u590D\u5236\u5C5E\u6027\u3002");
-                  return;
+              ),
+              FILM_CLIP_COPY_FIELD_LABELS[field]
+            ] }, field)) }),
+            clipboardForProject ? /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
+              "div",
+              {
+                id: "fs-copied-attributes-state",
+                className: "fs-alert fs-visible",
+                role: "status",
+                "data-clip-attribute-indicator": "true",
+                "data-clip-attribute-source": clipboardForProject.sourceId,
+                "data-clip-attribute-fields": clipboardForProject.fields.join(","),
+                children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("span", { children: [
+                    "\u5DF2\u590D\u5236\u5C5E\u6027\uFF08\u6765\u6E90 ",
+                    clipboardForProject.sourceId,
+                    "\uFF09\uFF1A",
+                    clipboardForProject.fields.map((field) => FILM_CLIP_COPY_FIELD_LABELS[field]).join("\u3001")
+                  ] }),
+                  /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
+                    "button",
+                    {
+                      type: "button",
+                      id: "fs-clear-copied-attributes",
+                      className: "fs-btn",
+                      "data-clip-attribute-clear": "true",
+                      onClick: () => {
+                        filmClipAttributeClipboard = null;
+                        setCopyStateVersion((current) => current + 1);
+                        setCopyFeedback("");
+                      },
+                      children: "\u6E05\u9664\u590D\u5236\u72B6\u6001"
+                    }
+                  )
+                ]
+              }
+            ) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
+              "div",
+              {
+                id: "fs-copy-target-summary",
+                className: "fs-inspector-description",
+                "data-clip-attribute-targets": selectedTargetIds.length,
+                "data-clip-attribute-compatible": targetSummary ? targetSummary.compatibleIds.length : 0,
+                "data-clip-attribute-incompatible": targetSummary ? targetSummary.incompatible.map((item) => item.id).join(",") : "",
+                children: !clipboardForProject ? "\u8FD8\u6CA1\u6709\u590D\u5236\u7684\u5C5E\u6027\uFF1B\u5148\u201C\u590D\u5236\u5C5E\u6027\u201D\uFF0C\u518D\u6309\u4F4F Ctrl/\u2318 \u591A\u9009\u8981\u5E94\u7528\u7684\u5176\u4ED6\u7247\u6BB5\u3002" : !selectedTargetIds.length ? "\u5DF2\u590D\u5236\u5C5E\u6027\uFF0C\u4F46\u8FD8\u6CA1\u6709\u9009\u62E9\u5176\u4ED6\u76EE\u6807\u7247\u6BB5\uFF1B\u8BF7\u6309\u4F4F Ctrl/\u2318 \u591A\u9009\u76EE\u6807\u7247\u6BB5\u3002" : !targetSummary ? "\u6240\u9009\u76EE\u6807\u7247\u6BB5\u5DF2\u4E0D\u5B58\u5728\uFF1B\u8BF7\u91CD\u65B0\u9009\u62E9\u3002" : targetSummary.incompatible.length ? "\u5DF2\u9009\u62E9 " + targetSummary.total + " \u4E2A\u76EE\u6807\u7247\u6BB5\uFF0C\u5176\u4E2D " + targetSummary.compatibleIds.length + " \u4E2A\u517C\u5BB9\uFF1B\u4E0D\u517C\u5BB9\uFF1A" + targetSummary.incompatible.map((item) => item.id).join("\u3001") + "\uFF08\u5E94\u7528\u65F6\u6574\u6279\u62D2\u7EDD\uFF09\u3002" : "\u5DF2\u9009\u62E9 " + targetSummary.total + " \u4E2A\u517C\u5BB9\u76EE\u6807\u7247\u6BB5\uFF1B\u5E94\u7528\u5C06\u4F5C\u4E3A\u4E00\u4E2A\u7CBE\u786E revision \u4E8B\u52A1\u63D0\u4EA4\u3002"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { className: "fs-grade-batch-actions", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
+                "button",
+                {
+                  type: "button",
+                  id: "fs-copy-attributes",
+                  className: "fs-btn",
+                  "data-clip-copy-action": "copy",
+                  onClick: () => {
+                    const result = buildClipAttributeCopy(
+                      clip,
+                      copyFields,
+                      projectId || filmStore.getField("projectId") || ""
+                    );
+                    if (!result.ok) {
+                      setCopyFeedback(result.message);
+                      return;
+                    }
+                    filmClipAttributeClipboard = result.clipboard;
+                    setCopyStateVersion((current) => current + 1);
+                    setCopyFeedback("\u5DF2\u590D\u5236 " + result.clipboard.fields.length + " \u9879\u5C5E\u6027\uFF08\u6765\u6E90 " + result.clipboard.sourceId + "\uFF09\uFF1A" + result.clipboard.fields.map((field) => FILM_CLIP_COPY_FIELD_LABELS[field]).join("\u3001"));
+                  },
+                  children: "\u590D\u5236\u5C5E\u6027"
                 }
-                const currentProject = projectId || filmStore.getField("projectId") || "";
-                if (filmClipAttributeClipboard.projectId !== currentProject) {
-                  setCopyFeedback("\u5C5E\u6027\u526A\u8D34\u677F\u5C5E\u4E8E\u5176\u4ED6\u9879\u76EE\uFF1B\u8BF7\u91CD\u65B0\u590D\u5236\u5C5E\u6027\u3002");
-                  return;
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
+                "button",
+                {
+                  type: "button",
+                  id: "fs-apply-attributes-selected",
+                  className: "fs-btn",
+                  "data-clip-apply-action": "apply",
+                  onClick: () => {
+                    if (!filmClipAttributeClipboard) {
+                      setCopyFeedback("\u8FD8\u6CA1\u6709\u53EF\u5E94\u7528\u7684\u5C5E\u6027\uFF1B\u8BF7\u5148\u590D\u5236\u5C5E\u6027\u3002");
+                      return;
+                    }
+                    const applyProject = projectId || filmStore.getField("projectId") || "";
+                    if (filmClipAttributeClipboard.projectId !== applyProject) {
+                      setCopyFeedback("\u5C5E\u6027\u526A\u8D34\u677F\u5C5E\u4E8E\u5176\u4ED6\u9879\u76EE\uFF1B\u8BF7\u91CD\u65B0\u590D\u5236\u5C5E\u6027\u3002");
+                      return;
+                    }
+                    const film = filmStore.getField("film");
+                    const targets = [];
+                    for (const id of filmStore.getField("selectedIds") || []) {
+                      if (id === clip.id) continue;
+                      const target = buildClipInspectorModel(film, id);
+                      if (!target) {
+                        setCopyFeedback("\u76EE\u6807\u7247\u6BB5 " + id + " \u4E0D\u5B58\u5728\u6216\u5DF2\u88AB\u5220\u9664\uFF1B\u6574\u6279\u5DF2\u62D2\u7EDD\uFF0C\u672A\u63D0\u4EA4\u3002");
+                        return;
+                      }
+                      targets.push(target);
+                    }
+                    const result = buildClipAttributeApply(targets, filmClipAttributeClipboard);
+                    if (!result.ok) {
+                      setCopyFeedback(result.message);
+                      return;
+                    }
+                    if (!result.ops.length) {
+                      setCopyFeedback("\u5C5E\u6027\u6CA1\u6709\u53D8\u5316");
+                      return;
+                    }
+                    const commit = window.filmStudioCommitPreparedClipOperations;
+                    if (!commit) {
+                      setCopyFeedback("\u6279\u91CF\u5E94\u7528\u5C5E\u6027\u5931\u8D25\uFF1AStudio \u7CBE\u786E revision \u63D0\u4EA4\u63A5\u53E3\u4E0D\u53EF\u7528\uFF1B\u6574\u6279\u5DF2\u62D2\u7EDD\uFF0C\u672A\u63D0\u4EA4\u3002");
+                      return;
+                    }
+                    const opCount = result.ops.length;
+                    setCopyFeedback("");
+                    void Promise.resolve(commit(result.ops)).then(
+                      (committed) => {
+                        if (!committed) {
+                          const detail = String(document.getElementById("film-studio-alert")?.textContent || "").trim();
+                          setCopyFeedback("\u6279\u91CF\u5E94\u7528\u5C5E\u6027\u5931\u8D25\uFF1A" + (detail || "\u5F71\u7247 revision \u5DF2\u53D8\u5316\u3001\u5B58\u5728\u672A\u63D0\u4EA4\u8349\u7A3F\u6216\u670D\u52A1\u7AEF\u62D2\u7EDD\u4E86\u6574\u6279\u63D0\u4EA4\uFF1B\u672A\u63D0\u4EA4\u4EFB\u4F55\u76EE\u6807\u3002"));
+                          return;
+                        }
+                        setCopyFeedback("\u5DF2\u5E94\u7528 " + opCount + " \u9879\u5C5E\u6027\u5230 " + targets.length + " \u4E2A\u7247\u6BB5\u3002");
+                      },
+                      (error) => setCopyFeedback("\u6279\u91CF\u5E94\u7528\u5C5E\u6027\u5931\u8D25\uFF1A" + String(error instanceof Error ? error.message : error))
+                    );
+                  },
+                  children: "\u5E94\u7528\u5230\u6240\u9009\u7247\u6BB5"
                 }
-                const film = filmStore.getField("film");
-                const targets = [];
-                for (const id of filmStore.getField("selectedIds") || []) {
-                  if (id === clip.id) continue;
-                  const target = buildClipInspectorModel(film, id);
-                  if (!target) {
-                    setCopyFeedback("\u76EE\u6807\u7247\u6BB5 " + id + " \u4E0D\u5B58\u5728\u6216\u5DF2\u88AB\u5220\u9664\uFF1B\u6574\u6279\u5DF2\u62D2\u7EDD\uFF0C\u672A\u63D0\u4EA4\u3002");
-                    return;
-                  }
-                  targets.push(target);
-                }
-                const result = buildClipAttributeApply(targets, filmClipAttributeClipboard);
-                if (!result.ok) {
-                  setCopyFeedback(result.message);
-                  return;
-                }
-                if (!result.ops.length) {
-                  setCopyFeedback("\u5C5E\u6027\u6CA1\u6709\u53D8\u5316");
-                  return;
-                }
-                const commit = window.filmStudioCommitInspectorOperations;
-                if (!commit) {
-                  setCopyFeedback("Studio \u7F16\u8F91\u63D0\u4EA4\u63A5\u53E3\u4E0D\u53EF\u7528\u3002");
-                  return;
-                }
-                const opCount = result.ops.length;
-                setCopyFeedback("");
-                void Promise.resolve(commit(result.ops)).then(
-                  () => setCopyFeedback("\u5DF2\u5E94\u7528 " + opCount + " \u9879\u5C5E\u6027\u5230 " + targets.length + " \u4E2A\u7247\u6BB5\u3002"),
-                  (error) => setCopyFeedback("\u6279\u91CF\u5E94\u7528\u5C5E\u6027\u5931\u8D25\uFF1A" + String(error instanceof Error ? error.message : error))
-                );
-              },
-              children: "\u5E94\u7528\u5230\u6240\u9009\u7247\u6BB5"
-            }
-          )
-        ] }),
-        copyFeedback ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { id: "fs-copy-attributes-feedback", className: "fs-alert fs-visible fs-error", role: "status", children: copyFeedback }) : null
-      ] }),
+              )
+            ] }),
+            copyFeedback ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { id: "fs-copy-attributes-feedback", "data-clip-copy-feedback": "true", className: "fs-alert fs-visible fs-error", role: "status", children: copyFeedback }) : null
+          ]
+        }
+      ),
       /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
         "button",
         {

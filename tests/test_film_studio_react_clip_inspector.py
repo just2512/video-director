@@ -166,6 +166,26 @@ def test_react_clip_attribute_copy_contract_is_checkbox_driven_and_fail_closed()
     assert "所在轨道已锁定；整批已拒绝，未提交。" in component
     assert "已锁定；整批已拒绝，未提交。" in component
     assert "commit(result.ops)" in component
+    assert "export const summarizeClipAttributeTargets" in component
+    assert 'data-clip-copy-field={field}' in component
+    assert 'data-clip-copy-action="copy"' in component
+    assert 'data-clip-apply-action="apply"' in component
+    assert 'data-clip-copy-feedback="true"' in component
+    assert 'data-clip-attribute-indicator="true"' in component
+    assert 'data-clip-attribute-source={clipboardForProject.sourceId}' in component
+    assert 'data-clip-attribute-fields={clipboardForProject.fields.join(",")}' in component
+    assert 'data-clip-attribute-clear="true"' in component
+    assert 'data-clip-attribute-targets={selectedTargetIds.length}' in component
+    assert 'data-clip-attribute-compatible=' in component
+    assert 'data-clip-attribute-incompatible=' in component
+    assert "清除复制状态" in component
+    # Batch copy/apply must reuse the exact-revision prepared commit path and never
+    # the ID-rebasing inspector commit bridge.
+    copy_start = component.index('className="fs-inspector-section fs-clip-attribute-copy"')
+    copy_end = component.index('id="fs-apply-clip-inspector"', copy_start)
+    copy_section = component[copy_start:copy_end]
+    assert "const commit = window.filmStudioCommitPreparedClipOperations;" in copy_section
+    assert "filmStudioCommitInspectorOperations" not in copy_section
     for token in (
         'tag === "video" || tag === "audio"',
         'tag === "video" || tag === "img"',

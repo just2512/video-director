@@ -1293,6 +1293,31 @@ export const buildClipAttributeApply = (
   return {ok:true, ops};
 };
 
+export interface FilmClipAttributeTargetSummary {
+  total: number;
+  compatibleIds: string[];
+  incompatible: Array<{id: string; message: string}>;
+}
+
+/**
+ * Live compatibility preview for the current multi-selection. It reuses the same
+ * fail-closed checks as buildClipAttributeApply so the summary can never promise
+ * an apply that the commit path would reject.
+ */
+export const summarizeClipAttributeTargets = (
+  targets: readonly FilmClipInspectorModel[],
+  clipboard: FilmClipAttributeClipboard | null,
+): FilmClipAttributeTargetSummary => {
+  const compatibleIds: string[] = [];
+  const incompatible: Array<{id: string; message: string}> = [];
+  for (const target of targets) {
+    const result = buildClipAttributeApply([target], clipboard);
+    if (result.ok) compatibleIds.push(target.id);
+    else incompatible.push({id: target.id, message: result.message});
+  }
+  return {total: targets.length, compatibleIds, incompatible};
+};
+
 const toHexColor = (value: string): string => {
   const text = String(value || "").trim();
   const rgb = text.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
@@ -2224,6 +2249,10 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
   const [feedback, setFeedback] = useState("");
   const [copyFields,setCopyFields] = useState<FilmClipCopyField[]>(()=>[...FILM_CLIP_COPY_FIELDS]);
   const [copyFeedback,setCopyFeedback] = useState("");
+  const [copyStateVersion,setCopyStateVersion] = useState(0);
+  const selectedIdsVersion = useFilmStoreField("selectedIdsVersion");
+  const inspectorFilmValue = useFilmStoreField("film");
+  void selectedIdsVersion;
   const [gradeDraft,setGradeDraft] = useState<FilmGradeDraft>(()=>parseFilmGradeDraft(String(clip?.attrs?.["data-film-grade"]||"")));
   const [gradeDirty,setGradeDirty] = useState(false);
   const [gradeFeedback,setGradeFeedback] = useState("");
@@ -2325,6 +2354,19 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
   const trackLocked = Boolean(clip.trackLocked);
   const readOnly = clipLocked || trackLocked;
   const gradeControlsDisabled = readOnly || gradeDraft.error !== "";
+  const currentProject = projectId || filmStore.getField("projectId") || "";
+  const clipboardForProject = filmClipAttributeClipboard &&
+    filmClipAttributeClipboard.projectId === currentProject
+    ? filmClipAttributeClipboard : null;
+  void copyStateVersion;
+  const selectedTargetIds = (filmStore.getField("selectedIds") || [])
+    .filter(id => id !== clip.id);
+  const selectedTargetModels = selectedTargetIds
+    .map(id => buildClipInspectorModel(inspectorFilmValue, id))
+    .filter((target): target is FilmClipInspectorModel => target !== null);
+  const targetSummary = clipboardForProject && selectedTargetModels.length
+    ? summarizeClipAttributeTargets(selectedTargetModels, clipboardForProject)
+    : null;
   const markGradeChanged = () => {
     setGradeDirty(true);
     setGradeFeedback("");
@@ -2798,13 +2840,14 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
       </div>
       {trackLocked ? <div className="fs-alert fs-visible fs-error" role="status">所在轨道已锁定；解锁轨道后才能编辑该片段。</div> : clipLocked ? <div className="fs-alert fs-visible fs-error" role="status">该片段来自已锁定图层，只读保留其原始时间线位置与画面。</div> : null}
       {feedback ? <div id="fs-clip-inspector-feedback" className="fs-alert fs-visible fs-error" role="status">{feedback}</div> : null}
-      <section className="fs-inspector-section fs-clip-attribute-copy" data-clip-attribute-copy="true">
+      <section className="fs-inspector-section fs-clip-attribute-copy" data-clip-attribute-copy="true"
+        data-clip-attribute-project={currentProject}>
         <h4>复制属性到所选片段</h4>
-        <p className="fs-inspector-description">勾选要复制的属性，先“复制属性”，再“应用到所选片段”。目标取当前多选片段（不含当前片段）；任一目标不兼容、已锁定或 revision 已变化时整批拒绝，不会部分写入。</p>
+        <p className="fs-inspector-description">勾选要复制的属性，先“复制属性”，再“应用到所选片段”。目标取当前多选片段（不含当前片段）；任一目标不兼容、已锁定或 revision 已变化时整批拒绝，不会部分写入。属性通过单个精确 revision 事务提交。</p>
         <div className="fs-copy-field-list">
           {FILM_CLIP_COPY_FIELDS.map(field => (
             <label className="fs-inspector-field" key={field}>
-              <input id={"fs-copy-field-" + field} type="checkbox"
+              <input id={"fs-copy-field-" + field} data-clip-copy-field={field} type="checkbox"
                 checked={copyFields.includes(field)}
                 onChange={() => setCopyFields(current => {
                   const next = new Set(current);
@@ -2815,24 +2858,49 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
             </label>
           ))}
         </div>
+        {clipboardForProject ? <div id="fs-copied-attributes-state" className="fs-alert fs-visible"
+          role="status" data-clip-attribute-indicator="true"
+          data-clip-attribute-source={clipboardForProject.sourceId}
+          data-clip-attribute-fields={clipboardForProject.fields.join(",")}>
+          <span>已复制属性（来源 {clipboardForProject.sourceId}）：{clipboardForProject.fields.map(field => FILM_CLIP_COPY_FIELD_LABELS[field]).join("、")}</span>
+          <button type="button" id="fs-clear-copied-attributes" className="fs-btn" data-clip-attribute-clear="true"
+            onClick={() => { filmClipAttributeClipboard = null; setCopyStateVersion(current => current + 1); setCopyFeedback(""); }}>清除复制状态</button>
+        </div> : null}
+        <div id="fs-copy-target-summary" className="fs-inspector-description"
+          data-clip-attribute-targets={selectedTargetIds.length}
+          data-clip-attribute-compatible={targetSummary ? targetSummary.compatibleIds.length : 0}
+          data-clip-attribute-incompatible={targetSummary ? targetSummary.incompatible.map(item => item.id).join(",") : ""}>
+          {!clipboardForProject
+            ? "还没有复制的属性；先“复制属性”，再按住 Ctrl/⌘ 多选要应用的其他片段。"
+            : !selectedTargetIds.length
+              ? "已复制属性，但还没有选择其他目标片段；请按住 Ctrl/⌘ 多选目标片段。"
+              : !targetSummary
+                ? "所选目标片段已不存在；请重新选择。"
+                : targetSummary.incompatible.length
+                  ? "已选择 " + targetSummary.total + " 个目标片段，其中 " + targetSummary.compatibleIds.length +
+                    " 个兼容；不兼容：" + targetSummary.incompatible.map(item => item.id).join("、") + "（应用时整批拒绝）。"
+                  : "已选择 " + targetSummary.total + " 个兼容目标片段；应用将作为一个精确 revision 事务提交。"}
+        </div>
         <div className="fs-grade-batch-actions">
-          <button type="button" id="fs-copy-attributes" className="fs-btn"
+          <button type="button" id="fs-copy-attributes" className="fs-btn" data-clip-copy-action="copy"
             onClick={() => {
               const result = buildClipAttributeCopy(
                 clip, copyFields, projectId || filmStore.getField("projectId") || ""
               );
               if (!result.ok) { setCopyFeedback(result.message); return; }
               filmClipAttributeClipboard = result.clipboard;
-              setCopyFeedback("已复制 " + result.clipboard.fields.length + " 项属性：" +
+              setCopyStateVersion(current => current + 1);
+              setCopyFeedback("已复制 " + result.clipboard.fields.length + " 项属性（来源 " +
+                result.clipboard.sourceId + "）：" +
                 result.clipboard.fields.map(field => FILM_CLIP_COPY_FIELD_LABELS[field]).join("、"));
             }}>复制属性</button>
-          <button type="button" id="fs-apply-attributes-selected" className="fs-btn"
+          <button type="button" id="fs-apply-attributes-selected" className="fs-btn" data-clip-apply-action="apply"
             onClick={() => {
               if (!filmClipAttributeClipboard) {
                 setCopyFeedback("还没有可应用的属性；请先复制属性。"); return;
               }
-              const currentProject = projectId || filmStore.getField("projectId") || "";
-              if (filmClipAttributeClipboard.projectId !== currentProject) {
+              const applyProject = projectId || filmStore.getField("projectId") || "";
+              if (filmClipAttributeClipboard.projectId !== applyProject) {
                 setCopyFeedback("属性剪贴板属于其他项目；请重新复制属性。"); return;
               }
               const film = filmStore.getField("film");
@@ -2848,18 +2916,28 @@ const ClipInspector: React.FC<{clip: FilmClipInspectorModel | null; projectId?: 
               const result = buildClipAttributeApply(targets, filmClipAttributeClipboard);
               if (!result.ok) { setCopyFeedback(result.message); return; }
               if (!result.ops.length) { setCopyFeedback("属性没有变化"); return; }
-              const commit = window.filmStudioCommitInspectorOperations;
-              if (!commit) { setCopyFeedback("Studio 编辑提交接口不可用。"); return; }
+              const commit = window.filmStudioCommitPreparedClipOperations;
+              if (!commit) {
+                setCopyFeedback("批量应用属性失败：Studio 精确 revision 提交接口不可用；整批已拒绝，未提交。"); return;
+              }
               const opCount = result.ops.length;
               setCopyFeedback("");
               void Promise.resolve(commit(result.ops)).then(
-                () => setCopyFeedback("已应用 " + opCount + " 项属性到 " + targets.length + " 个片段。"),
+                (committed) => {
+                  if (!committed) {
+                    const detail = String(document.getElementById("film-studio-alert")?.textContent || "").trim();
+                    setCopyFeedback("批量应用属性失败：" + (detail ||
+                      "影片 revision 已变化、存在未提交草稿或服务端拒绝了整批提交；未提交任何目标。"));
+                    return;
+                  }
+                  setCopyFeedback("已应用 " + opCount + " 项属性到 " + targets.length + " 个片段。");
+                },
                 (error: unknown) => setCopyFeedback("批量应用属性失败：" +
                   String(error instanceof Error ? error.message : error)),
               );
             }}>应用到所选片段</button>
         </div>
-        {copyFeedback ? <div id="fs-copy-attributes-feedback" className="fs-alert fs-visible fs-error" role="status">{copyFeedback}</div> : null}
+        {copyFeedback ? <div id="fs-copy-attributes-feedback" data-clip-copy-feedback="true" className="fs-alert fs-visible fs-error" role="status">{copyFeedback}</div> : null}
       </section>
       <button type="button" id="fs-apply-clip-inspector" className="fs-btn fs-primary" disabled={readOnly}
         onClick={() => {
