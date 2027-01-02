@@ -1711,6 +1711,86 @@ class Handler(BaseHTTPRequestHandler):
             if route == "/api/editor/film/review-item":
                 from video_director import project_review_state as review_state
                 from video_director import film_render as film_render_mod
+                if "action" in payload:
+                    # Screening review-item mutation contract:
+                    # POST {project_id, expected_revision, action, item_id, text?}
+                    # action: update_text | resolve | reopen | delete
+                    # Success: {ok:true, project_id, revision, items:[...]}.
+                    action = payload.get("action")
+                    raw_expected = payload.get("expected_revision")
+                    raw_item_id = payload.get("item_id")
+                    raw_text = payload.get("text")
+                    if (not isinstance(raw_expected, str) or not raw_expected.strip()
+                            or not isinstance(action, str)
+                            or action not in {"update_text", "resolve", "reopen", "delete"}
+                            or not isinstance(raw_item_id, str) or not raw_item_id.strip()):
+                        self._send_json({
+                            "ok": False, "code": "INVALID_REVIEW_REQUEST",
+                            "error": "需要 expected_revision、item_id 和 action"
+                                     "（update_text/resolve/reopen/delete）",
+                        }, 422)
+                        return True
+                    if action == "update_text" and not isinstance(raw_text, str):
+                        self._send_json({
+                            "ok": False, "code": "INVALID_REVIEW_REQUEST",
+                            "error": "update_text 需要 text 字符串",
+                        }, 422)
+                        return True
+                    if action != "update_text" and raw_text is not None:
+                        self._send_json({
+                            "ok": False, "code": "INVALID_REVIEW_REQUEST",
+                            "error": "该操作不接受 text",
+                        }, 422)
+                        return True
+                    expected_revision = raw_expected.strip()
+                    item_id = raw_item_id
+                    try:
+                        if action == "update_text":
+                            outcome = review_state.update_review_item_for_revision(
+                                pid, expected_revision, item_id, text=raw_text)
+                        elif action == "resolve":
+                            outcome = review_state.set_review_item_status_for_revision(
+                                pid, expected_revision, item_id, "resolved")
+                        elif action == "reopen":
+                            outcome = review_state.set_review_item_status_for_revision(
+                                pid, expected_revision, item_id, "open")
+                        else:
+                            outcome = review_state.delete_review_item_for_revision(
+                                pid, expected_revision, item_id)
+                    except review_state.ReviewStateError as exc:
+                        if exc.code in {
+                            "INVALID_REVIEW_STATE", "INVALID_REVIEW_SCREENSHOT",
+                            "EXPECTED_REVISION_REQUIRED",
+                        }:
+                            status_code = 422
+                        elif exc.code == "REVIEW_ITEM_NOT_FOUND":
+                            status_code = 404
+                        elif exc.code in {
+                            "REVISION_CONFLICT", "FILM_NOT_INITIALIZED",
+                            "REVIEW_ITEM_READ_ONLY", "REVIEW_STATE_UNSAFE",
+                            "REVIEW_PATH_UNSAFE",
+                        }:
+                            status_code = 409
+                        else:
+                            status_code = 500
+                        body = {"ok": False, "code": exc.code, "error": str(exc)}
+                        if exc.code in {"REVISION_CONFLICT", "FILM_NOT_INITIALIZED"}:
+                            # Advisory only: the atomic check already refused the
+                            # write; this revision helps the client reload.
+                            try:
+                                latest = fd.read_project_film(pid)
+                                body["revision"] = latest.get("rev") if latest.get("exists") else None
+                            except (OSError, UnicodeDecodeError, fd.FilmError):
+                                body["revision"] = None
+                        self._send_json(body, status_code)
+                        return True
+                    self._send_json({
+                        "ok": True,
+                        "project_id": pid,
+                        "revision": outcome["revision"],
+                        "items": outcome["state"]["items"],
+                    })
+                    return True
                 expected_revision = str(payload.get("expected_revision") or "").strip()
                 item = payload.get("item")
                 if not expected_revision or not isinstance(item, dict):
