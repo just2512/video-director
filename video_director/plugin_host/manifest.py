@@ -1,11 +1,11 @@
-"""B6 phase 1: strict schema and discovery for built-in plugin manifests.
+"""B6 phase 1: strict schema and discovery for plugin manifests.
 
 This is a *manifest* layer, not a plugin execution sandbox.  It validates
-fixed, path-free metadata for built-in plugins and never imports, resolves or
-executes plugin code.  The existing AI capability registry
-(``video_director.capability_registry``) stays the single capability catalogue;
-here we only check that a plugin's declared capabilities belong to the host's
-small supported workbench capability set.
+fixed, path-free metadata for built-in plugins and project-local extension
+manifests and never imports, resolves or executes plugin code.  The existing AI
+capability registry (``video_director.capability_registry``) stays the single
+capability catalogue; here we only check that a plugin's declared capabilities
+belong to the host's small supported workbench capability set.
 
 Unknown fields, unsafe entrypoints, unsupported API versions or capabilities
 and duplicate plugin IDs are rejected fail-closed with stable, readable codes.
@@ -38,6 +38,8 @@ MANIFEST_FIELDS = frozenset({
 })
 PERMISSION_FIELDS = ("project_read", "project_write", "network")
 MAX_MANIFEST_BYTES = 16 * 1024
+MAX_LOCAL_MANIFESTS = 32
+LOCAL_PLUGIN_SOURCE = "project"
 MAX_CAPABILITIES = 64
 MAX_ENTRYPOINT_LENGTH = 200
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,127}$")
@@ -204,7 +206,7 @@ def _read_manifest_bytes(path: Path) -> bytes:
         metadata = path.lstat()
     except OSError as exc:
         raise PluginManifestError(
-            "PLUGIN_MANIFEST_UNREADABLE", f"插件 Manifest 无法读取：{exc}"
+            "PLUGIN_MANIFEST_UNREADABLE", "插件 Manifest 无法读取"
         ) from exc
     if _is_link(metadata) or not stat.S_ISREG(metadata.st_mode):
         raise PluginManifestError(
@@ -214,11 +216,22 @@ def _read_manifest_bytes(path: Path) -> bytes:
             "PLUGIN_MANIFEST_TOO_LARGE",
             f"插件 Manifest 超过 {MAX_MANIFEST_BYTES} 字节")
     try:
-        return path.read_bytes()
+        with path.open("rb") as handle:
+            info = os.fstat(handle.fileno())
+            if _is_link(info) or not stat.S_ISREG(info.st_mode):
+                raise PluginManifestError(
+                    "UNSAFE_PLUGIN_MANIFEST", "插件 Manifest 必须是普通文件")
+            # Bounded read: never trust the earlier lstat size against a swap.
+            data = handle.read(MAX_MANIFEST_BYTES + 1)
     except OSError as exc:
         raise PluginManifestError(
-            "PLUGIN_MANIFEST_UNREADABLE", f"插件 Manifest 无法读取：{exc}"
+            "PLUGIN_MANIFEST_UNREADABLE", "插件 Manifest 无法读取"
         ) from exc
+    if len(data) > MAX_MANIFEST_BYTES:
+        raise PluginManifestError(
+            "PLUGIN_MANIFEST_TOO_LARGE",
+            f"插件 Manifest 超过 {MAX_MANIFEST_BYTES} 字节")
+    return data
 
 
 def load_manifest_file(path: Path) -> dict[str, Any]:
@@ -242,6 +255,66 @@ def _diagnostic_plugin_id(payload: Any) -> str | None:
     return None
 
 
+def _load_manifest_entry(
+    entry: Path,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Load one candidate manifest file into ``(manifest, diagnostic)``.
+
+    Diagnostics carry only the file name, a fixed code and a fixed reason;
+    never an absolute path or raw manifest content.
+    """
+    payload: Any = None
+    try:
+        data = _read_manifest_bytes(entry)
+        payload = json.loads(data.decode("utf-8", errors="strict"))
+        manifest = validate_manifest(payload)
+    except PluginManifestError as exc:
+        return None, {
+            "source": entry.name,
+            "plugin_id": _diagnostic_plugin_id(payload),
+            "code": exc.code,
+            "reason": str(exc),
+        }
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return None, {
+            "source": entry.name,
+            "plugin_id": None,
+            "code": "INVALID_PLUGIN_MANIFEST",
+            "reason": "插件 Manifest 不是合法 UTF-8 JSON",
+        }
+    return manifest, None
+
+
+def _collect_entry(
+    entry: Path,
+    seen: dict[str, str],
+    diagnostics: list[dict[str, Any]],
+    *,
+    origin: str | None = None,
+) -> dict[str, Any] | None:
+    manifest, diagnostic = _load_manifest_entry(entry)
+    if diagnostic is not None:
+        if origin is not None:
+            diagnostic["origin"] = origin
+        diagnostics.append(diagnostic)
+        return None
+    assert manifest is not None
+    existing = seen.get(manifest["id"])
+    if existing is not None:
+        duplicate = {
+            "source": entry.name,
+            "plugin_id": manifest["id"],
+            "code": "DUPLICATE_PLUGIN_ID",
+            "reason": f"插件 ID 重复：{manifest['id']}（已从 {existing} 加载）",
+        }
+        if origin is not None:
+            duplicate["origin"] = origin
+        diagnostics.append(duplicate)
+        return None
+    seen[manifest["id"]] = entry.name
+    return manifest
+
+
 def discover_manifests(
     directory: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -256,7 +329,7 @@ def discover_manifests(
         metadata = root.lstat()
     except OSError as exc:
         raise PluginManifestError(
-            "PLUGIN_DISCOVERY_FAILED", f"插件目录不可用：{exc}") from exc
+            "PLUGIN_DISCOVERY_FAILED", "插件目录不可用") from exc
     if _is_link(metadata) or not stat.S_ISDIR(metadata.st_mode):
         raise PluginManifestError(
             "PLUGIN_DISCOVERY_FAILED", "插件目录必须是普通目录")
@@ -264,7 +337,7 @@ def discover_manifests(
         entries = sorted(root.iterdir(), key=lambda item: item.name)
     except OSError as exc:
         raise PluginManifestError(
-            "PLUGIN_DISCOVERY_FAILED", f"插件目录无法枚举：{exc}") from exc
+            "PLUGIN_DISCOVERY_FAILED", "插件目录无法枚举") from exc
 
     manifests: list[dict[str, Any]] = []
     diagnostics: list[dict[str, Any]] = []
@@ -272,38 +345,67 @@ def discover_manifests(
     for entry in entries:
         if entry.suffix.lower() != ".json":
             continue
-        payload: Any = None
-        try:
-            data = _read_manifest_bytes(entry)
-            payload = json.loads(data.decode("utf-8", errors="strict"))
-            manifest = validate_manifest(payload)
-        except PluginManifestError as exc:
-            diagnostics.append({
-                "source": entry.name,
-                "plugin_id": _diagnostic_plugin_id(payload),
-                "code": exc.code,
-                "reason": str(exc),
-            })
-            continue
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            diagnostics.append({
-                "source": entry.name,
-                "plugin_id": None,
-                "code": "INVALID_PLUGIN_MANIFEST",
-                "reason": "插件 Manifest 不是合法 UTF-8 JSON",
-            })
-            continue
-        if manifest["id"] in seen:
-            diagnostics.append({
-                "source": entry.name,
-                "plugin_id": manifest["id"],
-                "code": "DUPLICATE_PLUGIN_ID",
-                "reason": (
-                    f"插件 ID 重复：{manifest['id']}"
-                    f"（已从 {seen[manifest['id']]} 加载）"
-                ),
-            })
-            continue
-        seen[manifest["id"]] = entry.name
-        manifests.append(manifest)
+        manifest = _collect_entry(entry, seen, diagnostics)
+        if manifest is not None:
+            manifests.append(manifest)
+    return manifests, diagnostics
+
+
+def discover_local_manifests(
+    directory: Path | None,
+    *,
+    reserved_ids: frozenset[str] | set[str] = frozenset(),
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Discover project-local manifests from one validated directory.
+
+    Missing directory is normal and side-effect free.  Only ``.json`` entries
+    are considered, scanned in sorted filename order and capped at
+    ``MAX_LOCAL_MANIFESTS``.  Built-in IDs and earlier sorted local IDs are
+    authoritative: duplicates become ``DUPLICATE_PLUGIN_ID`` diagnostics and
+    are never loaded.  Non-directory, linked or unreadable roots fail closed.
+    """
+    if directory is None:
+        return [], []
+    root = Path(directory)
+    try:
+        metadata = root.lstat()
+    except FileNotFoundError:
+        return [], []
+    except OSError as exc:
+        raise PluginManifestError(
+            "PLUGIN_DISCOVERY_FAILED", "本地插件目录不可用") from exc
+    if _is_link(metadata) or not stat.S_ISDIR(metadata.st_mode):
+        raise PluginManifestError(
+            "PLUGIN_DISCOVERY_FAILED", "本地插件目录必须是普通目录")
+    try:
+        entries = sorted(root.iterdir(), key=lambda item: item.name)
+    except OSError as exc:
+        raise PluginManifestError(
+            "PLUGIN_DISCOVERY_FAILED", "本地插件目录无法枚举") from exc
+
+    json_entries = [
+        entry for entry in entries if entry.suffix.lower() == ".json"
+    ]
+    diagnostics: list[dict[str, Any]] = []
+    if len(json_entries) > MAX_LOCAL_MANIFESTS:
+        skipped_count = len(json_entries) - MAX_LOCAL_MANIFESTS
+        diagnostics.append({
+            "origin": LOCAL_PLUGIN_SOURCE,
+            "source": json_entries[MAX_LOCAL_MANIFESTS].name,
+            "plugin_id": None,
+            "code": "PLUGIN_MANIFEST_LIMIT_EXCEEDED",
+            "reason": (
+                f"本地插件 Manifest 数量超过上限 {MAX_LOCAL_MANIFESTS}，"
+                f"其余 {skipped_count} 个文件已忽略"
+            ),
+        })
+        json_entries = json_entries[:MAX_LOCAL_MANIFESTS]
+
+    manifests: list[dict[str, Any]] = []
+    seen: dict[str, str] = {plugin_id: "内置插件" for plugin_id in reserved_ids}
+    for entry in json_entries:
+        manifest = _collect_entry(
+            entry, seen, diagnostics, origin=LOCAL_PLUGIN_SOURCE)
+        if manifest is not None:
+            manifests.append(manifest)
     return manifests, diagnostics

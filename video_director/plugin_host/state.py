@@ -1,4 +1,4 @@
-"""Project-scoped plugin enable/disable state for the built-in plugin host.
+"""Project-scoped plugin enable/disable state for the plugin host.
 
 State is plugin metadata only and lives at
 ``<project>/.video-director/plugin-state/state.json``.  It never stores or
@@ -22,6 +22,7 @@ PLUGIN_STATE_SCHEMA = "video-director-plugin-state/1"
 PLUGIN_STATE_PARTS = (".video-director", "plugin-state")
 PLUGIN_STATE_NAME = "state.json"
 PLUGIN_STATE_REF = ".video-director/plugin-state/state.json"
+LOCAL_PLUGIN_PARTS = (".video-director", "plugins")
 MAX_STATE_BYTES = 64 * 1024
 MAX_DISABLED_IDS = 256
 _REPARSE_POINT_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
@@ -144,6 +145,34 @@ def _state_dir(project_id: str, *, create: bool) -> Path | None:
         if info is not None and (
                 _is_reparse_stat(info) or not stat.S_ISDIR(info.st_mode)):
             raise PluginStateError("PLUGIN_STATE_UNSAFE", "插件状态路径不是普通目录。")
+        _assert_real_directory(current, root)
+    return current
+
+
+def local_plugin_manifest_dir(project_id: str) -> Path | None:
+    """Resolve ``<project>/.video-director/plugins`` without side effects.
+
+    Missing directories are normal and return ``None``; nothing is created.
+    Linked, reparse, redirected or escaped paths fail closed with
+    ``PLUGIN_PATH_UNSAFE`` and never include raw filesystem error paths.
+    """
+    pid = fd.validate_project_id(project_id)
+    root = _validated_project_root(pid)
+    current = root
+    for part in LOCAL_PLUGIN_PARTS:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise PluginStateError(
+                "PLUGIN_PATH_UNSAFE", "本地插件目录不可验证。") from exc
+        if _is_reparse_stat(info) or not stat.S_ISDIR(info.st_mode):
+            raise PluginStateError(
+                "PLUGIN_PATH_UNSAFE",
+                "本地插件目录不是普通目录或包含符号链接、junction 或重解析点。",
+            )
         _assert_real_directory(current, root)
     return current
 
