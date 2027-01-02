@@ -898,6 +898,10 @@ const matchedReplaceAssetKind = (clipTag: string): string => {
   return "";
 };
 
+const assetThumbnailUrl = (assetId: string, projectId: string): string =>
+  "/api/asset_thumbnail?asset_id=" + encodeURIComponent(assetId) +
+  "&project_id=" + encodeURIComponent(projectId);
+
 type ClipInspectorBuildResult =
   | {ok: true; ops: FilmOperation[]}
   | {ok: false; message: string};
@@ -4164,8 +4168,7 @@ const StudioAssets: React.FC<{model: FilmStudioAssetsModel; mode: FilmStudioAsse
     if (!selectedClip || selectedClip.tag !== "unmatched") return;
     // Reopening the same candidate reuses the mounted <img> with an unchanged src;
     // the browser fires no new load event, so derive the state from the decoded image.
-    const expectedSrc="/api/asset_thumbnail?asset_id="+encodeURIComponent(asset.id)+
-      "&project_id="+encodeURIComponent(projectId);
+    const expectedSrc=assetThumbnailUrl(asset.id, projectId);
     const image=thumbnailRef.current;
     if (image && image.getAttribute("src") === expectedSrc) {
       setThumbnailState(image.complete ? (image.naturalWidth > 0 ? "loaded" : "error") : "loading");
@@ -4235,7 +4238,7 @@ const StudioAssets: React.FC<{model: FilmStudioAssetsModel; mode: FilmStudioAsse
         data-preview-thumbnail
         className="fs-unmatched-replace-preview-thumb"
         alt=""
-        src={"/api/asset_thumbnail?asset_id="+encodeURIComponent(preview.candidateAssetId)+"&project_id="+encodeURIComponent(preview.projectId)}
+        src={assetThumbnailUrl(preview.candidateAssetId, preview.projectId)}
         onLoad={() => setThumbnailState("loaded")}
         onError={() => setThumbnailState("error")}
       />
@@ -4400,7 +4403,7 @@ const StudioAssets: React.FC<{model: FilmStudioAssetsModel; mode: FilmStudioAsse
         data-replace-thumbnail
         className="fs-unmatched-replace-preview-thumb"
         alt=""
-        src={"/api/asset_thumbnail?asset_id="+encodeURIComponent(replacePreview.candidateAssetId)+"&project_id="+encodeURIComponent(replacePreview.projectId)}
+        src={assetThumbnailUrl(replacePreview.candidateAssetId, replacePreview.projectId)}
         onLoad={() => setReplaceThumbnailState("loaded")}
         onError={() => setReplaceThumbnailState("error")}
       /> : <div className="fs-unmatched-replace-preview-status">音频素材无需缩略图；替换前需确认素材真实时长足以覆盖目标片段。</div>}

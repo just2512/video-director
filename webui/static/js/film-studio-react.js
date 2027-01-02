@@ -27781,6 +27781,7 @@
     if (clipTag === "img" || clipTag === "iframe") return "image";
     return "";
   };
+  var assetThumbnailUrl = (assetId, projectId) => "/api/asset_thumbnail?asset_id=" + encodeURIComponent(assetId) + "&project_id=" + encodeURIComponent(projectId);
   var buildCanvasElementOperation = (element, form) => {
     if (!element.clipId || !element.selector.trim()) return { ok: false, message: "\u753B\u5E03\u5143\u7D20\u7F3A\u5C11\u7247\u6BB5 ID \u6216 selector\uFF1B\u8BF7\u91CD\u65B0\u9009\u62E9\u5143\u7D20\u3002" };
     const ranges = [
@@ -31924,7 +31925,7 @@
     const previewCandidate = preview == null ? null : libraryAssets.find((asset) => asset.id === preview.candidateAssetId) || null;
     const startPreview = (asset) => {
       if (!selectedClip || selectedClip.tag !== "unmatched") return;
-      const expectedSrc = "/api/asset_thumbnail?asset_id=" + encodeURIComponent(asset.id) + "&project_id=" + encodeURIComponent(projectId);
+      const expectedSrc = assetThumbnailUrl(asset.id, projectId);
       const image = thumbnailRef.current;
       if (image && image.getAttribute("src") === expectedSrc) {
         setThumbnailState(image.complete ? image.naturalWidth > 0 ? "loaded" : "error" : "loading");
@@ -32003,7 +32004,7 @@
               "data-preview-thumbnail": true,
               className: "fs-unmatched-replace-preview-thumb",
               alt: "",
-              src: "/api/asset_thumbnail?asset_id=" + encodeURIComponent(preview.candidateAssetId) + "&project_id=" + encodeURIComponent(preview.projectId),
+              src: assetThumbnailUrl(preview.candidateAssetId, preview.projectId),
               onLoad: () => setThumbnailState("loaded"),
               onError: () => setThumbnailState("error")
             }
@@ -32162,7 +32163,7 @@
               "data-replace-thumbnail": true,
               className: "fs-unmatched-replace-preview-thumb",
               alt: "",
-              src: "/api/asset_thumbnail?asset_id=" + encodeURIComponent(replacePreview.candidateAssetId) + "&project_id=" + encodeURIComponent(replacePreview.projectId),
+              src: assetThumbnailUrl(replacePreview.candidateAssetId, replacePreview.projectId),
               onLoad: () => setReplaceThumbnailState("loaded"),
               onError: () => setReplaceThumbnailState("error")
             }
