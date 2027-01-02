@@ -5,6 +5,7 @@
 """
 
 import os
+import stat
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -91,6 +92,32 @@ def composer_storage_root(*, create: bool = True) -> Path:
     return root
 
 
+def _is_reparse_redirect(path: Path, metadata: os.stat_result) -> bool:
+    """Detect symlinks and Windows reparse points (including NTFS junctions)."""
+    if stat.S_ISLNK(metadata.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if int(getattr(metadata, "st_file_attributes", 0) or 0) & reparse_flag:
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if is_junction is None:
+        return False
+    try:
+        return bool(is_junction())
+    except OSError as exc:
+        raise ValueError(f"无法安全核验路径类型 {path}：{exc}") from exc
+
+
+def _lstat_optional(path: Path, error_message: str) -> os.stat_result | None:
+    """lstat without following redirects; missing path -> None, other errors refuse."""
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f"{error_message}：{exc}") from exc
+
+
 def project_dir(project_id: str) -> Path:
     """单个 composer 项目目录；拒绝路径穿越和不可信的存储/项目目录。"""
     import re
@@ -99,31 +126,58 @@ def project_dir(project_id: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", pid):
         raise ValueError("项目编号格式无效")
 
-    # composer_storage_root() normally creates this directory, but callers and
-    # tests may inject a not-yet-created root. Create it explicitly while
-    # rejecting a pre-existing root symlink before creating project children.
-    storage = composer_storage_root()
-    if storage.is_symlink():
-        raise ValueError("项目存储根目录不能是符号链接")
+    # Resolve without creation first so a redirected storage root is rejected
+    # before any child directory can be created. Zero-arg test stubs that do
+    # not accept ``create=`` fall back to a plain call; the lstat guards below
+    # still run for them.
     try:
-        storage.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise ValueError(f"项目存储根目录无法安全创建：{exc}") from exc
-    if storage.is_symlink() or not storage.is_dir():
+        storage = composer_storage_root(create=False)
+    except TypeError:
+        storage = composer_storage_root()
+    root_error = "项目存储根目录无法安全检查"
+    root_info = _lstat_optional(storage, root_error)
+    if root_info is not None:
+        if _is_reparse_redirect(storage, root_info):
+            raise ValueError("项目存储根目录不能是符号链接或 Windows junction/reparse point")
+        if not stat.S_ISDIR(root_info.st_mode):
+            raise ValueError("项目存储根目录不是可信的普通目录")
+    else:
+        try:
+            storage.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValueError(f"项目存储根目录无法安全创建：{exc}") from exc
+    root_info = _lstat_optional(storage, root_error)
+    if root_info is None:
+        raise ValueError("项目存储根目录无法安全核验：路径不存在")
+    if _is_reparse_redirect(storage, root_info):
+        raise ValueError("项目存储根目录不能是符号链接或 Windows junction/reparse point")
+    if not stat.S_ISDIR(root_info.st_mode):
         raise ValueError("项目存储根目录不是可信的普通目录")
 
     d = storage / pid
-    # Atomic mkdir avoids following a pre-existing symlink. If another process
-    # creates one after the first check, mkdir raises FileExistsError and the
-    # post-check rejects it before any child directory is created.
-    if d.is_symlink():
-        raise ValueError("项目目录不能是符号链接")
-    try:
-        d.mkdir()
-    except FileExistsError:
-        if d.is_symlink() or not d.is_dir():
+    project_error = "项目目录无法安全检查"
+    # lstat before mkdir rejects an existing symlink/junction/regular file
+    # without following it. mkdir is atomic; any race is re-verified by the
+    # post-check lstat.
+    info = _lstat_optional(d, project_error)
+    if info is not None:
+        if _is_reparse_redirect(d, info):
+            raise ValueError("项目目录不能是符号链接或 Windows junction/reparse point")
+        if not stat.S_ISDIR(info.st_mode):
             raise ValueError("项目目录不是可信的普通目录")
-    if d.is_symlink() or not d.is_dir():
+    else:
+        try:
+            d.mkdir()
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise ValueError(f"项目目录无法安全创建：{exc}") from exc
+    info = _lstat_optional(d, project_error)
+    if info is None:
+        raise ValueError("项目目录无法安全核验：目录不存在")
+    if _is_reparse_redirect(d, info):
+        raise ValueError("项目目录不能是符号链接或 Windows junction/reparse point")
+    if not stat.S_ISDIR(info.st_mode):
         raise ValueError("项目目录不是可信的普通目录")
     return d
 
