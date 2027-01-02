@@ -71,31 +71,112 @@ class HistoryError(RuntimeError):
     """A version could not be saved, verified or restored."""
 
 
+def _assert_storage_ancestry_safe(raw_storage: Path, *, create: bool) -> Path:
+    """Inspect every raw storage-path component before resolving or creating.
+
+    Preserve lexical components, including '..': each directory is lstat'ed
+    before it can be traversed. A junction followed by '..' is still rejected.
+    Missing components are created only after all existing ancestors are
+    checked, followed by a second complete walk.
+    """
+    raw = raw_storage.expanduser()
+    if not raw.is_absolute():
+        raw = Path.cwd() / raw
+    anchor = Path(raw.anchor)
+    try:
+        metadata = anchor.lstat()
+    except OSError as exc:
+        raise HistoryError(
+            f"project storage path anchor is unreadable: {exc}") from exc
+    if _is_linked_entry(metadata) or not stat.S_ISDIR(metadata.st_mode):
+        raise HistoryError("project storage path anchor is not a trusted directory")
+
+    parts: list[str] = []
+    current = anchor
+    missing_prefix = False
+    for part in raw.parts[1:]:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            current = anchor.joinpath(*parts)
+            missing_prefix = False
+            probe = anchor
+            for prefix in parts:
+                probe = probe / prefix
+                try:
+                    probe.lstat()
+                except FileNotFoundError:
+                    missing_prefix = True
+                    break
+                except OSError as exc:
+                    raise HistoryError(
+                        f"project storage ancestor is unreadable: {probe}: {exc}") from exc
+            continue
+
+        parts.append(part)
+        current = current / part
+        if missing_prefix:
+            continue
+        try:
+            metadata = current.lstat()
+        except FileNotFoundError:
+            missing_prefix = True
+            continue
+        except OSError as exc:
+            raise HistoryError(
+                f"project storage ancestor is unreadable: {current}: {exc}") from exc
+        if _is_linked_entry(metadata) or not stat.S_ISDIR(metadata.st_mode):
+            raise HistoryError(
+                f"项目存储路径包含符号链接、重解析点或非目录祖先：{current}")
+
+    if missing_prefix:
+        if not create:
+            raise HistoryError("project storage root or an ancestor is missing")
+        try:
+            raw.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise HistoryError(
+                f"cannot create project storage root: {exc}") from exc
+        return _assert_storage_ancestry_safe(raw, create=False)
+    return raw
+
+
+def _raw_storage_root(*, create: bool) -> Path:
+    """Get the configured storage path without resolving it first."""
+    try:
+        return config.composer_storage_root(create=False)
+    except TypeError:
+        # Keep legacy zero-argument test doubles; this fallback never creates.
+        return config.composer_storage_root()
+
+
 def _project_root(project_id: str, *, create: bool = True) -> Path:
     """Return this project's directory without ever following a linked root.
 
-    ``create=False`` is threaded to :func:`config.composer_storage_root` so a
-    read-only caller never creates the storage root (it still proves the
-    project directory exists and is a real directory).
+    The raw storage path and every ancestor are inspected component-by-component
+    before any resolve or creation. A junction/symlink anywhere in that lexical
+    path, including before a later '..', fails closed.
 
-    ``fd._project_root`` resolves the project directory before returning it, so
-    a junction/symlink planted at ``<storage>/p1`` would silently retarget every
-    History read, write, restore and journal operation at a sibling project.
-    History therefore derives the *lexical* expected directory from the storage
-    root and the validated id, inspects it with ``lstat`` first (rejecting a
-    link, Windows reparse point, non-directory or unreadable/missing entry) and
-    only then confirms that resolving it lands on that same directory.  Global
-    FilmDocument path semantics are intentionally left unchanged.
+    The project directory itself is inspected with lstat before confirming that
+    resolving it lands on that same directory. Global FilmDocument path
+    semantics are intentionally left unchanged.
 
-    TOCTOU (not closed): ``lstat`` then ``resolve`` then later path-based use;
-    a same-user swap between the check and any operation is not blocked.
+    TOCTOU (not closed): this remains a check-then-use guard; a same-user swap
+    after validation and before a later path-based operation is not blocked.
     """
     pid = fd.validate_project_id(project_id)
     try:
-        storage = config.composer_storage_root(create=create).resolve()
+        raw_storage = _raw_storage_root(create=create)
+        raw_storage = _assert_storage_ancestry_safe(
+            raw_storage, create=create)
+        storage = raw_storage.resolve()
+    except HistoryError:
+        raise
     except OSError as exc:
         raise HistoryError(
-            f"cannot resolve project storage root: {exc}") from exc
+            f"cannot validate project storage root: {exc}") from exc
     expected = storage / pid
     try:
         metadata = expected.lstat()

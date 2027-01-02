@@ -136,3 +136,111 @@ def test_audio_lane_order_controls_film_track_order_not_clip_start(tmp_path, mon
     assert [track["clips"][0]["attrs"]["data-source-id"] for track in audio_tracks] == [
         "clip-late", "clip-early",
     ]
+
+
+def test_migrated_generated_narration_omits_synthetic_asset_id_and_keeps_metadata(
+        tmp_path, monkeypatch):
+    """Project synthesis narration is a local file; no Catalog identity is invented."""
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    project_id = "narration-synthetic-identity"
+    root = config.project_dir(project_id)
+    audio_dir = root / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    (audio_dir / "narration.mp3").write_bytes(b"synthesized-narration")
+    assets = root / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    (assets / "still.png").write_bytes(b"not-decoded-by-migration")
+    (assets / "manifest.json").write_text(json.dumps([
+        {"id": "still-asset", "file": "assets/still.png", "type": "image"},
+    ]), encoding="utf-8")
+
+    ir = CompositionIR.model_validate({
+        "project": {"width": 320, "height": 180, "fps": 24, "duration": 2},
+        "scenes": [{
+            "id": "scene-a", "start": 0, "duration": 2, "text": "旁白测试",
+            "layers": [{
+                "id": "still-layer", "type": "image", "asset_id": "still-asset",
+                "start": 0, "duration": 2,
+            }],
+        }],
+        "audio_tracks": [{
+            "id": "audio-narration", "name": "旁白", "order": 0,
+        }],
+        "audio": [{
+            "id": "narration-track", "track_id": "audio-narration",
+            "type": "narration", "asset_id": None, "start": 0, "duration": 2,
+            "source_in": 0, "source_out": 2, "volume": 0.75,
+            "fadeIn": 0.1, "fadeOut": 0.2,
+        }],
+    })
+
+    result = fd.build_film_from_composition(project_id, ir)
+    narration_clips = [
+        clip for track in result["document"]["tracks"]
+        for clip in track.get("clips", [])
+        if clip["attrs"].get("data-role") == "narration"
+    ]
+    assert len(narration_clips) == 1
+    attrs = narration_clips[0]["attrs"]
+    assert attrs["id"] == "audio-narration-track"
+    assert attrs["src"] == "audio/narration.mp3#t=0,2"
+    assert attrs["data-role"] == "narration"
+    assert attrs["data-source-id"] == "narration-track"
+    assert attrs["data-source-track-id"] == "audio-narration"
+    assert float(attrs["at"]) == 0.0
+    assert float(attrs["volume"]) == 0.75
+    assert attrs.get("fade") == "0.1,0.2"
+    assert "data-asset-id" not in attrs
+
+    # The serialized authoritative timeline must also omit the synthetic attr.
+    reparsed = fd.parse_film(fd.serialize_film(result["document"]))
+    reparsed_narration = [
+        clip for track in reparsed["tracks"] for clip in track.get("clips", [])
+        if clip["attrs"].get("data-role") == "narration"
+    ]
+    assert len(reparsed_narration) == 1
+    assert "data-asset-id" not in reparsed_narration[0]["attrs"]
+
+
+def test_migrated_narration_with_real_asset_id_keeps_asset_identity(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(storage))
+    project_id = "narration-real-identity"
+    root = config.project_dir(project_id)
+    assets = root / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    (assets / "still.png").write_bytes(b"not-decoded-by-migration")
+    (assets / "narration.wav").write_bytes(b"real-narration")
+    (assets / "manifest.json").write_text(json.dumps([
+        {"id": "still-asset", "file": "assets/still.png", "type": "image"},
+        {"id": "narration-real", "file": "assets/narration.wav", "type": "audio"},
+    ]), encoding="utf-8")
+
+    ir = CompositionIR.model_validate({
+        "project": {"width": 320, "height": 180, "fps": 24, "duration": 1},
+        "scenes": [{
+            "id": "scene-a", "start": 0, "duration": 1, "text": "真实旁白资产",
+            "layers": [{
+                "id": "still-layer", "type": "image", "asset_id": "still-asset",
+                "start": 0, "duration": 1,
+            }],
+        }],
+        "audio": [{
+            "id": "narration-real-track", "type": "narration",
+            "asset_id": "narration-real", "start": 0, "duration": 1,
+            "source_in": 0, "source_out": 1, "volume": 0.9,
+        }],
+    })
+
+    result = fd.build_film_from_composition(project_id, ir)
+    narration_clips = [
+        clip for track in result["document"]["tracks"]
+        for clip in track.get("clips", [])
+        if clip["attrs"].get("data-role") == "narration"
+    ]
+    assert len(narration_clips) == 1
+    attrs = narration_clips[0]["attrs"]
+    assert attrs["src"] == "assets/narration.wav#t=0,1"
+    assert attrs["data-asset-id"] == "narration-real"
+    assert float(attrs["volume"]) == 0.9
