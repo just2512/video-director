@@ -287,3 +287,260 @@ if (document.readyState === "loading") {
 } else {
   editorSourceMonitorInit();
 }
+
+/* Film Studio Source Monitor placement mode (ripple / overwrite).
+   This file loads before film-studio.js; DOMContentLoaded runs after
+   film-studio.js has mounted #fs-source-monitor, so the insert bridge is
+   wrapped here without editing film-studio.js or keeping a second timeline. */
+function _fsSmNode(id) { return document.getElementById(id); }
+function _fsSmStore() {
+  const store = window.filmStudioStore;
+  return store && typeof store.getSnapshot === "function" ? store : null;
+}
+function _fsSmSnapshot() {
+  const store = _fsSmStore();
+  if (!store) return null;
+  try { return store.getSnapshot(); } catch (_) { return null; }
+}
+function _fsSmStatus(message, isError) {
+  if (typeof window.filmStudioShowTimelineStatus === "function") {
+    window.filmStudioShowTimelineStatus(String(message || ""), isError ? "error" : "success");
+    return;
+  }
+  const el = _fsSmNode("film-studio-alert"), text = _fsSmNode("film-studio-alert-text");
+  if (!el) return;
+  el.className = "fs-alert fs-visible" + (isError ? " fs-error" : " fs-success");
+  (text || el).textContent = String(message || "");
+}
+function _fsSmPlacement() {
+  const select = _fsSmNode("fs-source-placement");
+  return select && select.value === "overwrite" ? "overwrite" : "ripple";
+}
+function _fsSmApplyPlacement() {
+  const placement = _fsSmPlacement();
+  window.FILM_STUDIO_SOURCE_MONITOR_PLACEMENT = placement;
+  const button = _fsSmNode("fs-source-insert");
+  if (!button) return;
+  button.textContent = placement === "overwrite" ? "覆盖到时间线" : "插入到时间线";
+  button.setAttribute("data-placement-mode", placement);
+}
+function _fsSmNum(value, fallback) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : fallback;
+}
+function _fsSmSnap(value, fps) {
+  const rate = Number(fps);
+  if (!Number.isFinite(rate) || rate <= 0) return Number(value);
+  return Math.round(Number(value) * rate) / rate;
+}
+function _fsSmSyncInsertEnabled() {
+  const button = _fsSmNode("fs-source-insert");
+  if (!button) return;
+  const state = typeof window.filmStudioSourceState === "function" ? window.filmStudioSourceState() : null;
+  const snapshot = _fsSmSnapshot();
+  const select = _fsSmNode("fs-source-track");
+  let valid = false;
+  if (state && snapshot && !snapshot.busy) {
+    const option = select && select.value && select.selectedOptions ? select.selectedOptions[0] : null;
+    const trackOk = !!(option && !option.disabled);
+    if (state.kind === "image") {
+      const stillInput = _fsSmNode("fs-source-still");
+      const still = stillInput ? _fsSmNum(stillInput.value, 0) : 0;
+      valid = trackOk && still > 0;
+    } else {
+      valid = trackOk && Number(state.out) > Number(state.in);
+    }
+  }
+  button.disabled = !valid;
+}
+function _fsSmTargetTrack(snapshot) {
+  const select = _fsSmNode("fs-source-track");
+  const option = select && select.value && select.selectedOptions ? select.selectedOptions[0] : null;
+  const trackId = String((select && select.value) || "");
+  if (!trackId || !option || option.disabled) {
+    return {error: "请选择一个未锁定的目标画面轨，本次覆盖编辑未写入。", trackId: ""};
+  }
+  const tracks = snapshot && snapshot.film && Array.isArray(snapshot.film.tracks) ? snapshot.film.tracks : [];
+  const track = tracks.find(item => String(item.id) === trackId);
+  if (!track) return {error: "目标画面轨已不在当前影片中，本次覆盖编辑未写入。", trackId: trackId};
+  const attrs = track.attrs || {};
+  if (Object.prototype.hasOwnProperty.call(attrs, "locked")) {
+    return {error: "目标画面轨已锁定，本次覆盖编辑未写入。", trackId: trackId};
+  }
+  if (String(attrs["data-kind"] || "").toLowerCase() === "audio") {
+    return {error: "覆盖编辑只能写入画面轨道，不能写入音频轨。", trackId: trackId};
+  }
+  return {error: "", trackId: trackId, track: track};
+}
+
+async function _fsSmInsertOverwrite() {
+  const store = _fsSmStore();
+  const snapshot = _fsSmSnapshot();
+  const state = typeof window.filmStudioSourceState === "function" ? window.filmStudioSourceState() : null;
+  if (!store || !snapshot) {
+    _fsSmStatus("源监视器覆盖编辑不可用：FilmStore 尚未就绪，本次未写入。", true);
+    return false;
+  }
+  if (snapshot.busy || snapshot.pendingTransaction !== null) {
+    _fsSmStatus("上一项编辑仍在保存，本次覆盖编辑未写入；请保存结束后重试。", true);
+    return false;
+  }
+  if (!snapshot.projectId || !snapshot.revision || !snapshot.film || snapshot.film.exists !== true) {
+    _fsSmStatus("请先打开并载入影片文档，再进行覆盖编辑。", true);
+    return false;
+  }
+  if (!state || !state.assetId) {
+    _fsSmStatus("请先在源监视器打开视频或图片素材。", true);
+    return false;
+  }
+  const target = _fsSmTargetTrack(snapshot);
+  if (target.error) {
+    _fsSmStatus(target.error, true);
+    return false;
+  }
+  const isImage = state.kind === "image";
+  const fps = Number(state.fps) > 0 ? Number(state.fps) : 30;
+  const stillInput = _fsSmNode("fs-source-still");
+  const still = _fsSmNum(stillInput && stillInput.value, 5);
+  const sourceIn = isImage ? 0 : _fsSmSnap(state.in, fps);
+  const sourceOut = isImage ? still : _fsSmSnap(state.out, fps);
+  if (!Number.isFinite(sourceIn) || !Number.isFinite(sourceOut) || sourceIn < 0 || !(sourceOut > sourceIn)) {
+    _fsSmStatus(isImage
+      ? "静态图片时长无效：必须大于 0，本次覆盖编辑未写入。"
+      : "入点/出点无效：出点必须大于入点，本次覆盖编辑未写入。", true);
+    return false;
+  }
+  if (typeof apiPost !== "function") {
+    _fsSmStatus("请求 API 未加载，本次覆盖编辑未写入。", true);
+    return false;
+  }
+  const at = _fsSmNum(snapshot.playhead, 0);
+  const request = {
+    project_id: snapshot.projectId,
+    base: snapshot.revision,
+    asset_id: state.assetId,
+    at: at,
+    still_duration: still,
+    placement_mode: "overwrite",
+    track_id: target.trackId,
+    source_in: sourceIn,
+    source_out: sourceOut
+  };
+  const transactionOperation = {
+    op: "insert-asset",
+    asset_id: String(state.assetId),
+    placement_mode: "overwrite",
+    at: at,
+    track_id: target.trackId,
+    source_in: sourceIn,
+    source_out: sourceOut
+  };
+  const button = _fsSmNode("fs-source-insert");
+  if (button) button.disabled = true;
+  const handleRevisionConflict = function () {
+    const latest = _fsSmSnapshot();
+    if (store && latest && !latest.pendingExternalRevision) store.setField("pendingExternalRevision", "__reload__");
+    _fsSmStatus("影片 revision 已变化；本次源监视器覆盖编辑未写入，正在重新载入最新版本。", true);
+  };
+  try {
+    return await store.dispatchTransaction({
+      kind: "source-monitor-overwrite",
+      baseRevision: snapshot.revision,
+      operations: [transactionOperation],
+      operationCount: 1
+    }, async function () {
+      const response = await apiPost("/api/editor/film/insert-asset", request);
+      if (!response || !response.ok) {
+        if (response && response.code === "REVISION_CONFLICT") {
+          handleRevisionConflict();
+          return false;
+        }
+        _fsSmStatus((response && response.error) || "源监视器覆盖编辑失败，本次未写入。", true);
+        return false;
+      }
+      // Reflect the authoritative server document through the existing store;
+      // the insertion bridge selects the inserted clip and re-renders the UI.
+      store.setField("film", response);
+      const insertedClipId = String(response.inserted_clip_id || "");
+      if (insertedClipId && typeof window.filmStudioSelectClip === "function") {
+        window.filmStudioSelectClip(insertedClipId);
+      } else if (typeof window.filmStudioLoad === "function") {
+        await window.filmStudioLoad(true);
+      }
+      const trackAttrs = (target.track && target.track.attrs) || {};
+      const trackLabel = String(trackAttrs["data-label"] || target.trackId);
+      _fsSmStatus("源监视器覆盖编辑完成：" + (sourceOut - sourceIn).toFixed(2) + "s 已替换画面轨「" +
+        trackLabel + "」的重叠区间，后续片段和其他轨道未推移，可撤销。", false);
+      return true;
+    });
+  } catch (error) {
+    const code = error && (error.code || "");
+    if (code === "FILM_REVISION_CONFLICT" || code === "FILM_EXTERNAL_REVISION_PENDING") {
+      handleRevisionConflict();
+    } else if (code === "FILM_TRANSACTION_BUSY") {
+      _fsSmStatus("上一项编辑仍在保存，本次覆盖编辑未写入；请保存结束后重试。", true);
+    } else {
+      _fsSmStatus("源监视器覆盖编辑失败：" + String((error && error.message) || error), true);
+    }
+    return false;
+  } finally {
+    if (typeof window.filmStudioFlushPendingExternalRevision === "function") {
+      window.filmStudioFlushPendingExternalRevision();
+    }
+    _fsSmSyncInsertEnabled();
+  }
+}
+
+function _fsSmEnhance() {
+  const panel = _fsSmNode("fs-source-monitor");
+  if (!panel) return false;
+  if (panel.getAttribute("data-overwrite-placement") === "1") return true;
+  const trackSelect = _fsSmNode("fs-source-track");
+  const insertButton = _fsSmNode("fs-source-insert");
+  if (!insertButton || !trackSelect || typeof window.filmStudioInsertSource !== "function") return false;
+  // Keep the control in the existing insert-button row so the Source Monitor
+  // does not grow taller and squeeze the library list in the flex pane.
+  const row = document.createElement("div");
+  row.id = "fs-source-placement-row";
+  row.style.cssText = "display:flex;align-items:center;gap:6px;min-width:0";
+  const field = document.createElement("label");
+  field.className = "fs-source-field";
+  field.setAttribute("for", "fs-source-placement");
+  field.style.cssText = "flex:1;min-width:0;gap:4px;justify-content:flex-start;margin:0";
+  field.appendChild(document.createTextNode("放置"));
+  const select = document.createElement("select");
+  select.id = "fs-source-placement";
+  select.setAttribute("aria-label", "源监视器放置模式");
+  select.title = "插入编辑（ripple）/ 覆盖编辑（overwrite）";
+  select.style.cssText = "flex:1;min-width:0;max-width:none";
+  [["ripple", "插入编辑"], ["overwrite", "覆盖编辑"]].forEach(function (entry) {
+    const option = document.createElement("option");
+    option.value = entry[0];
+    option.textContent = entry[1];
+    select.appendChild(option);
+  });
+  select.value = "ripple";
+  field.appendChild(select);
+  row.appendChild(field);
+  if (insertButton.parentNode) {
+    insertButton.parentNode.insertBefore(row, insertButton);
+    row.appendChild(insertButton);
+  } else {
+    panel.appendChild(row);
+  }
+  select.addEventListener("change", function () { _fsSmApplyPlacement(); });
+  const originalInsertSource = window.filmStudioInsertSource;
+  window.filmStudioInsertSource = async function () {
+    if (_fsSmPlacement() !== "overwrite") return originalInsertSource.apply(this, arguments);
+    return _fsSmInsertOverwrite();
+  };
+  panel.setAttribute("data-overwrite-placement", "1");
+  _fsSmApplyPlacement();
+  return true;
+}
+function _fsSmInit() { _fsSmEnhance(); }
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", _fsSmInit, {once: true});
+} else {
+  _fsSmInit();
+}
