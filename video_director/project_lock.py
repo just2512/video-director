@@ -10,6 +10,7 @@ import re
 import stat
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Iterator
 
 from video_director import config
@@ -20,6 +21,25 @@ except ImportError:  # pragma: no cover - filelock 是 requirements 硬依赖，
     _FileLockBase = object  # type: ignore[assignment,misc]
 
 _PROJECT_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    """识别 POSIX 符号链接和 Windows 符号链接/NTFS junction 等重解析点。
+
+    Windows junction 不是 symlink（Path.is_symlink() 为 False），但会被
+    mkdir/open 跟随到外部目录。这里用 lstat（不跟随）判断，检测错误不吞掉。
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    if getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction is not None and is_junction())
 
 
 class StableFileLock(_FileLockBase):
@@ -58,21 +78,27 @@ def project_lock(project_id: str) -> Iterator[None]:
     """Hold an exclusive process lock for one project's persisted state."""
     pid = validate_project_id(project_id)
     plans = config.project_dir(pid) / "plans"
-    if plans.is_symlink():
-        raise ValueError("项目 plans 目录不能是符号链接")
+    if _is_link_or_reparse(plans):
+        raise ValueError("项目 plans 目录不能是符号链接或重解析点")
     try:
         # The production project_dir creates its parent. parents=True also
         # preserves the lock contract for injected/test project roots.
         plans.mkdir(parents=True)
     except FileExistsError:
-        if plans.is_symlink() or not plans.is_dir():
+        if _is_link_or_reparse(plans) or not plans.is_dir():
             raise ValueError("项目 plans 路径不是可信的普通目录")
-    if plans.is_symlink() or not plans.is_dir():
+    if _is_link_or_reparse(plans) or not plans.is_dir():
         raise ValueError("项目 plans 路径不是可信的普通目录")
 
     lock_path = plans / "project.lock"
-    if lock_path.is_symlink():
-        raise ValueError("项目锁文件不能是符号链接")
+    if _is_link_or_reparse(lock_path):
+        raise ValueError("项目锁文件不能是符号链接或重解析点")
+    try:
+        lock_info = os.lstat(lock_path)
+    except FileNotFoundError:
+        lock_info = None
+    if lock_info is not None and not stat.S_ISREG(lock_info.st_mode):
+        raise ValueError("项目锁文件不是可信的普通文件")
     flags = os.O_RDWR | os.O_CREAT
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -90,7 +116,8 @@ def project_lock(project_id: str) -> Iterator[None]:
     else:
         descriptor = os.open(str(lock_path), flags, 0o600)
     try:
-        if lock_path.is_symlink() or not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        if (_is_link_or_reparse(lock_path)
+                or not stat.S_ISREG(os.fstat(descriptor).st_mode)):
             raise ValueError("项目锁文件不是可信的普通文件")
         handle_context = os.fdopen(descriptor, "r+b")
     except Exception:
