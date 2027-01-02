@@ -488,7 +488,7 @@ def _sample_1d(rows: list[tuple[float, float, float]], r: float, g: float, b: fl
     for channel, value in enumerate((r, g, b)):
         normalized = max(0.0, min(1.0, value))
         position = normalized * (size - 1)
-        low = int(math.floor(position))
+        low = math.floor(position)
         high = min(size - 1, low + 1)
         t = position - low
         out.append(rows[low][channel] + (rows[high][channel] - rows[low][channel]) * t)
@@ -501,12 +501,12 @@ def _sample_3d(rows: list[tuple[float, float, float]], r: float, g: float, b: fl
     tg = max(0.0, min(1.0, g))
     tb = max(0.0, min(1.0, b))
     pr, pg, pb = tr * (size - 1), tg * (size - 1), tb * (size - 1)
-    r0, g0, b0 = int(math.floor(pr)), int(math.floor(pg)), int(math.floor(pb))
+    r0, g0, b0 = math.floor(pr), math.floor(pg), math.floor(pb)
     r1, g1, b1 = min(size - 1, r0 + 1), min(size - 1, g0 + 1), min(size - 1, b0 + 1)
     fr, fg, fb = pr - r0, pg - g0, pb - b0
     out = []
     for channel in range(3):
-        def at(bi: int, gi: int, ri: int) -> float:
+        def at(bi: int, gi: int, ri: int, channel: int = channel) -> float:
             return rows[(bi * size + gi) * size + ri][channel]
 
         def mix(a: float, b_: float, t: float) -> float:
@@ -547,7 +547,7 @@ def _reference_chain_pixel(rgb: tuple[int, int, int], grade: dict) -> tuple[int,
     if grade.get("version") == 3 and grade.get("lut"):
         r, g, b = _apply_lut(grade["lut"]["asset_id"], r, g, b, grade["lut"]["strength"])
     return tuple(
-        max(0, min(255, int(math.floor(_clamp01(channel) * 255.0 + 0.5))))
+        max(0, min(255, math.floor(_clamp01(channel) * 255.0 + 0.5)))
         for channel in (r, g, b)
     )
 

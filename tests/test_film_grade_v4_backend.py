@@ -428,7 +428,7 @@ def test_payload_v1_v2_v3_lut_fields_unchanged(tmp_path, monkeypatch):
 
 
 def _closure_project(tmp_path, monkeypatch, grade: dict, extra_manifest=None):
-    storage, project = _make_project(tmp_path, monkeypatch, "grade-v4-closure")
+    _storage, project = _make_project(tmp_path, monkeypatch, "grade-v4-closure")
     digests = _write_luts(project)
     entries = [
         {"id": "lut-a", "type": "lut", "file": "assets/luts/a.cube",
@@ -447,7 +447,7 @@ def _closure_project(tmp_path, monkeypatch, grade: dict, extra_manifest=None):
 
 def test_closure_registers_every_v4_chain_lut_asset_and_edges(tmp_path, monkeypatch):
     grade = _v4_chain(("lut-b", 0.5), ("lut-a", 1.0), ("lut-b", 0.25))
-    project, digests = _closure_project(tmp_path, monkeypatch, grade)
+    _project, digests = _closure_project(tmp_path, monkeypatch, grade)
     report = compute_dependency_closure("grade-v4-closure")
     graph = report["asset_graph"]
     nodes = {node["id"]: node for node in graph["nodes"]}

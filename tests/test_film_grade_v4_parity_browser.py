@@ -18,8 +18,7 @@ import pytest
 from PIL import Image
 
 from video_director import film_document as fd
-from video_director import film_render
-from video_director import project_manifest
+from video_director import film_render, project_manifest
 
 INVERT_TEXT = "LUT_1D_SIZE 2\n1 1 1\n0 0 0\n"
 INVERT_ROWS = [(1.0, 1.0, 1.0), (0.0, 0.0, 0.0)]
@@ -159,13 +158,18 @@ def _eval_curve(points, x):
     return _clamp01(points[-1][1])
 
 
+def _urlopen_bytes(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=30) as response:
+        return response.read()
+
+
 def _sample_1d(rows, r, g, b):
     size = len(rows)
     out = []
     for channel, value in enumerate((r, g, b)):
         normalized = max(0.0, min(1.0, value))
         position = normalized * (size - 1)
-        low = int(math.floor(position))
+        low = math.floor(position)
         high = min(size - 1, low + 1)
         t = position - low
         out.append(rows[low][channel] + (rows[high][channel] - rows[low][channel]) * t)
@@ -176,12 +180,12 @@ def _sample_3d(rows, r, g, b):
     size = 2
     tr, tg, tb = (_clamp01(value) for value in (r, g, b))
     pr, pg, pb = tr * (size - 1), tg * (size - 1), tb * (size - 1)
-    r0, g0, b0 = int(math.floor(pr)), int(math.floor(pg)), int(math.floor(pb))
+    r0, g0, b0 = math.floor(pr), math.floor(pg), math.floor(pb)
     r1, g1, b1 = min(size - 1, r0 + 1), min(size - 1, g0 + 1), min(size - 1, b0 + 1)
     fr, fg, fb = pr - r0, pg - g0, pb - b0
     out = []
     for channel in range(3):
-        def at(bi, gi, ri):
+        def at(bi, gi, ri, channel=channel):
             return rows[(bi * size + gi) * size + ri][channel]
 
         def mix(a, b_, t):
@@ -264,7 +268,7 @@ def _reference_pixel(rgb: tuple[int, int, int], grade: dict) -> tuple[int, int, 
     for entry in grade["luts"]:
         r, g, b = _apply_lut(entry["asset_id"], r, g, b, entry["strength"])
     return tuple(
-        max(0, min(255, int(math.floor(_clamp01(channel) * 255.0 + 0.5))))
+        max(0, min(255, math.floor(_clamp01(channel) * 255.0 + 0.5)))
         for channel in (r, g, b)
     )
 
@@ -316,9 +320,10 @@ def test_preview_look_and_mp4_share_the_same_v4_grade_chain(tmp_path, monkeypatc
         for entry, (_asset_id, name, text, _strength) in zip(luts, CHAIN):
             assert entry["data"] == text, (name, entry["data"])
             assert entry["sha256"] == hashlib.sha256(text.encode("utf-8")).hexdigest()
-            with urllib.request.urlopen(
-                    f"http://127.0.0.1:{server.server_port}{entry['url']}", timeout=30) as response:
-                served = response.read()
+            served = await asyncio.to_thread(
+                _urlopen_bytes,
+                f"http://127.0.0.1:{server.server_port}{entry['url']}",
+            )
             assert served == text.encode("utf-8"), (name, served[:64])
             assert hashlib.sha256(served).hexdigest() == entry["sha256"], (
                 name, hashlib.sha256(served).hexdigest(), entry["sha256"])

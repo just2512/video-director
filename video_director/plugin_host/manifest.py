@@ -49,7 +49,19 @@ _VERSION_RE = re.compile(
 )
 _CAPABILITY_RE = re.compile(r"^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*){1,4}$")
 _ENTRY_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SAFE_ECHO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$")
 _REPARSE_POINT_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _safe_echo(value: Any) -> str:
+    """Echo a manifest scalar only when it matches a bounded safe identifier.
+
+    Diagnostics must stay readable for ordinary version/field values without
+    echoing arbitrary manifest strings (paths, secrets or raw JSON content).
+    """
+    if isinstance(value, str) and _SAFE_ECHO_RE.fullmatch(value):
+        return value
+    return "<redacted>"
 
 
 class PluginManifestError(ValueError):
@@ -105,7 +117,7 @@ def validate_manifest(payload: Any) -> dict[str, Any]:
             "INVALID_PLUGIN_MANIFEST", "插件 Manifest 必须是 JSON 对象")
     keys = set(payload)
     missing = sorted(MANIFEST_FIELDS - keys)
-    extra = sorted(keys - MANIFEST_FIELDS)
+    extra = sorted(keys - MANIFEST_FIELDS, key=str)
     if missing:
         raise PluginManifestError(
             "INVALID_PLUGIN_MANIFEST",
@@ -113,7 +125,8 @@ def validate_manifest(payload: Any) -> dict[str, Any]:
     if extra:
         raise PluginManifestError(
             "INVALID_PLUGIN_MANIFEST",
-            "插件 Manifest 包含未知字段：" + ", ".join(str(item) for item in extra))
+            "插件 Manifest 包含未知字段："
+            + ", ".join(_safe_echo(item) for item in extra))
 
     plugin_id = payload["id"]
     if not isinstance(plugin_id, str) or not PLUGIN_ID_RE.fullmatch(plugin_id):
@@ -136,7 +149,7 @@ def validate_manifest(payload: Any) -> dict[str, Any]:
     if api_version != SUPPORTED_API_VERSION:
         raise PluginManifestError(
             "UNSUPPORTED_PLUGIN_API_VERSION",
-            f"插件 API 版本 {api_version!r} 不受支持；当前仅支持 "
+            f"插件 API 版本 {_safe_echo(api_version)!r} 不受支持；当前仅支持 "
             f"{SUPPORTED_API_VERSION!r}")
 
     plugin_type = payload["type"]
@@ -175,12 +188,14 @@ def validate_manifest(payload: Any) -> dict[str, Any]:
         raise PluginManifestError(
             "INVALID_PLUGIN_PERMISSIONS", "插件 permissions 必须是对象")
     unknown_permissions = sorted(
-        key for key in permissions_raw if key not in PERMISSION_FIELDS)
+        (key for key in permissions_raw if key not in PERMISSION_FIELDS),
+        key=str,
+    )
     if unknown_permissions:
         raise PluginManifestError(
             "INVALID_PLUGIN_PERMISSIONS",
             "插件 permissions 包含未知字段："
-            + ", ".join(str(item) for item in unknown_permissions))
+            + ", ".join(_safe_echo(item) for item in unknown_permissions))
     permissions: dict[str, bool] = {}
     for name in PERMISSION_FIELDS:
         raw_value = permissions_raw.get(name, False)

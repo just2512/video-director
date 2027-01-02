@@ -49,7 +49,7 @@ def _assert_real_directory(path: Path, root: Path) -> None:
         info = path.lstat()
     except OSError as exc:
         raise PluginStateError(
-            "PLUGIN_PATH_UNSAFE", f"插件状态路径不可验证：{exc}") from exc
+            "PLUGIN_PATH_UNSAFE", "插件状态路径不可验证。") from exc
     if _is_reparse_stat(info) or not stat.S_ISDIR(info.st_mode):
         raise PluginStateError(
             "PLUGIN_PATH_UNSAFE", "插件状态路径包含符号链接、junction 或非普通目录。")
@@ -57,7 +57,7 @@ def _assert_real_directory(path: Path, root: Path) -> None:
         resolved = path.resolve(strict=True)
     except OSError as exc:
         raise PluginStateError(
-            "PLUGIN_PATH_UNSAFE", f"插件状态路径不可解析：{exc}") from exc
+            "PLUGIN_PATH_UNSAFE", "插件状态路径不可解析。") from exc
     if os.path.normcase(str(resolved)) != os.path.normcase(str(path)):
         raise PluginStateError("PLUGIN_PATH_UNSAFE", "插件状态路径发生重定向。")
     try:
@@ -96,7 +96,7 @@ def _validated_project_root(project_id: str) -> Path:
         info = raw_project.lstat()
     except OSError as exc:
         raise PluginStateError(
-            "PLUGIN_PATH_UNSAFE", f"项目根目录不可验证：{exc}") from exc
+            "PLUGIN_PATH_UNSAFE", "项目根目录不可验证或不存在。") from exc
     if _is_reparse_stat(info) or not stat.S_ISDIR(info.st_mode):
         raise PluginStateError(
             "PLUGIN_PATH_UNSAFE", "项目根目录是符号链接、junction 或其他重解析点。")
@@ -105,7 +105,7 @@ def _validated_project_root(project_id: str) -> Path:
         resolved = raw_project.resolve(strict=True)
     except OSError as exc:
         raise PluginStateError(
-            "PLUGIN_PATH_UNSAFE", f"项目根目录不可解析：{exc}") from exc
+            "PLUGIN_PATH_UNSAFE", "项目根目录不可解析。") from exc
     if os.path.normcase(str(resolved.parent)) != os.path.normcase(
             str(resolved_storage)):
         raise PluginStateError("PLUGIN_PATH_UNSAFE", "项目根目录不在当前 storage root 内。")
@@ -115,7 +115,7 @@ def _validated_project_root(project_id: str) -> Path:
         expected = (resolved_storage / pid).resolve(strict=True)
     except OSError as exc:
         raise PluginStateError(
-            "PLUGIN_PATH_UNSAFE", f"项目根目录不可解析：{exc}") from exc
+            "PLUGIN_PATH_UNSAFE", "项目根目录不可解析。") from exc
     if os.path.normcase(str(expected)) != os.path.normcase(str(resolved)):
         raise PluginStateError("PLUGIN_PATH_UNSAFE", "项目根目录归属不一致。")
     return resolved
@@ -137,11 +137,11 @@ def _state_dir(project_id: str, *, create: bool) -> Path | None:
                 pass
             except OSError as exc:
                 raise PluginStateError(
-                    "PLUGIN_STATE_UNSAFE", f"插件状态目录创建失败：{exc}") from exc
+                    "PLUGIN_STATE_UNSAFE", "插件状态目录创建失败。") from exc
             info = None
         except OSError as exc:
             raise PluginStateError(
-                "PLUGIN_STATE_UNSAFE", f"插件状态目录不可验证：{exc}") from exc
+                "PLUGIN_STATE_UNSAFE", "插件状态目录不可验证。") from exc
         if info is not None and (
                 _is_reparse_stat(info) or not stat.S_ISDIR(info.st_mode)):
             raise PluginStateError("PLUGIN_STATE_UNSAFE", "插件状态路径不是普通目录。")
@@ -188,7 +188,7 @@ def plugin_state_path(project_id: str, *, create: bool = False) -> Path | None:
         return path
     except OSError as exc:
         raise PluginStateError(
-            "PLUGIN_STATE_UNSAFE", f"插件状态不可验证：{exc}") from exc
+            "PLUGIN_STATE_UNSAFE", "插件状态不可验证。") from exc
     if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
         raise PluginStateError("PLUGIN_STATE_UNSAFE", "插件状态不是普通文件。")
     return path
@@ -220,28 +220,38 @@ def validate_plugin_state(payload: Any) -> dict[str, Any]:
     return {"schema": PLUGIN_STATE_SCHEMA, "disabled": sorted(normalized)}
 
 
+def _read_state_bytes(path: Path) -> bytes:
+    try:
+        with path.open("rb") as handle:
+            info = os.fstat(handle.fileno())
+            if _is_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
+                raise PluginStateError("PLUGIN_STATE_UNSAFE", "插件状态不是普通文件。")
+            # Bounded read: never trust an earlier lstat size against a swap.
+            data = handle.read(MAX_STATE_BYTES + 1)
+    except OSError as exc:
+        raise PluginStateError(
+            "PLUGIN_STATE_UNREADABLE", "插件状态无法读取。") from exc
+    if len(data) > MAX_STATE_BYTES:
+        raise PluginStateError(
+            "INVALID_PLUGIN_STATE", f"插件状态超过 {MAX_STATE_BYTES} 字节")
+    return data
+
+
 def _load_state_unlocked(project_id: str) -> dict[str, Any]:
     path = plugin_state_path(project_id, create=False)
     if path is None:
         return _default_state()
     try:
-        info = path.lstat()
+        path.lstat()
     except FileNotFoundError:
         return _default_state()
     except OSError as exc:
         raise PluginStateError(
-            "PLUGIN_STATE_UNREADABLE", f"插件状态无法读取：{exc}") from exc
-    if info.st_size > MAX_STATE_BYTES:
-        raise PluginStateError(
-            "INVALID_PLUGIN_STATE", f"插件状态超过 {MAX_STATE_BYTES} 字节")
-    try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        raise PluginStateError(
-            "PLUGIN_STATE_UNREADABLE", f"插件状态无法读取：{exc}") from exc
+            "PLUGIN_STATE_UNREADABLE", "插件状态无法读取。") from exc
+    raw = _read_state_bytes(path)
     try:
         payload = json.loads(raw.decode("utf-8", errors="strict"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise PluginStateError(
             "INVALID_PLUGIN_STATE", "插件状态不是合法 UTF-8 JSON") from exc
     return validate_plugin_state(payload)
@@ -280,9 +290,13 @@ def set_plugin_enabled(
         if path is None:
             raise PluginStateError("PLUGIN_STATE_UNSAFE", "插件状态路径不可用")
         from video_director.project_history import _write_atomic_bytes
-        _write_atomic_bytes(
-            path,
-            json.dumps(normalized, ensure_ascii=False, sort_keys=True, indent=2)
-            .encode("utf-8"),
-        )
+        try:
+            _write_atomic_bytes(
+                path,
+                json.dumps(normalized, ensure_ascii=False, sort_keys=True, indent=2)
+                .encode("utf-8"),
+            )
+        except OSError as exc:
+            raise PluginStateError(
+                "PLUGIN_STATE_UNSAFE", "插件状态写入失败。") from exc
         return normalized
