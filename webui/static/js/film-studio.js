@@ -1,7 +1,7 @@
 /* File-backed Studio UI. Each edit commits by stable clip ID and authoritative film revision. */
 (function () {
   'use strict';
-  var S = {open:false, projectId:'', rev:'', runtimeRev:'', runtimeReady:false, runtimeDocument:null, runtimeCommand:'', seekGeneration:0, data:null, migration:null, selectedId:'', selectedIds:[], selectionAnchor:'', skipNextClipClick:false, proposal:null, previewProposalActive:false, events:null, broken:false, waveformPending:Object.create(null), envelopeMode:false, slideMode:false, slipMode:false, playhead:0, duration:10, pxPerSec:36, busy:false, pendingTransaction:null, rendering:false, exportRangeStartFrame:null, exportRangeEndFrame:null, exportRangeProjectId:'', exportRangeRevision:'', rangeRenderRequest:null, drag:null, envelopeDrag:null, pendingExternalRevision:'', loadGeneration:0, initializingRequests:Object.create(null), poll:null, messages:[], aiController:null, aiRequestId:'', aiRequestGeneration:0, aiActiveMessage:'', aiPendingSteer:'', aiStreamText:'', aiLiveMessageIndex:-1, snapEnabled:true, assetMode:'clips', libraryAssets:[], directorNodes:[], insertMode:false, overwriteMode:false, clipClipboard:null, elementInspect:false, selectedElement:null, bannerDismissed:false, filmStrip:null, filmStripGeneration:0, monitorZoom:1, monitorPanX:0, monitorPanY:0, reviewItems:[], reviewGeneration:0, aiReviewItemId:'', reviewTool:'', reviewDraft:null, reviewRangeStart:null, reviewRangeEnd:null, reviewError:'', reviewRevisionReloadPending:false, reviewLoadedRevision:''};
+  var S = {open:false, projectId:'', rev:'', runtimeRev:'', runtimeReady:false, runtimeDocument:null, runtimeCommand:'', seekGeneration:0, data:null, migration:null, selectedId:'', selectedIds:[], selectionAnchor:'', skipNextClipClick:false, proposal:null, previewProposalActive:false, events:null, broken:false, waveformPending:Object.create(null), envelopeMode:false, slideMode:false, slipMode:false, playhead:0, duration:10, pxPerSec:36, busy:false, pendingTransaction:null, rendering:false, exportRangeStartFrame:null, exportRangeEndFrame:null, exportRangeProjectId:'', exportRangeRevision:'', rangeRenderRequest:null, drag:null, envelopeDrag:null, pendingExternalRevision:'', loadGeneration:0, initializingRequests:Object.create(null), poll:null, messages:[], aiController:null, aiRequestId:'', aiRequestGeneration:0, aiActiveMessage:'', aiPendingSteer:'', aiStreamText:'', aiLiveMessageIndex:-1, snapEnabled:true, assetMode:'clips', libraryAssets:[], directorNodes:[], insertMode:false, overwriteMode:false, clipClipboard:null, elementInspect:false, selectedElement:null, bannerDismissed:false, filmStrip:null, filmStripGeneration:0, monitorZoom:1, monitorPanX:0, monitorPanY:0, reviewItems:[], reviewGeneration:0, aiReviewItemId:'', reviewTool:'', reviewDraft:null, reviewRangeStart:null, reviewRangeEnd:null, reviewError:'', reviewNotice:'', reviewMutating:false, reviewRevisionReloadPending:false, reviewLoadedRevision:''};
   var gestureDomRefs = null;
   var envelopeDomCanvas = null;
   var skipClipClickGeneration = 0;
@@ -3996,6 +3996,15 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
     });
     return active.length===1?active[0].id:'';
   }
+  function reviewItemStatus(item){return item&&item.status==='resolved'?'resolved':'open';}
+  function reviewAddActionButton(row,action,label,itemId,ariaLabel){
+    var button=document.createElement('button');button.type='button';button.className='fs-btn';
+    button.setAttribute('data-review-action',action);
+    button.setAttribute('data-review-item-id',itemId);
+    button.setAttribute('aria-label',ariaLabel);
+    button.textContent=label;button.disabled=!!S.reviewMutating;
+    row.appendChild(button);return button;
+  }
   function renderReviewList(){
     var list=$('fs-review-list');if(!list)return;
     while(list.firstChild)list.removeChild(list.firstChild);
@@ -4003,11 +4012,18 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
       if(!item||(item.type!=='annotation'&&item.type!=='comment'&&item.type!=='question'))return;
       var annotation=item.type==='annotation';
       var current=item.film_revision===S.rev;
+      var status=reviewItemStatus(item);
+      var resolved=current&&status==='resolved';
       var row=document.createElement('div');
-      row.className='fs-review-entry';row.setAttribute('data-review-id',item.id);
+      row.className='fs-review-entry'+(resolved?' fs-review-entry-resolved':'');
+      row.setAttribute('data-review-id',item.id);
+      row.setAttribute('data-review-status',status);
+      row.setAttribute('data-review-current',current?'true':'false');
+      if(resolved){row.style.borderLeftColor='#45c2b4';row.style.opacity='0.75';row.style.background='#0f1c1b';}
       var head=document.createElement('span');head.className='fs-review-entry-head';
       head.textContent=(annotation?'画面标注':(item.type==='comment'?'评论':'问题'))+
-        (current?' · 当前':' · 历史 '+(item.film_revision||'').slice(0,12));
+        (current?' · 当前':' · 历史 '+(item.film_revision||'').slice(0,12))+
+        (resolved?' · 已解决':'');
       row.appendChild(head);
       var text=document.createElement('span');text.className='fs-review-entry-text';
       text.textContent=annotation
@@ -4020,6 +4036,21 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
         :(annotation?fmtTime(item.time):'');
       meta.textContent=(range||'')+(item.clip_id?' · clip '+item.clip_id:'');
       row.appendChild(meta);
+      if(current){
+        var actions=document.createElement('span');actions.className='fs-review-entry-actions';
+        actions.style.display='inline-flex';actions.style.gap='4px';
+        if(item.type==='comment'||item.type==='question'||
+          (annotation&&typeof item.text==='string'&&item.text.length>0)){
+          reviewAddActionButton(actions,'update-text','编辑文本',item.id,
+            '编辑审看记录文本 '+item.id);
+        }
+        reviewAddActionButton(actions,resolved?'reopen':'resolve',
+          resolved?'重新打开':'解决',item.id,
+          (resolved?'重新打开审看记录 ':'解决审看记录 ')+item.id);
+        reviewAddActionButton(actions,'delete','删除',item.id,
+          '删除审看记录 '+item.id);
+        row.appendChild(actions);
+      }
       if(annotation){
         var action=document.createElement('button');action.type='button';action.className='fs-btn';
         action.setAttribute('data-review-ai',item.id);
@@ -4046,7 +4077,8 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
     var status=$('fs-review-status');
     if(status){
       var current=reviewCurrentItems().length,historical=(S.reviewItems||[]).length-current;
-      status.textContent=(S.reviewError?S.reviewError+' · ':'')+'当前 rev '+current+' 条'+
+      status.textContent=(S.reviewNotice?S.reviewNotice+' · ':'')+
+        (S.reviewError?S.reviewError+' · ':'')+'当前 rev '+current+' 条'+
         (historical?' / 历史 '+historical+' 条':'')+
         (S.reviewTool?' · 正在使用'+REVIEW_TOOL_LABELS[S.reviewTool]:'')+
         (S.aiReviewItemId?' · 已选择 AI 视觉依据':'');
@@ -4076,6 +4108,15 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
     stage.parentNode.insertBefore(bar,stage.nextSibling);
     bar.addEventListener('click',function(event){
       var target=event.target;
+      if(target&&target.closest){
+        var actionButton=target.closest('[data-review-action]');
+        if(actionButton){
+          event.preventDefault();event.stopPropagation();
+          void handleReviewAction(actionButton.getAttribute('data-review-action'),
+            actionButton.getAttribute('data-review-item-id')||'');
+          return;
+        }
+      }
       var tool=target&&target.getAttribute&&target.getAttribute('data-review-tool');
       if(tool){setReviewTool(S.reviewTool===tool?'':tool);return;}
       var add=target&&target.getAttribute&&target.getAttribute('data-review-add');
@@ -4102,13 +4143,15 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
   function clearReviewState(){
     S.reviewGeneration=Math.max(0,num(S.reviewGeneration,0))+1;
     S.reviewItems=[];S.aiReviewItemId='';S.reviewTool='';S.reviewDraft=null;
-    S.reviewRangeStart=null;S.reviewRangeEnd=null;S.reviewError='';S.reviewRevisionReloadPending=false;S.reviewLoadedRevision='';
+    S.reviewRangeStart=null;S.reviewRangeEnd=null;S.reviewError='';S.reviewNotice='';S.reviewMutating=false;
+    S.reviewRevisionReloadPending=false;S.reviewLoadedRevision='';
     var svg=reviewOverlay();if(svg&&svg.parentNode)svg.parentNode.removeChild(svg);
     updateReviewStatus();
   }
   async function loadReviewState(){
     var projectId=S.projectId,generation=++S.reviewGeneration;
-    S.reviewItems=[];S.reviewDraft=null;S.reviewError='';S.reviewLoadedRevision='';updateReviewStatus();renderReviewOverlay();
+    S.reviewItems=[];S.reviewDraft=null;S.reviewError='';S.reviewNotice='';S.reviewMutating=false;
+    S.reviewLoadedRevision='';updateReviewStatus();renderReviewOverlay();
     if(!projectId)return;
     var response=await apiGet('/api/editor/film/review-state?project_id='+encodeURIComponent(projectId));
     if(generation!==S.reviewGeneration||projectId!==S.projectId)return;
@@ -4284,7 +4327,7 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
       updateReviewStatus();return false;
     }
     S.reviewItems=Array.isArray(response.items)?response.items:S.reviewItems.concat([item]);
-    S.reviewDraft=null;S.reviewError='';S.reviewRangeStart=null;S.reviewRangeEnd=null;
+    S.reviewDraft=null;S.reviewError='';S.reviewNotice='';S.reviewRangeStart=null;S.reviewRangeEnd=null;
     var text=$('fs-review-text');if(text)text.value='';
     updateReviewStatus();renderReviewOverlay();showStatus('审看记录已保存。','success');return true;
   }
@@ -4306,9 +4349,76 @@ var trimEdge=context.trimEdge==='start'||context.trimEdge==='end'?context.trimEd
     var clipId=reviewTargetClipId();if(clipId)item.clip_id=clipId;
     return saveReviewItem(item);
   }
+  var REVIEW_ACTION_SUCCESS={resolve:'已标记为已解决',reopen:'已重新打开',delete:'已删除审看记录',update_text:'已更新审看记录文本'};
+  function reviewMutationErrorMessage(code,response){
+    if(code==='REVISION_CONFLICT')return '影片 revision 已变化；审看记录未变更，请重新载入当前影片。';
+    if(code==='REVIEW_ITEM_NOT_FOUND')return '审看记录不存在；未做修改，请重新载入。';
+    if(code==='REVIEW_ITEM_READ_ONLY')return '历史版本的审看记录为只读，不能修改或删除。';
+    if(code==='REVIEW_STATE_UNSAFE'||code==='REVIEW_PATH_UNSAFE')return '审看状态或目录不安全；操作未执行。';
+    if(code==='INVALID_REVIEW_STATE'||code==='INVALID_REVIEW_REQUEST')return (response&&response.error)||'审看操作请求不合法；操作未执行。';
+    if(code)return (response&&response.error)||'审看操作失败，请重试。';
+    return '审看操作失败：'+((response&&response.error)||'请重试。');
+  }
+  async function handleReviewAction(action,itemId){
+    if(S.reviewMutating)return false;
+    var item=reviewCurrentItems().find(function(entry){return entry.id===itemId;});
+    if(!item){
+      S.reviewError='审看记录不存在或不属于当前版本，请重新载入。';S.reviewNotice='';
+      updateReviewStatus();return false;
+    }
+    var options={};
+    if(action==='update-text'){
+      var current=typeof item.text==='string'?item.text:'';
+      var next=window.prompt('编辑审看记录文本',current);
+      if(next===null)return false;
+      next=String(next);
+      if(next===current)return false;
+      options.text=next;
+    }else if(action==='delete'){
+      if(!window.confirm('确定删除这条审看记录？删除后无法恢复。'))return false;
+    }else if(action!=='resolve'&&action!=='reopen'){
+      S.reviewError='不支持的审看操作';S.reviewNotice='';updateReviewStatus();return false;
+    }
+    return mutateReviewItem(action,itemId,options);
+  }
+  async function mutateReviewItem(action,itemId,options){
+    var projectId=S.projectId,revision=S.rev;
+    if(!projectId||!revision){S.reviewError='请先载入影片文档';S.reviewNotice='';updateReviewStatus();return false;}
+    if(S.reviewMutating)return false;
+    var apiAction=action==='update-text'?'update_text':action;
+    var payload={project_id:projectId,expected_revision:revision,action:apiAction,item_id:itemId};
+    if(apiAction==='update_text')payload.text=options&&typeof options.text==='string'?options.text:'';
+    S.reviewMutating=true;S.reviewError='';S.reviewNotice='';updateReviewStatus();
+    var response;
+    try{response=await apiPost('/api/editor/film/review-item',payload);}
+    catch(error){response={ok:false,error:String(error&&error.message||error)};}
+    if(projectId!==S.projectId||revision!==S.rev){S.reviewMutating=false;updateReviewStatus();return false;}
+    if(!response||!response.ok){
+      S.reviewMutating=false;
+      var message=reviewMutationErrorMessage(response&&response.code,response);
+      S.reviewError=message;updateReviewStatus();showStatus(message,'error');
+      return false;
+    }
+    if(response.revision!==undefined&&response.revision!==null&&
+      String(response.revision)!==String(revision)){
+      S.reviewMutating=false;
+      var stale='影片 revision 已变化；审看记录未变更，请重新载入当前影片。';
+      S.reviewError=stale;updateReviewStatus();showStatus(stale,'error');
+      return false;
+    }
+    S.reviewMutating=false;
+    S.reviewItems=Array.isArray(response.items)?response.items:[];
+    S.reviewLoadedRevision=String(response.revision||revision);
+    if(S.aiReviewItemId===itemId&&(apiAction==='delete'||apiAction==='resolve'))S.aiReviewItemId='';
+    S.reviewError='';S.reviewNotice=REVIEW_ACTION_SUCCESS[apiAction]||'审看记录已更新';
+    updateReviewStatus();renderReviewOverlay();
+    showStatus(S.reviewNotice+'。','success');
+    return true;
+  }
   window.filmStudioReviewState=function(){
     return {projectId:S.projectId,revision:S.rev,tool:S.reviewTool,items:(S.reviewItems||[]).slice(),
       draft:S.reviewDraft,range:{start:S.reviewRangeStart,end:S.reviewRangeEnd},error:S.reviewError||'',
+      notice:S.reviewNotice||'',mutating:!!S.reviewMutating,
       loadedRevision:S.reviewLoadedRevision||'',aiReviewItemId:S.aiReviewItemId||''};
   };
 
