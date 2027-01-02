@@ -922,9 +922,14 @@ def test_shared_asset_storage_root_junction_blocks_save_before_resolve(
         with pytest.raises(history.HistoryError):
             store.save(label="v2")
         assert _tree_snapshot(external) == before
-        assert store.head() == first["version_id"]
+        # With the storage root still redirected, history reads fail closed too
+        # (main #555 validates storage ancestry for every project-root lookup).
+        with pytest.raises(history.HistoryError):
+            store.head()
     finally:
         _unlink_directory_link(storage)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(external))
+    assert store.head() == first["version_id"]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows NTFS junction test")
@@ -967,10 +972,17 @@ def test_shared_asset_storage_root_junction_rejects_restore_preflight_and_write(
         assert _tree_snapshot(external) == before
         assert not payload.exists()
         assert catalog_path.read_text(encoding="utf-8") == "{}"
-        assert store.pending_transactions() == []
-        assert store.head() == no_asset["version_id"]
+        # With the storage root still redirected, history reads fail closed too
+        # (main #555 validates storage ancestry for every project-root lookup).
+        with pytest.raises(history.HistoryError):
+            store.head()
+        with pytest.raises((history.HistoryError, journal.TransactionError)):
+            store.pending_transactions()
     finally:
         _unlink_directory_link(storage)
+    monkeypatch.setenv("VIDEO_DIRECTOR_STORAGE_ROOT", str(external))
+    assert store.pending_transactions() == []
+    assert store.head() == no_asset["version_id"]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows NTFS junction test")
